@@ -11,6 +11,7 @@ import restudio.resync.flow.cache.CatalogCacheKey;
 import restudio.resync.flow.cache.CatalogAuthoringPublication;
 import restudio.resync.flow.cache.CatalogCacheState;
 import restudio.resync.flow.canonical.CanonicalJson;
+import restudio.resync.flow.catalog.CatalogCanonicalizer;
 import restudio.resync.flow.catalog.CatalogOwned;
 import restudio.resync.flow.catalog.CatalogRuntimeActivation;
 import restudio.resync.flow.catalog.CatalogVersion;
@@ -20,6 +21,7 @@ import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.InspectorFieldId;
 import restudio.resync.flow.identity.ResourceTypeId;
 import restudio.resync.flow.identity.ServerId;
+import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.inspector.InspectorOptionSource;
 import restudio.resync.flow.inspector.OptionQuerySchemaV1;
 import restudio.resync.flow.protocol.OptionPage;
@@ -38,6 +40,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -50,6 +53,8 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 public final class ProviderOptionQueryService implements AutoCloseable {
+    private static final int MAX_PREPARED_CATALOGS = 32;
+    private static final int MAX_PREPARED_ITEMS = 65_536;
     private final ServerId serverId;
     private final OptionCatalogRegistry providers;
     private final Supplier<CatalogRuntimeActivation.ActivationRecord> activationSupplier;
@@ -64,6 +69,7 @@ public final class ProviderOptionQueryService implements AutoCloseable {
     private final LongSupplier authorityEpochSupplier;
     private final Object stateFence = new Object();
     private final Map<SourceKey, ProviderState> providerStates = new HashMap<>();
+    private final Map<PreparedKey, PreparedCatalog> preparedCatalogs = new LinkedHashMap<>(16, 0.75F, true);
     private final Map<Session, Long> sessionSequences = new IdentityHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean();
     private ActivationCache activationCache;
@@ -114,7 +120,9 @@ public final class ProviderOptionQueryService implements AutoCloseable {
         Objects.requireNonNull(session, "Option query session is required");
         Objects.requireNonNull(envelope, "Option query envelope is required");
         Objects.requireNonNull(request, "Option query is required");
+        long started = TemporaryLifecycleDiagnostics.start();
         Access access = requireAccess(session.getConnection(), session, envelope, request);
+        long accessed = TemporaryLifecycleDiagnostics.start();
         CatalogRuntimeActivation.ActivationRecord activation = access.activation();
         CatalogCachePublication publication = access.publication();
         CatalogBinding binding = access.binding();
@@ -143,6 +151,7 @@ public final class ProviderOptionQueryService implements AutoCloseable {
         }
         OptionCatalogQuery providerQuery = providerQuery(sourceBinding.providerSourceId(), normalized);
         OptionCatalogCapture capture;
+        long captureStarted = TemporaryLifecycleDiagnostics.start();
         try {
             capture = captureExecutor.capture(provider, providerQuery);
         } catch (OptionQueryAuthority.Rejected rejection) {
@@ -157,11 +166,46 @@ public final class ProviderOptionQueryService implements AutoCloseable {
             String diagnostic = capture.diagnostic().isBlank() ? "Authoritative option provider is unavailable" : capture.diagnostic();
             throw rejected(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE, diagnostic);
         }
+        long captured = TemporaryLifecycleDiagnostics.start();
         ProviderState state = state(activation, provider, key, beforeCapture, capture.revision());
         OptionQueryAuthority.Source source = new OptionQueryAuthority.Source(request.sourceRef(), sourceBinding.descriptor(),
             sourceBinding.providerSourceId(), state.epoch(), List.of());
-        OptionPage page = adapter.query(normalizedRequest, source, capture);
+        PreparedKey preparedKey = new PreparedKey(key, state.epoch(), capture.revision(), normalized.resource(),
+            normalized.context(), normalized.dependencies(), request.search() == null ? ""
+                : request.search().strip().toLowerCase(Locale.ROOT));
+        PreparedCatalog resident;
+        synchronized (stateFence) {
+            requireCurrentActivationLocked(activation);
+            resident = preparedCatalogs.get(preparedKey);
+        }
+        boolean reused = resident != null && resident.capture().equals(capture);
+        FlowResourceOptionQueryAdapter.Prepared prepared = reused ? resident.prepared()
+            : adapter.prepare(normalizedRequest, source, capture);
+        OptionPage page = adapter.page(normalizedRequest, source, prepared);
+        long preparedAt = TemporaryLifecycleDiagnostics.start();
         fence(session, envelope, request, activation, publication, provider, key, state);
+        synchronized (stateFence) {
+            requireCurrentActivationLocked(activation);
+            if (providers.provider(key.providerSourceId()) != provider || providerStates.get(key) != state) {
+                throw rejected(ProtocolRejectionCode.RESOURCE_REVISION_CONFLICT,
+                    "Option provider changed before its prepared catalog was admitted");
+            }
+            if (!reused && (long) capture.items().size() + prepared.options().size() <= MAX_PREPARED_ITEMS) {
+                preparedCatalogs.put(preparedKey, new PreparedCatalog(capture, prepared));
+                while (preparedCatalogs.size() > MAX_PREPARED_CATALOGS
+                    || preparedCatalogs.values().stream().mapToLong(catalog ->
+                        (long) catalog.capture().items().size() + catalog.prepared().options().size()).sum() > MAX_PREPARED_ITEMS) {
+                    preparedCatalogs.remove(preparedCatalogs.keySet().iterator().next());
+                }
+            }
+        }
+        TemporaryLifecycleDiagnostics.event("option_query_page", started, Map.of(
+            "requestId", envelope.requestId() == null ? envelope.messageId() : envelope.requestId(),
+            "sourceRef", request.sourceRef().canonicalText(),
+            "providerSourceId", sourceBinding.providerSourceId(), "items", page.items().size(),
+            "resident", reused, "accessMs", millis(started, accessed),
+            "captureMs", millis(captureStarted, captured), "prepareMs", millis(captured, preparedAt),
+            "fenceMs", millis(preparedAt, TemporaryLifecycleDiagnostics.start())));
         return new Result(page, publication.authoringPublication().contractVersion(), binding);
     }
 
@@ -220,6 +264,7 @@ public final class ProviderOptionQueryService implements AutoCloseable {
                 ProviderState current = providerStates.get(key);
                 state = current == null ? new ProviderState(1L, null) : current.next(null);
                 providerStates.put(key, state);
+                preparedCatalogs.keySet().removeIf(prepared -> prepared.source().equals(key));
             }
             publishInvalidation(activation, provider, key, state);
         }
@@ -298,6 +343,7 @@ public final class ProviderOptionQueryService implements AutoCloseable {
         synchronized (stateFence) {
             closed.set(true);
             providerStates.clear();
+            preparedCatalogs.clear();
             sessionSequences.clear();
             activationCache = null;
         }
@@ -393,29 +439,29 @@ public final class ProviderOptionQueryService implements AutoCloseable {
         if (current != activation) {
             if (activationCache == null || activationCache.activation() != current) {
                 providerStates.clear();
-                activationCache = current == null ? null : buildActivationCache(current);
+                preparedCatalogs.clear();
+                activationCache = current == null || current.publicationKey().isEmpty() ? null : buildActivationCache(current);
             }
             throw rejected(ProtocolRejectionCode.RESOURCE_REVISION_CONFLICT,
                 "Option catalog activation changed");
         }
         if (activationCache == null || activationCache.activation() != activation) {
             providerStates.clear();
+            preparedCatalogs.clear();
             activationCache = buildActivationCache(activation);
         }
         return activationCache;
     }
 
     private ActivationCache buildActivationCache(CatalogRuntimeActivation.ActivationRecord activation) {
-        Set<ContractRef<CapabilityId>> capabilities = new LinkedHashSet<>();
-        activation.catalog().capabilities().forEach(owned -> {
-            @SuppressWarnings("unchecked")
-            ContractRef<CapabilityId> capability = (ContractRef<CapabilityId>) owned.key();
-            capabilities.add(capability);
-        });
-        CatalogAuthoringPublication canonical = CatalogAuthoringPublication.project(activation.catalog(), capabilities);
+        CatalogCacheKey key = activation.publicationKey().orElseThrow();
+        if (activationCache != null && activationCache.key().equals(key)) {
+            return new ActivationCache(activation, key, activationCache.canonicalSources(), activationCache.bindings());
+        }
         Map<String, String> sources = new LinkedHashMap<>();
-        canonical.optionSources().forEach(entry -> sources.put(entry.key(), entry.canonicalData()));
-        return new ActivationCache(activation, Map.copyOf(sources));
+        activation.catalog().optionSources().forEach(owned -> sources.put(owned.key().canonicalText(),
+            CatalogCanonicalizer.canonicalOptionSourceContent(owned.key().owner(), owned.descriptor())));
+        return new ActivationCache(activation, key, Map.copyOf(sources), new HashMap<>());
     }
 
     private CatalogRuntimeActivation.ActivationRecord activeActivation() {
@@ -451,8 +497,20 @@ public final class ProviderOptionQueryService implements AutoCloseable {
 
     private Binding binding(CatalogRuntimeActivation.ActivationRecord activation,
                             ContractRef<InspectorFieldId> sourceRef, ContractRef<CapabilityId> query) {
-        CoreOptionCatalogSupport.Binding binding = CoreOptionCatalogSupport.binding(activation.catalog(), sourceRef, query);
-        return new Binding(binding.descriptor(), binding.providerSourceId());
+        synchronized (stateFence) {
+            ActivationCache cache = requireCurrentActivationLocked(activation);
+            Binding binding = cache.bindings().get(sourceRef);
+            if (binding == null) {
+                CoreOptionCatalogSupport.Binding resolved = CoreOptionCatalogSupport.binding(activation.catalog(), sourceRef, query);
+                binding = new Binding(resolved.descriptor(), resolved.providerSourceId());
+                cache.bindings().put(sourceRef, binding);
+            }
+            if (!binding.descriptor().capability().equals(query)) {
+                throw rejected(ProtocolRejectionCode.RESOURCE_TYPE_UNAVAILABLE,
+                    "Option source does not own the requested query capability");
+            }
+            return binding;
+        }
     }
 
     private OptionCatalogQuery providerQuery(String sourceId, OptionQuerySchemaV1.Normalized normalized) {
@@ -479,6 +537,9 @@ public final class ProviderOptionQueryService implements AutoCloseable {
             }
             ProviderState state = expected == null ? new ProviderState(1L, revision)
                 : Objects.equals(expected.revision(), revision) ? expected : expected.next(revision);
+            if (state != expected) {
+                preparedCatalogs.keySet().removeIf(prepared -> prepared.source().equals(key));
+            }
             providerStates.put(key, state);
             return state;
         }
@@ -579,6 +640,10 @@ public final class ProviderOptionQueryService implements AutoCloseable {
         return false;
     }
 
+    private static long millis(long started, long ended) {
+        return started <= 0L || ended <= 0L ? 0L : Math.max(0L, ended - started) / 1_000_000L;
+    }
+
     @FunctionalInterface
     public interface EventFence {
         boolean current();
@@ -602,7 +667,8 @@ public final class ProviderOptionQueryService implements AutoCloseable {
     }
 
     private record ActivationCache(CatalogRuntimeActivation.ActivationRecord activation,
-                                   Map<String, String> canonicalSources) {
+                                   CatalogCacheKey key, Map<String, String> canonicalSources,
+                                   Map<ContractRef<InspectorFieldId>, Binding> bindings) {
     }
 
     private record Binding(InspectorOptionSource descriptor, String providerSourceId) {
@@ -616,5 +682,16 @@ public final class ProviderOptionQueryService implements AutoCloseable {
         private ProviderState next(String nextRevision) {
             return new ProviderState(epoch == Long.MAX_VALUE ? 1L : epoch + 1L, nextRevision);
         }
+    }
+
+    private record PreparedKey(SourceKey source, long epoch, String revision, ServerResourceLocator resource,
+                               Map<String, TypedValue> context, Map<String, TypedValue> dependencies, String search) {
+        private PreparedKey {
+            context = Map.copyOf(context);
+            dependencies = Map.copyOf(dependencies);
+        }
+    }
+
+    private record PreparedCatalog(OptionCatalogCapture capture, FlowResourceOptionQueryAdapter.Prepared prepared) {
     }
 }

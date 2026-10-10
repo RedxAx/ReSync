@@ -322,6 +322,11 @@ public final class CatalogCanonicalizer {
         return canonical(canonicalMigrationObject(Objects.requireNonNull(migration, "migration")));
     }
 
+    public static String canonicalOptionSourceContent(OwnerId owner, InspectorOptionSource source) {
+        return canonical(owned(Objects.requireNonNull(owner, "owner"),
+            canonicalOptionSourceObject(Objects.requireNonNull(source, "option source"))));
+    }
+
     public static ContentHash migrationChecksum(CatalogMigrationEdge migration) {
         return hash(CATALOG_DOMAIN, canonicalMigrationObject(Objects.requireNonNull(migration, "migration")));
     }

@@ -356,6 +356,8 @@ public final class ProtocolEnvelopeMailbox implements AutoCloseable {
     private void dispatch(Lane lane, Entry entry) {
         ProtocolEnvelopeDispatchResult result = null;
         long started = TemporaryLifecycleDiagnostics.start();
+        long queueWaitMillis = started <= 0L || entry.admittedAt <= 0L ? 0L
+            : TimeUnit.NANOSECONDS.toMillis(Math.max(0L, started - entry.admittedAt));
         try {
             entry.authorityEpoch = boundary.currentAuthorityEpoch();
         } catch (RuntimeException exception) {
@@ -388,7 +390,7 @@ public final class ProtocolEnvelopeMailbox implements AutoCloseable {
             TemporaryLifecycleDiagnostics.with(diagnostic(lane, entry.payload.length, result.status().name()),
                 "transportCode", result.transportCode(), "hasResponse", result.response() != null,
                 "thread", Thread.currentThread().getName(), "admittedThread", entry.admittedThread,
-                "queueWaitMs", elapsedMillis(entry.admittedAt)));
+                "queueWaitMs", queueWaitMillis));
     }
 
     private void settle(Lane lane, Entry entry, FrameSender.SendResult outcome, boolean retry) {

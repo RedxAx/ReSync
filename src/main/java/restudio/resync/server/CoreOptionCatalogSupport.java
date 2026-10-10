@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 
 final class CoreOptionCatalogSupport {
@@ -99,7 +100,9 @@ final class CoreOptionCatalogSupport {
     private static String symbolicValue(TypeExpr.Named named, String value) {
         FlowDataType type = FlowDataType.fromString(named.reference().localId());
         if (type.isResolved() && "builtin".equals(type.getOwner())
-            && named.reference().localId().equals(type.getId()) && type.getJavaType().isEnum()) {
+            && named.reference().localId().equals(type.getId())
+            && (type.getJavaType().isEnum() || type.getJavaType() == String.class
+                || Set.of("sound", "biome", "enchantment", "potion_effect", "named_text_color").contains(type.getId()))) {
             return value;
         }
         throw rejected(ProtocolRejectionCode.UNSUPPORTED_GENERATION,

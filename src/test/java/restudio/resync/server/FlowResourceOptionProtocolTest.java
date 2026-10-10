@@ -297,6 +297,9 @@ class FlowResourceOptionProtocolTest {
         UUID uuid = UUID.fromString("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
         assertEquals(uuid, providerValue(adapter, TypeExpr.named(TypeReference.of("builtin", "uuid")), uuid.toString()));
         assertEquals("raw", providerValue(adapter, TypeExpr.opaque(TypeReference.of("extension.owner", "future")), "raw"));
+        assertEquals("minecraft:ui.button.click",
+            providerValue(adapter, TypeExpr.named(TypeReference.of("builtin", "sound")), "minecraft:ui.button.click"));
+        assertEquals("NETWORK", providerValue(adapter, TypeExpr.named(TypeReference.of("builtin", "network_scope")), "NETWORK"));
     }
 
     @Test

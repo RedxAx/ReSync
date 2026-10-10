@@ -286,13 +286,21 @@ class ProviderOptionQueryServiceTest {
         fixture.provider.items.set(List.of(new OptionCatalogItem("alpha"), new OptionCatalogItem("beta")));
         OptionQuery initial = query(SOURCE_REF, Map.of(), null, 1, null, 0L, "initial");
         OptionPage first = fixture.service.query(fixture.session, fixture.envelope(initial), initial).page();
+        OptionQuery continuation = query(SOURCE_REF, Map.of(), null, 1, first.nextCursor(), first.revision(),
+            first.invalidationKey());
+        assertEquals("beta", fixture.service.query(fixture.session, fixture.envelope(continuation), continuation)
+            .page().items().getFirst().value().value());
+        fixture.provider.items.set(List.of(new OptionCatalogItem("alpha"), new OptionCatalogItem("gamma")));
+        assertRejected(ProtocolRejectionCode.INVALID_CURSOR,
+            () -> fixture.service.query(fixture.session, fixture.envelope(continuation), continuation));
+        first = fixture.service.query(fixture.session, fixture.envelope(initial), initial).page();
         fixture.service.sourceChanged(PROVIDER_SOURCE);
         OptionQuery stale = query(SOURCE_REF, Map.of(), null, 1, first.nextCursor(), first.revision(),
             first.invalidationKey());
 
         assertRejected(ProtocolRejectionCode.INVALID_CURSOR,
             () -> fixture.service.query(fixture.session, fixture.envelope(stale), stale));
-        assertEquals(2, fixture.provider.captures.get());
+        assertEquals(5, fixture.provider.captures.get());
     }
 
     @Test

@@ -6,6 +6,7 @@ import restudio.resync.api.OptionCatalogQuery;
 
 import java.time.Duration;
 import java.util.Objects;
+import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -79,7 +80,7 @@ public interface OptionCatalogCaptureExecutor extends AutoCloseable {
         public OptionCatalogCapture capture(OptionCatalogProvider provider, OptionCatalogQuery query) {
             require(provider, query);
             return switch (provider.captureAffinity(query)) {
-                case CALLER -> required(provider.capture(query));
+                case CALLER -> measuredCapture(provider, query, 0L);
                 case IO -> {
                     if (serverMainThread.getAsBoolean()) {
                         throw new CaptureUnavailable("Option catalog IO capture cannot block the server main thread");
@@ -87,7 +88,7 @@ public interface OptionCatalogCaptureExecutor extends AutoCloseable {
                     yield await(submitIo(provider, query));
                 }
                 case SERVER_MAIN -> serverMainThread.getAsBoolean()
-                    ? required(provider.capture(query)) : await(submitMain(provider, query));
+                    ? measuredCapture(provider, query, 0L) : await(submitMain(provider, query));
                 case UNSUPPORTED -> throw new CaptureUnavailable("Option catalog provider does not expose a coherent capture");
             };
         }
@@ -127,9 +128,10 @@ public interface OptionCatalogCaptureExecutor extends AutoCloseable {
 
         private Pending submitIo(OptionCatalogProvider provider, OptionCatalogQuery query) {
             CompletableFuture<OptionCatalogCapture> completion = new CompletableFuture<>();
+            long scheduled = TemporaryLifecycleDiagnostics.start();
             Future<?> submitted;
             try {
-                submitted = io.submit(() -> complete(completion, provider, query));
+                submitted = io.submit(() -> complete(completion, provider, query, scheduled));
             } catch (RejectedExecutionException exception) {
                 throw new CaptureUnavailable("Option catalog IO capture queue is full", exception);
             }
@@ -138,8 +140,9 @@ public interface OptionCatalogCaptureExecutor extends AutoCloseable {
 
         private Pending submitMain(OptionCatalogProvider provider, OptionCatalogQuery query) {
             CompletableFuture<OptionCatalogCapture> completion = new CompletableFuture<>();
+            long scheduled = TemporaryLifecycleDiagnostics.start();
             try {
-                serverMainScheduler.accept(() -> complete(completion, provider, query));
+                serverMainScheduler.accept(() -> complete(completion, provider, query, scheduled));
             } catch (RuntimeException exception) {
                 throw new CaptureUnavailable("Option catalog server main-thread capture could not be scheduled", exception);
             }
@@ -185,18 +188,33 @@ public interface OptionCatalogCaptureExecutor extends AutoCloseable {
 
         private CompletionStage<OptionCatalogCapture> completed(OptionCatalogProvider provider, OptionCatalogQuery query) {
             try {
-                return CompletableFuture.completedFuture(required(provider.capture(query)));
+                return CompletableFuture.completedFuture(measuredCapture(provider, query, 0L));
             } catch (RuntimeException exception) {
                 return CompletableFuture.failedFuture(exception);
             }
         }
 
         private void complete(CompletableFuture<OptionCatalogCapture> completion, OptionCatalogProvider provider,
-                              OptionCatalogQuery query) {
+                              OptionCatalogQuery query, long scheduled) {
             try {
-                completion.complete(required(provider.capture(query)));
+                completion.complete(measuredCapture(provider, query, scheduled));
             } catch (Throwable failure) {
                 completion.completeExceptionally(failure);
+            }
+        }
+
+        private OptionCatalogCapture measuredCapture(OptionCatalogProvider provider, OptionCatalogQuery query, long scheduled) {
+            long started = TemporaryLifecycleDiagnostics.start();
+            String status = "failed";
+            try {
+                OptionCatalogCapture capture = required(provider.capture(query));
+                status = capture.status();
+                return capture;
+            } finally {
+                TemporaryLifecycleDiagnostics.event("option_provider_capture", started, Map.of(
+                    "providerSourceId", query.sourceId(), "status", status,
+                    "thread", Thread.currentThread().getName(), "queueWaitMs", scheduled <= 0L || started <= 0L ? 0L
+                        : TimeUnit.NANOSECONDS.toMillis(Math.max(0L, started - scheduled))));
             }
         }
 

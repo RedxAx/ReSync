@@ -93,20 +93,12 @@ public final class FlowResourceOptionQueryAdapter {
     }
 
     public OptionPage query(OptionQuery request, OptionQueryAuthority.Source source, OptionCatalogCapture capture) {
-        Objects.requireNonNull(request, "Option query is required");
-        Objects.requireNonNull(source, "Option query source is required");
+        return page(request, source, prepare(request, source, capture));
+    }
+
+    Prepared prepare(OptionQuery request, OptionQueryAuthority.Source source, OptionCatalogCapture capture) {
+        TypeExpr optionType = requireProviderQuery(request, source);
         Objects.requireNonNull(capture, "Option catalog capture is required");
-        if (!source.sourceRef().equals(request.sourceRef()) || !source.query().equals(request.query())) {
-            throw rejected(ProtocolRejectionCode.RESOURCE_TYPE_UNAVAILABLE,
-                "Option query source or capability does not match its authoritative source");
-        }
-        if (!serverId.equals(request.serverId())) {
-            throw rejected(ProtocolRejectionCode.AUTHORIZATION_DENIED, "Option query is owned by another server");
-        }
-        TypeExpr optionType = source.descriptor().optionType();
-        if (optionType instanceof TypeExpr.ResourceType) {
-            requireProviderResourceType(source);
-        }
         List<OptionItem> options = new ArrayList<>();
         Set<String> identities = new HashSet<>();
         for (OptionCatalogItem item : capture.items()) {
@@ -124,14 +116,45 @@ public final class FlowResourceOptionQueryAdapter {
         options = options.stream().sorted(Comparator.comparing(item -> item.value().canonicalJson())).toList();
         String contentHash = providerContentHash(request, source, capture, search, options);
         long revision = revision(source.providerSourceEpoch(), contentHash);
-        String invalidationKey = "provider-options:" + contentHash;
-        int start = cursorStart(request, contentHash, revision, invalidationKey, options.size());
+        return new Prepared(options, contentHash, revision, "provider-options:" + contentHash);
+    }
+
+    OptionPage page(OptionQuery request, OptionQueryAuthority.Source source, Prepared prepared) {
+        requireProviderQuery(request, source);
+        Objects.requireNonNull(prepared, "Prepared option catalog is required");
+        List<OptionItem> options = prepared.options();
+        int start = cursorStart(request, prepared.contentHash(), prepared.revision(), prepared.invalidationKey(), options.size());
         int pageLimit = Math.min(request.limit(), source.descriptor().pageLimit());
         int end = (int) Math.min(options.size(), (long) start + pageLimit);
         boolean complete = end >= options.size();
-        String nextCursor = complete ? null : contentHash + ":" + end;
-        return new OptionPage(request.sourceRef(), request.query(), revision, invalidationKey,
+        String nextCursor = complete ? null : prepared.contentHash() + ":" + end;
+        return new OptionPage(request.sourceRef(), request.query(), prepared.revision(), prepared.invalidationKey(),
             List.copyOf(options.subList(start, end)), nextCursor, complete, source.diagnostics());
+    }
+
+    record Prepared(List<OptionItem> options, String contentHash, long revision, String invalidationKey) {
+        Prepared {
+            options = List.copyOf(options);
+            contentHash = Objects.requireNonNull(contentHash, "Option catalog content hash is required");
+            invalidationKey = Objects.requireNonNull(invalidationKey, "Option catalog invalidation key is required");
+        }
+    }
+
+    private TypeExpr requireProviderQuery(OptionQuery request, OptionQueryAuthority.Source source) {
+        Objects.requireNonNull(request, "Option query is required");
+        Objects.requireNonNull(source, "Option query source is required");
+        if (!source.sourceRef().equals(request.sourceRef()) || !source.query().equals(request.query())) {
+            throw rejected(ProtocolRejectionCode.RESOURCE_TYPE_UNAVAILABLE,
+                "Option query source or capability does not match its authoritative source");
+        }
+        if (!serverId.equals(request.serverId())) {
+            throw rejected(ProtocolRejectionCode.AUTHORIZATION_DENIED, "Option query is owned by another server");
+        }
+        TypeExpr optionType = source.descriptor().optionType();
+        if (optionType instanceof TypeExpr.ResourceType) {
+            requireProviderResourceType(source);
+        }
+        return optionType;
     }
 
     private OptionItem option(TypeExpr type, OptionCatalogItem item) {

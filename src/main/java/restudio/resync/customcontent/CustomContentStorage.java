@@ -77,6 +77,7 @@ public class CustomContentStorage implements AutoCloseable {
     private final LegacyRuntimeActivationGate legacyRuntimeGate;
     private final AssetPersistenceGate assetsGate;
     private volatile GraphAdmission graphAdmission;
+    private long bindingGeneration;
 
     @FunctionalInterface
     public interface GraphAdmission {
@@ -249,6 +250,7 @@ public class CustomContentStorage implements AutoCloseable {
         contentPath = candidateLegacy;
         coordinator = requiredCoordinator;
         assetStore = candidateStore;
+        bindingGeneration++;
         previousStore.close();
     }
 
@@ -630,6 +632,17 @@ public class CustomContentStorage implements AutoCloseable {
 
     public List<CustomContentDefinition> readOptionCatalogProjection() {
         return readProjection(ProjectionUse.OPTION_CATALOG);
+    }
+
+    public synchronized ItemCatalogStamp readItemCatalogStamp() {
+        requireOpen();
+        try (AssetPersistenceGate.MutationLease ignored = assetsGate.acquire()) {
+            requireOpen();
+            return new ItemCatalogStamp(getAssetsPath(), bindingGeneration, assetStore.coordinatorSnapshot().rootSequence());
+        }
+    }
+
+    public record ItemCatalogStamp(Path root, long bindingGeneration, long sequence) {
     }
 
     public List<CustomContentDefinition> readShutdownCleanupProjection() {

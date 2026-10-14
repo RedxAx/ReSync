@@ -71,6 +71,21 @@ final class CoreOptionCatalogSupport {
             throw rejected(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE,
                 "Option provider returned a blank identity");
         }
+        if (item.typedValue() != null) {
+            try {
+                TypedValue typed = item.typedValue();
+                if (!type.equals(typed.type())) {
+                    throw new IllegalArgumentException("Typed option does not match its published type");
+                }
+                validateServer(typed.locator(), serverId);
+                validateServer(typed.value(), serverId);
+                validateSnapshot(typed);
+                return typed;
+            } catch (RuntimeException failure) {
+                throw rejected(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE,
+                    "Option provider returned invalid typed material", failure);
+            }
+        }
         String value = item.value();
         if (type instanceof TypeExpr.ResourceType resource) {
             TypeReference reference = resource.resourceType();
@@ -95,6 +110,33 @@ final class CoreOptionCatalogSupport {
             default -> symbolicValue(named, value);
         };
         return TypedValue.value(type, material);
+    }
+
+    private static void validateServer(Object value, ServerId serverId) {
+        if (value instanceof ServerResourceLocator locator && !serverId.equals(locator.serverId())) {
+            throw new IllegalArgumentException("Typed option locator belongs to another server");
+        }
+        if (value instanceof Map<?, ?> map) {
+            map.values().forEach(material -> validateServer(material, serverId));
+        } else if (value instanceof List<?> list) {
+            list.forEach(material -> validateServer(material, serverId));
+        }
+    }
+
+    private static void validateSnapshot(TypedValue value) {
+        if (!(value.type() instanceof TypeExpr.Named type) || !"builtin".equals(type.reference().ownerId())
+            || !Set.of("item", "itemstack").contains(type.reference().localId())) {
+            return;
+        }
+        if (value.state() != TypedValue.State.VALUE || !(value.value() instanceof Map<?, ?> snapshot)
+            || !snapshot.keySet().equals(Set.of("format", "data", "material", "amount"))
+            || !"paper-item-v1".equals(snapshot.get("format"))
+            || !(snapshot.get("data") instanceof String data) || data.isBlank()
+            || !(snapshot.get("material") instanceof String material) || material.isBlank()
+            || !(snapshot.get("amount") instanceof Number amount) || !Double.isFinite(amount.doubleValue())
+            || amount.doubleValue() != amount.intValue() || amount.intValue() < 0) {
+            throw new IllegalArgumentException("Typed item option requires an exact item snapshot");
+        }
     }
 
     private static String symbolicValue(TypeExpr.Named named, String value) {

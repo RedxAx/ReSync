@@ -560,7 +560,7 @@ public class FlowRuntimeModule implements Module {
         executor.setGraphValidator(graphValidator);
         executor.setExecutionAuthority(storage::isExecutionAuthorized);
         storage.setGraphChangeListener(this::handleCoreGraphChange);
-        customContentService = new CustomContentService(customContentStorage, storage, executor, itemAttributeSchemaService);
+        customContentService = new CustomContentService(customContentStorage, storage, executor, itemAttributeSchemaService, serverId);
         customBlocksPersistenceParticipant = new CustomBlocksPersistenceParticipant(dataRoot, customContentService.getVanillaProvider());
         context.getRequiredService(ReSyncPersistenceCoordinator.class).register(customBlocksPersistenceParticipant);
         context.registerService(CustomBlocksPersistenceParticipant.class, customBlocksPersistenceParticipant);
@@ -1040,6 +1040,7 @@ public class FlowRuntimeModule implements Module {
             Bukkit.getPluginManager().registerEvents(scoreboardRuntimeListener, context.getPlugin());
             Bukkit.getPluginManager().registerEvents(guiManager, context.getPlugin());
             Bukkit.getPluginManager().registerEvents(customContentListener, context.getPlugin());
+            Bukkit.getPluginManager().registerEvents(customContentService, context.getPlugin());
             Bukkit.getPluginManager().registerEvents(itemAttributeSchemaService, context.getPlugin());
             Bukkit.getPluginManager().registerEvents(lootTableService, context.getPlugin());
             Bukkit.getPluginManager().registerEvents(tradeProfileService, context.getPlugin());
@@ -1118,6 +1119,12 @@ public class FlowRuntimeModule implements Module {
         failure = cleanupFailure(failure, () -> {
             if (customContentListener != null) {
                 HandlerList.unregisterAll(customContentListener);
+            }
+        });
+        failure = cleanupFailure(failure, () -> {
+            if (customContentService != null) {
+                HandlerList.unregisterAll(customContentService);
+                customContentService.closeItemCatalog();
             }
         });
         failure = cleanupFailure(failure, () -> {
@@ -2754,6 +2761,12 @@ public class FlowRuntimeModule implements Module {
         });
         failure = cleanupFailure(failure, () -> {
             if (customContentListener != null) HandlerList.unregisterAll(customContentListener);
+        });
+        failure = cleanupFailure(failure, () -> {
+            if (customContentService != null) {
+                HandlerList.unregisterAll(customContentService);
+                customContentService.closeItemCatalog();
+            }
         });
         failure = cleanupFailure(failure, () -> {
             if (itemAttributeSchemaService != null) {

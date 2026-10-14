@@ -17,6 +17,7 @@ import restudio.resync.flow.type.TypedValue;
 import restudio.resync.protocol.ReSyncProtocolContract;
 
 import java.util.ArrayList;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,6 +26,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -126,6 +128,21 @@ class OptionAndCapabilityProtocolTest {
         assertArrayEquals(encoded, codec.encodeBytes(decoded));
         assertEquals(TypedValue.State.LOCATOR, decodedPage.items().get(0).value().state());
         assertEquals(locator, decodedPage.items().get(0).value().locator());
+        assertTrue(decodedPage.items().getFirst().presentation().isEmpty());
+        assertFalse(new String(encoded, StandardCharsets.UTF_8).contains("\"presentation\""));
+        ArrayList<Object> previews = new ArrayList<>(List.of("original"));
+        Map<String, Object> preview = new LinkedHashMap<>(Map.of("icon", "stone", "metadata", Map.of("tags", previews)));
+        OptionItem presented = new OptionItem(nested, "Item", "Preview Item", true, null, preview);
+        previews.set(0, "mutated");
+        preview.put("icon", "dirt");
+        assertEquals("stone", presented.presentation().get("icon"));
+        assertEquals(List.of("original"), ((Map<?, ?>) presented.presentation().get("metadata")).get("tags"));
+        OptionPage presentedPage = new OptionPage(SOURCE, capability("resource-options"), 9, "resources-9",
+            List.of(presented), null, true, List.of());
+        byte[] presentedBytes = codec.encodeBytes(optionPageEnvelope(presentedPage));
+        OptionPage restored = ((ProtocolBody.OptionPageResponse) codec.decodeBytes(presentedBytes).body()).page();
+        assertEquals(presented.presentation(), restored.items().getFirst().presentation());
+        assertArrayEquals(presentedBytes, codec.encodeBytes(optionPageEnvelope(restored)));
         assertEquals(TypedValue.State.VALUE, decodedPage.items().get(1).value().state());
         assertTrue(decodedPage.items().get(1).value().value() instanceof ServerResourceLocator);
         List<?> decodedTuple = (List<?>) decodedPage.items().get(2).value().value();

@@ -1,5 +1,6 @@
 package restudio.resync.customcontent;
 
+import io.papermc.paper.event.server.ServerResourcesReloadedEvent;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.Location;
@@ -10,6 +11,11 @@ import org.bukkit.entity.Monster;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Cancellable;
 import org.bukkit.event.Event;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.HandlerList;
+import org.bukkit.event.Listener;
+import org.bukkit.event.server.PluginDisableEvent;
+import org.bukkit.event.server.PluginEnableEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 import restudio.flow.data.CustomAbilityBinding;
@@ -21,15 +27,24 @@ import restudio.flow.data.FlowGraph;
 import restudio.flow.data.FlowNode;
 import restudio.resync.Log;
 import restudio.resync.api.OptionCatalogItem;
+import restudio.resync.api.OptionCatalogCapture;
 import restudio.resync.diagnostics.BoundedDiagnosticDeduplicator;
 import restudio.resync.flow.FlowExecutor;
 import restudio.resync.flow.FlowStorage;
+import restudio.resync.flow.CompiledRuntimeValueCodec;
+import restudio.resync.flow.identity.ServerId;
+import restudio.resync.flow.type.TypeExpr;
+import restudio.resync.flow.type.TypeReference;
+import restudio.resync.flow.type.TypedValue;
 import restudio.resync.modules.flow.FlowResourceMutationStamp;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -38,18 +53,26 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
-public class CustomContentService {
+public class CustomContentService implements Listener {
+    private static final TypeExpr ITEMSTACK = TypeExpr.named(TypeReference.of("builtin", "itemstack"));
+    private static final int MAX_CATALOG_ITEMS = 32768;
+    private static final long MAX_CATALOG_BYTES = 67_108_864L;
     private final CustomContentStorage contentStorage;
     private final FlowStorage flowStorage;
     private final FlowExecutor executor;
     private volatile CustomContentExecution compiledExecution;
     private final Map<String, CustomContentProvider> providers = new ConcurrentHashMap<>();
+    private final Set<Listener> providerListeners = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<String, Long> cooldowns = new ConcurrentHashMap<>();
     private final Map<String, Integer> tickActivations = new ConcurrentHashMap<>();
     private final Map<String, CompiledContentDefinition> compiledDefinitions = new ConcurrentHashMap<>();
     private final BoundedDiagnosticDeduplicator reportedDispatchFailures = new BoundedDiagnosticDeduplicator(1024);
     private final VanillaContentProvider vanillaProvider;
     private final CustomContentItemReconciler itemReconciler;
+    private final ServerId serverId;
+    private ItemCatalog itemCatalog;
+    private long providerGeneration;
+    private boolean catalogClosed;
     private long currentTick;
 
     public CustomContentService(CustomContentStorage contentStorage, FlowStorage flowStorage, FlowExecutor executor) {
@@ -57,9 +80,15 @@ public class CustomContentService {
     }
 
     public CustomContentService(CustomContentStorage contentStorage, FlowStorage flowStorage, FlowExecutor executor, ItemAttributeSchemaService attributeSchemaService) {
+        this(contentStorage, flowStorage, executor, attributeSchemaService, null);
+    }
+
+    public CustomContentService(CustomContentStorage contentStorage, FlowStorage flowStorage, FlowExecutor executor,
+                                ItemAttributeSchemaService attributeSchemaService, ServerId serverId) {
         this.contentStorage = contentStorage;
         this.flowStorage = flowStorage;
         this.executor = executor;
+        this.serverId = serverId;
         Path activeRoot = contentStorage.getAssetsPath().getParent();
         this.vanillaProvider = new VanillaContentProvider(contentStorage.getPlugin(), attributeSchemaService, activeRoot);
         this.itemReconciler = new CustomContentItemReconciler(contentStorage, this);
@@ -69,9 +98,36 @@ public class CustomContentService {
         }
     }
 
-    public void registerProvider(CustomContentProvider provider) {
+    public synchronized void registerProvider(CustomContentProvider provider) {
+        if (catalogClosed) throw new IllegalStateException("Item catalog has stopped");
         if (provider != null && provider.getId() != null) {
-            providers.put(provider.getId().toLowerCase(Locale.ROOT), provider);
+            String id = provider.getId().toLowerCase(Locale.ROOT);
+            CustomContentProvider previous = providers.get(id);
+            if (previous != provider) {
+                bindProviderListener(provider);
+                providers.put(id, provider);
+                unbindProviderListener(previous);
+            }
+            invalidateItemCatalog();
+        }
+    }
+
+    private void bindProviderListener(CustomContentProvider provider) {
+        if (!(provider instanceof Listener listener) || providerListeners.contains(listener)) return;
+        try {
+            Bukkit.getPluginManager().registerEvents(listener, contentStorage.getPlugin());
+            providerListeners.add(listener);
+        } catch (RuntimeException | Error failure) {
+            HandlerList.unregisterAll(listener);
+            throw failure;
+        }
+    }
+
+    private void unbindProviderListener(CustomContentProvider provider) {
+        if (provider instanceof Listener listener && providerListeners.contains(listener)
+            && providers.values().stream().noneMatch(current -> current == provider)) {
+            HandlerList.unregisterAll(listener);
+            providerListeners.remove(listener);
         }
     }
 
@@ -79,9 +135,11 @@ public class CustomContentService {
         return providerId != null && providers.containsKey(providerId.toLowerCase(Locale.ROOT));
     }
 
-    public void unregisterProvider(String providerId) {
+    public synchronized void unregisterProvider(String providerId) {
         if (providerId != null) {
-            providers.remove(providerId.toLowerCase(Locale.ROOT));
+            CustomContentProvider removed = providers.remove(providerId.toLowerCase(Locale.ROOT));
+            unbindProviderListener(removed);
+            invalidateItemCatalog();
         }
     }
 
@@ -101,112 +159,228 @@ public class CustomContentService {
         return provider != null && provider.isAvailable();
     }
 
-    public List<String> getProviderOptionIds(String providerId, String catalog) {
-        if (providerId == null || catalog == null) {
-            return List.of();
-        }
-        CustomContentProvider provider = providers.get(providerId.toLowerCase(Locale.ROOT));
-        if (!(provider instanceof NexoContentProvider nexoProvider) || !nexoProvider.isAvailable()) {
-            return List.of();
-        }
-        return switch (catalog.toLowerCase(Locale.ROOT)) {
-            case "item", "items", "projectile", "projectiles" -> nexoProvider.itemIds();
-            case "block", "blocks" -> nexoProvider.blockContentIds();
-            case "furniture" -> nexoProvider.furnitureIds();
-            case "armor" -> nexoProvider.armorIds();
-            default -> List.of();
-        };
+    public synchronized List<String> getProviderOptionIds(String providerId, String catalog) {
+        ProviderCatalog options = providerCatalog(providerId, catalog);
+        return options == null ? List.of() : options.ids();
     }
 
-    public List<OptionCatalogItem> getProviderOptionCatalog(String providerId, String catalog) {
+    public synchronized List<OptionCatalogItem> getProviderOptionCatalog(String providerId, String catalog) {
+        ProviderCatalog options = providerCatalog(providerId, catalog);
+        return options == null ? List.of() : options.items();
+    }
+
+    public synchronized OptionCatalogCapture providerOptionCatalogCapture(String providerId, String catalog) {
+        ProviderCatalog options = providerCatalog(providerId, catalog);
+        return options == null ? new OptionCatalogCapture("server:custom_content:asset:empty", List.of(), "available", "") : options.capture();
+    }
+
+    private ProviderCatalog providerCatalog(String providerId, String catalog) {
         if (providerId == null || catalog == null) {
-            return List.of();
+            return null;
         }
         CustomContentProvider provider = providers.get(providerId.toLowerCase(Locale.ROOT));
-        if (!(provider instanceof NexoContentProvider nexoProvider) || !nexoProvider.isAvailable()) {
-            return List.of();
+        if (provider == null || !provider.isAvailable()) {
+            return null;
         }
-        String contentType = catalog.toLowerCase(Locale.ROOT);
-        return getProviderOptionIds(providerId, contentType).stream().map(externalId -> {
-            Map<String, Object> metadata = new HashMap<>(ItemStackPreviewMetadata.fromStack(nexoProvider.createExternalItem(externalId, 1)));
-            metadata.put("aliases", List.of(externalId, externalId.replace('_', ' ')));
-            metadata.put("available", true);
-            metadata.put("owner", providerId);
-            metadata.put("provider", providerId);
-            metadata.put("contentType", contentType);
-            return new OptionCatalogItem(externalId, externalId, formatMaterialLabel(contentType) + " provided by " + providerId + ".", "",
-                formatMaterialLabel(providerId), metadata);
-        }).toList();
+        return residentItemCatalog().providers().get(providerId.toLowerCase(Locale.ROOT) + ":" + catalog.toLowerCase(Locale.ROOT));
     }
 
     public List<OptionCatalogItem> recipeItemCatalog() {
-        return recipeItemCatalog(contentStorage.getAll());
+        return recipeItemCatalogCapture().items();
     }
 
     public List<OptionCatalogItem> recipeItemCatalogForProjection() {
-        return recipeItemCatalog(contentStorage.readOptionCatalogProjection());
+        return recipeItemCatalogCapture().items();
     }
 
-    public List<OptionCatalogItem> providerRecipeItemCatalog() {
+    public synchronized List<OptionCatalogItem> providerRecipeItemCatalog() {
+        return residentItemCatalog().providerItems();
+    }
+
+    public synchronized List<String> recipeItemCatalogValues() {
+        return residentItemCatalog().values();
+    }
+
+    public synchronized OptionCatalogCapture itemCatalogCapture() {
+        return residentItemCatalog().typed();
+    }
+
+    public synchronized OptionCatalogCapture recipeItemCatalogCapture() {
+        return residentItemCatalog().recipe();
+    }
+
+    public synchronized void invalidateItemCatalog() {
+        providerGeneration++;
+        itemCatalog = null;
+    }
+
+    public synchronized void closeItemCatalog() {
+        catalogClosed = true;
+        providerListeners.forEach(HandlerList::unregisterAll);
+        providerListeners.clear();
+        invalidateItemCatalog();
+    }
+
+    @EventHandler
+    public void onItemResourcesReloaded(ServerResourcesReloadedEvent event) {
+        invalidateItemCatalog();
+    }
+
+    @EventHandler
+    public void onItemProviderEnabled(PluginEnableEvent event) {
+        invalidateItemCatalog();
+    }
+
+    @EventHandler
+    public void onItemProviderDisabled(PluginDisableEvent event) {
+        invalidateItemCatalog();
+    }
+
+    private ItemCatalog residentItemCatalog() {
+        if (catalogClosed) throw new IllegalStateException("Item catalog has stopped");
+        if (!Bukkit.isPrimaryThread()) throw new IllegalStateException("Item catalog capture requires the server thread");
         ensureNexoProvider();
-        CustomContentProvider nexo = providers.get("nexo");
-        if (!(nexo instanceof NexoContentProvider nexoProvider) || !nexoProvider.isAvailable()) {
-            return List.of();
-        }
-        Set<String> providerIds = new LinkedHashSet<>();
-        providerIds.addAll(nexoProvider.itemIds());
-        providerIds.addAll(nexoProvider.armorIds());
-        providerIds.addAll(nexoProvider.blockIds());
-        providerIds.addAll(nexoProvider.furnitureIds());
-        List<OptionCatalogItem> items = new ArrayList<>();
-        for (String externalId : providerIds) {
-            if (externalId == null || externalId.isBlank()) {
-                continue;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            ItemCatalogIdentity identity = itemCatalogIdentity();
+            if (itemCatalog != null && itemCatalog.identity().equals(identity)) return itemCatalog;
+            List<CustomContentDefinition> definitions = contentStorage.readRuntimeDataCategoryProjection().definitions();
+            ItemCatalog candidate = buildItemCatalog(identity, definitions);
+            if (identity.equals(itemCatalogIdentity())) {
+                itemCatalog = candidate;
+                return candidate;
             }
-            ItemStack previewStack = nexoProvider.createExternalItem(externalId, 1);
-            items.add(new OptionCatalogItem("provider:nexo:" + externalId, externalId, "", "", "Providers",
-                ItemStackPreviewMetadata.fromStack(previewStack)));
         }
-        return List.copyOf(items);
+        throw new IllegalStateException("Item catalog changed during capture");
     }
 
-    private List<OptionCatalogItem> recipeItemCatalog(List<CustomContentDefinition> definitions) {
-        List<OptionCatalogItem> items = new ArrayList<>();
+    private ItemCatalogIdentity itemCatalogIdentity() {
+        List<ProviderState> states = providers.values().stream()
+            .sorted(Comparator.comparing(CustomContentProvider::getId, String.CASE_INSENSITIVE_ORDER))
+            .map(provider -> {
+                boolean available = provider.isAvailable();
+                return new ProviderState(provider, available, available ? provider.itemCatalogRevision() : 0L);
+            }).toList();
+        return new ItemCatalogIdentity(contentStorage.readItemCatalogStamp(), providerGeneration, states);
+    }
+
+    private ItemCatalog buildItemCatalog(ItemCatalogIdentity identity, List<CustomContentDefinition> definitions) {
+        List<OptionCatalogItem> recipe = new ArrayList<>();
+        List<OptionCatalogItem> typed = new ArrayList<>();
         Set<String> values = new LinkedHashSet<>();
+        Map<String, ProviderCatalog> providerCatalogs = new LinkedHashMap<>();
+        long bytes = 0L;
+        String revision = identity.storage().root() + ":" + identity.storage().bindingGeneration() + ":" + identity.storage().sequence()
+            + ":" + identity.generation() + ":" + identity.providers().stream()
+                .map(state -> state.provider().getId() + "=" + state.available() + ":" + state.revision()).toList();
         for (CustomContentDefinition definition : definitions) {
-            if (definition == null || definition.getId() == null || definition.getId().isBlank()) {
-                continue;
-            }
-            String contentType = definition.getType() != null ? definition.getType().toLowerCase(Locale.ROOT) : "";
-            if (!Set.of("item", "armor", "block", "projectile").contains(contentType)) {
-                continue;
-            }
-            String value = "content:" + definition.getId();
-            if (!values.add(value)) {
-                continue;
-            }
+            if (definition == null || definition.getId() == null || definition.getId().isBlank() || !definition.isEnabled()) continue;
+            String type = definition.getType() != null ? definition.getType().toLowerCase(Locale.ROOT) : "";
+            if (!Set.of("item", "armor", "block", "projectile").contains(type)) continue;
             String label = definition.getDisplayName() != null && !definition.getDisplayName().isBlank()
-                ? definition.getDisplayName()
-                : definition.getId();
-            items.add(new OptionCatalogItem(value, label, contentType, "", "ReSync", ItemStackPreviewMetadata.fromDefinition(this, definition)));
+                ? definition.getDisplayName() : definition.getId();
+            bytes += addCatalogItem(recipe, typed, values, "content:" + definition.getId(), label, type, "ReSync",
+                definition.getProvider(), createItemFromDefinition(definition, 1));
+            requireCatalogBounds(typed.size(), bytes);
         }
-        for (OptionCatalogItem item : providerRecipeItemCatalog()) {
-            if (values.add(item.value())) {
-                items.add(item);
+        for (ProviderState state : identity.providers()) {
+            if (!state.available()) continue;
+            CustomContentProvider provider = state.provider();
+            List<String> itemIds = List.copyOf(provider.itemIds());
+            List<String> armorIds = List.copyOf(provider.armorIds());
+            List<String> blockIds = List.copyOf(provider.blockIds());
+            List<String> furnitureIds = List.copyOf(provider.furnitureIds());
+            Set<String> ids = new LinkedHashSet<>(itemIds);
+            ids.addAll(armorIds);
+            ids.addAll(blockIds);
+            ids.addAll(furnitureIds);
+            Map<String, Map<String, Object>> previews = new LinkedHashMap<>();
+            for (String id : ids) {
+                if (id == null || id.isBlank()) continue;
+                int before = recipe.size();
+                bytes += addCatalogItem(recipe, typed, values, "provider:" + provider.getId().toLowerCase(Locale.ROOT) + ":" + id,
+                    id, "Item From " + formatMaterialLabel(provider.getId()), "Providers", provider.getId(), provider.createExternalItem(id, 1));
+                if (recipe.size() != before) {
+                    previews.put(id, recipe.getLast().metadata());
+                }
+                requireCatalogBounds(typed.size(), bytes);
             }
+            Set<String> blocks = new LinkedHashSet<>(blockIds);
+            blocks.addAll(furnitureIds);
+            Map<String, List<String>> catalogs = Map.of("item", itemIds, "items", itemIds, "projectile", itemIds, "projectiles", itemIds,
+                "armor", armorIds, "block", List.copyOf(blocks), "blocks", List.copyOf(blocks), "furniture", furnitureIds);
+            catalogs.forEach((catalog, selectedIds) -> {
+                List<OptionCatalogItem> selected = selectedIds.stream().filter(previews::containsKey).map(id -> {
+                    Map<String, Object> metadata = new LinkedHashMap<>(previews.get(id));
+                    metadata.remove("reference");
+                    metadata.remove("group");
+                    metadata.put("aliases", List.of(id, id.replace('_', ' ')));
+                    metadata.put("owner", provider.getId());
+                    metadata.put("contentType", catalog);
+                    return new OptionCatalogItem(id, id, formatMaterialLabel(catalog) + " provided by " + provider.getId() + ".", "",
+                        formatMaterialLabel(provider.getId()), metadata);
+                }).toList();
+                List<OptionCatalogItem> projected = selected.stream().map(item -> {
+                    Map<String, Object> metadata = new LinkedHashMap<>(item.metadata());
+                    metadata.put("source", "server:custom_content:asset");
+                    metadata.put("catalog", "custom_content_asset");
+                    return new OptionCatalogItem(item.value(), item.label(), item.description(), item.icon(), item.group(), metadata);
+                }).toList();
+                providerCatalogs.put(provider.getId().toLowerCase(Locale.ROOT) + ":" + catalog,
+                    new ProviderCatalog(selected, selected.stream().map(OptionCatalogItem::value).toList(),
+                        new OptionCatalogCapture("server:custom_content:asset:" + provider.getId().toLowerCase(Locale.ROOT) + ":" + catalog + ":" + revision,
+                            projected, "available", "")));
+            });
         }
         for (Material material : Material.values()) {
-            if (!material.isItem() || material.isAir()) {
-                continue;
-            }
+            if (!material.isItem() || material.isAir() || material.isLegacy()) continue;
             String value = material.name().toLowerCase(Locale.ROOT);
-            if (values.add(value)) {
-                items.add(new OptionCatalogItem(value, formatMaterialLabel(value), "", "", "Vanilla", Map.of()));
-            }
+            bytes += addCatalogItem(recipe, typed, values, value, formatMaterialLabel(value), "Vanilla Item", "Vanilla", "vanilla", new ItemStack(material));
+            requireCatalogBounds(typed.size(), bytes);
         }
-        items.sort(Comparator.comparingInt((OptionCatalogItem item) -> recipeItemGroupRank(item.group()))
-            .thenComparing(OptionCatalogItem::label, String.CASE_INSENSITIVE_ORDER));
-        return items;
+        Comparator<OptionCatalogItem> order = Comparator.comparingInt((OptionCatalogItem item) -> recipeItemGroupRank(item.group()))
+            .thenComparing(OptionCatalogItem::label, String.CASE_INSENSITIVE_ORDER);
+        recipe.sort(order);
+        typed.sort(order);
+        Map<TypedValue, OptionCatalogItem> choices = new LinkedHashMap<>();
+        typed.forEach(item -> choices.putIfAbsent(item.typedValue(), item));
+        return new ItemCatalog(identity,
+            new OptionCatalogCapture("server:custom_content:recipe_item:" + revision, recipe, "available", ""),
+            new OptionCatalogCapture("server:custom_content:itemstack:" + revision, List.copyOf(choices.values()), "available", ""), Map.copyOf(providerCatalogs),
+            recipe.stream().map(OptionCatalogItem::value).toList(), recipe.stream().filter(item -> "Providers".equals(item.group())).toList());
+    }
+
+    private long addCatalogItem(List<OptionCatalogItem> recipe, List<OptionCatalogItem> typed, Set<String> values,
+                                String value, String label, String description, String group, String provider, ItemStack supplied) {
+        if (supplied == null || supplied.getType().isAir() || supplied.getAmount() < 1 || !values.add(value)) return 0L;
+        ItemStack stack = supplied.clone();
+        stack.setAmount(1);
+        Map<String, Object> metadata = new LinkedHashMap<>(ItemStackPreviewMetadata.fromStack(stack));
+        metadata.put("provider", provider != null && !provider.isBlank() ? provider.toLowerCase(Locale.ROOT) : "vanilla");
+        metadata.put("available", true);
+        metadata.put("reference", value);
+        metadata.put("group", group);
+        recipe.add(new OptionCatalogItem(value, label, description, "", group, metadata));
+        TypedValue literal = CompiledRuntimeValueCodec.encode(serverId, ITEMSTACK, stack);
+        typed.add(new OptionCatalogItem(value, label, description, "", group, metadata, literal));
+        Map<?, ?> snapshot = (Map<?, ?>) literal.value();
+        return ((String) snapshot.get("data")).length();
+    }
+
+    private void requireCatalogBounds(int items, long bytes) {
+        if (items > MAX_CATALOG_ITEMS || bytes > MAX_CATALOG_BYTES) throw new IllegalStateException("Item catalog exceeds its supported size");
+    }
+
+    private record ProviderState(CustomContentProvider provider, boolean available, long revision) {
+    }
+
+    private record ItemCatalogIdentity(CustomContentStorage.ItemCatalogStamp storage, long generation, List<ProviderState> providers) {
+    }
+
+    private record ProviderCatalog(List<OptionCatalogItem> items, List<String> ids, OptionCatalogCapture capture) {
+    }
+
+    private record ItemCatalog(ItemCatalogIdentity identity, OptionCatalogCapture recipe, OptionCatalogCapture typed,
+                               Map<String, ProviderCatalog> providers, List<String> values, List<OptionCatalogItem> providerItems) {
     }
 
     private void ensureNexoProvider() {
@@ -353,10 +527,7 @@ public class CustomContentService {
         }
         ensureProvider(reference.providerId());
         CustomContentProvider provider = providers.get(reference.providerId().toLowerCase(Locale.ROOT));
-        if (provider instanceof NexoContentProvider nexo && nexo.isAvailable()) {
-            return nexo.createExternalItem(reference.externalId(), amount);
-        }
-        return null;
+        return provider != null && provider.isAvailable() ? provider.createExternalItem(reference.externalId(), amount) : null;
     }
 
     private boolean matchesProviderItemReference(ItemStack item, ProviderReference reference) {
@@ -365,9 +536,7 @@ public class CustomContentService {
         }
         ensureProvider(reference.providerId());
         CustomContentProvider provider = providers.get(reference.providerId().toLowerCase(Locale.ROOT));
-        return provider instanceof NexoContentProvider nexo
-            && nexo.isAvailable()
-            && nexo.matchesExternalItem(item, reference.externalId());
+        return provider != null && provider.isAvailable() && provider.matchesExternalItem(item, reference.externalId());
     }
 
     private boolean matchesProviderBlockReference(Location location, ProviderReference reference) {
@@ -376,9 +545,7 @@ public class CustomContentService {
         }
         ensureProvider(reference.providerId());
         CustomContentProvider provider = providers.get(reference.providerId().toLowerCase(Locale.ROOT));
-        return provider instanceof NexoContentProvider nexo
-            && nexo.isAvailable()
-            && nexo.matchesExternalBlock(location, reference.externalId());
+        return provider != null && provider.isAvailable() && provider.matchesExternalBlock(location, reference.externalId());
     }
 
     private ProviderReference parseProviderReference(String reference) {

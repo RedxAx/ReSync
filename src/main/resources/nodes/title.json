@@ -274,6 +274,8 @@
       "displayName": "Icon",
       "name": "icon",
       "dataType": "itemstack",
+      "widget": "SEARCHABLE_LIST",
+      "optionsSource": "server:custom_content:itemstack",
       "optional": true,
       "direction": "input",
       "description": "Sets a nonempty item as the icon. When omitted, a paper item is used."

@@ -167,7 +167,19 @@ public final class FlowResourceOptionQueryAdapter {
         String description = item.description() == null || item.description().isBlank() ? item.label() + " option." : item.description();
         String reason = available ? null : safe(String.valueOf(item.metadata().getOrDefault("reason", "Option is unavailable")),
             "Option is unavailable");
-        return new OptionItem(typed, bounded(item.label(), 256), bounded(description, 512), available, reason);
+        Map<String, Object> metadata = new LinkedHashMap<>(item.metadata());
+        metadata.remove("typedValue");
+        Map<String, Object> presentation = new LinkedHashMap<>();
+        if (!item.icon().isBlank()) {
+            presentation.put("icon", item.icon());
+        }
+        if (!item.group().isBlank()) {
+            presentation.put("group", item.group());
+        }
+        if (!metadata.isEmpty()) {
+            presentation.put("metadata", metadata);
+        }
+        return new OptionItem(typed, bounded(item.label(), 256), bounded(description, 512), available, reason, presentation);
     }
 
     private String providerContentHash(OptionQuery query, OptionQueryAuthority.Source source, OptionCatalogCapture capture,
@@ -374,6 +386,9 @@ public final class FlowResourceOptionQueryAdapter {
         value.put("label", item.label());
         value.put("reason", item.reason());
         value.put("value", item.value().canonicalValue());
+        if (!item.presentation().isEmpty()) {
+            value.put("presentation", item.presentation());
+        }
         return value;
     }
 

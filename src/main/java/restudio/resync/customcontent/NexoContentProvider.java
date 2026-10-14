@@ -3,12 +3,16 @@ package restudio.resync.customcontent;
 import com.nexomc.nexo.api.NexoBlocks;
 import com.nexomc.nexo.api.NexoFurniture;
 import com.nexomc.nexo.api.NexoItems;
+import com.nexomc.nexo.api.events.NexoItemsLoadedEvent;
 import com.nexomc.nexo.items.ItemBuilder;
 import com.nexomc.nexo.mechanics.custom_block.CustomBlockMechanic;
 import com.nexomc.nexo.mechanics.furniture.FurnitureMechanic;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.Plugin;
 import restudio.flow.data.CustomContentDefinition;
@@ -21,9 +25,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
-public class NexoContentProvider implements CustomContentProvider {
+public class NexoContentProvider implements CustomContentProvider, Listener {
     private final CustomContentStorage contentStorage;
     private final VanillaContentProvider vanillaProvider;
+    private Object itemRegistry;
+    private long itemRevision;
 
     public NexoContentProvider(CustomContentStorage contentStorage, VanillaContentProvider vanillaProvider) {
         this.contentStorage = contentStorage;
@@ -59,6 +65,7 @@ public class NexoContentProvider implements CustomContentProvider {
             if (item == null) {
                 return null;
             }
+            item = item.clone();
             item.setAmount(Math.max(1, amount));
             return vanillaProvider.stampItem(item, definition);
         } catch (Throwable throwable) {
@@ -67,6 +74,7 @@ public class NexoContentProvider implements CustomContentProvider {
         }
     }
 
+    @Override
     public ItemStack createExternalItem(String itemId, int amount) {
         if (!isAvailable() || itemId == null || itemId.isBlank()) {
             return null;
@@ -78,6 +86,7 @@ public class NexoContentProvider implements CustomContentProvider {
             }
             ItemStack item = builder.build();
             if (item != null) {
+                item = item.clone();
                 item.setAmount(Math.max(1, amount));
             }
             return item;
@@ -136,6 +145,22 @@ public class NexoContentProvider implements CustomContentProvider {
         vanillaProvider.clearPlacedBlock(location);
     }
 
+    @EventHandler(priority = EventPriority.MONITOR)
+    public synchronized void onItemsLoaded(NexoItemsLoadedEvent event) {
+        itemRevision++;
+    }
+
+    @Override
+    public synchronized long itemCatalogRevision() {
+        Object registry = isAvailable() ? NexoItems.entries() : null;
+        if (registry != itemRegistry) {
+            itemRegistry = registry;
+            itemRevision++;
+        }
+        return itemRevision;
+    }
+
+    @Override
     public List<String> itemIds() {
         if (!isAvailable()) {
             return List.of();
@@ -154,6 +179,7 @@ public class NexoContentProvider implements CustomContentProvider {
         }
     }
 
+    @Override
     public List<String> blockIds() {
         if (!isAvailable()) {
             return List.of();
@@ -165,6 +191,7 @@ public class NexoContentProvider implements CustomContentProvider {
         }
     }
 
+    @Override
     public List<String> furnitureIds() {
         if (!isAvailable()) {
             return List.of();
@@ -176,6 +203,7 @@ public class NexoContentProvider implements CustomContentProvider {
         }
     }
 
+    @Override
     public List<String> armorIds() {
         if (!isAvailable()) {
             return List.of();
@@ -197,6 +225,7 @@ public class NexoContentProvider implements CustomContentProvider {
         return values.stream().sorted(String.CASE_INSENSITIVE_ORDER).toList();
     }
 
+    @Override
     public boolean matchesExternalItem(ItemStack item, String externalId) {
         if (!isAvailable() || item == null || externalId == null) {
             return false;
@@ -208,6 +237,7 @@ public class NexoContentProvider implements CustomContentProvider {
         }
     }
 
+    @Override
     public boolean matchesExternalBlock(Location location, String externalId) {
         if (!isAvailable() || location == null || externalId == null) {
             return false;

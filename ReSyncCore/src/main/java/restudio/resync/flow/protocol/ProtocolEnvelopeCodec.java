@@ -433,6 +433,9 @@ public final class ProtocolEnvelopeCodec<P> {
             itemValue.put("description", item.description());
             itemValue.put("available", item.available());
             putOptional(itemValue, "reason", item.reason());
+            if (!item.presentation().isEmpty()) {
+                itemValue.put("presentation", item.presentation());
+            }
             return itemValue;
         }).toList());
         putOptional(value, "nextCursor", page.nextCursor());
@@ -630,7 +633,8 @@ public final class ProtocolEnvelopeCodec<P> {
         List<OptionItem> items = requireArray(object, "items").values().stream().map(value -> {
             JsonValue.JsonObject item = object(value, "Option item");
             return new OptionItem(decodeTypedValue(require(item, "value"), serverId), text(item, "label"), text(item, "description"),
-                booleanValue(item, "available"), optionalText(item, "reason").orElse(null));
+                booleanValue(item, "available"), optionalText(item, "reason").orElse(null),
+                optional(item, "presentation").map(ProtocolEnvelopeCodec::javaMap).orElse(Map.of()));
         }).toList();
         return new OptionPage(IdentityCodec.decodeReference(require(object, "sourceRef"), InspectorFieldId::new),
             IdentityCodec.decodeReference(require(object, "query"), CapabilityId::new), requireLong(object, "revision"),

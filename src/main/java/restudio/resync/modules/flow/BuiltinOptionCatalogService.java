@@ -17,6 +17,7 @@ import org.bukkit.DyeColor;
 import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.EntityType;
 import org.bukkit.inventory.Recipe;
+import org.bukkit.inventory.ItemStack;
 import org.bukkit.potion.PotionEffectType;
 import org.bukkit.scoreboard.DisplaySlot;
 import org.bukkit.scoreboard.Objective;
@@ -126,6 +127,7 @@ public final class BuiltinOptionCatalogService {
         customContentCatalog("provider", false),
         customContentCatalog("asset", true),
         customContentCatalog("recipe_item", true),
+        customContentCatalog("itemstack", true),
         customContentCatalog("nexo_item", true),
         customContentCatalog("nexo_block", true),
         customContentCatalog("nexo_furniture", true),
@@ -255,6 +257,7 @@ public final class BuiltinOptionCatalogService {
 
             @Override
             public OptionCatalogCapture capture(OptionCatalogQuery query) {
+                if (itemCatalog(definition.key())) return itemCapture(definition);
                 if (definition.key().equals("scoreboard_objective")) {
                     return objectives().capture();
                 }
@@ -281,9 +284,7 @@ public final class BuiltinOptionCatalogService {
                         return new OptionCatalogCapture(sourceId() + ":unavailable:" + provider, List.of(), "unavailable",
                             "Custom content provider is unavailable: " + provider);
                     }
-                    List<OptionCatalogItem> capturedItems = customContentAssetItems(definition, service, provider, contentType);
-                    return new OptionCatalogCapture(sourceId() + ":" + provider + ":" + contentType + ":"
-                        + capturedItems.size() + ":" + capturedItems.hashCode(), capturedItems, "available", "");
+                    return service.providerOptionCatalogCapture(provider, contentType);
                 }
                 List<OptionCatalogItem> capturedItems = List.copyOf(items(query));
                 List<String> capturedValues = capturedItems.stream().map(OptionCatalogItem::value).toList();
@@ -304,11 +305,16 @@ public final class BuiltinOptionCatalogService {
 
             @Override
             public Object resolveRuntimeData(String value) {
+                if (definition.key().equals("custom_content_itemstack")) {
+                    CustomContentService service = customContentService.get();
+                    return service != null ? service.createReferencedItem(value, 1) : null;
+                }
                 return resolveCatalogValue(definition.key(), value);
             }
 
             @Override
             public String revision() {
+                if (itemCatalog(definition.key())) return itemCapture(definition).revision();
                 if (definition.key().equals("scoreboard_objective")) {
                     return objectives().capture().revision();
                 }
@@ -328,12 +334,15 @@ public final class BuiltinOptionCatalogService {
                 if (!definition.key().equals("custom_content_asset")) {
                     return revision();
                 }
-                List<String> values = values(query);
-                return sourceId() + ":" + customContentProvider(query) + ":" + customContentType(query) + ":" + values.size() + ":" + values.hashCode();
+                return capture(query).revision();
             }
 
             @Override
             public List<String> values() {
+                if (itemCatalog(definition.key())) {
+                    CustomContentService service = customContentService.get();
+                    return service != null ? service.recipeItemCatalogValues() : List.of();
+                }
                 if (definition.key().equals("scoreboard_objective")) {
                     return objectives().values();
                 }
@@ -391,6 +400,7 @@ public final class BuiltinOptionCatalogService {
 
             @Override
             public List<OptionCatalogItem> items() {
+                if (itemCatalog(definition.key())) return itemCapture(definition).items();
                 if (definition.key().equals("scoreboard_objective")) {
                     return objectives().capture().items();
                 }
@@ -406,6 +416,7 @@ public final class BuiltinOptionCatalogService {
 
             @Override
             public List<OptionCatalogItem> items(OptionCatalogQuery query) {
+                if (itemCatalog(definition.key())) return itemCapture(definition).items();
                 if (definition.key().equals("scoreboard_objective")) {
                     return objectives().capture().items();
                 }
@@ -416,7 +427,7 @@ public final class BuiltinOptionCatalogService {
                     return items();
                 }
                 if (definition.key().equals("custom_content_asset")) {
-                    return customContentAssetItems(definition, query);
+                    return customContentAssetItems(query);
                 }
                 if (query == null || query.context().isEmpty()) {
                     return items();
@@ -490,6 +501,16 @@ public final class BuiltinOptionCatalogService {
         };
     }
 
+    private static boolean itemCatalog(String key) {
+        return "custom_content_recipe_item".equals(key) || "custom_content_itemstack".equals(key);
+    }
+
+    private OptionCatalogCapture itemCapture(CatalogDefinition definition) {
+        CustomContentService service = customContentService.get();
+        if (service == null) return new OptionCatalogCapture(definition.sourceId() + ":unavailable", List.of(), "unavailable", "Item catalog is unavailable");
+        return "custom_content_itemstack".equals(definition.key()) ? service.itemCatalogCapture() : service.recipeItemCatalogCapture();
+    }
+
     private record ResidentCatalog(OptionCatalogCapture capture, List<String> values) {
     }
 
@@ -503,24 +524,11 @@ public final class BuiltinOptionCatalogService {
         return service.getProviderOptionIds(provider, contentType);
     }
 
-    private List<OptionCatalogItem> customContentAssetItems(CatalogDefinition definition, OptionCatalogQuery query) {
+    private List<OptionCatalogItem> customContentAssetItems(OptionCatalogQuery query) {
         String provider = customContentProvider(query);
         String contentType = customContentType(query);
         CustomContentService service = customContentService.get();
-        return service != null ? customContentAssetItems(definition, service, provider, contentType) : List.of();
-    }
-
-    private List<OptionCatalogItem> customContentAssetItems(CatalogDefinition definition, CustomContentService service,
-                                                             String provider, String contentType) {
-        String group = displayLabel(provider);
-        List<OptionCatalogItem> providerItems = service.getProviderOptionCatalog(provider, contentType);
-        return providerItems.stream().map(item -> {
-            Map<String, Object> metadata = new LinkedHashMap<>(item.metadata());
-            metadata.put("source", definition.sourceId());
-            metadata.put("catalog", definition.key());
-            return new OptionCatalogItem(item.value(), item.label(), item.description(), item.icon(),
-                !item.group().isBlank() ? item.group() : group, metadata);
-        }).toList();
+        return service != null ? service.providerOptionCatalogCapture(provider, contentType).items() : List.of();
     }
 
     private String customContentProvider(OptionCatalogQuery query) {
@@ -678,7 +686,7 @@ public final class BuiltinOptionCatalogService {
             case "world" -> Bukkit.getWorlds().stream().map(World::getName).sorted(String.CASE_INSENSITIVE_ORDER).toList();
             case "custom_content_provider" -> service != null ? service.getAvailableProviderIds() : List.of("vanilla");
             case "custom_content_asset" -> List.of();
-            case "custom_content_recipe_item" -> service != null ? service.recipeItemCatalogForProjection().stream().map(OptionCatalogItem::value).toList() : List.of();
+            case "custom_content_recipe_item" -> service != null ? service.recipeItemCatalogValues() : List.of();
             case "custom_content_nexo_item" -> service != null ? service.getProviderOptionIds("nexo", "item") : List.of();
             case "custom_content_nexo_block" -> service != null ? service.getProviderOptionIds("nexo", "block") : List.of();
             case "custom_content_nexo_furniture" -> service != null ? service.getProviderOptionIds("nexo", "furniture") : List.of();
@@ -689,7 +697,7 @@ public final class BuiltinOptionCatalogService {
 
     private List<String> customContentRecipeItemValuesForProjection() {
         CustomContentService service = customContentService.get();
-        return service != null ? service.recipeItemCatalogForProjection().stream().map(OptionCatalogItem::value).toList() : List.of();
+        return service != null ? service.recipeItemCatalogValues() : List.of();
     }
 
     private List<String> itemTags() {
@@ -702,6 +710,7 @@ public final class BuiltinOptionCatalogService {
 
     private FlowTypeRef catalogRuntimeType(String key) {
         return FlowTypeRef.simple(switch (key) {
+            case "custom_content_itemstack" -> "itemstack";
             case "material", "block" -> "material";
             case "biome" -> "biome";
             case "difficulty" -> "difficulty";
@@ -719,6 +728,7 @@ public final class BuiltinOptionCatalogService {
 
     private Class<?> catalogRuntimeClass(String key) {
         return switch (key) {
+            case "custom_content_itemstack" -> ItemStack.class;
             case "material", "block" -> Material.class;
             case "biome" -> Biome.class;
             case "difficulty" -> Difficulty.class;

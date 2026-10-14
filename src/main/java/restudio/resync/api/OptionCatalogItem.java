@@ -2,6 +2,7 @@ package restudio.resync.api;
 
 import com.google.gson.JsonPrimitive;
 import com.google.gson.internal.LazilyParsedNumber;
+import restudio.resync.flow.type.TypedValue;
 
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
@@ -14,12 +15,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-public record OptionCatalogItem(String value, String label, String description, String icon, String group, Map<String, Object> metadata) {
+public record OptionCatalogItem(String value, String label, String description, String icon, String group, Map<String, Object> metadata, TypedValue typedValue) {
     private static final int MAX_METADATA_DEPTH = 16;
     private static final int MAX_METADATA_VALUES = 4096;
     private static final int MAX_NUMBER_CHARACTERS = 4096;
     private static final int MAX_NUMBER_PRECISION = 1024;
     private static final int MAX_NUMBER_SCALE = 4096;
+
+    public OptionCatalogItem(String value, String label, String description, String icon, String group, Map<String, Object> metadata) {
+        this(value, label, description, icon, group, metadata, null);
+    }
 
     public OptionCatalogItem(String value) {
         this(value, value, "", "", "", Map.of());

@@ -228,9 +228,20 @@ val generateReSyncProtocolContract by tasks.registering {
     }
 }
 
+val validateNodePresentation by tasks.registering(JavaExec::class) {
+    group = "verification"
+    description = "Reject node presentations unsupported by the generic editor before compilation"
+    dependsOn(":ReSyncCore:classes")
+    val core = project(":ReSyncCore").extensions.getByType<SourceSetContainer>()
+    classpath = core["main"].runtimeClasspath
+    mainClass.set("restudio.resync.flow.validation.NodePresentationValidator")
+    args(layout.projectDirectory.dir("src/main/resources/nodes").asFile.absolutePath)
+}
+
 tasks {
     compileJava {
         dependsOn(generateReSyncProtocolContract)
+        dependsOn(validateNodePresentation)
     }
 
     jar {
@@ -262,6 +273,7 @@ tasks {
     }
 
     processResources {
+        dependsOn(validateNodePresentation)
         val props = mapOf("version" to version)
         inputs.properties(props)
         filteringCharset = "UTF-8"

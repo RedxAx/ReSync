@@ -13,11 +13,13 @@ import restudio.resync.runtime.NpcService;
 import restudio.resync.runtime.PlayerNpcPacketRuntime;
 import restudio.resync.runtime.PlayerNpcRuntime;
 import restudio.resync.runtime.RuntimeNotificationService;
+import restudio.resync.runtime.ToastRuntime;
 
 public class PlayerNpcPacketModule implements Module {
     private static final ModuleMetadata METADATA = ModuleMetadata.of("playerNpcPackets", "PlayerNpcs");
     private PacketEventsAPI<Plugin> packetEvents;
     private PlayerNpcPacketRuntime runtime;
+    private ToastRuntime toasts;
     private boolean ownsPacketEvents;
 
     @Override
@@ -58,6 +60,8 @@ public class PlayerNpcPacketModule implements Module {
                     throw new IllegalStateException("PacketEvents is not initialized");
                 }
             }
+            toasts = new ToastRuntime(packetEvents, "");
+            context.registerService(ToastRuntime.class, toasts);
             runtime = new PlayerNpcPacketRuntime(context.getPlugin(), packetEvents, (id, player, location, leftClick, shifting) -> {
                 PlayerNpcRuntime runtimeService = context.getService(PlayerNpcRuntime.class);
                 if (runtimeService == null || !runtimeService.isActive(id)) {
@@ -73,6 +77,8 @@ public class PlayerNpcPacketModule implements Module {
         } catch (Throwable error) {
             String message = "ReSync Player NPCs do not support this server version: " + clean(error);
             cleanupFailedInitialization(previous);
+            toasts = new ToastRuntime(null, "Toasts do not support this server version: " + clean(error));
+            context.registerService(ToastRuntime.class, toasts);
             context.registerService(PlayerNpcRuntime.class, PlayerNpcRuntime.disabled(message, notifications));
             notifications.broadcastError(message);
         }
@@ -87,6 +93,10 @@ public class PlayerNpcPacketModule implements Module {
 
     @Override
     public void stop(ModuleContext context) {
+        if (toasts != null) {
+            toasts.shutdown();
+            toasts = null;
+        }
         if (runtime != null) {
             HandlerList.unregisterAll(runtime);
             runtime.shutdown();
@@ -112,6 +122,10 @@ public class PlayerNpcPacketModule implements Module {
     }
 
     private void cleanupFailedInitialization(PacketEventsAPI<?> previous) {
+        if (toasts != null) {
+            toasts.shutdown();
+            toasts = null;
+        }
         if (ownsPacketEvents && packetEvents != null) {
             try {
                 packetEvents.terminate();

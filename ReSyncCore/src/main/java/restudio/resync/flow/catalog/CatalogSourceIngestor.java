@@ -579,6 +579,13 @@ public final class CatalogSourceIngestor {
         return new CatalogNodeDescriptor.PinPresentation(widget, options, constraints, visibleWhen);
     }
 
+    public static void validateStaticOptions(Map<?, ?> source, OwnerId owner) {
+        Map<String, Object> pin = immutableObject(source);
+        PinType pinType = readPinType(pin, "options", 0);
+        TypeExpr type = parsePinType(pin, pinType, owner, Optional::of, "options", 0);
+        readStaticOptions(pin, type, pinType, "options", 0);
+    }
+
     private static List<TypedValue> readStaticOptions(Map<String, Object> pin, TypeExpr type, PinType pinType,
                                                        String field, int index) {
         if (!pin.containsKey("options")) {

@@ -5,12 +5,39 @@ import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class NodeDefinitionBuildValidatorTest {
+    @Test
+    void unsupportedPresentationIsRejectedForEveryNodeAndPinDirection() {
+        List<String> errors = new ArrayList<>();
+        NodePresentationValidator.validate(Map.of("id", "first", "inputs", List.of(
+            Map.of("id", "text", "constraints", Map.of("maxLength", 4096)))), errors);
+        NodePresentationValidator.validate(Map.of("id", "second", "outputs", List.of(
+            Map.of("id", "value", "widget", "unknown"))), errors);
+
+        assertEquals(2, errors.size());
+        assertTrue(errors.get(0).contains("first.inputs.text: Unsupported pin constraint: maxLength"));
+        assertTrue(errors.get(1).contains("second.outputs.value: Unsupported pin widget: unknown"));
+        errors.clear();
+        NodePresentationValidator.validate(Map.of("id", "execution", "inputs", List.of(
+            Map.of("id", "flow", "pinType", "FLOW", "dataType", "execution", "options", List.of("x")))), errors);
+        NodePresentationValidator.validate(Map.of("id", "resource", "outputs", List.of(
+            Map.of("id", "ref", "dataType", "resource<flow>", "options", Arrays.asList((Object) null)))), errors);
+        assertEquals(2, errors.size());
+        assertTrue(errors.get(0).contains("Flow pins cannot declare static options"));
+        assertTrue(errors.get(1).contains("cannot contain null"));
+        errors.clear();
+        NodePresentationValidator.validate(Map.of("id", "valid", "inputs", List.of(
+            Map.of("id", "amount", "widget", "NUMBER", "constraints", Map.of("min", 0, "max", 10, "step", 1)))), errors);
+        assertTrue(errors.isEmpty(), errors.toString());
+    }
+
     @Test
     void conflictingRuntimeRequirementShapesAreRejectedBeforePackaging() {
         List<JsonObject> definitions = List.of(

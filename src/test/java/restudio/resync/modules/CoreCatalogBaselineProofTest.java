@@ -92,6 +92,7 @@ import restudio.resync.flow.handler.generic.TextResourceHandler;
 import restudio.resync.flow.handler.generic.TimeHandler;
 import restudio.resync.flow.handler.generic.TimerHandler;
 import restudio.resync.flow.handler.generic.TitleHandler;
+import restudio.resync.flow.handler.generic.ToastHandler;
 import restudio.resync.flow.handler.generic.UuidHandler;
 import restudio.resync.flow.handler.generic.VariableHandler;
 import restudio.resync.flow.handler.generic.VariableScopeHandler;
@@ -992,6 +993,7 @@ class CoreCatalogBaselineProofTest {
         new TeamHandler().registerTo(handlers);
         new TextFormatHandler().registerTo(handlers);
         new TitleHandler().registerTo(handlers);
+        new ToastHandler(null, null).registerTo(handlers);
         new TimeHandler().registerTo(handlers);
         new UuidHandler().registerTo(handlers);
         new ColorHandler().registerTo(handlers);

@@ -211,5 +211,99 @@
     "outputs": [
       {"id": "output_flow", "displayName": "Flow", "name": "flow", "pinType": "FLOW", "dataType": "execution", "direction": "output", "description": "Continues after the subtitle has been sent."}
     ]
-  }
+  },
+{
+  "id": "toast.send",
+  "displayName": "Send Toast",
+  "description": "Show a standard Minecraft toast with text, an item icon, and a Task, Goal, or Challenge frame. No resource pack is required.",
+  "domain": "toast",
+  "family": "toast",
+  "lifecycle": "active",
+  "handlerCapability": "toast.display",
+  "selectorIntent": "typed-reference",
+  "inspectorIntent": "generic",
+  "owner": "restudio.resync",
+  "category": "VISUAL",
+  "schemaVersion": 1,
+  "kind": "ACTION",
+  "tags": [
+    "toast",
+    "notification",
+    "player",
+    "advancement",
+    "icon"
+  ],
+  "examples": [
+    "Connect Flow and Text. Optionally connect an Icon and choose a Frame. The current Flow player is used when Player is omitted."
+  ],
+  "authorizationPolicy": "trusted_server_flow",
+  "handler": "ToastHandler",
+  "handlerConfig": {
+    "operation": "toast_send"
+  },
+  "inputs": [
+    {
+      "id": "flow",
+      "displayName": "Flow",
+      "name": "flow",
+      "pinType": "FLOW",
+      "dataType": "execution",
+      "direction": "input",
+      "description": "Sends the toast when execution reaches this node."
+    },
+    {
+      "id": "player",
+      "displayName": "Player",
+      "name": "player",
+      "dataType": "player",
+      "optional": true,
+      "direction": "input",
+      "description": "Selects the online player who sees the toast. When omitted, the current Flow player is used."
+    },
+    {
+      "id": "text",
+      "displayName": "Text",
+      "name": "text",
+      "dataType": "string",
+      "defaultValue": "",
+      "direction": "input",
+      "description": "Provides the toast text with the usual text formatting and player placeholders."
+    },
+    {
+      "id": "icon",
+      "displayName": "Icon",
+      "name": "icon",
+      "dataType": "itemstack",
+      "optional": true,
+      "direction": "input",
+      "description": "Sets a nonempty item as the icon. When omitted, a paper item is used."
+    },
+    {
+      "id": "frame",
+      "displayName": "Frame",
+      "name": "frame",
+      "dataType": "string",
+      "widget": "DROPDOWN",
+      "options": [
+        "Task",
+        "Goal",
+        "Challenge"
+      ],
+      "defaultValue": "Task",
+      "direction": "input",
+      "description": "Chooses the standard Minecraft frame and heading."
+    }
+  ],
+  "outputs": [
+    {
+      "id": "output_flow",
+      "displayName": "Flow",
+      "name": "flow",
+      "pinType": "FLOW",
+      "dataType": "execution",
+      "direction": "output",
+      "description": "Continues after the toast packets have been sent."
+    }
+  ]
+}
 ]

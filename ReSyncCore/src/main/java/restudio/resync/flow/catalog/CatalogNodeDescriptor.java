@@ -23,6 +23,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -221,6 +222,34 @@ public final class CatalogNodeDescriptor {
             options = options == null ? List.of() : List.copyOf(options);
             constraints = immutablePresentationMap(constraints, "constraints");
             visibleWhen = immutablePresentationMap(visibleWhen, "visibleWhen");
+        }
+
+        public void validateGeneric() {
+            if (widget != null && !Set.of("AUTO", "TEXT", "TOGGLE", "BOOLEAN", "DROPDOWN", "SEARCHABLE_LIST", "SLIDER", "NUMBER", "MULTILINE", "COLOR").contains(widget.toUpperCase(Locale.ROOT))) {
+                throw new IllegalArgumentException("Unsupported pin widget: " + widget);
+            }
+            for (Map.Entry<String, Object> entry : constraints.entrySet()) {
+                if (!Set.of("min", "max", "step").contains(entry.getKey())) {
+                    throw new IllegalArgumentException("Unsupported pin constraint: " + entry.getKey());
+                }
+                if (!(entry.getValue() instanceof Number number) || !Double.isFinite(number.doubleValue())) {
+                    throw new IllegalArgumentException("Pin constraint " + entry.getKey() + " must be a finite number");
+                }
+            }
+            Number min = (Number) constraints.get("min");
+            Number max = (Number) constraints.get("max");
+            Number step = (Number) constraints.get("step");
+            if (min != null && max != null && min.doubleValue() > max.doubleValue()) {
+                throw new IllegalArgumentException("Pin constraint min cannot exceed max");
+            }
+            if (step != null && step.doubleValue() <= 0) {
+                throw new IllegalArgumentException("Pin constraint step must be positive");
+            }
+            for (Map.Entry<String, Object> entry : visibleWhen.entrySet()) {
+                if (entry.getKey().isBlank() || !(entry.getValue() instanceof String value) || value.isBlank()) {
+                    throw new IllegalArgumentException("Pin visibility requires nonblank input names and string values");
+                }
+            }
         }
 
         public static PinPresentation empty() {

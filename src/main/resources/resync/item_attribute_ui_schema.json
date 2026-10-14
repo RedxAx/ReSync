@@ -111,6 +111,19 @@
     "minecraft:chicken/sound_variant": {"category": "Entity Variants", "priority": 761, "editor": "registry", "appliesTo": ["entity_item"], "search": ["sound", "chicken", "variant"]},
     "minecraft:cow/sound_variant": {"category": "Entity Variants", "priority": 761, "editor": "registry", "appliesTo": ["entity_item"], "search": ["sound", "cow", "variant"]},
     "minecraft:pig/sound_variant": {"category": "Entity Variants", "priority": 761, "editor": "registry", "appliesTo": ["entity_item"], "search": ["sound", "pig", "variant"]},
-    "minecraft:zombie_nautilus/variant": {"category": "Entity Variants", "priority": 761, "editor": "registry", "appliesTo": ["entity_item"], "search": ["zombie", "nautilus", "variant"]}
+    "minecraft:zombie_nautilus/variant": {"category": "Entity Variants", "priority": 761, "editor": "registry", "appliesTo": ["entity_item"], "search": ["zombie", "nautilus", "variant"]},
+    "minecraft:attack_animation": {"category": "Combat", "priority": 365, "appliesTo": ["weapon", "tool"], "editor": "schema", "search": ["attack", "animation", "swing"]},
+    "minecraft:interact_animation": {"category": "Use", "priority": 325, "appliesTo": ["any"], "editor": "schema", "search": ["interact", "animation", "use"]},
+    "minecraft:block_transformer": {"category": "Use", "priority": 330, "appliesTo": ["tool"], "editor": "schema", "search": ["transform", "axe", "hoe", "shovel"]},
+    "minecraft:brewing_fuel": {"category": "Use", "priority": 335, "appliesTo": ["any"], "editor": "schema", "search": ["brewing", "fuel", "speed"]},
+    "minecraft:compostable": {"category": "Use", "priority": 340, "appliesTo": ["any"], "editor": "schema", "search": ["compost", "layers"]},
+    "minecraft:cooking_fuel": {"category": "Use", "priority": 345, "appliesTo": ["any"], "editor": "schema", "search": ["cooking", "furnace", "fuel"]},
+    "minecraft:cushion/color": {"category": "Visuals", "priority": 265, "appliesTo": ["any"], "editor": "schema", "search": ["cushion", "color"]},
+    "minecraft:mob_visibility": {"category": "Combat", "priority": 370, "appliesTo": ["armor"], "editor": "schema", "search": ["visibility", "mob", "disguise"]},
+    "minecraft:provides_pottery_pattern": {"category": "Visuals", "priority": 270, "appliesTo": ["any"], "editor": "schema", "search": ["pottery", "sherd", "pattern"]},
+    "minecraft:sign_text_back": {"category": "Text", "priority": 165, "appliesTo": ["sign"], "editor": "schema", "search": ["sign", "back", "text"]},
+    "minecraft:sign_text_front": {"category": "Text", "priority": 166, "appliesTo": ["sign"], "editor": "schema", "search": ["sign", "front", "text"]},
+    "minecraft:villager_food": {"category": "Use", "priority": 350, "appliesTo": ["food"], "editor": "schema", "search": ["villager", "food", "nutrition"]},
+    "minecraft:waxed": {"category": "Visuals", "priority": 275, "appliesTo": ["sign"], "editor": "presence", "search": ["sign", "wax", "editing"]}
   }
 }

@@ -202,6 +202,42 @@ class WorldGenDatapackCompilerTest {
     }
 
     @Test
+    void exports263FeaturesWithCurrentRegistryFormat() throws IOException {
+        WorldGenProject project = project("26.3", false);
+        project.getSpawnGraph().setNodes(new LinkedHashMap<>(Map.of(
+            "spawn", new WorldGenNode("worldgen:spawn_rule", 0, 0, Map.of("entity", "minecraft:zombie", "min_group", 2, "max_group", 4, "override_vanilla", true))
+        )));
+        WorldGenDatapackBuild build = compile(project);
+        Path worldgen = build.getFolder().resolve("data/resync_worldgen/worldgen");
+        JsonObject feature = json(worldgen.resolve("feature/short_grass.json"));
+        JsonObject pack = json(build.getFolder().resolve("pack.mcmeta")).getAsJsonObject("pack");
+
+        assertEquals("121.0", build.getDatapackVersion());
+        assertEquals(121, pack.getAsJsonArray("min_format").get(0).getAsInt());
+        assertEquals("minecraft:simple_block", feature.get("type").getAsString());
+        assertEquals("minecraft:short_grass", feature.getAsJsonObject("to_place").get("id").getAsString());
+        assertFalse(feature.has("config"));
+        assertFalse(Files.exists(worldgen.resolve("configured_feature")));
+        JsonObject noise = json(worldgen.resolve("noise_settings/worldgen.json"));
+        assertTrue(noise.has("material_rule"));
+        assertTrue(noise.has("aquifers"));
+        assertFalse(noise.has("surface_rule"));
+        assertFalse(noise.has("aquifers_enabled"));
+        JsonObject biomeSource = json(worldgen.resolve("world_preset/worldgen.json")).getAsJsonObject("dimensions")
+            .getAsJsonObject("minecraft:overworld").getAsJsonObject("generator").getAsJsonObject("biome_source");
+        assertEquals("resync_worldgen:plains", biomeSource.getAsJsonArray("biomes").get(0).getAsJsonObject().get("biome").getAsString());
+        assertFalse(Files.exists(worldgen.resolve("multi_noise_biome_source_parameter_list/worldgen.json")));
+        JsonObject biome = json(worldgen.resolve("biome/plains.json"));
+        JsonObject spawn = biome.getAsJsonObject("attributes").getAsJsonObject("minecraft:gameplay/natural_mob_spawns")
+            .getAsJsonObject("spawns_by_category").getAsJsonArray("monster").get(0).getAsJsonObject();
+        assertEquals("minecraft:zombie", spawn.get("type").getAsString());
+        assertEquals(2, spawn.getAsJsonObject("count").get("min_inclusive").getAsInt());
+        assertEquals(4, spawn.getAsJsonObject("count").get("max_inclusive").getAsInt());
+        assertFalse(biome.has("spawners"));
+        assertTrue(WorldGenVanillaCatalog.load(WorldGenTargetVersion.MINECRAFT_26_3).treeTypes().contains("TREE"));
+    }
+
+    @Test
     void compilesWithAnExactCatalogRecipe() throws IOException {
         WorldGenProject project = project("26.2", false);
         WorldGenBuildRecipe recipe = WorldGenBuildRecipe.capture(project);

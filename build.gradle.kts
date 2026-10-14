@@ -35,7 +35,7 @@ dependencies {
         exclude(group = "org.slf4j")
     }
     implementation("org.bouncycastle:bcpkix-jdk18on:1.80")
-    implementation("com.github.retrooper:packetevents-spigot:2.12.1")
+    implementation("com.github.retrooper:packetevents-spigot:2.14.0")
     implementation("net.java.dev.jna:jna:5.17.0")
     runtimeOnly("org.xerial:sqlite-jdbc:3.53.2.0")
 

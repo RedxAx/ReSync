@@ -18,6 +18,8 @@ import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CustomContentCompatibilityTest {
@@ -291,16 +293,28 @@ class CustomContentCompatibilityTest {
 
     @Test
     void schemaServiceUsesInjectedDiscoveryAndExampleFallback() {
+        Map<String, Object> food = new LinkedHashMap<>(Map.of("nutrition", 4.0));
         ItemAttributeSchemaService service = new ItemAttributeSchemaService(
             List.of("minecraft:food", "minecraft:tooltip_display"),
-            Map.of("minecraft:food", Map.of("nutrition", 4.0)),
+            Map.of("minecraft:food", food),
             true
         );
+        food.put("nutrition", 20.0);
 
         List<String> values = service.values("STICK");
 
         assertTrue(values.contains("minecraft:food"));
         assertTrue(values.contains("minecraft:tooltip_display"));
+        List<OptionCatalogItem> catalog = service.catalog("STICK");
+        OptionCatalogItem item = catalog.stream().filter(value -> value.value().equals("minecraft:food")).findFirst().orElseThrow();
+        Map<?, ?> example = (Map<?, ?>) item.metadata().get("exampleValue");
+        assertEquals(4, ((Number) example.get("nutrition")).intValue());
+        assertThrows(UnsupportedOperationException.class, () -> example.remove("nutrition"));
+        assertThrows(UnsupportedOperationException.class, catalog::clear);
+        String revision = service.revision("STICK");
+        service.onResourcesReloaded(null);
+        assertNotEquals(revision, service.revision("STICK"));
+        assertEquals(catalog, service.catalog("STICK"));
     }
 
     @Test
@@ -412,9 +426,12 @@ class CustomContentCompatibilityTest {
         while (schemaMatcher.find()) {
             schemaIds.add(schemaMatcher.group(1));
         }
-        assertEquals(VANILLA_26_2_COMPONENT_IDS.size(), schemaIds.size());
+        assertEquals(VANILLA_26_2_COMPONENT_IDS.size() + 13, schemaIds.size());
         assertTrue(schemaIds.containsAll(VANILLA_26_2_COMPONENT_IDS));
-        assertTrue(VANILLA_26_2_COMPONENT_IDS.containsAll(schemaIds));
+        assertTrue(schemaIds.containsAll(List.of("minecraft:attack_animation", "minecraft:block_transformer", "minecraft:cooking_fuel",
+            "minecraft:compostable", "minecraft:cushion/color", "minecraft:sign_text_front", "minecraft:sign_text_back",
+            "minecraft:interact_animation", "minecraft:brewing_fuel", "minecraft:mob_visibility",
+            "minecraft:provides_pottery_pattern", "minecraft:villager_food", "minecraft:waxed")));
         assertTrue(source.contains("candidates.put(\"minecraft:dyed_color\""));
         assertTrue(source.contains("case \"minecraft:dyed_color\" -> \"Item Color\""));
         assertTrue(source.contains("candidates.put(\"minecraft:can_break\""));

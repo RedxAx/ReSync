@@ -142,7 +142,7 @@ public class PlayerNpcPacketModule implements Module {
     }
 
     private ServerVersion maxSupportedServerVersion() {
-        return ServerVersion.V_26_1_2;
+        return ServerVersion.V_26_3;
     }
 
     private void assertCompatibility() {

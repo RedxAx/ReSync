@@ -173,9 +173,7 @@ public final class BuiltinOptionCatalogService {
             @Override
             public OptionCatalogCapture capture(OptionCatalogQuery query) {
                 String material = query != null ? query.text("material") : "";
-                List<OptionCatalogItem> capturedItems = List.copyOf(itemAttributeSchemaService.catalog(material));
-                return new OptionCatalogCapture(sourceId() + ":" + material + ":" + capturedItems.size() + ":"
-                    + capturedItems.hashCode(), capturedItems, "available", "");
+                return itemAttributeSchemaService.capture(material);
             }
 
             @Override

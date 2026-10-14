@@ -33,7 +33,11 @@ public enum WorldGenTargetVersion {
         WorldGenDatapackCapability.JAVA_25_RUNTIME),
     MINECRAFT_26_2("26.2", 107, 1, WorldGenDatapackCapability.STRICT_JSON, WorldGenDatapackCapability.VERSIONED_PACK_METADATA,
         WorldGenDatapackCapability.FLAT_BIOME_CARVERS, WorldGenDatapackCapability.ENVIRONMENT_ATTRIBUTES, WorldGenDatapackCapability.WORLD_CLOCKS,
-        WorldGenDatapackCapability.JAVA_25_RUNTIME);
+        WorldGenDatapackCapability.JAVA_25_RUNTIME),
+    MINECRAFT_26_3("26.3", 121, 0, WorldGenDatapackCapability.STRICT_JSON, WorldGenDatapackCapability.VERSIONED_PACK_METADATA,
+        WorldGenDatapackCapability.FLAT_BIOME_CARVERS, WorldGenDatapackCapability.ENVIRONMENT_ATTRIBUTES, WorldGenDatapackCapability.WORLD_CLOCKS,
+        WorldGenDatapackCapability.JAVA_25_RUNTIME, WorldGenDatapackCapability.FLAT_FEATURES, WorldGenDatapackCapability.MATERIAL_RULES,
+        WorldGenDatapackCapability.BIOME_SPAWN_ATTRIBUTES);
 
     public static final String OPTION_CONTEXT_KEY = "minecraft_version";
     public static final String AUTOMATIC = "auto";

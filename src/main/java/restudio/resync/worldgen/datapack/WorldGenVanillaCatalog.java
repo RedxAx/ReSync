@@ -55,6 +55,7 @@ public final class WorldGenVanillaCatalog {
     private final Set<String> placedFeatures;
     private final Set<String> structures;
     private final Map<String, JsonObject> biomeData;
+    private final Map<String, JsonObject> noiseSettings;
     private final List<String> blockValues;
     private final List<String> entityValues;
     private final List<String> biomeValues;
@@ -72,6 +73,7 @@ public final class WorldGenVanillaCatalog {
         placedFeatures = Set.copyOf(data.placedFeatures);
         structures = Set.copyOf(data.structures);
         biomeData = Map.copyOf(data.biomeData);
+        noiseSettings = data.noiseSettings == null ? Map.of() : Map.copyOf(data.noiseSettings);
         blockValues = blocks.stream().sorted().toList();
         entityValues = entities.stream().sorted().toList();
         biomeValues = biomes.stream().sorted().toList();
@@ -136,6 +138,14 @@ public final class WorldGenVanillaCatalog {
         return template(biomeId).deepCopy();
     }
 
+    JsonObject noiseSettings(String id) {
+        JsonObject settings = noiseSettings.get(normalize(id));
+        if (settings == null) {
+            throw new IllegalArgumentException("Noise Settings " + id + " Has No Vanilla Template In Minecraft " + minecraftVersion);
+        }
+        return settings.deepCopy();
+    }
+
     String treeFeature(String treeType) {
         String type = treeType == null || treeType.isBlank() ? "TREE" : treeType.toUpperCase(Locale.ROOT);
         String feature = TREE_FEATURES.get(type);
@@ -193,5 +203,6 @@ public final class WorldGenVanillaCatalog {
         private List<String> placedFeatures;
         private List<String> structures;
         private Map<String, JsonObject> biomeData;
+        private Map<String, JsonObject> noiseSettings;
     }
 }

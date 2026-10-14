@@ -3,6 +3,7 @@ package restudio.resync.worldgen.datapack;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import org.bukkit.Bukkit;
 import org.bukkit.plugin.Plugin;
@@ -90,13 +91,15 @@ public class WorldGenDatapackCompiler {
                     Map.of("dimensions", Map.of("minecraft:overworld", dimension)));
             } else {
                 count += writeJson(folder.resolve("data").resolve(namespace).resolve("dimension_type").resolve("worldgen.json"), dimensionType(settings, target));
-                count += writeJson(folder.resolve("data").resolve(namespace).resolve("worldgen").resolve("noise_settings").resolve("worldgen.json"), noiseSettings(project, settings));
-                count += writeJson(folder.resolve("data").resolve(namespace).resolve("worldgen").resolve("world_preset").resolve("worldgen.json"), worldPreset(namespace));
-                count += writeJson(folder.resolve("data").resolve(namespace).resolve("worldgen").resolve("multi_noise_biome_source_parameter_list").resolve("worldgen.json"),
-                    biomeParameters(namespace, project, catalog));
+                count += writeJson(folder.resolve("data").resolve(namespace).resolve("worldgen").resolve("noise_settings").resolve("worldgen.json"), noiseSettings(project, settings, target, catalog));
+                count += writeJson(folder.resolve("data").resolve(namespace).resolve("worldgen").resolve("world_preset").resolve("worldgen.json"), worldPreset(namespace, project, target, catalog));
+                if (!target.supports(WorldGenDatapackCapability.MATERIAL_RULES)) {
+                    count += writeJson(folder.resolve("data").resolve(namespace).resolve("worldgen").resolve("multi_noise_biome_source_parameter_list").resolve("worldgen.json"),
+                        biomeParameters(namespace, project, catalog));
+                }
             }
             count += writeBiomes(folder, namespace, project, biomePolicy.policy(), generationMode, warnings, target, catalog);
-            count += writeFeatures(folder, namespace, project, warnings, settings, catalog);
+            count += writeFeatures(folder, namespace, project, warnings, settings, catalog, target);
             count += writeStructures(folder, namespace, project, warnings);
             count += writeJson(folder.resolve("resync-manifest.json"),
                 manifest(project, namespace, packName, revision, count, warnings, target, catalog, generationMode, dimensionKey));
@@ -164,13 +167,14 @@ public class WorldGenDatapackCompiler {
     }
 
     private int writeFeatures(Path folder, String namespace, WorldGenProject project, List<String> warnings, WorldGenProjectSettings settings,
-                              WorldGenVanillaCatalog catalog) throws IOException {
+                              WorldGenVanillaCatalog catalog, WorldGenTargetVersion target) throws IOException {
         int count = 0;
+        String featureFolder = target.supports(WorldGenDatapackCapability.FLAT_FEATURES) ? "feature" : "configured_feature";
         List<FeatureData> placements = collectFeaturePlacements(project.getFeatureGraph());
         int minY = settings.getMinY();
         int maxY = settings.getMaxY() - 1;
         if (placements.isEmpty()) {
-            count += writeJson(folder.resolve("data").resolve(namespace).resolve("worldgen").resolve("configured_feature").resolve("short_grass.json"), configuredPatch("minecraft:short_grass"));
+            count += writeJson(folder.resolve("data").resolve(namespace).resolve("worldgen").resolve(featureFolder).resolve("short_grass.json"), featureData(configuredPatch("minecraft:short_grass"), target));
             count += writeJson(folder.resolve("data").resolve(namespace).resolve("worldgen").resolve("placed_feature").resolve("short_grass.json"),
                 placedFeature(namespace + ":short_grass", 18, minY, maxY));
             return count;
@@ -191,7 +195,7 @@ public class WorldGenDatapackCompiler {
                 continue;
             }
             if (configured != null) {
-                count += writeJson(folder.resolve("data").resolve(namespace).resolve("worldgen").resolve("configured_feature").resolve(id + ".json"), configured);
+                count += writeJson(folder.resolve("data").resolve(namespace).resolve("worldgen").resolve(featureFolder).resolve(id + ".json"), featureData(configured, target));
             }
             count += writeJson(folder.resolve("data").resolve(namespace).resolve("worldgen").resolve("placed_feature").resolve(id + ".json"),
                 placedFeature(configuredId, placement.count(), Math.max(minY, placement.minY()), Math.min(maxY, placement.maxY()), placement.chance()));
@@ -242,7 +246,24 @@ public class WorldGenDatapackCompiler {
         return manifest;
     }
 
-    private Map<String, Object> noiseSettings(WorldGenProject project, WorldGenProjectSettings settings) {
+    private Object noiseSettings(WorldGenProject project, WorldGenProjectSettings settings, WorldGenTargetVersion target, WorldGenVanillaCatalog catalog) {
+        if (target.supports(WorldGenDatapackCapability.MATERIAL_RULES)) {
+            String template = switch (safeId(settings.getTerrainTemplate())) {
+                case "amplified", "large_biomes", "nether" -> safeId(settings.getTerrainTemplate());
+                case "end" -> "end";
+                case "floating" -> "floating_islands";
+                case "cave_world" -> "caves";
+                default -> "overworld";
+            };
+            JsonObject value = catalog.noiseSettings(template);
+            value.addProperty("sea_level", settings.getSeaLevel());
+            value.addProperty("default_block", block(settings.getDefaultBlock(), "minecraft:stone"));
+            value.addProperty("default_fluid", block(settings.getDefaultFluid(), "minecraft:water"));
+            value.add("noise", GSON.toJsonTree(Map.of("min_y", settings.getMinY(), "height", Math.max(384, settings.getMaxY() - settings.getMinY()))));
+            value.add("material_rule", flatFeatureData(GSON.toJsonTree(surfaceRule(settings))));
+            value.add("spawn_target", new JsonArray());
+            return value;
+        }
         Map<String, Object> value = new LinkedHashMap<>();
         value.put("sea_level", settings.getSeaLevel());
         value.put("disable_mob_generation", false);
@@ -300,15 +321,22 @@ public class WorldGenDatapackCompiler {
             value.put("default_clock", "minecraft:overworld");
             value.put("has_ender_dragon_fight", false);
         }
+        if (target.supports(WorldGenDatapackCapability.BIOME_SPAWN_ATTRIBUTES)) {
+            attributes.put("minecraft:gameplay/straw_bed_rule", Map.of("can_set_spawn", "never", "can_sleep", "when_dark", "destroy_on_leave", true,
+                "error_message", Map.of("translate", "block.minecraft.bed.no_sleep")));
+        }
         value.put("attributes", attributes);
         value.put("timelines", "#minecraft:in_overworld");
         return value;
     }
 
-    private Map<String, Object> worldPreset(String namespace) {
+    private Map<String, Object> worldPreset(String namespace, WorldGenProject project, WorldGenTargetVersion target, WorldGenVanillaCatalog catalog) {
         Map<String, Object> overworld = new LinkedHashMap<>();
         overworld.put("type", namespace + ":worldgen");
-        overworld.put("generator", Map.of("type", "minecraft:noise", "settings", namespace + ":worldgen", "biome_source", Map.of("type", "minecraft:multi_noise", "preset", namespace + ":worldgen")));
+        Map<String, Object> biomeSource = target.supports(WorldGenDatapackCapability.MATERIAL_RULES)
+            ? Map.of("type", "minecraft:multi_noise", "biomes", biomeParameters(namespace, project, catalog).get("values"))
+            : Map.of("type", "minecraft:multi_noise", "preset", namespace + ":worldgen");
+        overworld.put("generator", Map.of("type", "minecraft:noise", "settings", namespace + ":worldgen", "biome_source", biomeSource));
         return Map.of("dimensions", Map.of("minecraft:overworld", overworld));
     }
 
@@ -375,8 +403,15 @@ public class WorldGenDatapackCompiler {
             value.addProperty("downfall", profile.getHumidity());
         }
         if (!biomePolicy.spawns(biomeId)) {
-            value.add("spawners", GSON.toJsonTree(spawners(project, biomeId)));
-            value.add("spawn_costs", new JsonObject());
+            if (target.supports(WorldGenDatapackCapability.BIOME_SPAWN_ATTRIBUTES)) {
+                JsonObject attributes = value.has("attributes") ? value.getAsJsonObject("attributes") : new JsonObject();
+                attributes.add("minecraft:gameplay/natural_mob_spawns", GSON.toJsonTree(Map.of(
+                    "spawns_by_category", spawners(project, biomeId, target), "spawn_costs", Map.of())));
+                value.add("attributes", attributes);
+            } else {
+                value.add("spawners", GSON.toJsonTree(spawners(project, biomeId, target)));
+                value.add("spawn_costs", new JsonObject());
+            }
         }
         if (!biomePolicy.features(biomeId)) {
             value.add("carvers", GSON.toJsonTree(target.supports(WorldGenDatapackCapability.FLAT_BIOME_CARVERS) ? List.of() : Map.of("air", List.of())));
@@ -409,7 +444,7 @@ public class WorldGenDatapackCompiler {
         return features.get(stage).getAsJsonArray();
     }
 
-    private Map<String, List<Object>> spawners(WorldGenProject project, String biomeId) {
+    private Map<String, List<Object>> spawners(WorldGenProject project, String biomeId, WorldGenTargetVersion target) {
         Map<String, List<Object>> spawners = new LinkedHashMap<>();
         spawners.put("monster", new ArrayList<>());
         spawners.put("creature", new ArrayList<>());
@@ -424,12 +459,18 @@ public class WorldGenDatapackCompiler {
                 continue;
             }
             String category = safeCategory(rule.getCategory());
-            spawners.computeIfAbsent(category, ignored -> new ArrayList<>()).add(spawn(rule.getEntityType(), rule.getWeight(), rule.getMinGroup(), rule.getMaxGroup()));
+            spawners.computeIfAbsent(category, ignored -> new ArrayList<>()).add(spawn(rule.getEntityType(), rule.getWeight(), rule.getMinGroup(), rule.getMaxGroup(), target));
         }
         return spawners;
     }
 
-    private Map<String, Object> spawn(String entity, int weight, int minGroup, int maxGroup) {
+    private Map<String, Object> spawn(String entity, int weight, int minGroup, int maxGroup, WorldGenTargetVersion target) {
+        if (target.supports(WorldGenDatapackCapability.BIOME_SPAWN_ATTRIBUTES)) {
+            int min = Math.max(1, minGroup);
+            int max = Math.max(min, maxGroup);
+            Object count = min == max ? min : Map.of("type", "minecraft:uniform", "min_inclusive", min, "max_inclusive", max);
+            return Map.of("type", entityId(entity), "weight", Math.max(1, weight), "count", count);
+        }
         return Map.of("type", entityId(entity), "weight", Math.max(1, weight), "minCount", Math.max(1, minGroup), "maxCount", Math.max(Math.max(1, minGroup), maxGroup));
     }
 
@@ -476,6 +517,53 @@ public class WorldGenDatapackCompiler {
 
     private Map<String, Object> configuredPatch(String block) {
         return Map.of("type", "minecraft:simple_block", "config", Map.of("to_place", Map.of("type", "minecraft:simple_state_provider", "state", Map.of("Name", block(block, "minecraft:short_grass")))));
+    }
+
+    private Object featureData(Object value, WorldGenTargetVersion target) {
+        return target.supports(WorldGenDatapackCapability.FLAT_FEATURES) ? flatFeatureData(GSON.toJsonTree(value)) : value;
+    }
+
+    private JsonElement flatFeatureData(JsonElement value) {
+        if (value.isJsonArray()) {
+            JsonArray array = new JsonArray();
+            value.getAsJsonArray().forEach(element -> array.add(flatFeatureData(element)));
+            return array;
+        }
+        if (!value.isJsonObject()) {
+            return value;
+        }
+        JsonObject source = value.getAsJsonObject();
+        if (source.has("type") && "minecraft:simple_state_provider".equals(source.get("type").getAsString())) {
+            return flatFeatureData(source.get("state"));
+        }
+        JsonObject result = new JsonObject();
+        for (Map.Entry<String, JsonElement> entry : source.entrySet()) {
+            if (entry.getKey().equals("config") || entry.getKey().equals("value") && source.has("type")
+                && "minecraft:uniform".equals(source.get("type").getAsString()) && entry.getValue().isJsonObject()) {
+                flatFeatureData(entry.getValue()).getAsJsonObject().entrySet().forEach(field -> result.add(field.getKey(), field.getValue()));
+            } else {
+                String key = switch (entry.getKey()) {
+                    case "Name" -> "id";
+                    case "Properties" -> "properties";
+                    default -> entry.getKey();
+                };
+                result.add(key, flatFeatureData(entry.getValue()));
+            }
+        }
+        if (result.has("type") && "minecraft:lake".equals(result.get("type").getAsString())) {
+            result.add("can_place_feature", GSON.toJsonTree(Map.of("type", "minecraft:true")));
+            result.add("can_replace_with_air_or_fluid", GSON.toJsonTree(Map.of("type", "minecraft:not", "predicate", Map.of(
+                "type", "minecraft:matching_block_tag", "tag", "minecraft:features_cannot_replace"))));
+            result.add("can_replace_with_barrier", GSON.toJsonTree(Map.of("type", "minecraft:not", "predicate", Map.of(
+                "type", "minecraft:matching_block_tag", "tag", "minecraft:lava_pool_stone_cannot_replace"))));
+        }
+        if (result.has("type") && "minecraft:disk".equals(result.get("type").getAsString())) {
+            JsonObject radius = result.getAsJsonObject("radius");
+            if (radius.get("max_inclusive").getAsInt() > 8) {
+                throw new IllegalArgumentException("Disk Radius Cannot Exceed 8 In Minecraft 26.3");
+            }
+        }
+        return result;
     }
 
     private Map<String, Object> placedFeature(String feature, int count, int minY, int maxY) {

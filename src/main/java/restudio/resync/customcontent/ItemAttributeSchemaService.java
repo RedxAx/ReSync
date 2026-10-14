@@ -8,13 +8,19 @@ import com.google.gson.JsonParser;
 import io.papermc.paper.datacomponent.DataComponentType;
 import io.papermc.paper.datacomponent.DataComponentTypes;
 import io.papermc.paper.datacomponent.item.ItemLore;
+import io.papermc.paper.event.server.ServerResourcesReloadedEvent;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.TextDecoration;
 import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
+import org.bukkit.Registry;
+import org.bukkit.Server;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
 import org.bukkit.inventory.ItemStack;
 import restudio.resync.api.OptionCatalogItem;
+import restudio.resync.api.OptionCatalogCapture;
 import restudio.resync.advancement.PaperUnsafe;
 
 import java.io.IOException;
@@ -35,7 +41,7 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-public class ItemAttributeSchemaService {
+public class ItemAttributeSchemaService implements Listener {
     public static final String SOURCE = "server:minecraft:item_attribute_schema";
 
     private static final Pattern MINECRAFT_KEY = Pattern.compile("minecraft:[a-z0-9_./-]+");
@@ -80,6 +86,10 @@ public class ItemAttributeSchemaService {
     private volatile Set<String> nonValuedComponentIds;
     private volatile Map<String, Object> examples;
     private volatile Map<String, Set<String>> exampleMaterials;
+    private final Map<String, OptionCatalogCapture> catalogs = new LinkedHashMap<>(16, 0.75f, true);
+    private Server catalogServer;
+    private boolean roundTripReady;
+    private long generation;
 
     public ItemAttributeSchemaService() {
         this(null, null, null, null);
@@ -91,13 +101,56 @@ public class ItemAttributeSchemaService {
 
     ItemAttributeSchemaService(List<String> componentIds, Map<String, Object> examples, Boolean roundTripSupport, Map<String, Boolean> applicability) {
         this.injectedComponentIds = componentIds != null ? List.copyOf(componentIds) : null;
-        this.injectedExamples = examples != null ? new LinkedHashMap<>(examples) : null;
+        this.injectedExamples = examples != null ? jsonObjectToMap(gson.toJsonTree(examples).getAsJsonObject()) : null;
         this.injectedRoundTripSupport = roundTripSupport;
         this.injectedApplicability = applicability != null ? new LinkedHashMap<>(applicability) : null;
     }
 
     public List<OptionCatalogItem> catalog(String materialName) {
-        Material material = injectedComponentIds != null ? null : material(materialName);
+        return capture(materialName).items();
+    }
+
+    public synchronized OptionCatalogCapture capture(String materialName) {
+        syncRuntime();
+        Material material = injectedComponentIds != null || catalogServer == null ? null : material(materialName);
+        String key = material != null ? material.name() : "";
+        boolean ready = injectedComponentIds != null || catalogServer != null;
+        OptionCatalogCapture cached = ready ? catalogs.get(key) : null;
+        if (cached != null) return cached;
+        OptionCatalogCapture result = new OptionCatalogCapture(revision(key), buildCatalog(material), "available", "");
+        if (ready) {
+            catalogs.put(key, result);
+            if (catalogs.size() > 256) catalogs.remove(catalogs.keySet().iterator().next());
+        }
+        return result;
+    }
+
+    private void syncRuntime() {
+        if (injectedComponentIds != null) return;
+        Server server = Bukkit.getServer();
+        boolean ready = server != null && itemJsonRoundTripSupported();
+        if (server != catalogServer || ready != roundTripReady) {
+            clearCatalogs();
+            catalogServer = server;
+            roundTripReady = ready;
+        }
+    }
+
+    @EventHandler
+    public void onResourcesReloaded(ServerResourcesReloadedEvent event) {
+        clearCatalogs();
+    }
+
+    public synchronized void clearCatalogs() {
+        generation++;
+        catalogs.clear();
+        componentIds = null;
+        nonValuedComponentIds = null;
+        examples = null;
+        exampleMaterials = null;
+    }
+
+    private List<OptionCatalogItem> buildCatalog(Material material) {
         Map<String, Object> defaults = material != null ? componentsFromStack(new ItemStack(material)) : Map.of();
         Map<String, Object> examplesByComponent = examples();
         Map<String, List<Object>> candidateExamples = injectedComponentIds == null ? candidateExamples(material) : Map.of();
@@ -159,7 +212,7 @@ public class ItemAttributeSchemaService {
             .thenComparingInt(item -> booleanMetadata(item.metadata(), "recommended", false) ? 0 : 1)
             .thenComparingInt(item -> numberMetadata(item.metadata(), "priority", 900))
             .thenComparing(OptionCatalogItem::label, String.CASE_INSENSITIVE_ORDER));
-        return items;
+        return List.copyOf(items);
     }
 
     private boolean componentIsSupported(boolean runtimeKnown, Object defaultValue, Object exampleValue) {
@@ -170,8 +223,10 @@ public class ItemAttributeSchemaService {
         return catalog(materialName).stream().map(OptionCatalogItem::value).toList();
     }
 
-    public String revision(String materialName) {
-        return SOURCE + ":" + Bukkit.getVersion() + ":" + (materialName != null ? materialName.toLowerCase(Locale.ROOT) : "all");
+    public synchronized String revision(String materialName) {
+        syncRuntime();
+        String version = injectedComponentIds != null ? "injected" : catalogServer != null ? catalogServer.getVersion() : "unavailable";
+        return SOURCE + ":" + version + ":" + generation + ":" + (materialName != null ? materialName.toLowerCase(Locale.ROOT) : "all");
     }
 
     public List<Map<String, Object>> validate(String materialName, Map<String, Object> components) {
@@ -393,6 +448,15 @@ public class ItemAttributeSchemaService {
             return injectedComponentIds.stream().sorted(String.CASE_INSENSITIVE_ORDER).toList();
         }
         Set<String> ids = new LinkedHashSet<>();
+        if (Bukkit.getServer() != null) {
+            try {
+                for (DataComponentType type : Registry.DATA_COMPONENT_TYPE) {
+                    ids.add(type.getKey().toString());
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+            }
+            if (!ids.isEmpty()) return ids.stream().sorted(String.CASE_INSENSITIVE_ORDER).toList();
+        }
         discoverRegistryComponentKeys(ids);
         try {
             Class<?> types = Class.forName("io.papermc.paper.datacomponent.DataComponentTypes");
@@ -555,6 +619,7 @@ public class ItemAttributeSchemaService {
             case "music_disc" -> materialContains(name, "MUSIC_DISC");
             case "ominous_bottle" -> materialContains(name, "OMINOUS_BOTTLE");
             case "shield" -> materialContains(name, "SHIELD");
+            case "sign" -> materialContains(name, "SIGN");
             case "sulfur_cube" -> materialContains(name, "SULFUR_CUBE");
             case "suspicious_stew" -> materialContains(name, "SUSPICIOUS_STEW");
             case "totem" -> materialContains(name, "TOTEM");
@@ -960,6 +1025,20 @@ public class ItemAttributeSchemaService {
             "type", "whack",
             "duration", 6
         )));
+        candidates.put("minecraft:attack_animation", List.of(Map.of("type", "whack", "duration", 6)));
+        candidates.put("minecraft:interact_animation", List.of(Map.of()));
+        candidates.put("minecraft:block_transformer", List.of("minecraft:axe"));
+        candidates.put("minecraft:brewing_fuel", List.of(Map.of("speed_multiplier", "minecraft:brewing/speed_default", "uses", "minecraft:brewing/uses_default")));
+        candidates.put("minecraft:compostable", List.of(Map.of("layers", "minecraft:compostable/low")));
+        candidates.put("minecraft:cooking_fuel", List.of(Map.of("burn_time", "minecraft:cooking/time_boats", "speed_multiplier", "minecraft:cooking/speed_default")));
+        candidates.put("minecraft:cushion/color", List.of("red"));
+        candidates.put("minecraft:mob_visibility", List.of(Map.of("targeting_entity_types", "minecraft:creeper", "visibility", 0.5)));
+        candidates.put("minecraft:provides_pottery_pattern", List.of("minecraft:angler"));
+        Map<String, Object> signText = Map.of("color", "black", "has_glowing_text", false, "messages", List.of("", "", "", ""));
+        candidates.put("minecraft:sign_text_back", List.of(signText));
+        candidates.put("minecraft:sign_text_front", List.of(signText));
+        candidates.put("minecraft:villager_food", List.of(Map.of("nutrition", 1)));
+        candidates.put("minecraft:waxed", List.of(Map.of()));
         candidates.put("minecraft:sulfur_cube_content", List.of("minecraft:green_wool", Map.of("id", "minecraft:green_wool", "count", 1)));
         candidates.put("minecraft:axolotl/variant", List.of("lucy"));
         candidates.put("minecraft:cat/variant", List.of("minecraft:tabby"));
@@ -1083,7 +1162,7 @@ public class ItemAttributeSchemaService {
             return new LinkedHashMap<>(injectedExamples);
         }
         collectExamplesIfNeeded();
-        return examples;
+        return examples != null ? examples : Map.of();
     }
 
     private Map<String, Set<String>> exampleMaterials() {
@@ -1091,10 +1170,11 @@ public class ItemAttributeSchemaService {
             return Map.of();
         }
         collectExamplesIfNeeded();
-        return exampleMaterials;
+        return exampleMaterials != null ? exampleMaterials : Map.of();
     }
 
     private synchronized void collectExamplesIfNeeded() {
+        if (Bukkit.getServer() == null || !PaperUnsafe.serializeItemAsJsonSupported()) return;
         Map<String, Object> cached = examples;
         Map<String, Set<String>> cachedMaterials = exampleMaterials;
         if (cached != null && cachedMaterials != null) {
@@ -1238,6 +1318,18 @@ public class ItemAttributeSchemaService {
             case "minecraft:attack_range" -> "Attack Reach";
             case "minecraft:blocks_attacks" -> "Attack Blocking";
             case "minecraft:swing_animation" -> "Swing Animation";
+            case "minecraft:attack_animation" -> "Attack Animation";
+            case "minecraft:interact_animation" -> "Use Animation";
+            case "minecraft:block_transformer" -> "Block Transformation Rules";
+            case "minecraft:brewing_fuel" -> "Brewing Fuel Uses And Speed";
+            case "minecraft:cooking_fuel" -> "Cooking Fuel Time And Speed";
+            case "minecraft:compostable" -> "Composter Fill Amount";
+            case "minecraft:cushion/color" -> "Cushion Color";
+            case "minecraft:mob_visibility" -> "Mob Detection Distance";
+            case "minecraft:provides_pottery_pattern" -> "Pottery Pattern Provider";
+            case "minecraft:sign_text_front", "minecraft:sign_text_back" -> "Sign Text And Color";
+            case "minecraft:villager_food" -> "Villager Food Value";
+            case "minecraft:waxed" -> "Prevent Sign Editing";
             case "minecraft:death_protection" -> "Death Protection";
             case "minecraft:trim" -> "Armor Trim Material And Pattern";
             case "minecraft:provides_trim_material" -> "Trim Material Provider";

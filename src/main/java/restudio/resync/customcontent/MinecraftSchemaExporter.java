@@ -135,7 +135,7 @@ public final class MinecraftSchemaExporter {
             case "minecraft:provides_trim_material" -> registry("trim_material");
             case "minecraft:provides_banner_patterns" -> new RegistryReferenceValue(
                 CatalogId.of("minecraft", "banner_pattern"), true);
-            case "minecraft:dye", "minecraft:base_color" -> new EnumValue(DYE_COLORS);
+            case "minecraft:dye", "minecraft:base_color", "minecraft:cushion/color" -> new EnumValue(DYE_COLORS);
             case "minecraft:enchantments", "minecraft:stored_enchantments" ->
                 new MapValue(PrimitiveValue.integer(), CatalogId.of("minecraft", "enchantment"), null, null);
             case "minecraft:trim" -> new RecordValue(List.of(
@@ -159,7 +159,7 @@ public final class MinecraftSchemaExporter {
         return switch (id) {
             case "minecraft:attribute_modifiers", "minecraft:rarity", "minecraft:instrument", "minecraft:damage_type",
                  "minecraft:item_model", "minecraft:provides_trim_material", "minecraft:provides_banner_patterns",
-                 "minecraft:dye", "minecraft:base_color", "minecraft:enchantments",
+                 "minecraft:dye", "minecraft:base_color", "minecraft:cushion/color", "minecraft:enchantments",
                  "minecraft:stored_enchantments", "minecraft:trim" -> true;
             default -> false;
         };

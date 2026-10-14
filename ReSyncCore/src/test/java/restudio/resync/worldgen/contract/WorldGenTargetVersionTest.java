@@ -13,8 +13,8 @@ class WorldGenTargetVersionTest {
     @Test
     void coversSupportedMinecraftRange() {
         assertEquals("1.21", WorldGenTargetVersion.supportedIds().getFirst());
-        assertEquals("26.2", WorldGenTargetVersion.supportedIds().getLast());
-        assertEquals(16, WorldGenTargetVersion.supportedIds().size());
+        assertEquals("26.3", WorldGenTargetVersion.supportedIds().getLast());
+        assertEquals(17, WorldGenTargetVersion.supportedIds().size());
     }
 
     @Test
@@ -27,6 +27,7 @@ class WorldGenTargetVersionTest {
         assertEquals("101.1", WorldGenTargetVersion.MINECRAFT_26_1_1.datapackVersion());
         assertEquals("101.1", WorldGenTargetVersion.MINECRAFT_26_1_2.datapackVersion());
         assertEquals("107.1", WorldGenTargetVersion.MINECRAFT_26_2.datapackVersion());
+        assertEquals("121.0", WorldGenTargetVersion.MINECRAFT_26_3.datapackVersion());
     }
 
     @Test
@@ -48,7 +49,7 @@ class WorldGenTargetVersionTest {
         assertEquals(WorldGenTargetVersion.MINECRAFT_1_21, WorldGenTargetVersion.require("1.21.0"));
         assertThrows(IllegalArgumentException.class, () -> WorldGenTargetVersion.require("1.20.6"));
         assertThrows(IllegalArgumentException.class, () -> WorldGenTargetVersion.require("26.2-rc-2"));
-        assertThrows(IllegalArgumentException.class, () -> WorldGenTargetVersion.require("26.3"));
+        assertThrows(IllegalArgumentException.class, () -> WorldGenTargetVersion.require("26.4"));
     }
 
     @Test

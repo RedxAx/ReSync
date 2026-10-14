@@ -1038,6 +1038,7 @@ public class FlowRuntimeModule implements Module {
             Bukkit.getPluginManager().registerEvents(scoreboardRuntimeListener, context.getPlugin());
             Bukkit.getPluginManager().registerEvents(guiManager, context.getPlugin());
             Bukkit.getPluginManager().registerEvents(customContentListener, context.getPlugin());
+            Bukkit.getPluginManager().registerEvents(itemAttributeSchemaService, context.getPlugin());
             Bukkit.getPluginManager().registerEvents(lootTableService, context.getPlugin());
             Bukkit.getPluginManager().registerEvents(tradeProfileService, context.getPlugin());
             Bukkit.getPluginManager().registerEvents(npcService, context.getPlugin());
@@ -1115,6 +1116,12 @@ public class FlowRuntimeModule implements Module {
         failure = cleanupFailure(failure, () -> {
             if (customContentListener != null) {
                 HandlerList.unregisterAll(customContentListener);
+            }
+        });
+        failure = cleanupFailure(failure, () -> {
+            if (itemAttributeSchemaService != null) {
+                HandlerList.unregisterAll(itemAttributeSchemaService);
+                itemAttributeSchemaService.clearCatalogs();
             }
         });
         failure = cleanupFailure(failure, () -> {
@@ -2744,6 +2751,12 @@ public class FlowRuntimeModule implements Module {
         });
         failure = cleanupFailure(failure, () -> {
             if (customContentListener != null) HandlerList.unregisterAll(customContentListener);
+        });
+        failure = cleanupFailure(failure, () -> {
+            if (itemAttributeSchemaService != null) {
+                HandlerList.unregisterAll(itemAttributeSchemaService);
+                itemAttributeSchemaService.clearCatalogs();
+            }
         });
         failure = cleanupFailure(failure, () -> {
             if (lootTableService != null) {

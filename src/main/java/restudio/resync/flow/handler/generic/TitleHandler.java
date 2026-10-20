@@ -88,7 +88,7 @@ public class TitleHandler implements NodeHandler {
         validateTitleTicks(fadeIn, "fade in");
         validateTitleTicks(stay, "stay");
         validateTitleTicks(fadeOut, "fade out");
-        return Title.Times.of(Duration.ofMillis(fadeIn * 50L), Duration.ofMillis(stay * 50L), Duration.ofMillis(fadeOut * 50L));
+        return Title.Times.times(Duration.ofMillis(fadeIn * 50L), Duration.ofMillis(stay * 50L), Duration.ofMillis(fadeOut * 50L));
     }
 
     private static void validateTitleTicks(int ticks, String field) {

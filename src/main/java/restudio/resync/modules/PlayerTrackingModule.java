@@ -2,23 +2,47 @@ package restudio.resync.modules;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
+import io.papermc.paper.datacomponent.DataComponentTypes;
+import io.papermc.paper.datacomponent.item.ChargedProjectiles;
+import io.papermc.paper.datacomponent.item.Consumable;
+import io.papermc.paper.event.player.PlayerArmSwingEvent;
+import io.papermc.paper.event.player.AsyncChatEvent;
+import io.papermc.paper.chat.ChatRenderer;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
+import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import restudio.resync.Log;
 import org.bukkit.Bukkit;
+import org.bukkit.block.Block;
+import org.bukkit.Difficulty;
+import org.bukkit.GameMode;
 import org.bukkit.Location;
+import org.bukkit.GameRule;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.entity.Player;
+import org.bukkit.entity.Item;
+import org.bukkit.entity.Pose;
+import org.bukkit.entity.AbstractHorse;
+import org.bukkit.entity.ChestedHorse;
+import org.bukkit.entity.Llama;
+import org.bukkit.enchantments.Enchantment;
+import org.bukkit.enchantments.EnchantmentOffer;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Event;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityPickupItemEvent;
 import org.bukkit.event.entity.EntityRegainHealthEvent;
 import org.bukkit.event.entity.FoodLevelChangeEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.inventory.InventoryOpenEvent;
+import org.bukkit.event.inventory.InventoryType;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerCommandPreprocessEvent;
@@ -26,14 +50,42 @@ import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerExpChangeEvent;
 import org.bukkit.event.player.PlayerItemConsumeEvent;
 import org.bukkit.event.player.PlayerItemHeldEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerLevelChangeEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
+import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.MainHand;
+import org.bukkit.inventory.InventoryView;
+import org.bukkit.inventory.MenuType;
+import org.bukkit.inventory.MerchantRecipe;
+import org.bukkit.inventory.AbstractHorseInventory;
+import org.bukkit.inventory.ArmoredHorseInventory;
+import org.bukkit.inventory.view.AnvilView;
+import org.bukkit.inventory.view.BeaconView;
+import org.bukkit.inventory.view.BrewingStandView;
+import org.bukkit.inventory.view.CrafterView;
+import org.bukkit.inventory.view.EnchantmentView;
+import org.bukkit.inventory.view.FurnaceView;
+import org.bukkit.inventory.view.LecternView;
+import org.bukkit.inventory.view.LoomView;
+import org.bukkit.inventory.view.MerchantView;
+import org.bukkit.inventory.view.StonecutterView;
+import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.block.BlockDamageEvent;
+import org.bukkit.event.block.BlockDamageAbortEvent;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.Action;
+import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
 import org.bukkit.Material;
 import org.bukkit.World;
+import org.bukkit.block.data.type.Bed;
 import restudio.flow.data.FlowGraph;
 import restudio.resync.core.Session;
 import restudio.resync.flow.FlowExecutor;
@@ -51,21 +103,57 @@ import restudio.resync.protocol.messages.DataMessage;
 import restudio.resync.protocol.messages.SubscribeRequest;
 import restudio.resync.protocol.messages.UnsubscribeRequest;
 import restudio.resync.network.paper.PaperPlayerDataMutationAdmission;
+import restudio.resync.modules.chat.event.ReSyncChatDeliveryEvent;
+import restudio.resync.customcontent.ItemStackPreviewMetadata;
+import java.io.Writer;
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class PlayerTrackingModule implements Module, Listener, PlayerTrackingListener, FlowExecutionListener {
     private static final ModuleMetadata METADATA = ModuleMetadata.of("playerTracking", "PlayerTracking", "player_tracking");
+    private static final int HURT_TICKS = 10;
+    private static final int DEATH_TICKS = 20;
+    private static final float HURT_WALK_SPEED = 1.5f;
     private final Set<Session> subscribedSessions = ConcurrentHashMap.newKeySet();
     private final Set<Session> legacyBroadSessions = ConcurrentHashMap.newKeySet();
+    private final Set<Session> streamSessions = ConcurrentHashMap.newKeySet();
+    private final Set<Session> mapSessions = ConcurrentHashMap.newKeySet();
+    private final Set<Session> batchSessions = ConcurrentHashMap.newKeySet();
+    private final Set<Session> diagnosticSessions = ConcurrentHashMap.newKeySet();
+    private final Map<Session, List<PendingFrame>> pendingFrames = new HashMap<>();
+    private int flushTaskId = -1;
+    private boolean flushing;
+    private long metricsAt;
+    private long captureNanos;
+    private long capturePeak;
+    private long captureCount;
+    private long encodeNanos;
+    private long encodePeak;
+    private long encodeCount;
+    private long sentBytes;
+    private long sentFrames;
+    private final Map<UUID, PlayerDossier> roster = new ConcurrentHashMap<>();
+    private final Map<UUID, Map<String, Object>> mapLocations = new ConcurrentHashMap<>();
+    private long heartbeatAt;
     private final Map<Session, Set<UUID>> watchedPlayers = new ConcurrentHashMap<>();
+    private final Map<Session, Map<UUID, VisualLease>> visualWatches = new ConcurrentHashMap<>();
+    private final Map<UUID, VisualState> visualStates = new ConcurrentHashMap<>();
+    private int visualTaskId = -1;
+    private long visualSequence;
+    private long visualLeaseSequence;
+    private final GsonComponentSerializer visualComponents = GsonComponentSerializer.gson();
+    private final PlainTextComponentSerializer visualText = PlainTextComponentSerializer.plainText();
     private final PlayerControlAuthorizer controlAuthorizer = new PlayerControlAuthorizer();
     private final Gson gson = new Gson();
     private ModuleContext context;
@@ -76,14 +164,15 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private FlowExecutor flowExecutor;
     private PaperPlayerDataMutationAdmission playerDataAdmission;
     private final PlayerTrackingPrivacyPolicy privacyPolicy = new PlayerTrackingPrivacyPolicy();
-    private final Map<UUID, Integer> pendingLiveBroadcastTasks = new ConcurrentHashMap<>();
+    private final Map<UUID, PendingLive> pendingLiveBroadcasts = new HashMap<>();
     private final Map<UUID, Long> lastLiveBroadcastAt = new ConcurrentHashMap<>();
     private final Map<UUID, Long> stateRevisions = new ConcurrentHashMap<>();
     private final Map<UUID, Long> inventoryRevisions = new ConcurrentHashMap<>();
-    private final Map<UUID, String> lastInventorySignatures = new ConcurrentHashMap<>();
-    private final Map<UUID, String> lastScopedStateSignatures = new ConcurrentHashMap<>();
-    private final Set<UUID> pendingInventoryRevisionPlayers = ConcurrentHashMap.newKeySet();
+    private final Map<UUID, InventoryState> inventories = new ConcurrentHashMap<>();
+    private final Map<UUID, Map<String, Object>> lastScopedStates = new ConcurrentHashMap<>();
     private int liveStateTaskId = -1;
+    private volatile boolean running;
+    private volatile long lifecycle;
 
     @Override
     public ModuleMetadata getMetadata() {
@@ -102,17 +191,27 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     @Override
     public void start(ModuleContext context) {
+        lifecycle++;
+        metricsAt = System.nanoTime();
+        captureNanos = capturePeak = captureCount = encodeNanos = encodePeak = encodeCount = sentBytes = sentFrames = 0;
+        running = true;
         trackingService.addListener(this);
         Bukkit.getPluginManager().registerEvents(this, context.getPlugin());
         attachFlowExecutor(context.getService(FlowExecutor.class));
         for (Player player : Bukkit.getOnlinePlayers()) {
             trackingService.markOnline(player, "bootstrap");
         }
+        for (PlayerDossier dossier : trackingService.getDossiers()) {
+            UUID id = parsePlayerId(dossier.getPlayerId());
+            if (id != null) roster.put(id, presence(dossier));
+        }
         liveStateTaskId = Bukkit.getScheduler().scheduleSyncRepeatingTask(context.getPlugin(), this::broadcastLivePlayerData, 20L, 20L);
     }
 
     @Override
     public void stop(ModuleContext context) {
+        running = false;
+        lifecycle++;
         for (Player player : Bukkit.getOnlinePlayers()) {
             trackingService.markOffline(player.getUniqueId(), player.getName(), "shutdown");
             sessionLinkService.unlinkPlayer(player.getUniqueId());
@@ -125,21 +224,32 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         HandlerList.unregisterAll(this);
         subscribedSessions.clear();
         legacyBroadSessions.clear();
+        streamSessions.clear();
+        mapSessions.clear();
+        batchSessions.clear();
+        diagnosticSessions.clear();
+        pendingFrames.clear();
+        roster.clear();
+        mapLocations.clear();
         watchedPlayers.clear();
+        visualWatches.clear();
+        visualStates.clear();
+        if (visualTaskId >= 0) {
+            Bukkit.getScheduler().cancelTask(visualTaskId);
+            visualTaskId = -1;
+        }
         if (liveStateTaskId >= 0) {
             Bukkit.getScheduler().cancelTask(liveStateTaskId);
             liveStateTaskId = -1;
         }
-        for (Integer taskId : pendingLiveBroadcastTasks.values()) {
-            Bukkit.getScheduler().cancelTask(taskId);
-        }
-        pendingLiveBroadcastTasks.clear();
+        if (flushTaskId >= 0) Bukkit.getScheduler().cancelTask(flushTaskId);
+        flushTaskId = -1;
+        pendingLiveBroadcasts.clear();
         lastLiveBroadcastAt.clear();
         stateRevisions.clear();
         inventoryRevisions.clear();
-        lastInventorySignatures.clear();
-        lastScopedStateSignatures.clear();
-        pendingInventoryRevisionPlayers.clear();
+        inventories.clear();
+        lastScopedStates.clear();
     }
 
     @Override
@@ -162,11 +272,30 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     @Override
     public void onSubscribe(Session session, SubscribeRequest req) {
+        onServer(() -> subscribe(session, req));
+    }
+
+    private void subscribe(Session session, SubscribeRequest req) {
+        if (!session.getConnection().isOpen()) return;
         subscribedSessions.add(session);
         boolean scoped = isScopedSubscription(req.getData());
         if (scoped) {
-            watchedPlayers.put(session, ConcurrentHashMap.newKeySet());
+            watchedPlayers.computeIfAbsent(session, ignored -> ConcurrentHashMap.newKeySet());
+            JsonObject payload = gson.fromJson(req.getData(), JsonObject.class);
+            if (payload.has("batchVersion") && payload.get("batchVersion").getAsInt() == 1) batchSessions.add(session);
+            if (payload.has("diagnosticsVersion") && payload.get("diagnosticsVersion").getAsInt() == 1) {
+                diagnosticSessions.removeIf(value -> !value.getConnection().isOpen());
+                if (diagnosticSessions.isEmpty()) resetMetrics(System.nanoTime());
+                diagnosticSessions.add(session);
+            }
             sendCapabilities(session);
+            if (payload.has("streamVersion") && payload.get("streamVersion").getAsInt() == 1
+                && (!payload.has("roster") || payload.get("roster").getAsBoolean())) {
+                streamSessions.add(session);
+                sendRoster(session);
+            } else {
+                streamSessions.remove(session);
+            }
         } else {
             legacyBroadSessions.add(session);
             sendSnapshot(session);
@@ -186,21 +315,37 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     @Override
     public void onUnsubscribe(Session session, UnsubscribeRequest req) {
+        onServer(() -> removeSubscription(session));
+    }
+
+    private void removeSubscription(Session session) {
         subscribedSessions.remove(session);
         legacyBroadSessions.remove(session);
+        streamSessions.remove(session);
+        mapSessions.remove(session);
+        batchSessions.remove(session);
+        diagnosticSessions.remove(session);
+        pendingFrames.remove(session);
         watchedPlayers.remove(session);
+        visualWatches.remove(session);
+        releaseVisuals();
     }
 
     @Override
     public void cleanup(Session session) {
-        subscribedSessions.remove(session);
-        legacyBroadSessions.remove(session);
-        watchedPlayers.remove(session);
-        sessionLinkService.unlinkSession(session);
+        onServer(() -> {
+            removeSubscription(session);
+            sessionLinkService.unlinkSession(session);
+        });
     }
 
     @Override
     public void onData(Session session, DataMessage req) {
+        onServer(() -> acceptData(session, req));
+    }
+
+    private void acceptData(Session session, DataMessage req) {
+        if (!session.getConnection().isOpen() || !subscribedSessions.contains(session)) return;
         if (req.getPayload() == null || req.getPayload().length == 0) {
             sendSnapshot(session);
             return;
@@ -220,8 +365,14 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                 case "snapshot" -> sendSnapshot(session);
                 case "dossier" -> sendDossier(session, request.playerId);
                 case "capabilities" -> sendCapabilities(session);
+                case "watchRoster" -> { streamSessions.add(session); sendRoster(session); }
+                case "unwatchRoster" -> streamSessions.remove(session);
                 case "watch" -> watchPlayer(session, request.playerId);
                 case "unwatch" -> unwatchPlayer(session, request.playerId);
+                case "watchVisuals" -> watchVisuals(session, request.playerId);
+                case "unwatchVisuals" -> unwatchVisuals(session, request.playerId);
+                case "watchMap" -> { mapSessions.add(session); sendLocations(session); }
+                case "unwatchMap" -> mapSessions.remove(session);
                 case "link" -> linkSession(session, request.playerId);
                 case "unlink" -> unlinkSession(session, request.playerId);
                 default -> sendSnapshot(session);
@@ -233,7 +384,24 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     @Override
     public void onUpdate(PlayerTrackingUpdate update) {
-        broadcast(update);
+        if (Bukkit.isPrimaryThread()) {
+            onServer(() -> broadcast(update));
+            return;
+        }
+        onServer(() -> {
+            UUID id = update == null ? null : parsePlayerId(update.getPlayerId());
+            PlayerDossier current = id == null ? null : trackingService.getDossier(id);
+            if (current != null) broadcast(PlayerTrackingUpdate.delta(update.getReason(), current));
+        });
+    }
+
+    private void onServer(Runnable action) {
+        long ticket = lifecycle;
+        if (!running) return;
+        if (Bukkit.isPrimaryThread()) action.run();
+        else Bukkit.getScheduler().runTask(context.getPlugin(), () -> {
+            if (running && ticket == lifecycle) action.run();
+        });
     }
 
     @Override
@@ -253,6 +421,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         Player player = event.getPlayer();
         trackingService.markOnline(player, "bukkit");
         trackingService.recordEvent(player.getUniqueId(), player.getName(), getModuleId(), "state", "join", Map.of());
+        if (hasVisualWatch(player.getUniqueId())) visualStates.put(player.getUniqueId(), new VisualState());
     }
 
     @EventHandler
@@ -261,6 +430,129 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         trackingService.recordEvent(player.getUniqueId(), player.getName(), getModuleId(), "state", "quit", Map.of());
         trackingService.markOffline(player.getUniqueId(), player.getName(), "bukkit");
         sessionLinkService.unlinkPlayer(player.getUniqueId());
+        visualStates.remove(player.getUniqueId());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPlayerArmSwing(PlayerArmSwingEvent event) {
+        sendVisualAction(event.getPlayer(), "swing", event.getHand());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onVisualBlockDamage(BlockDamageEvent event) {
+        VisualState state = visualStates.get(event.getPlayer().getUniqueId());
+        if (state != null) state.breaking = event.getBlock();
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onVisualBlockDamageAbort(BlockDamageAbortEvent event) {
+        endBreaking(event.getPlayer(), event.getBlock());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onVisualBlockBreak(BlockBreakEvent event) {
+        endBreaking(event.getPlayer(), event.getBlock());
+    }
+
+    private void endBreaking(Player player, Block block) {
+        VisualState state = visualStates.get(player.getUniqueId());
+        if (state == null || !block.equals(state.breaking)) return;
+        state.breaking = null;
+        for (Map.Entry<Session, Map<UUID, VisualLease>> watch : visualWatches.entrySet()) {
+            if (watch.getValue().containsKey(player.getUniqueId())) sendVisual(watch.getKey(), player, "breakStop", "main", Map.of());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPlayerAttack(EntityDamageByEntityEvent event) {
+        if (event.getDamager() instanceof Player player) sendVisualAction(player, "attack", EquipmentSlot.HAND);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPlayerPlace(BlockPlaceEvent event) {
+        sendVisualAction(event.getPlayer(), "place", event.getHand());
+        scheduleLivePlayerDataBroadcast(event.getPlayer(), 1L);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPlayerInteract(PlayerInteractEvent event) {
+        if (event.getAction() != Action.RIGHT_CLICK_AIR && event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+        if (event.useInteractedBlock() == Event.Result.DENY && event.useItemInHand() == Event.Result.DENY) return;
+        sendVisualAction(event.getPlayer(), "interact", event.getHand());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPlayerInteractEntity(PlayerInteractEntityEvent event) {
+        sendVisualAction(event.getPlayer(), "interact", event.getHand());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onVisualChat(AsyncChatEvent event) {
+        if (!running || event.viewers().isEmpty()) return;
+        Player player = event.getPlayer();
+        long acceptedNanos = System.nanoTime();
+        long timestamp = System.currentTimeMillis();
+        Component message = event.message();
+        ChatRenderer renderer = event.renderer();
+        forwardVisualChat(player, acceptedNanos, timestamp, () -> renderer.render(player, player.displayName(), message, player));
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onVisualChatDelivery(ReSyncChatDeliveryEvent event) {
+        forwardVisualChat(event.getPlayer(), event.getAcceptedNanos(), event.getTimestamp(), event::getComponent);
+    }
+
+    private void forwardVisualChat(Player player, long acceptedNanos, long timestamp, Supplier<Component> message) {
+        if (!running) return;
+        long generation = lifecycle;
+        UUID uuid = player.getUniqueId();
+        Map<Session, VisualLease> recipients = new LinkedHashMap<>();
+        for (Map.Entry<Session, Map<UUID, VisualLease>> watch : visualWatches.entrySet()) {
+            VisualLease lease = watch.getValue().get(uuid);
+            if (lease != null && acceptedNanos - lease.startedNanos() >= 0 && watch.getKey().getConnection().isOpen()) recipients.put(watch.getKey(), lease);
+        }
+        if (recipients.isEmpty()) return;
+        onServer(() -> {
+            if (lifecycle != generation || !player.isOnline() || Bukkit.getPlayer(uuid) != player) return;
+            recipients.entrySet().removeIf(entry -> {
+                Map<UUID, VisualLease> watched = visualWatches.get(entry.getKey());
+                return watched == null || !Objects.equals(watched.get(uuid), entry.getValue()) || !entry.getKey().getConnection().isOpen();
+            });
+            if (recipients.isEmpty()) return;
+            try {
+                Component rendered = message.get();
+                String component = visualComponent(rendered);
+                if (component == null) return;
+                String text = visualText.serialize(rendered);
+                if (text.length() > 4096) return;
+                Map<String, Object> data = Map.of("message", text, "component", component, "timestamp", timestamp);
+                for (Session session : recipients.keySet()) sendVisual(session, player, "chat", "main", data);
+            } catch (RuntimeException ignored) {
+            }
+        });
+    }
+
+    private String visualComponent(Component component) {
+        StringBuilder value = new StringBuilder();
+        Writer writer = new Writer() {
+            @Override public void write(char[] text, int offset, int length) {
+                if (length > 65536 - value.length()) throw new IllegalArgumentException("Chat Component Is Too Large");
+                value.append(text, offset, length);
+            }
+            @Override public void write(String text, int offset, int length) {
+                if (length > 65536 - value.length()) throw new IllegalArgumentException("Chat Component Is Too Large");
+                value.append(text, offset, offset + length);
+            }
+            @Override public void write(int character) {
+                if (value.length() >= 65536) throw new IllegalArgumentException("Chat Component Is Too Large");
+                value.append((char) character);
+            }
+            @Override public void flush() {}
+            @Override public void close() {}
+        };
+        visualComponents.serializer().toJson(component, Component.class, writer);
+        String result = value.toString();
+        return result.getBytes(StandardCharsets.UTF_8).length <= 65536 ? result : null;
     }
 
     @EventHandler
@@ -280,80 +572,106 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onInventoryClick(InventoryClickEvent event) {
         if (event.getWhoClicked() instanceof Player player) {
-            scheduleLivePlayerDataBroadcast(player, 1L, true, true);
+            scheduleLivePlayerDataBroadcast(player, 1L);
         }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onInventoryDrag(InventoryDragEvent event) {
         if (event.getWhoClicked() instanceof Player player) {
-            scheduleLivePlayerDataBroadcast(player, 1L, true, true);
+            scheduleLivePlayerDataBroadcast(player, 1L);
         }
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onInventoryClose(InventoryCloseEvent event) {
         if (event.getPlayer() instanceof Player player) {
-            scheduleLivePlayerDataBroadcast(player, 1L, true, true);
+            scheduleLivePlayerDataBroadcast(player, 1L);
+            if (hasVisualWatch(player.getUniqueId())) {
+                VisualState state = visualStates.computeIfAbsent(player.getUniqueId(), ignored -> new VisualState());
+                state.pendingContainer = null;
+                closeContainer(player, state);
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onInventoryOpen(InventoryOpenEvent event) {
+        if (event.getPlayer() instanceof Player player && hasVisualWatch(player.getUniqueId())) {
+            VisualState state = visualStates.computeIfAbsent(player.getUniqueId(), ignored -> new VisualState());
+            state.pendingContainer = new PendingContainer(player, event.getView(), event.titleOverride(), Bukkit.getCurrentTick() + 1);
+            queueFlush();
         }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlayerDropItem(PlayerDropItemEvent event) {
-        scheduleLivePlayerDataBroadcast(event.getPlayer(), 1L, true, true);
+        scheduleLivePlayerDataBroadcast(event.getPlayer(), 1L);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEntityPickupItem(EntityPickupItemEvent event) {
         if (event.getEntity() instanceof Player player) {
-            scheduleLivePlayerDataBroadcast(player, 1L, true, true);
+            scheduleLivePlayerDataBroadcast(player, 1L);
         }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlayerSwapHandItems(PlayerSwapHandItemsEvent event) {
-        scheduleLivePlayerDataBroadcast(event.getPlayer(), 1L, true, true);
+        VisualState state = visualStates.get(event.getPlayer().getUniqueId());
+        if (state != null && state.breaking != null) endBreaking(event.getPlayer(), state.breaking);
+        scheduleLivePlayerDataBroadcast(event.getPlayer(), 1L);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlayerItemHeld(PlayerItemHeldEvent event) {
-        scheduleLivePlayerDataBroadcast(event.getPlayer(), 1L, true, false);
+        VisualState state = visualStates.get(event.getPlayer().getUniqueId());
+        if (state != null && state.breaking != null) endBreaking(event.getPlayer(), state.breaking);
+        scheduleLivePlayerDataBroadcast(event.getPlayer(), 1L);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlayerItemConsume(PlayerItemConsumeEvent event) {
-        scheduleLivePlayerDataBroadcast(event.getPlayer(), 1L, true, true);
+        scheduleLivePlayerDataBroadcast(event.getPlayer(), 1L);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onFoodLevelChange(FoodLevelChangeEvent event) {
         if (event.getEntity() instanceof Player player) {
-            scheduleLivePlayerDataBroadcast(player, 1L, true, false);
+            scheduleLivePlayerDataBroadcast(player, 1L);
         }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEntityDamage(EntityDamageEvent event) {
         if (event.getEntity() instanceof Player player) {
-            scheduleLivePlayerDataBroadcast(player, 1L, true, false);
+            markHurt(player, event.getFinalDamage());
+            scheduleLivePlayerDataBroadcast(player, 1L);
         }
+    }
+
+    private void markHurt(Player player, double damage) {
+        VisualState state = visualStates.get(player.getUniqueId());
+        if (state == null || damage <= 0) return;
+        state.hurtTick = Bukkit.getCurrentTick();
+        state.walkSpeed = HURT_WALK_SPEED;
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEntityRegainHealth(EntityRegainHealthEvent event) {
         if (event.getEntity() instanceof Player player) {
-            scheduleLivePlayerDataBroadcast(player, 1L, true, false);
+            scheduleLivePlayerDataBroadcast(player, 1L);
         }
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerExpChange(PlayerExpChangeEvent event) {
-        scheduleLivePlayerDataBroadcast(event.getPlayer(), 1L, true, false);
+        scheduleLivePlayerDataBroadcast(event.getPlayer(), 1L);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerLevelChange(PlayerLevelChangeEvent event) {
-        scheduleLivePlayerDataBroadcast(event.getPlayer(), 1L, true, false);
+        scheduleLivePlayerDataBroadcast(event.getPlayer(), 1L);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -364,6 +682,13 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             return;
         }
         scheduleThrottledLivePlayerDataBroadcast(event.getPlayer(), 500L);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPlayerTeleport(PlayerTeleportEvent event) {
+        VisualState state = visualStates.get(event.getPlayer().getUniqueId());
+        if (state != null) state.resetMotion = true;
+        scheduleLivePlayerDataBroadcast(event.getPlayer(), 1L);
     }
 
     private void handleSubscribeBinding(Session session, String rawData) {
@@ -380,11 +705,51 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     private void sendSnapshot(Session session) {
+        if (streamSessions.contains(session)) {
+            sendRoster(session);
+            return;
+        }
         List<PlayerDossier> dossiers = new ArrayList<>();
         for (PlayerDossier dossier : trackingService.getDossiers()) {
             dossiers.add(enrichDossier(dossier));
         }
         send(session, PlayerTrackingUpdate.snapshot(dossiers));
+    }
+
+    private PlayerDossier presence(PlayerDossier dossier) {
+        PlayerDossier value = new PlayerDossier();
+        value.setPlayerId(dossier.getPlayerId());
+        value.setPlayerName(dossier.getPlayerName());
+        value.setOnline(dossier.isOnline());
+        value.setFirstSeenAt(dossier.getFirstSeenAt());
+        value.setLastSeenAt(dossier.getLastSeenAt());
+        return value;
+    }
+
+    private void sendRoster(Session session) {
+        PlayerTrackingUpdate update = PlayerTrackingUpdate.snapshot(List.copyOf(roster.values()));
+        update.setType("roster");
+        send(session, update);
+    }
+
+    private PlayerDossier location(Player player) {
+        PlayerDossier value = new PlayerDossier();
+        value.setPlayerId(player.getUniqueId().toString());
+        value.setPlayerName(player.getName());
+        value.setOnline(true);
+        PlayerFacetState facet = new PlayerFacetState();
+        facet.setFacetId("worldLocation");
+        facet.setModuleId(getModuleId());
+        facet.setUpdatedAt(System.currentTimeMillis());
+        facet.setData(locationData(player.getLocation()));
+        value.getFacets().put("worldLocation", facet);
+        return value;
+    }
+
+    private void sendLocations(Session session) {
+        PlayerTrackingUpdate update = PlayerTrackingUpdate.snapshot(Bukkit.getOnlinePlayers().stream().map(this::location).toList());
+        update.setType("locations");
+        send(session, update);
     }
 
     private void sendDossier(Session session, String playerId) {
@@ -406,6 +771,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         response.put("provider", "resync");
         response.put("sections", List.of("overview", "activity", "history", "inventory", "enderChest", "effects", "extensions"));
         response.put("operations", controlAuthorizer.operations(session));
+        response.put("inventoryDrops", true);
+        response.put("playerVisuals", true);
+        response.put("playerContainers", true);
+        response.put("playerBatchVersion", 1);
+        response.put("playerDiagnosticsVersion", 1);
         sendRaw(session, response);
     }
 
@@ -431,7 +801,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private void handleInventoryEdit(Session session, TrackingRequest request) {
         UUID uuid = parsePlayerId(request.playerId);
         List<InventoryEditRequest> edits = inventoryEdits(request);
-        if (uuid == null || edits.isEmpty()) {
+        List<InventoryEditRequest> drops = request.drops == null ? List.of() : request.drops;
+        if (uuid == null || edits.isEmpty() && drops.isEmpty() || edits.size() > 68 || drops.size() > 64) {
             sendControlResponse(session, request, false, "InvalidPlayerOrSlot", Map.of());
             return;
         }
@@ -440,57 +811,97 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             sendControlResponse(session, request, false, "PlayerOffline", Map.of());
             return;
         }
+        long generation = lifecycle;
         Bukkit.getScheduler().runTask(context.getPlugin(), () -> {
-            try (PaperPlayerDataMutationAdmission.Lease ignored = playerDataAdmission.acquirePdc(
-                "player-tracking-inventory-edit:" + uuid, uuid, onlinePlayer.getWorld().getWorldFolder().toPath())) {
-                syncInventoryRevisionIfChanged(onlinePlayer);
-            long currentInventoryRevision = inventoryRevision(uuid);
-            if (request.baseInventoryRevision < 0L || request.baseInventoryRevision != currentInventoryRevision) {
-                sendControlResponse(session, request, false, "InventoryChanged", Map.of("playerData", livePlayerData(onlinePlayer)));
-                sendLivePlayerData(onlinePlayer, "inventoryChanged");
+            if (!running || lifecycle != generation || !onlinePlayer.isOnline() || Bukkit.getPlayer(uuid) != onlinePlayer) {
+                sendControlResponse(session, request, false, "PlayerOffline", Map.of());
                 return;
             }
-            boolean success = true;
-            LinkedHashMap<String, ItemStack> replacements = new LinkedHashMap<>();
-            LinkedHashMap<String, ItemStack> previous = new LinkedHashMap<>();
-            for (InventoryEditRequest edit : edits) {
-                if (!isValidInventorySlot(onlinePlayer, edit.slot) || replacements.containsKey(edit.slot)) {
-                    success = false;
-                    break;
+            World world = onlinePlayer.getWorld();
+            try (PaperPlayerDataMutationAdmission.Lease ignored = playerDataAdmission.acquirePdc(
+                "player-tracking-inventory-edit:" + uuid, uuid, world.getWorldFolder().toPath())) {
+                syncInventoryRevisionIfChanged(onlinePlayer);
+                long currentInventoryRevision = inventoryRevision(uuid);
+                if (request.baseInventoryRevision < 0L || request.baseInventoryRevision != currentInventoryRevision) {
+                    sendControlResponse(session, request, false, "InventoryChanged", Map.of("playerData", livePlayerData(onlinePlayer)));
+                    sendLivePlayerData(onlinePlayer, "inventoryChanged");
+                    return;
                 }
-                ItemStack replacement = itemFromRequest(edit);
-                if (replacement == null && !requestsAir(edit)) {
-                    success = false;
-                    break;
-                }
-                replacements.put(edit.slot, replacement);
-                ItemStack current = getInventoryItem(onlinePlayer, edit.slot);
-                previous.put(edit.slot, current != null ? current.clone() : null);
-            }
-            if (success) {
-                for (Map.Entry<String, ItemStack> edit : replacements.entrySet()) {
-                    if (!applyInventoryEdit(onlinePlayer, edit.getKey(), edit.getValue())) {
+                boolean success = true;
+                LinkedHashMap<String, ItemStack> replacements = new LinkedHashMap<>();
+                LinkedHashMap<String, ItemStack> previous = new LinkedHashMap<>();
+                List<ItemStack> dropItems = new ArrayList<>();
+                List<Item> spawned = new ArrayList<>();
+                for (InventoryEditRequest edit : edits) {
+                    if (edit == null || !isValidInventorySlot(onlinePlayer, edit.slot) || replacements.containsKey(edit.slot)) {
                         success = false;
                         break;
                     }
+                    ItemStack replacement = itemFromRequest(edit);
+                    if (replacement == null && !requestsAir(edit)) {
+                        success = false;
+                        break;
+                    }
+                    replacements.put(edit.slot, replacement);
+                    ItemStack current = getInventoryItem(onlinePlayer, edit.slot);
+                    previous.put(edit.slot, current != null ? current.clone() : null);
                 }
-            }
-            if (!success) {
-                for (Map.Entry<String, ItemStack> entry : previous.entrySet()) applyInventoryEdit(onlinePlayer, entry.getKey(), entry.getValue());
-                onlinePlayer.updateInventory();
-            }
-            if (success) {
+                if (success) {
+                    for (InventoryEditRequest drop : drops) {
+                        if (drop == null || drop.count <= 0) {
+                            success = false;
+                            break;
+                        }
+                        ItemStack item = itemFromRequest(drop);
+                        if (item == null || item.getType().isAir() || item.getAmount() != drop.count || item.getAmount() > item.getMaxStackSize()) {
+                            success = false;
+                            break;
+                        }
+                        dropItems.add(item);
+                    }
+                }
+                try {
+                    if (success) {
+                        for (Map.Entry<String, ItemStack> edit : replacements.entrySet()) {
+                            if (!applyInventoryEdit(onlinePlayer, edit.getKey(), edit.getValue())) {
+                                success = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (success) {
+                        for (ItemStack item : dropItems) {
+                            if (!running || lifecycle != generation || !onlinePlayer.isOnline() || Bukkit.getPlayer(uuid) != onlinePlayer || onlinePlayer.getWorld() != world) {
+                                success = false;
+                                break;
+                            }
+                            Item entity = world.dropItemNaturally(onlinePlayer.getLocation(), item);
+                            spawned.add(entity);
+                            entity.setThrower(uuid);
+                            entity.setPickupDelay(40);
+                            if (!entity.isValid()) {
+                                success = false;
+                                break;
+                            }
+                        }
+                    }
+                } catch (RuntimeException exception) {
+                    success = false;
+                }
+                if (!running || lifecycle != generation || !onlinePlayer.isOnline() || Bukkit.getPlayer(uuid) != onlinePlayer || onlinePlayer.getWorld() != world) success = false;
+                if (!success) {
+                    for (Item item : spawned) item.remove();
+                    for (Map.Entry<String, ItemStack> entry : previous.entrySet()) applyInventoryEdit(onlinePlayer, entry.getKey(), entry.getValue());
+                    onlinePlayer.updateInventory();
+                    sendControlResponse(session, request, false, "InventoryEditFailed", Map.of("playerData", livePlayerData(onlinePlayer)));
+                    sendLivePlayerData(onlinePlayer, "inventoryRollback");
+                    return;
+                }
                 onlinePlayer.updateInventory();
                 syncInventoryRevisionIfChanged(onlinePlayer);
-                bumpStateRevision(onlinePlayer.getUniqueId());
-                LinkedHashMap<String, Object> payload = new LinkedHashMap<>();
-                payload.put("playerData", livePlayerData(onlinePlayer));
-                sendControlResponse(session, request, true, "InventoryUpdated", payload);
+                bumpStateRevision(uuid);
+                sendControlResponse(session, request, true, "InventoryUpdated", Map.of("playerData", livePlayerData(onlinePlayer)));
                 sendLivePlayerData(onlinePlayer, "inventoryEdit");
-            } else {
-                sendControlResponse(session, request, false, "InventoryEditFailed", Map.of("playerData", livePlayerData(onlinePlayer)));
-                sendLivePlayerData(onlinePlayer, "inventoryRollback");
-            }
             } catch (RuntimeException exception) {
                 sendControlResponse(session, request, false, "PlayerDataUnavailable", Map.of());
             }
@@ -525,9 +936,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     private List<InventoryEditRequest> inventoryEdits(TrackingRequest request) {
         if (request.edits != null && !request.edits.isEmpty()) {
-            return request.edits.stream()
-                    .filter(edit -> edit != null && edit.slot != null && !edit.slot.isBlank())
-                    .toList();
+            return request.edits;
         }
         if (request.slot == null || request.slot.isBlank()) {
             return List.of();
@@ -585,12 +994,17 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     private ItemStack itemFromRequest(InventoryEditRequest edit) {
+        if (requestsAir(edit)) return null;
         if (edit.item != null && !edit.item.isEmpty()) {
             try {
                 LinkedHashMap<String, Object> serialized = new LinkedHashMap<>(edit.item);
                 serialized.remove("encodedItem");
-                return ItemStack.deserialize(serialized);
+                ItemStack item = ItemStack.deserialize(serialized);
+                if (item.getType().isAir() || edit.count > item.getMaxStackSize()) return null;
+                item.setAmount(edit.count);
+                return item;
             } catch (Exception ignored) {
+                return null;
             }
         }
         String itemId = edit.itemId == null || edit.itemId.isBlank() ? "minecraft:air" : edit.itemId;
@@ -602,7 +1016,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         if (material == null && itemId.startsWith("minecraft:")) {
             material = Material.matchMaterial(itemId.substring("minecraft:".length()));
         }
-        return material == null ? null : new ItemStack(material, Math.max(1, count));
+        return material == null || count > material.getMaxStackSize() ? null : new ItemStack(material, count);
     }
 
     private boolean requestsAir(InventoryEditRequest edit) {
@@ -648,8 +1062,10 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         }
         List<Map<String, Object>> rules = new ArrayList<>();
         for (String name : world.getGameRules()) {
-            Object value = world.getGameRuleValue(name);
-            rules.add(Map.of("key", name, "value", value == null ? "" : String.valueOf(value), "type", value instanceof Boolean ? "boolean" : value instanceof Number ? "integer" : "string"));
+            GameRule<?> rule = GameRule.getByName(name);
+            Object value = rule == null ? world.getGameRuleValue(name) : world.getGameRuleValue(rule);
+            Class<?> type = rule == null ? String.class : rule.getType();
+            rules.add(Map.of("key", name, "value", value == null ? "" : String.valueOf(value), "type", type == Boolean.class ? "boolean" : Number.class.isAssignableFrom(type) ? "integer" : "string"));
         }
         sendControlResponse(session, request, true, "GameRules", Map.of("worldName", world.getName(), "rules", rules));
     }
@@ -694,7 +1110,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                     case "time" -> world.setTime(Long.parseLong(request.value));
                     case "storm" -> world.setStorm(Boolean.parseBoolean(request.value));
                     case "thundering" -> world.setThundering(Boolean.parseBoolean(request.value));
-                    case "difficulty" -> world.setDifficulty(org.bukkit.Difficulty.valueOf(request.value.toUpperCase()));
+                    case "difficulty" -> world.setDifficulty(Difficulty.valueOf(request.value.toUpperCase()));
                     default -> success = false;
                 }
             } catch (Exception e) {
@@ -735,9 +1151,12 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     private Map<String, Object> livePlayerData(Player player) {
+        long started = System.nanoTime();
         syncInventoryRevisionIfChanged(player);
+        InventoryState inventory = inventories.get(player.getUniqueId());
         LinkedHashMap<String, Object> data = new LinkedHashMap<>();
         data.put("health", player.getHealth());
+        data.put("absorption", player.getAbsorptionAmount());
         data.put("food", player.getFoodLevel());
         data.put("saturation", player.getSaturation());
         data.put("experienceLevel", player.getLevel());
@@ -748,11 +1167,12 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         data.put("fallFlying", player.isGliding());
         data.put("stateRevision", stateRevision(player.getUniqueId()));
         data.put("inventoryRevision", inventoryRevision(player.getUniqueId()));
+        data.put("selectedSlot", player.getInventory().getHeldItemSlot());
         data.put("location", locationData(player.getLocation()));
-        data.put("inventory", itemList(player.getInventory().getStorageContents(), 0));
-        data.put("armor", armorList(player));
-        data.put("offhand", itemList(new ItemStack[] { player.getInventory().getItemInOffHand() }, -106));
-        data.put("enderChest", itemList(player.getEnderChest().getContents(), 0));
+        data.put("inventory", inventory.storage.items);
+        data.put("armor", inventory.armor.items);
+        data.put("offhand", inventory.offhand.items);
+        data.put("enderChest", inventory.ender.items);
         data.put("effects", player.getActivePotionEffects().stream().map(effect -> {
             LinkedHashMap<String, Object> out = new LinkedHashMap<>();
             out.put("id", effect.getType().getKey().toString());
@@ -760,9 +1180,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             out.put("duration", effect.getDuration());
             out.put("ambient", effect.isAmbient());
             out.put("showParticles", effect.hasParticles());
+            out.put("showIcon", effect.hasIcon());
             return out;
         }).toList());
         data.put("attributes", attributes(player));
+        recordCapture(started);
         return data;
     }
 
@@ -813,6 +1235,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         data.put("count", item.getAmount());
         data.put("slot", slot);
         data.put("tag", new LinkedHashMap<>(item.serialize()));
+        data.put("maxStackSize", item.getMaxStackSize());
+        data.put("visual", ItemStackPreviewMetadata.fromStack(item));
         return data;
     }
 
@@ -854,6 +1278,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             response.putAll(payload);
         }
         sendRaw(session, response);
+        flushFrames(session);
     }
 
     private void linkSession(Session session, String playerId) {
@@ -885,6 +1310,16 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     private void broadcast(PlayerTrackingUpdate update) {
         UUID playerId = update != null ? parsePlayerId(update.getPlayerId()) : null;
+        PlayerDossier dossier = update == null ? null : update.getDossier();
+        if (playerId != null && dossier != null) {
+            PlayerDossier value = presence(dossier);
+            PlayerDossier previous = roster.put(playerId, value);
+            if (previous == null || previous.isOnline() != value.isOnline() || !Objects.equals(previous.getPlayerName(), value.getPlayerName())) {
+                PlayerTrackingUpdate change = PlayerTrackingUpdate.delta(update.getReason(), value);
+                change.setType("presence");
+                for (Session session : streamSessions) send(session, change);
+            }
+        }
         for (Session session : subscribedSessions) {
             Set<UUID> watched = watchedPlayers.get(session);
             if (legacyBroadSessions.contains(session) || playerId != null && watched != null && watched.contains(playerId)) send(session, update);
@@ -895,6 +1330,28 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         if (subscribedSessions.isEmpty()) {
             return;
         }
+        long now = System.currentTimeMillis();
+        if (now >= heartbeatAt) {
+            heartbeatAt = now + 5000;
+            PlayerTrackingUpdate heartbeat = new PlayerTrackingUpdate();
+            heartbeat.setType("heartbeat");
+            for (Session session : streamSessions) send(session, heartbeat);
+            publishMetrics();
+        }
+        if (!mapSessions.isEmpty()) {
+            Set<UUID> online = ConcurrentHashMap.newKeySet();
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                UUID id = player.getUniqueId();
+                online.add(id);
+                PlayerDossier value = location(player);
+                Map<String, Object> data = value.getFacets().get("worldLocation").getData();
+                if (Objects.equals(mapLocations.put(id, data), data)) continue;
+                PlayerTrackingUpdate change = PlayerTrackingUpdate.delta("location", value);
+                change.setType("location");
+                for (Session session : mapSessions) send(session, change);
+            }
+            mapLocations.keySet().retainAll(online);
+        } else mapLocations.clear();
         Set<UUID> legacyTargets = ConcurrentHashMap.newKeySet();
         if (!legacyBroadSessions.isEmpty()) Bukkit.getOnlinePlayers().forEach(player -> legacyTargets.add(player.getUniqueId()));
         for (UUID playerId : legacyTargets) {
@@ -908,14 +1365,10 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         for (UUID playerId : scopedTargets) {
             Player player = Bukkit.getPlayer(playerId);
             if (player == null || !player.isOnline()) continue;
-            String signature = liveStateSignature(player);
-            if (Objects.equals(lastScopedStateSignatures.put(playerId, signature), signature)) continue;
-            sendLivePlayerData(player, "livePlayerData");
+            Map<String, Object> data = livePlayerData(player);
+            if (Objects.equals(lastScopedStates.get(playerId), data)) continue;
+            sendLivePlayerData(player, "livePlayerData", data);
         }
-    }
-
-    private String liveStateSignature(Player player) {
-        return gson.toJson(livePlayerData(player));
     }
 
     private void scheduleThrottledLivePlayerDataBroadcast(Player player, long throttleMs) {
@@ -928,37 +1381,50 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             return;
         }
         lastLiveBroadcastAt.put(player.getUniqueId(), now);
-        scheduleLivePlayerDataBroadcast(player, 1L, false, false);
+        scheduleLivePlayerDataBroadcast(player, 1L);
     }
 
-    private void scheduleLivePlayerDataBroadcast(Player player, long delayTicks, boolean replacePending, boolean inventoryChanged) {
-        if (player == null) {
+    private void scheduleLivePlayerDataBroadcast(Player player, long delayTicks) {
+        if (player == null || !hasLiveWatch(player.getUniqueId())) {
             return;
         }
         UUID uuid = player.getUniqueId();
-        if (inventoryChanged) {
-            pendingInventoryRevisionPlayers.add(uuid);
-        }
-        Integer existing = pendingLiveBroadcastTasks.get(uuid);
-        if (existing != null) {
-            if (!replacePending) {
-                return;
-            }
-            Bukkit.getScheduler().cancelTask(existing);
-        }
-        int taskId = Bukkit.getScheduler().scheduleSyncDelayedTask(context.getPlugin(), () -> {
-            pendingLiveBroadcastTasks.remove(uuid);
-            Player current = Bukkit.getPlayer(uuid);
-            if (current != null && current.isOnline()) {
-                if (pendingInventoryRevisionPlayers.remove(uuid)) {
-                    syncInventoryRevisionIfChanged(current);
+        int due = Bukkit.getCurrentTick() + (int) Math.clamp(delayTicks, 1, 20);
+        pendingLiveBroadcasts.merge(uuid, new PendingLive(player, due), (previous, next) -> previous.player() == next.player() && previous.tick() <= next.tick() ? previous : next);
+        queueFlush();
+    }
+
+    private void queueFlush() {
+        if (!running || flushing || flushTaskId >= 0) return;
+        long generation = lifecycle;
+        flushTaskId = Bukkit.getScheduler().scheduleSyncDelayedTask(context.getPlugin(), () -> {
+            if (!running || lifecycle != generation) return;
+            flushTaskId = -1;
+            flushing = true;
+            try {
+                int tick = Bukkit.getCurrentTick();
+                for (Map.Entry<UUID, PendingLive> entry : new ArrayList<>(pendingLiveBroadcasts.entrySet())) {
+                    if (entry.getValue().tick() > tick) continue;
+                    pendingLiveBroadcasts.remove(entry.getKey());
+                    Player player = Bukkit.getPlayer(entry.getKey());
+                    if (player != entry.getValue().player() || !player.isOnline() || !hasLiveWatch(entry.getKey())) continue;
+                    Map<String, Object> data = livePlayerData(player);
+                    if (Objects.equals(lastScopedStates.get(entry.getKey()), data)) continue;
+                    data.put("stateRevision", bumpStateRevision(entry.getKey()));
+                    lastLiveBroadcastAt.put(entry.getKey(), System.currentTimeMillis());
+                    sendLivePlayerData(player, "livePlayerData", data);
                 }
-                bumpStateRevision(uuid);
-                lastLiveBroadcastAt.put(uuid, System.currentTimeMillis());
-                sendLivePlayerData(current, "livePlayerData");
+                for (Map.Entry<UUID, VisualState> entry : visualStates.entrySet()) {
+                    if (entry.getValue().pendingContainer == null) continue;
+                    Player player = Bukkit.getPlayer(entry.getKey());
+                    if (player != null && player.isOnline() && hasVisualWatch(entry.getKey())) refreshContainer(player, entry.getValue());
+                }
+                for (Session session : new ArrayList<>(pendingFrames.keySet())) flushFrames(session);
+            } finally {
+                flushing = false;
+                if (!pendingLiveBroadcasts.isEmpty() || !pendingFrames.isEmpty()) queueFlush();
             }
-        }, Math.max(0L, delayTicks));
-        pendingLiveBroadcastTasks.put(uuid, taskId);
+        }, 1L);
     }
 
     private long stateRevision(UUID uuid) {
@@ -978,49 +1444,46 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     private void syncInventoryRevisionIfChanged(Player player) {
-        if (player == null) {
-            return;
-        }
+        if (player == null) return;
         UUID uuid = player.getUniqueId();
-        String signature = inventorySignature(player);
-        String previous = lastInventorySignatures.put(uuid, signature);
-        if (previous != null && !Objects.equals(previous, signature)) {
-            bumpInventoryRevision(uuid);
-        }
+        InventoryState previous = inventories.get(uuid);
+        ItemState storage = captureItems(previous == null ? null : previous.storage, player.getInventory().getStorageContents(), 0);
+        ItemState armor = captureItems(previous == null ? null : previous.armor, player.getInventory().getArmorContents(), 100);
+        ItemState offhand = captureItems(previous == null ? null : previous.offhand, new ItemStack[]{player.getInventory().getItemInOffHand()}, -106);
+        ItemState ender = captureItems(previous == null ? null : previous.ender, player.getEnderChest().getContents(), 0);
+        if (previous != null && previous.storage == storage && previous.armor == armor && previous.offhand == offhand && previous.ender == ender) return;
+        InventoryState current = new InventoryState(storage, armor, offhand, ender);
+        inventories.put(uuid, current);
+        if (previous != null) bumpInventoryRevision(uuid);
     }
 
-    private String inventorySignature(Player player) {
-        StringBuilder builder = new StringBuilder();
-        appendInventorySignature(builder, player.getInventory().getStorageContents());
-        appendInventorySignature(builder, player.getInventory().getArmorContents());
-        appendInventorySignature(builder, new ItemStack[] { player.getInventory().getItemInOffHand() });
-        appendInventorySignature(builder, player.getEnderChest().getContents());
-        return builder.toString();
-    }
-
-    private void appendInventorySignature(StringBuilder builder, ItemStack[] contents) {
-        if (contents == null) {
-            builder.append("null;");
-            return;
-        }
+    private ItemState captureItems(ItemState previous, ItemStack[] contents, int offset) {
+        boolean fresh = previous == null || previous.slots.length != contents.length;
+        ItemStack[] slots = fresh ? new ItemStack[contents.length] : null;
+        List<Map<String, Object>> encoded = fresh ? new ArrayList<>() : null;
+        if (fresh) for (int index = 0; index < contents.length; index++) encoded.add(Map.of());
         for (int index = 0; index < contents.length; index++) {
-            ItemStack item = contents[index];
-            if (item == null || item.getType().isAir()) {
-                builder.append(index).append(":air;");
-                continue;
+            ItemStack item = containerItem(contents[index]);
+            if (Objects.equals(item, fresh ? null : previous.slots[index])) continue;
+            if (slots == null) {
+                slots = previous.slots.clone();
+                encoded = new ArrayList<>(previous.encoded);
             }
-            builder.append(index).append(':')
-                    .append(item.getType().getKey())
-                    .append(':')
-                    .append(item.getAmount())
-                    .append(':')
-                    .append(item.serialize().hashCode())
-                    .append(';');
+            ItemStack copy = item == null ? null : item.clone();
+            Map<String, Object> data = itemData(copy, offset == -106 ? -106 : index + offset);
+            slots[index] = copy;
+            encoded.set(index, data);
         }
+        return slots == null ? previous : new ItemState(slots, List.copyOf(encoded), encoded.stream().filter(item -> !item.isEmpty()).toList());
     }
 
     private void sendLivePlayerData(Player player, String reason) {
-        if (player == null || subscribedSessions.isEmpty()) {
+        if (player == null || !hasLiveWatch(player.getUniqueId())) return;
+        sendLivePlayerData(player, reason, livePlayerData(player));
+    }
+
+    private void sendLivePlayerData(Player player, String reason, Map<String, Object> data) {
+        if (player == null || !hasLiveWatch(player.getUniqueId())) {
             return;
         }
         PlayerDossier dossier = trackingService.getDossier(player.getUniqueId());
@@ -1029,12 +1492,494 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             dossier = trackingService.getDossier(player.getUniqueId());
         }
         if (dossier != null) {
-            PlayerTrackingUpdate update = PlayerTrackingUpdate.delta(reason, enrichDossier(dossier));
+            PlayerFacetState facet = new PlayerFacetState();
+            facet.setFacetId("playerData");
+            facet.setModuleId(getModuleId());
+            facet.setUpdatedAt(System.currentTimeMillis());
+            facet.setData(data);
+            dossier.getFacets().put("playerData", facet);
+            lastScopedStates.put(player.getUniqueId(), data);
+            PlayerTrackingUpdate update = PlayerTrackingUpdate.delta(reason, dossier);
             for (Session session : subscribedSessions) {
                 Set<UUID> watched = watchedPlayers.get(session);
                 if (legacyBroadSessions.contains(session) || watched != null && watched.contains(player.getUniqueId())) send(session, update);
             }
         }
+    }
+
+    private boolean hasLiveWatch(UUID playerId) {
+        if (!legacyBroadSessions.isEmpty()) return true;
+        for (Set<UUID> watched : watchedPlayers.values()) if (watched.contains(playerId)) return true;
+        return false;
+    }
+
+    private void watchVisuals(Session session, String playerId) {
+        UUID uuid = parsePlayerId(playerId);
+        if (uuid == null) return;
+        Map<UUID, VisualLease> watched = visualWatches.computeIfAbsent(session, ignored -> new ConcurrentHashMap<>());
+        if (watched.containsKey(uuid) || watched.size() >= 64) return;
+        VisualState state = visualStates.computeIfAbsent(uuid, ignored -> new VisualState());
+        Player player = Bukkit.getPlayer(uuid);
+        if (player != null && player.isOnline()) refreshContainer(player, state);
+        watched.put(uuid, new VisualLease(++visualLeaseSequence, System.nanoTime()));
+        if (player != null && player.isOnline()) {
+            sampleVisualPosition(player, state);
+            Map<String, Object> pose = visualPose(player, state);
+            sendVisual(session, player, "pose", "main", pose);
+            if (state.pendingContainer == null && state.container != null) sendVisual(session, player, "containerOpen", "main", containerSnapshot(state.container, null));
+            else sendVisual(session, player, "containerClose", "main", Map.of("containerOpen", false, "containerId", state.containerId, "containerRevision", state.containerRevision));
+        }
+        if (visualTaskId < 0) {
+            long generation = lifecycle;
+            visualTaskId = Bukkit.getScheduler().scheduleSyncRepeatingTask(context.getPlugin(), () -> {
+                if (running && lifecycle == generation) captureVisuals();
+            }, 1L, 1L);
+        }
+    }
+
+    private void unwatchVisuals(Session session, String playerId) {
+        UUID uuid = parsePlayerId(playerId);
+        Map<UUID, VisualLease> watched = visualWatches.get(session);
+        if (watched != null && uuid != null) {
+            watched.remove(uuid);
+            if (watched.isEmpty()) visualWatches.remove(session);
+        }
+        releaseVisuals();
+    }
+
+    private void releaseVisuals() {
+        visualStates.keySet().removeIf(uuid -> !hasVisualWatch(uuid));
+        if (visualWatches.isEmpty() && visualTaskId >= 0) {
+            Bukkit.getScheduler().cancelTask(visualTaskId);
+            visualTaskId = -1;
+        }
+    }
+
+    private boolean hasVisualWatch(UUID uuid) {
+        if (!running) return false;
+        for (Map.Entry<Session, Map<UUID, VisualLease>> entry : visualWatches.entrySet()) {
+            if (entry.getKey().getConnection().isOpen() && entry.getValue().containsKey(uuid)) return true;
+        }
+        return false;
+    }
+
+    private void captureVisuals() {
+        visualWatches.keySet().removeIf(session -> !session.getConnection().isOpen());
+        releaseVisuals();
+        if (visualWatches.isEmpty()) return;
+        int tick = Bukkit.getCurrentTick();
+        for (Map.Entry<UUID, VisualState> entry : visualStates.entrySet()) {
+            Player player = Bukkit.getPlayer(entry.getKey());
+            if (player == null || !player.isOnline()) continue;
+            VisualState state = entry.getValue();
+            sampleVisualPosition(player, state);
+            if ((tick & 1) != 0) continue;
+            refreshContainer(player, state);
+            Map<String, Object> pose = visualPose(player, state);
+            if (pose.equals(state.pose)) continue;
+            state.pose = pose;
+            for (Map.Entry<Session, Map<UUID, VisualLease>> watch : visualWatches.entrySet()) {
+                if (watch.getValue().containsKey(entry.getKey())) sendVisual(watch.getKey(), player, "pose", "main", pose);
+            }
+        }
+    }
+
+    private void refreshContainer(Player player, VisualState state) {
+        long started = System.nanoTime();
+        try {
+            captureContainer(player, state);
+        } finally {
+            recordCapture(started);
+        }
+    }
+
+    private void captureContainer(Player player, VisualState state) {
+        PendingContainer pending = state.pendingContainer;
+        if (pending != null) {
+            if (Bukkit.getCurrentTick() < pending.tick()) return;
+            state.pendingContainer = null;
+            if (pending.player() == player && player.getOpenInventory() == pending.view()) {
+                openContainer(player, state, pending.view(), pending.title());
+                return;
+            }
+        }
+        InventoryView view = player.getOpenInventory();
+        if (!isContainer(view)) {
+            closeContainer(player, state);
+            return;
+        }
+        ContainerState current = state.container;
+        if (current == null || current.view != view || current.reportedSlots != view.countSlots()) {
+            openContainer(player, state, view, null);
+            return;
+        }
+        List<Map<String, Object>> changes = new ArrayList<>();
+        for (int slot = 0; slot < current.slots.length; slot++) {
+            ItemStack item = containerItem(view.getItem(slot));
+            if (Objects.equals(item, current.slots[slot])) continue;
+            current.slots[slot] = item == null ? null : item.clone();
+            Map<String, Object> data = item == null ? Map.of("id", "minecraft:air", "count", 0, "slot", slot, "tag", Map.of(), "maxStackSize", 64) : itemData(item, slot);
+            current.items.set(slot, data);
+            changes.add(data);
+        }
+        Map<String, Integer> properties = containerProperties(view);
+        Component title = view.title();
+        String legacyTitle = view.getTitle();
+        boolean legacyTitleChanged = !Objects.equals(legacyTitle, current.sourceLegacyTitle);
+        boolean titleChanged = legacyTitleChanged || !Objects.equals(title, current.sourceTitle);
+        ItemStack cursor = containerItem(view.getCursor());
+        boolean cursorChanged = !Objects.equals(cursor, current.cursor);
+        if (cursorChanged) {
+            current.cursor = cursor == null ? null : cursor.clone();
+            current.cursorData = cursor == null ? Map.of("id", "minecraft:air", "count", 0, "slot", -1, "tag", Map.of(), "maxStackSize", 64) : itemData(cursor, -1);
+        }
+        if (changes.isEmpty() && !cursorChanged && !titleChanged && properties.equals(current.properties)) return;
+        current.properties = properties;
+        if (titleChanged) {
+            current.sourceTitle = title;
+            current.sourceLegacyTitle = legacyTitle;
+            current.title = containerTitle(legacyTitleChanged ? LegacyComponentSerializer.legacySection().deserialize(legacyTitle) : title);
+        }
+        current.revision = ++state.containerRevision;
+        sendContainerState(player, "containerUpdate", containerSnapshot(current, changes));
+    }
+
+    private boolean isContainer(InventoryView view) {
+        InventoryType type = view.getType();
+        int slots = view.countSlots();
+        return type != InventoryType.CRAFTING && type != InventoryType.CREATIVE && type != InventoryType.PLAYER && slots > 0 && slots <= 128;
+    }
+
+    private void openContainer(Player player, VisualState state, InventoryView view, Component override) {
+        if (!isContainer(view)) {
+            closeContainer(player, state);
+            return;
+        }
+        ContainerState container = new ContainerState(view, containerSlots(view), ++state.containerId, ++state.containerRevision);
+        container.sourceTitle = view.title();
+        container.sourceLegacyTitle = view.getTitle();
+        container.title = containerTitle(override == null || view.getTopInventory() instanceof AbstractHorseInventory ? container.sourceTitle : override);
+        container.properties = containerProperties(view);
+        ItemStack cursor = containerItem(view.getCursor());
+        container.cursor = cursor == null ? null : cursor.clone();
+        container.cursorData = cursor == null ? Map.of("id", "minecraft:air", "count", 0, "slot", -1, "tag", Map.of(), "maxStackSize", 64) : itemData(cursor, -1);
+        for (int slot = 0; slot < container.slots.length; slot++) {
+            ItemStack item = containerItem(view.getItem(slot));
+            container.slots[slot] = item == null ? null : item.clone();
+            container.items.add(item == null ? Map.of() : itemData(item, slot));
+        }
+        state.container = container;
+        sendContainerState(player, "containerOpen", containerSnapshot(container, null));
+    }
+
+    private void closeContainer(Player player, VisualState state) {
+        if (state.container == null) return;
+        long id = state.container.id;
+        state.container = null;
+        long revision = ++state.containerRevision;
+        sendContainerState(player, "containerClose", Map.of("containerOpen", false, "containerId", id, "containerRevision", revision));
+    }
+
+    private ItemStack containerItem(ItemStack item) {
+        return item == null || item.getType().isAir() ? null : item;
+    }
+
+    private int containerSlots(InventoryView view) {
+        int limit = Math.min(128, view.countSlots());
+        for (int slot = 0; slot < limit; slot++) {
+            try {
+                view.getItem(slot);
+            } catch (IndexOutOfBoundsException ignored) {
+                return slot;
+            }
+        }
+        return limit;
+    }
+
+    private Map<String, Object> containerTitle(Component title) {
+        try {
+            String component = visualComponent(title);
+            String text = visualText.serialize(title);
+            return Map.of("containerTitle", text.length() <= 4096 ? text : "", "containerComponent", component == null ? "" : component);
+        } catch (RuntimeException ignored) {
+            return Map.of("containerTitle", "", "containerComponent", "");
+        }
+    }
+
+    private Map<String, Object> containerSnapshot(ContainerState container, List<Map<String, Object>> changes) {
+        LinkedHashMap<String, Object> data = new LinkedHashMap<>();
+        InventoryView view = container.view;
+        boolean horse = view.getTopInventory() instanceof AbstractHorseInventory;
+        MenuType menu = horse ? null : view.getMenuType();
+        data.put("containerOpen", true);
+        data.put("containerId", container.id);
+        data.put("containerType", horse ? "horse" : view.getType().name().toLowerCase(Locale.ROOT));
+        data.put("containerKey", horse ? "minecraft:horse" : menu == null ? "" : menu.getKey().toString());
+        if (horse && view.getTopInventory().getHolder() instanceof AbstractHorse entity) data.put("containerEntityType", entity.getType().getKey().toString());
+        data.putAll(container.title);
+        data.put("containerTopSize", Math.clamp(view.getTopInventory().getSize(), 0, container.slots.length));
+        data.put("containerSlotCount", container.slots.length);
+        data.put("containerRevision", container.revision);
+        data.put("containerItems", changes == null ? container.items.stream().filter(item -> !item.isEmpty() && !"minecraft:air".equals(item.get("id"))).toList() : List.copyOf(changes));
+        data.put("containerCursor", container.cursorData);
+        data.put("containerProperties", container.properties);
+        return data;
+    }
+
+    private void sendContainerState(Player player, String action, Map<String, Object> data) {
+        for (Map.Entry<Session, Map<UUID, VisualLease>> watch : visualWatches.entrySet()) {
+            if (watch.getValue().containsKey(player.getUniqueId())) sendVisual(watch.getKey(), player, action, "main", data);
+        }
+    }
+
+    private Map<String, Integer> containerProperties(InventoryView view) {
+        LinkedHashMap<String, Integer> properties = new LinkedHashMap<>();
+        if (view.getTopInventory() instanceof AbstractHorseInventory && view.getTopInventory().getHolder() instanceof AbstractHorse horse) {
+            properties.put("horseChested", horse instanceof ChestedHorse chested && chested.isCarryingChest() ? 1 : 0);
+            properties.put("horseStrength", horse instanceof Llama llama ? llama.getStrength() : 0);
+            properties.put("horseCanEquipArmor", view.getTopInventory() instanceof ArmoredHorseInventory ? 1 : 0);
+        }
+        switch (view) {
+            case FurnaceView furnace -> {
+                properties.put("cookProgress", containerProgress(furnace.getCookTime()));
+                properties.put("cookDuration", 1000);
+                properties.put("burnProgress", containerProgress(furnace.getBurnTime()));
+                properties.put("burnDuration", 1000);
+            }
+            case BrewingStandView brewing -> {
+                properties.put("brewTicks", brewing.getBrewingTicks());
+                properties.put("brewDuration", brewing.getRecipeBrewTime());
+                properties.put("fuelLevel", brewing.getFuelLevel());
+                properties.put("fuelCapacity", 20);
+            }
+            case AnvilView anvil -> {
+                properties.put("repairCost", anvil.getRepairCost());
+                properties.put("repairItemCountCost", anvil.getRepairItemCountCost());
+                properties.put("maximumRepairCost", anvil.getMaximumRepairCost());
+            }
+            case BeaconView beacon -> properties.put("beaconTier", beacon.getTier());
+            case CrafterView crafter -> {
+                int disabled = 0;
+                for (int slot = 0; slot < 9; slot++) if (crafter.isSlotDisabled(slot)) disabled |= 1 << slot;
+                properties.put("disabledSlots", disabled);
+                properties.put("powered", crafter.isPowered() ? 1 : 0);
+            }
+            case EnchantmentView enchantment -> {
+                properties.put("enchantmentSeed", enchantment.getEnchantmentSeed());
+                EnchantmentOffer[] offers = enchantment.getOffers();
+                for (int slot = 0; slot < Math.min(3, offers.length); slot++) {
+                    EnchantmentOffer offer = offers[slot];
+                    properties.put("offer" + slot + "Cost", offer == null ? 0 : offer.getCost());
+                    properties.put("offer" + slot + "Level", offer == null ? 0 : offer.getEnchantmentLevel());
+                }
+            }
+            case LecternView lectern -> properties.put("page", lectern.getPage());
+            case LoomView loom -> {
+                properties.put("selectedPattern", loom.getSelectedPatternIndex());
+                properties.put("patternCount", loom.getSelectablePatterns().size());
+            }
+            case MerchantView merchant -> {
+                properties.put("selectedRecipe", merchant.getTopInventory().getSelectedRecipeIndex());
+                properties.put("recipeCount", merchant.getMerchant().getRecipeCount());
+                MerchantRecipe recipe = merchant.getTopInventory().getSelectedRecipe();
+                properties.put("tradeUses", recipe == null ? 0 : recipe.getUses());
+                properties.put("tradeMaxUses", recipe == null ? 0 : recipe.getMaxUses());
+            }
+            case StonecutterView stonecutter -> {
+                properties.put("selectedRecipe", stonecutter.getSelectedRecipeIndex());
+                properties.put("recipeCount", stonecutter.getRecipeAmount());
+            }
+            default -> {}
+        }
+        return properties.isEmpty() ? Map.of() : Map.copyOf(properties);
+    }
+
+    private int containerProgress(float value) {
+        return Float.isFinite(value) ? Math.round(Math.clamp(value, 0, 1) * 1000) : 0;
+    }
+
+    private void sampleVisualPosition(Player player, VisualState state) {
+        int tick = Bukkit.getCurrentTick();
+        if (state.sampleTick == tick) return;
+        Location location = player.getLocation();
+        double dx = location.getX() - state.x;
+        double dy = player.isSwimming() ? location.getY() - state.y : 0;
+        double dz = location.getZ() - state.z;
+        double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (state.resetMotion || state.world != location.getWorld() || distance > 8) {
+            state.walkSpeed = 0;
+            state.walkPosition = 0;
+            state.breaking = null;
+            state.motionEpoch++;
+            state.resetMotion = false;
+        } else {
+            float target = player.isGliding() ? 0 : (float) Math.min(1, distance * 4);
+            state.walkSpeed += (target - state.walkSpeed) * 0.4f;
+            if (state.walkSpeed < 0.0001f) state.walkSpeed = 0;
+            state.walkPosition += state.walkSpeed;
+        }
+        state.world = location.getWorld();
+        state.x = location.getX();
+        state.y = location.getY();
+        state.z = location.getZ();
+        state.sampleTick = tick;
+    }
+
+    private Map<String, Object> visualPose(Player player, VisualState state) {
+        long started = System.nanoTime();
+        boolean using = player.hasActiveItem();
+        EquipmentSlot activeHand = using ? player.getActiveItemHand() : EquipmentSlot.HAND;
+        ItemStack item = using ? player.getActiveItem() : player.getInventory().getItemInMainHand();
+        String action = using ? visualUseAction(item) : "ITEM";
+        boolean charged = !using && charged(item);
+        if (!using && !charged) {
+            ItemStack offhand = player.getInventory().getItemInOffHand();
+            if (charged(offhand)) {
+                item = offhand;
+                activeHand = EquipmentSlot.OFF_HAND;
+                charged = true;
+            }
+        }
+        if (charged) action = "CROSSBOW_HOLD";
+        int useTicks = using ? Math.max(0, player.getActiveItemUsedTime()) : 0;
+        int useDurationTicks = using ? Math.max(1, useTicks + player.getActiveItemRemainingTime()) : 0;
+        int chargeTicks = Math.max(1, useDurationTicks);
+        if ("CROSSBOW_CHARGE".equals(action)) chargeTicks = Math.max(1, 25 - 5 * item.getEnchantmentLevel(Enchantment.QUICK_CHARGE));
+        else if ("BOW".equals(action)) chargeTicks = 20;
+        else if ("THROW_TRIDENT".equals(action)) chargeTicks = 10;
+        double speed = player.isGliding() ? player.getVelocity().lengthSquared() / 0.2 : 1;
+        speed = Math.max(1, speed * speed * speed);
+        LinkedHashMap<String, Object> pose = new LinkedHashMap<>();
+        Location location = player.getLocation();
+        pose.put("hasLook", true);
+        pose.put("motionEpoch", state.motionEpoch);
+        pose.put("yaw", location.getYaw());
+        pose.put("pitch", location.getPitch());
+        pose.put("bodyYaw", player.getBodyYaw());
+        pose.put("walkPosition", state.walkPosition);
+        pose.put("walkSpeed", state.walkSpeed);
+        pose.put("speedValue", speed);
+        pose.put("crouching", player.getPose() == Pose.SNEAKING);
+        pose.put("sprinting", player.isSprinting());
+        pose.put("swimming", player.isSwimming() || player.getPose() == Pose.SWIMMING);
+        pose.put("fallFlying", player.isGliding());
+        pose.put("flying", player.isFlying());
+        pose.put("onGround", player.isOnGround());
+        pose.put("riding", player.getVehicle() != null);
+        PaperBoatPose.State rowing = PaperBoatPose.read(player);
+        if (rowing != null) {
+            pose.put("rowing", Map.of("left", rowing.left(), "right", rowing.right(), "leftMoving", rowing.leftMoving(), "rightMoving", rowing.rightMoving()));
+        }
+        boolean dead = player.isDead();
+        int tick = Bukkit.getCurrentTick();
+        if (!dead) state.deathTick = Integer.MIN_VALUE;
+        else if (state.deathTick == Integer.MIN_VALUE) state.deathTick = tick;
+        pose.put("dead", dead);
+        pose.put("deathTicks", dead ? Math.min(DEATH_TICKS, tick - state.deathTick + 1) : 0);
+        pose.put("hurtTicks", state.hurtTick == Integer.MIN_VALUE ? 0 : Math.clamp(HURT_TICKS - (tick - state.hurtTick), 0, HURT_TICKS));
+        pose.put("invisible", player.isInvisible() || player.hasPotionEffect(PotionEffectType.INVISIBILITY));
+        pose.put("spectator", player.getGameMode() == GameMode.SPECTATOR);
+        pose.put("sleeping", player.isSleeping() || player.getPose() == Pose.SLEEPING);
+        boolean bedYawPresent = false;
+        float bedYaw = 0;
+        if (player.isSleeping() && player.getBedLocation().getBlock().getBlockData() instanceof Bed bed) {
+            bedYawPresent = true;
+            bedYaw = switch (bed.getFacing()) {
+                case WEST -> 90;
+                case NORTH -> 180;
+                case EAST -> -90;
+                default -> 0;
+            };
+        }
+        pose.put("bedYawPresent", bedYawPresent);
+        pose.put("bedYaw", bedYaw);
+        pose.put("usingItem", using);
+        pose.put("useHand", activeHand == EquipmentSlot.OFF_HAND ? "off" : "main");
+        pose.put("useAction", action);
+        pose.put("useItem", item == null || item.getType().isAir() ? "" : item.getType().getKey().toString());
+        pose.put("useTicks", useTicks);
+        pose.put("useDurationTicks", useDurationTicks);
+        pose.put("chargeTicks", chargeTicks);
+        pose.put("leftHanded", player.getMainHand() == MainHand.LEFT);
+        recordCapture(started);
+        return pose;
+    }
+
+    private boolean charged(ItemStack item) {
+        if (item == null || item.getType().isAir()) return false;
+        ChargedProjectiles projectiles = item.getData(DataComponentTypes.CHARGED_PROJECTILES);
+        return projectiles != null && !projectiles.projectiles().isEmpty();
+    }
+
+    private String visualUseAction(ItemStack item) {
+        if (item == null || item.getType().isAir()) return "ITEM";
+        Consumable consumable = item.getData(DataComponentTypes.CONSUMABLE);
+        if (consumable != null) {
+            return switch (consumable.animation()) {
+                case EAT -> "EAT";
+                case DRINK -> "DRINK";
+                case BLOCK -> "BLOCK";
+                case BOW -> "BOW";
+                case SPEAR -> "THROW_TRIDENT";
+                case CROSSBOW -> "CROSSBOW_CHARGE";
+                case SPYGLASS -> "SPYGLASS";
+                case TOOT_HORN -> "TOOT_HORN";
+                case BRUSH -> "BRUSH";
+                default -> "ITEM";
+            };
+        }
+        if (item.hasData(DataComponentTypes.BLOCKS_ATTACKS)) return "BLOCK";
+        return switch (item.getType()) {
+            case BOW -> "BOW";
+            case CROSSBOW -> "CROSSBOW_CHARGE";
+            case TRIDENT -> "THROW_TRIDENT";
+            case SPYGLASS -> "SPYGLASS";
+            case GOAT_HORN -> "TOOT_HORN";
+            case BRUSH -> "BRUSH";
+            default -> "ITEM";
+        };
+    }
+
+    private void sendVisualAction(Player player, String action, EquipmentSlot hand) {
+        if (hand == null || !hasVisualWatch(player.getUniqueId())) return;
+        VisualState state = visualStates.computeIfAbsent(player.getUniqueId(), ignored -> new VisualState());
+        int tick = Bukkit.getCurrentTick();
+        boolean offhand = hand == EquipmentSlot.OFF_HAND;
+        boolean swing = "swing".equals(action);
+        if (swing) {
+            if (offhand ? state.offhandSwingTick == tick : state.mainHandSwingTick == tick) return;
+            if (offhand) state.offhandSwingTick = tick;
+            else state.mainHandSwingTick = tick;
+        } else {
+            if (offhand ? state.offhandTick == tick : state.mainHandTick == tick) return;
+            if (offhand) state.offhandTick = tick;
+            else state.mainHandTick = tick;
+        }
+        PotionEffect haste = player.getPotionEffect(PotionEffectType.HASTE);
+        PotionEffect fatigue = player.getPotionEffect(PotionEffectType.MINING_FATIGUE);
+        int duration = haste != null ? 6 - 1 - haste.getAmplifier() : fatigue != null ? 6 + (1 + fatigue.getAmplifier()) * 2 : 6;
+        if (swing && state.breaking != null && !offhand) action = "breakSwing";
+        Map<String, Object> data = Map.of("durationTicks", Math.max(1, duration), "swing", swing);
+        for (Map.Entry<Session, Map<UUID, VisualLease>> watch : visualWatches.entrySet()) {
+            if (watch.getValue().containsKey(player.getUniqueId())) sendVisual(watch.getKey(), player, action, offhand ? "off" : "main", data);
+        }
+    }
+
+    private void sendVisual(Session session, Player player, String action, String hand, Map<String, Object> data) {
+        if (!running || !session.getConnection().isOpen()) return;
+        LinkedHashMap<String, Object> value = new LinkedHashMap<>();
+        value.put("type", "player_visual");
+        value.put("version", 1);
+        value.put("playerId", player.getUniqueId().toString());
+        value.put("sequence", ++visualSequence);
+        value.put("timestamp", System.currentTimeMillis());
+        value.put("serverTick", Bukkit.getCurrentTick());
+        value.put("action", action);
+        value.put("hand", hand);
+        value.put("leftHanded", player.getMainHand() == MainHand.LEFT);
+        value.putAll(data);
+        Map<UUID, VisualLease> watched = visualWatches.get(session);
+        sendFrame(session, value, player.getUniqueId(), watched == null ? null : watched.get(player.getUniqueId()));
     }
 
     private void watchPlayer(Session session, String playerId) {
@@ -1051,23 +1996,216 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     private void send(Session session, PlayerTrackingUpdate update) {
-        if (session == null || update == null || !session.getConnection().isOpen()) {
-            return;
-        }
-        DataMessage message = new DataMessage();
-        message.setChannel(channelId);
-        message.setPayload(gson.toJson(update).getBytes(StandardCharsets.UTF_8));
-        codec.sendMessage(session.getConnection().getFrameSender(), message, channelId, true);
+        sendRaw(session, update);
     }
 
     private void sendRaw(Session session, Object payload) {
+        sendFrame(session, payload, null, null);
+    }
+
+    private void sendFrame(Session session, Object payload, UUID visualPlayer, VisualLease visualLease) {
         if (session == null || payload == null || !session.getConnection().isOpen()) {
             return;
         }
-        DataMessage message = new DataMessage();
-        message.setChannel(channelId);
-        message.setPayload(gson.toJson(payload).getBytes(StandardCharsets.UTF_8));
-        codec.sendMessage(session.getConnection().getFrameSender(), message, channelId, true);
+        if (batchSessions.contains(session)) {
+            List<PendingFrame> frames = pendingFrames.computeIfAbsent(session, ignored -> new ArrayList<>());
+            frames.add(new PendingFrame(payload, visualPlayer, visualLease));
+            if (frames.size() >= 64) flushFrames(session);
+            else queueFlush();
+            return;
+        }
+        sendPayload(session, payload);
+    }
+
+    private void flushFrames(Session session) {
+        List<PendingFrame> frames = pendingFrames.remove(session);
+        if (frames == null || frames.isEmpty() || !session.getConnection().isOpen()) return;
+        long started = System.nanoTime();
+        try {
+            writeFrames(session, frames);
+        } finally {
+            recordEncoding(started);
+        }
+    }
+
+    private void writeFrames(Session session, List<PendingFrame> frames) {
+        byte[] prefix = ("{\"type\":\"player_tracking_batch\",\"version\":1,\"serverTick\":" + Bukkit.getCurrentTick()
+                + ",\"updates\":[").getBytes(StandardCharsets.UTF_8);
+        int limit = Math.min(codec.getMaxEncodedFrameBytes(), codec.getMaxDecompressedPayloadBytes()) - 128;
+        ByteArrayOutputStream batch = new ByteArrayOutputStream();
+        batch.writeBytes(prefix);
+        int count = 0;
+        for (PendingFrame frame : frames) {
+            if (frame.visualPlayer() != null) {
+                Map<UUID, VisualLease> watched = visualWatches.get(session);
+                if (frame.visualLease() == null || watched == null || !frame.visualLease().equals(watched.get(frame.visualPlayer()))) continue;
+            }
+            byte[] encoded;
+            try {
+                encoded = gson.toJson(frame.payload()).getBytes(StandardCharsets.UTF_8);
+            } catch (RuntimeException failure) {
+                Log.warn("Could Not Encode Player Update");
+                if (frame.payload() instanceof Map<?, ?> response && "player_control_response".equals(response.get("type"))) {
+                    session.getConnection().getFrameSender().close(1011, "Player Response Could Not Be Encoded");
+                    return;
+                }
+                continue;
+            }
+            if (count > 0 && batch.size() + encoded.length + 3 > limit) {
+                batch.write(']');
+                batch.write('}');
+                if (!sendBytes(session, batch.toByteArray())) return;
+                batch.reset();
+                batch.writeBytes(prefix);
+                count = 0;
+            }
+            if (prefix.length + encoded.length + 2 > limit) {
+                if (!sendBytes(session, encoded)) return;
+                continue;
+            }
+            if (count++ > 0) batch.write(',');
+            batch.writeBytes(encoded);
+        }
+        if (count > 0) {
+            batch.write(']');
+            batch.write('}');
+            sendBytes(session, batch.toByteArray());
+        }
+    }
+
+    private void sendPayload(Session session, Object payload) {
+        long started = System.nanoTime();
+        try {
+            sendBytes(session, gson.toJson(payload).getBytes(StandardCharsets.UTF_8));
+        } finally {
+            recordEncoding(started);
+        }
+    }
+
+    private boolean sendBytes(Session session, byte[] payload) {
+        if (!session.getConnection().isOpen()) return false;
+        if (payload.length > codec.getMaxDecompressedPayloadBytes()) {
+            session.getConnection().getFrameSender().close(1009, "Player Update Exceeds Connection Limit");
+            return false;
+        }
+        try {
+            DataMessage message = new DataMessage();
+            message.setChannel(channelId);
+            message.setPayload(payload);
+            byte[] frame = codec.encodeFrame(message, channelId, true);
+            session.getConnection().getFrameSender().send(frame);
+            sentBytes += frame.length;
+            sentFrames++;
+            return true;
+        } catch (RuntimeException failure) {
+            session.getConnection().getFrameSender().close(1011, "Player Update Could Not Be Sent");
+            return false;
+        }
+    }
+
+    private void recordCapture(long started) {
+        if (diagnosticSessions.isEmpty()) return;
+        long elapsed = Math.max(0, System.nanoTime() - started);
+        captureNanos += elapsed;
+        capturePeak = Math.max(capturePeak, elapsed);
+        captureCount++;
+    }
+
+    private void recordEncoding(long started) {
+        if (diagnosticSessions.isEmpty()) return;
+        long elapsed = Math.max(0, System.nanoTime() - started);
+        encodeNanos += elapsed;
+        encodePeak = Math.max(encodePeak, elapsed);
+        encodeCount++;
+    }
+
+    private void publishMetrics() {
+        long now = System.nanoTime();
+        long elapsed = Math.max(1, now - metricsAt);
+        diagnosticSessions.removeIf(session -> !session.getConnection().isOpen());
+        if (diagnosticSessions.isEmpty()) {
+            resetMetrics(now);
+            return;
+        }
+        int subscriptions = subscribedSessions.size() + streamSessions.size() + mapSessions.size();
+        for (Set<UUID> watched : watchedPlayers.values()) subscriptions += watched.size();
+        for (Map<UUID, VisualLease> watched : visualWatches.values()) subscriptions += watched.size();
+        int pending = pendingLiveBroadcasts.size();
+        for (List<PendingFrame> frames : pendingFrames.values()) pending += frames.size();
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("type", "player_stream_status");
+        data.put("version", 1);
+        data.put("serverTick", Bukkit.getCurrentTick());
+        data.put("captureMs", captureCount == 0 ? 0d : captureNanos / (captureCount * 1_000_000d));
+        data.put("capturePeakMs", capturePeak / 1_000_000d);
+        data.put("encodeMs", encodeCount == 0 ? 0d : encodeNanos / (encodeCount * 1_000_000d));
+        data.put("encodePeakMs", encodePeak / 1_000_000d);
+        data.put("bytesPerSecond", Math.round(sentBytes * 1_000_000_000d / elapsed));
+        data.put("framesPerSecond", Math.round(sentFrames * 1_000_000_000d / elapsed));
+        data.put("subscriptions", subscriptions);
+        data.put("pendingUpdates", pending);
+        resetMetrics(now);
+        for (Session session : diagnosticSessions) sendRaw(session, data);
+    }
+
+    private void resetMetrics(long now) {
+        metricsAt = now;
+        captureNanos = capturePeak = captureCount = encodeNanos = encodePeak = encodeCount = sentBytes = sentFrames = 0;
+    }
+
+    private record VisualLease(long sequence, long startedNanos) {}
+    private record PendingFrame(Object payload, UUID visualPlayer, VisualLease visualLease) {}
+    private record PendingLive(Player player, int tick) {}
+    private record PendingContainer(Player player, InventoryView view, Component title, int tick) {}
+
+    private record ItemState(ItemStack[] slots, List<Map<String, Object>> encoded, List<Map<String, Object>> items) {}
+    private record InventoryState(ItemState storage, ItemState armor, ItemState offhand, ItemState ender) {}
+
+    private static final class ContainerState {
+        private final InventoryView view;
+        private final long id;
+        private final int reportedSlots;
+        private final ItemStack[] slots;
+        private final List<Map<String, Object>> items = new ArrayList<>();
+        private Component sourceTitle;
+        private String sourceLegacyTitle;
+        private Map<String, Object> title;
+        private Map<String, Integer> properties;
+        private ItemStack cursor;
+        private Map<String, Object> cursorData;
+        private long revision;
+
+        private ContainerState(InventoryView view, int slots, long id, long revision) {
+            this.view = view;
+            this.id = id;
+            this.reportedSlots = view.countSlots();
+            this.slots = new ItemStack[slots];
+            this.revision = revision;
+        }
+    }
+
+    private static final class VisualState {
+        private PendingContainer pendingContainer;
+        private Block breaking;
+        private long motionEpoch;
+        private boolean resetMotion;
+        private ContainerState container;
+        private long containerId;
+        private long containerRevision;
+        private World world;
+        private double x;
+        private double y;
+        private double z;
+        private int sampleTick = Integer.MIN_VALUE;
+        private int mainHandTick = Integer.MIN_VALUE;
+        private int offhandTick = Integer.MIN_VALUE;
+        private int mainHandSwingTick = Integer.MIN_VALUE;
+        private int offhandSwingTick = Integer.MIN_VALUE;
+        private int hurtTick = Integer.MIN_VALUE;
+        private int deathTick = Integer.MIN_VALUE;
+        private float walkPosition;
+        private float walkSpeed;
+        private Map<String, Object> pose = Map.of();
     }
 
     private static class TrackingRequest {
@@ -1083,6 +2221,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         private long baseInventoryRevision = -1L;
         private Map<String, Object> item;
         private List<InventoryEditRequest> edits;
+        private List<InventoryEditRequest> drops;
         private String worldName;
         private String key;
         private String value;

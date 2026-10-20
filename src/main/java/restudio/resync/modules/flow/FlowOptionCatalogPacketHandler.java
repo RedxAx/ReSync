@@ -11,8 +11,6 @@ import restudio.resync.customcontent.ItemAttributeSchemaService;
 import restudio.resync.core.Session;
 import restudio.resync.server.OptionCatalogCaptureExecutor;
 
-import java.lang.reflect.Array;
-import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -207,7 +205,7 @@ public class FlowOptionCatalogPacketHandler {
         CatalogSnapshot {
             sourceId = sourceId != null ? sourceId : "";
             values = values != null ? List.copyOf(values) : List.of();
-            items = items != null ? items.stream().map(FlowOptionCatalogPacketHandler::normalizeCatalogItem).toList() : List.of();
+            items = items != null ? List.copyOf(items) : List.of();
             revision = revision != null ? revision : "";
             status = status != null && !status.isBlank() ? status : "available";
             diagnostic = diagnostic != null ? diagnostic : "";
@@ -224,57 +222,6 @@ public class FlowOptionCatalogPacketHandler {
         private CatalogRequest normalized() {
             return new CatalogRequest(Math.max(1, version), contextKey != null ? contextKey : "", context != null ? Collections.unmodifiableMap(new LinkedHashMap<>(context)) : Map.of());
         }
-    }
-
-    private static OptionCatalogItem normalizeCatalogItem(OptionCatalogItem item) {
-        if (item == null) {
-            return new OptionCatalogItem("");
-        }
-        return new OptionCatalogItem(item.value(), item.label(), item.description(), item.icon(), item.group(), normalizeCatalogMetadata(item.metadata()));
-    }
-
-    private static Map<String, Object> normalizeCatalogMetadata(Map<String, Object> metadata) {
-        if (metadata == null || metadata.isEmpty()) {
-            return Map.of();
-        }
-        Map<String, Object> normalized = new LinkedHashMap<>();
-        for (Map.Entry<String, Object> entry : metadata.entrySet()) {
-            normalized.put(entry.getKey(), normalizeCatalogMetadataValue(entry.getValue()));
-        }
-        return normalized;
-    }
-
-    private static Object normalizeCatalogMetadataValue(Object value) {
-        if (value == null) {
-            return null;
-        }
-        Class<?> type = value.getClass();
-        if (type.isArray()) {
-            int length = Array.getLength(value);
-            List<Object> normalized = new ArrayList<>(length);
-            for (int i = 0; i < length; i++) {
-                normalized.add(normalizeCatalogMetadataValue(Array.get(value, i)));
-            }
-            return normalized;
-        }
-        if (value instanceof List<?> list) {
-            return list.stream().map(FlowOptionCatalogPacketHandler::normalizeCatalogMetadataValue).toList();
-        }
-        if (value instanceof Map<?, ?> map) {
-            Map<String, Object> normalized = new LinkedHashMap<>();
-            for (Map.Entry<?, ?> entry : map.entrySet()) {
-                normalized.put(String.valueOf(entry.getKey()), normalizeCatalogMetadataValue(entry.getValue()));
-            }
-            return normalized;
-        }
-        if (value instanceof Number number) {
-            try {
-                return new BigDecimal(number.toString()).stripTrailingZeros();
-            } catch (NumberFormatException exception) {
-                throw new IllegalArgumentException("Catalog metadata contains an invalid number: " + number, exception);
-            }
-        }
-        return value;
     }
 
 }

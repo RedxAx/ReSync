@@ -41,56 +41,48 @@ public final class ItemStackPreviewMetadata {
             return metadata;
         }
         metadata.put("material", stack.getType().name());
-        Integer customModelData = extractCustomModelData(stack);
+        JsonObject serialized = serialize(stack);
+        Integer customModelData = extractCustomModelData(stack, serialized);
         if (customModelData != null) {
             metadata.put("customModelData", customModelData);
         }
-        Map<String, Object> components = extractComponents(stack);
+        Map<String, Object> components = extractComponents(serialized);
         if (!components.isEmpty()) {
             metadata.put("components", components);
         }
         return metadata;
     }
 
-    private static Integer extractCustomModelData(ItemStack stack) {
-        ItemMeta meta = stack.getItemMeta();
-        if (meta != null && meta.hasCustomModelData()) {
-            return meta.getCustomModelData();
-        }
-        if (!PaperUnsafe.serializeItemAsJsonSupported()) {
+    private static JsonObject serialize(ItemStack stack) {
+        if (!PaperUnsafe.serializeItemAsJsonSupported()) return null;
+        try {
+            return PaperUnsafe.serializeItemAsJson(stack);
+        } catch (RuntimeException ignored) {
             return null;
         }
+    }
+
+    private static Integer extractCustomModelData(ItemStack stack, JsonObject serialized) {
+        ItemMeta meta = stack.getItemMeta();
+        if (meta != null && meta.hasCustomModelData()) return meta.getCustomModelData();
+        if (serialized == null || !serialized.has("components") || !serialized.get("components").isJsonObject()) return null;
         try {
-            JsonObject serialized = PaperUnsafe.serializeItemAsJson(stack);
-            if (serialized == null || !serialized.has("components") || !serialized.get("components").isJsonObject()) {
-                return null;
-            }
             return readCustomModelData(serialized.getAsJsonObject("components"));
         } catch (RuntimeException ignored) {
             return null;
         }
     }
 
-    private static Map<String, Object> extractComponents(ItemStack stack) {
-        if (!PaperUnsafe.serializeItemAsJsonSupported()) {
-            return Map.of();
-        }
-        try {
-            JsonObject serialized = PaperUnsafe.serializeItemAsJson(stack);
-            if (serialized == null || !serialized.has("components") || !serialized.get("components").isJsonObject()) {
-                return Map.of();
+    private static Map<String, Object> extractComponents(JsonObject serialized) {
+        if (serialized == null || !serialized.has("components") || !serialized.get("components").isJsonObject()) return Map.of();
+        JsonObject components = serialized.getAsJsonObject("components");
+        Map<String, Object> result = new LinkedHashMap<>();
+        for (Map.Entry<String, JsonElement> entry : components.entrySet()) {
+            if (entry.getKey() != null && !entry.getKey().isBlank() && !CUSTOM_DATA.equals(entry.getKey()) && !entry.getValue().isJsonNull()) {
+                result.put(entry.getKey(), jsonToMap(entry.getValue()));
             }
-            JsonObject components = serialized.getAsJsonObject("components");
-            Map<String, Object> result = new LinkedHashMap<>();
-            for (Map.Entry<String, JsonElement> entry : components.entrySet()) {
-                if (entry.getKey() != null && !entry.getKey().isBlank() && !CUSTOM_DATA.equals(entry.getKey()) && !entry.getValue().isJsonNull()) {
-                    result.put(entry.getKey(), jsonToMap(entry.getValue()));
-                }
-            }
-            return result;
-        } catch (RuntimeException ignored) {
-            return Map.of();
         }
+        return result;
     }
 
     private static Integer readCustomModelData(JsonObject components) {

@@ -1,6 +1,10 @@
 package restudio.resync.storage;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import restudio.resync.resources.JsonAssetStore;
+import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -83,11 +87,15 @@ class AssetTransactionCoordinatorCommittedViewTest {
         AssetTransactionCoordinator.AssetKey key = new AssetTransactionCoordinator.AssetKey("tab", "main");
         Path relativePath = Path.of("Customization/Tabs/main.json");
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(root, new Gson());
+             JsonAssetStore<JsonObject> store = new JsonAssetStore<>(root, directory.resolve("legacy"), "tab", "Customization/Tabs",
+                 json -> JsonParser.parseString(json).getAsJsonObject(), JsonObject::toString,
+                 value -> value.get("id").getAsString(), null, LegacyRuntimeActivationGate.runtime(directory), coordinator, () -> true);
              var executor = Executors.newFixedThreadPool(3)) {
             UUID mutationId = UUID.fromString("90000000-0000-4000-8000-000000000003");
-            coordinator.transact(request(coordinator, mutationId, AssetTransactionCoordinator.AssetDelta.write(key,
-                relativePath, AssetTransactionCoordinator.Missing.INSTANCE,
-                "created".getBytes(StandardCharsets.UTF_8))));
+            JsonObject payload = new JsonObject();
+            payload.addProperty("id", "main");
+            store.save(payload, mutationId, 0L);
+            assertEquals("main", store.get("main").get("id").getAsString());
             AssetTransactionCoordinator.CommittedAsset expected = coordinator.committedAsset(key).orElseThrow();
             CountDownLatch writeLockHeld = new CountDownLatch(1);
             CountDownLatch releaseWriteLock = new CountDownLatch(1);
@@ -100,6 +108,13 @@ class AssetTransactionCoordinatorCommittedViewTest {
             });
             assertTrue(writeLockHeld.await(5L, TimeUnit.SECONDS));
 
+            Future<JsonObject> resident = executor.submit(() -> store.get("main"));
+            try {
+                assertEquals("main", resident.get(1L, TimeUnit.SECONDS).get("id").getAsString());
+            } catch (Throwable failure) {
+                releaseWriteLock.countDown();
+                throw failure;
+            }
             Future<AssetTransactionCoordinator.CommittedAsset> committed = executor.submit(() ->
                 coordinator.committedAsset(key).orElseThrow());
             assertEquals(expected, committed.get(1L, TimeUnit.SECONDS));

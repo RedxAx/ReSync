@@ -17,6 +17,7 @@ import restudio.resync.storage.AssetProjectMetadata;
 import restudio.resync.storage.AssetTransactionCoordinator;
 import restudio.resync.storage.AssetTransactionCoordinator.AssetDelta;
 import restudio.resync.storage.AssetTransactionCoordinator.AssetKey;
+import restudio.resync.storage.AssetTransactionCoordinator.CommittedAsset;
 import restudio.resync.storage.AssetTransactionCoordinator.Deleted;
 import restudio.resync.storage.AssetTransactionCoordinator.ExpectedState;
 import restudio.resync.storage.AssetTransactionCoordinator.ExpectedProject;
@@ -528,16 +529,18 @@ public class JsonAssetStore<T> implements AutoCloseable {
             AssetStamp before;
             String json;
             T resident = null;
+            boolean residentRead = false;
             try (MutationLease ignored = acquireMutationLease()) {
                 generation = cacheGeneration.get();
-                Snapshot snapshot = coordinator.read(current -> current);
-                CoordinatorLineage lineage = coordinatorLineage(safeId, snapshot);
+                CoordinatorLineage lineage = committedLineage(safeId);
                 CachedValue<T> cached = cacheGet(safeId);
                 if (cached != null && matches(cached.stamp(), lineage)) {
                     before = cached.stamp();
                     json = cached.json();
                     resident = cached.value();
+                    residentRead = true;
                 } else {
+                    Snapshot snapshot = coordinator.read(current -> current);
                     if (cached != null) {
                         synchronized (cacheLock) {
                             requireOpen();
@@ -572,6 +575,15 @@ public class JsonAssetStore<T> implements AutoCloseable {
             String valueId = value == null ? null : safeId(idExtractor.id(value), "load");
             CachedValue<T> admitted = json == null ? null : new CachedValue<>(json, before, valueCopy == null ? null : resident);
             try (MutationLease ignored = acquireMutationLease()) {
+                if (residentRead) {
+                    synchronized (cacheLock) {
+                        requireOpen();
+                        if (generation != cacheGeneration.get() || !matches(before, committedLineage(safeId))) {
+                            continue;
+                        }
+                        return value == null || !safeId.equals(valueId) ? null : value;
+                    }
+                }
                 boolean published = coordinator.read(snapshot -> {
                     synchronized (cacheLock) {
                         requireOpen();
@@ -1954,6 +1966,12 @@ public class JsonAssetStore<T> implements AutoCloseable {
         tombstone.addProperty("deleted", true);
         tombstone.addProperty("deletedAt", System.currentTimeMillis());
         return tombstone;
+    }
+
+    private CoordinatorLineage committedLineage(String safeId) {
+        CommittedAsset asset = coordinator.committedAsset(assetKey(safeId)).orElse(null);
+        return asset == null ? null : new CoordinatorLineage(asset.state().revision(),
+            asset.mutationId().value(), asset.state() instanceof Deleted);
     }
 
     private CoordinatorLineage coordinatorLineage(String safeId, Snapshot snapshot) {

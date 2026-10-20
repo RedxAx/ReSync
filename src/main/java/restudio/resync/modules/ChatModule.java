@@ -27,6 +27,7 @@ import restudio.resync.messages.MessageLogService;
 import restudio.resync.modules.chat.event.ReSyncChannelJoinEvent;
 import restudio.resync.modules.chat.event.ReSyncChannelLeaveEvent;
 import restudio.resync.modules.chat.event.ReSyncChannelSendEvent;
+import restudio.resync.modules.chat.event.ReSyncChatDeliveryEvent;
 import restudio.resync.modules.chat.event.ReSyncMentionEvent;
 import restudio.resync.modules.chat.event.ReSyncPrivateMessageEvent;
 import restudio.resync.network.NetworkChatMessage;
@@ -128,6 +129,8 @@ public class ChatModule implements Module, Listener, ReSyncNetworkAgent.Listener
 
     @EventHandler
     public void onChat(AsyncChatEvent event) {
+        long acceptedNanos = System.nanoTime();
+        long timestamp = System.currentTimeMillis();
         Player sender = event.getPlayer();
         JsonObject channel = selectChannel(sender);
         if (channel == null) {
@@ -175,7 +178,19 @@ public class ChatModule implements Module, Listener, ReSyncNetworkAgent.Listener
         for (Audience viewer : event.viewers()) {
             deliveries.add(new ChatDelivery(viewer, render(format, channel, sender, sender.displayName(), event.message(), viewer)));
         }
-        Bukkit.getScheduler().runTask(plugin, () -> deliveries.forEach(this::deliver));
+        Component outgoing = render(format, channel, sender, sender.displayName(), event.message(), sender);
+        String deliveredChannel = resourceId(channel);
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            boolean delivered = false;
+            try {
+                for (ChatDelivery delivery : deliveries) {
+                    deliver(delivery);
+                    delivered = true;
+                }
+            } finally {
+                if (delivered) Bukkit.getPluginManager().callEvent(new ReSyncChatDeliveryEvent(sender, outgoing, deliveredChannel, acceptedNanos, timestamp));
+            }
+        });
         publishNetworkChat(sender, channel, format, event.message());
         dispatchFlow(channel, "routedFlow", sender, event, Map.of("event.message", ruleResult.message(), "event.channel", resourceId(channel), "event.viewers", event.viewers().size()));
     }
@@ -281,6 +296,8 @@ public class ChatModule implements Module, Listener, ReSyncNetworkAgent.Listener
     }
 
     private boolean sendChannelMessage(Player sender, JsonObject channel, String rawMessage) {
+        long acceptedNanos = System.nanoTime();
+        long timestamp = System.currentTimeMillis();
         if (rawMessage.isBlank()) {
             sender.sendMessage(text.render("<red>Message Required", sender, sender));
             return false;
@@ -318,10 +335,17 @@ public class ChatModule implements Module, Listener, ReSyncNetworkAgent.Listener
         String readPermission = ResourceJson.string(channel, "readPermission", "");
         List<String> allowedWorlds = ResourceJson.strings(channel, "worldAllowList");
         List<String> deniedWorlds = ResourceJson.strings(channel, "worldDenyList");
-        for (Player viewer : Bukkit.getOnlinePlayers()) {
-            if (!shouldHide(viewer, sender, channel, sameWorld, range, readPermission, allowedWorlds, deniedWorlds) && !isIgnoring(viewer, sender.getUniqueId())) {
-                sendPlayerMessage(viewer, render(format, channel, sender, sender.displayName(), Component.text(message), viewer));
+        Component outgoing = render(format, channel, sender, sender.displayName(), Component.text(message), sender);
+        boolean delivered = false;
+        try {
+            for (Player viewer : Bukkit.getOnlinePlayers()) {
+                if (!shouldHide(viewer, sender, channel, sameWorld, range, readPermission, allowedWorlds, deniedWorlds) && !isIgnoring(viewer, sender.getUniqueId())) {
+                    sendPlayerMessage(viewer, render(format, channel, sender, sender.displayName(), Component.text(message), viewer));
+                    delivered = true;
+                }
             }
+        } finally {
+            if (delivered) Bukkit.getPluginManager().callEvent(new ReSyncChatDeliveryEvent(sender, outgoing, resourceId(channel), acceptedNanos, timestamp));
         }
         publishNetworkChat(sender, channel, format, Component.text(message));
         dispatchFlow(channel, "sentFlow", sender, null, Map.of("event.message", message, "event.channel", resourceId(channel)));

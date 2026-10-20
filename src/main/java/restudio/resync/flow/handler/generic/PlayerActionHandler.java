@@ -71,7 +71,7 @@ public class PlayerActionHandler implements NodeHandler, Listener {
             Player target = ctx.getInputValue(node, "target", Player.class, null);
             if (target == null) throw new IllegalArgumentException("Player is required");
             ctx.setOutput(node, "name", target.getName());
-            ctx.setOutput(node, "uuid", target.getUniqueId().toString());
+            ctx.setOutput(node, "uuid", target.getUniqueId());
             ctx.setOutput(node, "health", target.getHealth());
             ctx.setOutput(node, "location", target.getLocation());
             ctx.setOutput(node, "is_op", target.isOp());

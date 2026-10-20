@@ -24,6 +24,9 @@ import restudio.flow.data.FlowOperationResult;
 import restudio.flow.data.FlowTypeRef;
 import restudio.resync.flow.handler.HandlerRegistry;
 import restudio.resync.flow.handler.family.JsonFamilyHandler;
+import restudio.resync.flow.handler.generic.PlayerActionHandler;
+import restudio.resync.flow.registry.NodeDefinition;
+import restudio.resync.flow.registry.NodeDefinitionLoader;
 import restudio.resync.flow.handler.property.PropertyRegistry;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ContractRef;
@@ -87,6 +90,28 @@ class CompiledRuntimeValueCodecTest {
         assertFalse(trigger.value() instanceof Entity);
         assertEquals(SERVER.canonicalText(), ((Map<?, ?>) trigger.value()).get("serverId"));
         assertEquals(world.getUID().toString(), ((Map<?, ?>) trigger.value()).get("worldId"));
+    }
+
+    @Test
+    void playerInfoOutputsEncodeAgainstTheirDeclaredTypes() {
+        NodeDefinition definition = new NodeDefinitionLoader().loadReplacementFromClasspath("nodes").stream()
+            .filter(value -> "get.player.info".equals(value.getId())).findFirst().orElseThrow();
+        FlowNode node = new FlowNode(definition.getId(), 0, 0, Map.of("target", player));
+        node.setHandlerConfig(definition.getHandlerConfig());
+        FlowGraph graph = new FlowGraph("player-info", Map.of("info", node), List.of(), List.of());
+        FlowRuntime runtime = new FlowRuntime(graph, new TypeAdapterRegistry(), Map.of());
+
+        new PlayerActionHandler().execute(new FlowContext(runtime, player, null), node);
+
+        Map<String, TypedValue> outputs = new LinkedHashMap<>();
+        for (NodeDefinition.PinDefinition pin : definition.getOutputs()) {
+            if (pin.getType() != NodeDefinition.PinType.FLOW) {
+                outputs.put(pin.getName(), encode(pin.getTypeRef().getTypeId(), runtime.getNodeOutput("info", pin.getRuntimeName())));
+            }
+        }
+        assertEquals(player.getUniqueId(), decode(outputs.get("uuid")));
+        assertEquals(player.getLocation(), decode(outputs.get("location")));
+        assertEquals(player.getName(), decode(outputs.get("name")));
     }
 
     @Test

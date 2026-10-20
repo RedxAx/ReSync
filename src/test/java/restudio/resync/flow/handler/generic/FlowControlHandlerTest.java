@@ -15,6 +15,7 @@ import restudio.resync.flow.registry.NodeDefinitionRegistry;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -86,9 +87,10 @@ class FlowControlHandlerTest {
         HandlerRegistry registry = new HandlerRegistry();
         new FlowControlHandler().registerTo(registry);
 
-        for (String operation : List.of("loop", "loop_count", "loop_for_each", "loop_for_each_player", "loop_for_each_entity", "loop_interval", "loop_while")) {
+        for (String operation : List.of("loop_count", "loop_for_each", "loop_while", "loop_for_each_player", "loop_for_each_entity")) {
             assertTrue(registry.hasOperation("FlowControlHandler", operation), operation);
         }
+        assertFalse(registry.hasOperation("FlowControlHandler", "loop_interval"));
     }
 
     @Test
@@ -99,6 +101,23 @@ class FlowControlHandlerTest {
     @Test
     void compiledLoopForEachAdmissionHasNoHandlerSideEffects() {
         assertCompiledLoopAdmission("loop_for_each", Map.of("list", List.of("first", "second")));
+    }
+
+    @Test
+    void whileAdmissionUsesServerTickDelayOnlyForTrueCondition() {
+        FlowNode node = new FlowNode("loop_while", 0, 0, Map.of());
+        node.setHandlerConfig(Map.of("operation", "loop_while"));
+        TestFlowContext context = new TestFlowContext(Map.of("condition", true, "interval_ticks", 8, "max_iterations", 25));
+        FlowControlHandler handler = new FlowControlHandler();
+
+        handler.execute(context, node);
+
+        assertEquals(8L, context.delayTicks);
+        assertNull(context.triggeredOutput);
+        assertTrue(context.outputs.isEmpty());
+        TestFlowContext stopped = new TestFlowContext(Map.of("condition", false));
+        handler.execute(stopped, node);
+        assertEquals(0L, stopped.delayTicks);
     }
 
     private TestFlowContext executeSwitchCase(Object value, List<?> cases) {
@@ -179,6 +198,7 @@ class FlowControlHandlerTest {
         private final Map<String, Object> outputs = new HashMap<>();
         private String triggeredOutput;
         private int inputReads;
+        private long delayTicks;
 
         private TestFlowContext(Map<String, Object> inputs) {
             this(null, inputs);
@@ -187,6 +207,12 @@ class FlowControlHandlerTest {
         private TestFlowContext(FlowRuntime runtime, Map<String, Object> inputs) {
             super(runtime, null, null);
             this.inputs = inputs;
+        }
+
+        @Override
+        public CompletableFuture<Void> runLaterBeforeContinuation(Runnable action, long ticks) {
+            delayTicks = ticks;
+            return new CompletableFuture<>();
         }
 
         @Override

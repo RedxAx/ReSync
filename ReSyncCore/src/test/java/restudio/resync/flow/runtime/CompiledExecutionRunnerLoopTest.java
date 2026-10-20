@@ -22,6 +22,7 @@ import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.graph.GraphEndpoint;
 import restudio.resync.flow.graph.GraphNode;
 import restudio.resync.flow.graph.OpaqueData;
+import restudio.resync.flow.graph.PinValue;
 import restudio.resync.flow.diagnostic.Diagnostic;
 import restudio.resync.flow.diagnostic.DiagnosticPhase;
 import restudio.resync.flow.diagnostic.DiagnosticSeverity;
@@ -74,6 +75,10 @@ class CompiledExecutionRunnerLoopTest {
     private static final ContractRef<ProviderId> PROVIDER = ContractRef.of(OWNER, ProviderId.of("loop-runtime-test"));
     private static final ContractRef<OperationId> LOOP_COUNT = ContractRef.of(OWNER, OperationId.of("loop_count"));
     private static final ContractRef<OperationId> LOOP_FOR_EACH = ContractRef.of(OWNER, OperationId.of("loop_for_each"));
+    private static final ContractRef<OperationId> LOOP_WHILE = ContractRef.of(OWNER, OperationId.of("loop_while"));
+    private static final PinId CONDITION = PinId.of("condition");
+    private static final PinId INTERVAL = PinId.of("interval_ticks");
+    private static final PinId MAXIMUM = PinId.of("max_iterations");
     private static final TypeExpr EXECUTION = TypeExpr.named(TypeReference.of("builtin", "execution"));
     private static final TypeExpr NUMBER = TypeExpr.named(TypeReference.of("builtin", "number"));
     private static final TypeExpr BOOLEAN = TypeExpr.named(TypeReference.of("builtin", "boolean"));
@@ -99,6 +104,90 @@ class CompiledExecutionRunnerLoopTest {
     private static final CatalogBinding CATALOG_BINDING = new CatalogBinding(1, hash("catalog"), hash("manifest"));
     private static final ServerResourceLocator RESOURCE = new ServerResourceLocator(
         UUID.fromString("11111111-1111-4111-8111-111111111111"), ContractRef.of(OWNER, ResourceTypeId.of("flow")), "loop-runtime");
+
+    @Test
+    void whileAwaitsEachAdmissionAndStopsAtTwentyFiveIterations() throws Exception {
+        LoopFixture fixture = new LoopFixture(CompiledExecutionStep.LoopControl.Kind.WHILE, TypedValue.value(BOOLEAN, true));
+        List<CompletableFuture<RuntimeResult>> delays = new ArrayList<>();
+        List<String> admissions = new ArrayList<>();
+        List<Integer> indices = new ArrayList<>();
+        AtomicInteger done = new AtomicInteger();
+        fixture.controller.set(invocation -> {
+            assertEquals(8, ((Number) invocation.inputs().get(INTERVAL).value()).intValue());
+            admissions.add(invocation.idempotencyKey());
+            CompletableFuture<RuntimeResult> delay = new CompletableFuture<>();
+            delays.add(delay);
+            return delay;
+        });
+        fixture.body.set(invocation -> {
+            indices.add(index(invocation));
+            return CompletableFuture.completedFuture(RuntimeResult.success());
+        });
+        fixture.done.set(invocation -> {
+            assertEquals(TypedValue.value(BOOLEAN, false), invocation.inputs().get(COMPLETED));
+            done.incrementAndGet();
+            return CompletableFuture.completedFuture(RuntimeResult.success());
+        });
+
+        CompletableFuture<CompiledExecutionRunner.ExecutionResult> execution = fixture.execute();
+        for (int index = 0; index < 25; index++) {
+            assertFalse(execution.isDone());
+            assertEquals(index, indices.size());
+            assertEquals(index + 1, delays.size());
+            delays.get(index).complete(admission(fixture.controllerOperation));
+            assertEquals(index, indices.get(index));
+        }
+
+        assertEquals(CompiledExecutionRunner.Status.SUCCESS, execution.get(5, TimeUnit.SECONDS).status());
+        assertEquals(25, indices.size());
+        assertEquals(25, admissions.stream().distinct().count());
+        assertEquals(25, delays.size());
+        assertEquals(1, done.get());
+    }
+
+    @Test
+    void whileRefreshesConditionAndBodyQueriesAndCompletesWhenFalse() throws Exception {
+        LoopFixture fixture = new LoopFixture(CompiledExecutionStep.LoopControl.Kind.WHILE, TypedValue.value(BOOLEAN, true));
+        NodeInstanceId predicate = node(5);
+        NodeInstanceId bodyQuery = node(6);
+        RuntimeOperationDescriptor number = actionOperation("body-query", List.of(pin(VALUE, false, NUMBER)));
+        AtomicInteger bodyReads = new AtomicInteger();
+        RuntimeOperationDescriptor query = actionOperation("condition", List.of(pin(VALUE, false, BOOLEAN)));
+        AtomicInteger iterations = new AtomicInteger();
+        AtomicInteger reads = new AtomicInteger();
+        RuntimeBindingRegistry registry = registry(
+            binding(fixture.controllerOperation, invocation -> CompletableFuture.completedFuture(admission(fixture.controllerOperation))),
+            binding(query, invocation -> {
+                reads.incrementAndGet();
+                return CompletableFuture.completedFuture(RuntimeResult.success(Map.of(VALUE, TypedValue.value(BOOLEAN, iterations.get() < 2)), null));
+            }),
+            binding(number, invocation -> CompletableFuture.completedFuture(RuntimeResult.success(
+                Map.of(VALUE, TypedValue.value(NUMBER, bodyReads.incrementAndGet())), null))),
+            binding(fixture.bodyOperation, invocation -> {
+                assertEquals(iterations.get() + 1, index(invocation));
+                iterations.incrementAndGet();
+                return CompletableFuture.completedFuture(RuntimeResult.success());
+            }),
+            binding(fixture.doneOperation, invocation -> {
+                assertEquals(TypedValue.value(BOOLEAN, true), invocation.inputs().get(COMPLETED));
+                return CompletableFuture.completedFuture(RuntimeResult.success());
+            }));
+        List<CompiledExecutionStep> steps = new ArrayList<>(fixture.plan.steps());
+        steps.add(step(predicate, query, Map.of(), Map.of(VALUE, List.of(new GraphEndpoint(CONTROLLER, CONDITION)))));
+        steps.add(step(bodyQuery, number, Map.of(), Map.of(VALUE, List.of(new GraphEndpoint(BODY, INDEX)))));
+        List<GraphConnection> connections = new ArrayList<>(fixture.plan.connections());
+        connections.removeIf(connection -> connection.target().nodeId().equals(BODY) && connection.target().pinId().equals(INDEX));
+        connections.add(connection("predicate", predicate, VALUE, CONTROLLER, CONDITION));
+        connections.add(connection("body-query", bodyQuery, VALUE, BODY, INDEX));
+
+        CompiledExecutionRunner.ExecutionResult result = new CompiledExecutionRunner(registry, authority())
+            .execute(compile(plan(steps, connections), registry), CONTROLLER).toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        assertEquals(CompiledExecutionRunner.Status.SUCCESS, result.status());
+        assertEquals(2, iterations.get());
+        assertEquals(3, reads.get());
+        assertEquals(2, bodyReads.get());
+    }
 
     @Test
     void countRunsExactOrderedIterationsSequentiallyThenDoneOnce() throws Exception {
@@ -695,10 +784,11 @@ class CompiledExecutionRunnerLoopTest {
             }
             connections.add(connection("done", CONTROLLER, DONE, FINAL, FLOW));
             connections.add(connection("completed", CONTROLLER, COMPLETED, FINAL, COMPLETED));
-            plan = plan(List.of(
+            CompiledExecutionPlan candidate = plan(List.of(
                 loopStep(CONTROLLER, controllerOperation, source, List.of(BODY), controllerOutputs),
                 step(BODY, bodyOperation, Map.of(), Map.of()),
                 step(FINAL, doneOperation, Map.of(), Map.of())), connections);
+            plan = kind == CompiledExecutionStep.LoopControl.Kind.WHILE ? compile(candidate, registry) : candidate;
         }
 
         CompletableFuture<CompiledExecutionRunner.ExecutionResult> execute() {
@@ -843,9 +933,16 @@ class CompiledExecutionRunnerLoopTest {
 
     private static CompiledExecutionStep loopStep(NodeInstanceId nodeId, RuntimeOperationDescriptor operation, TypedValue source,
                                                   List<NodeInstanceId> bodySteps, Map<PinId, List<GraphEndpoint>> outputs) {
-        CompiledExecutionStep step = step(nodeId, operation, Map.of(sourcePin(operation), source), outputs);
+        Map<PinId, TypedValue> inputs = new LinkedHashMap<>();
+        inputs.put(sourcePin(operation), source);
+        if (operation.operation().equals(LOOP_WHILE)) {
+            inputs.put(INTERVAL, TypedValue.value(NUMBER, 8));
+            inputs.put(MAXIMUM, TypedValue.value(NUMBER, 25));
+        }
+        CompiledExecutionStep step = step(nodeId, operation, inputs, outputs);
         CompiledExecutionStep.LoopControl.Kind kind = operation.operation().equals(LOOP_COUNT)
-            ? CompiledExecutionStep.LoopControl.Kind.COUNT : CompiledExecutionStep.LoopControl.Kind.FOR_EACH;
+            ? CompiledExecutionStep.LoopControl.Kind.COUNT : operation.operation().equals(LOOP_WHILE)
+                ? CompiledExecutionStep.LoopControl.Kind.WHILE : CompiledExecutionStep.LoopControl.Kind.FOR_EACH;
         return step.withLoopControl(new CompiledExecutionStep.LoopControl(kind, FLOW, sourcePin(operation), LOOP, DONE, INDEX,
             kind == CompiledExecutionStep.LoopControl.Kind.FOR_EACH ? ELEMENT : null, COMPLETED,
             source.type(), kind == CompiledExecutionStep.LoopControl.Kind.FOR_EACH ? TEXT : null, bodySteps));
@@ -870,6 +967,38 @@ class CompiledExecutionRunnerLoopTest {
             CATALOG_BINDING, hash("graph"), steps, connections, List.of(), List.of(), List.of(), List.of(), OpaqueData.empty());
     }
 
+    private static CompiledExecutionPlan compile(CompiledExecutionPlan candidate, RuntimeBindingRegistry registry) {
+        CatalogVersion version = new CatalogVersion(1, 0);
+        List<RuntimeOperationDescriptor> operations = candidate.steps().stream().map(step -> {
+            RuntimeBindingDescriptor descriptor = registry.resolve(new RuntimeBindingKey(step.handler().capability(), step.handler().operation())).descriptor();
+            return new RuntimeOperationDescriptor(descriptor.capability(), descriptor.operation(), descriptor.pins(), descriptor.semantics());
+        }).toList();
+        List<CatalogNodeDescriptor> definitions = new ArrayList<>();
+        List<GraphNode> nodes = new ArrayList<>();
+        for (int index = 0; index < candidate.steps().size(); index++) {
+            CompiledExecutionStep step = candidate.steps().get(index);
+            definitions.add(definition(step.definition().id().canonicalText(), operations.get(index)));
+            Map<PinId, PinValue> values = new LinkedHashMap<>();
+            step.inputBindings().forEach((pin, value) -> {
+                if (value.hasValue()) values.put(pin, new PinValue(pin, value));
+            });
+            nodes.add(new GraphNode(step.nodeId(), step.definition(), 1, values));
+        }
+        CatalogContribution contribution = CatalogContribution.builder(OWNER, "1.0.0", new CatalogContractRange(version, version),
+                CatalogProvenance.fromText(CatalogProvenance.SourceKind.BUNDLED, "classpath:/while-runtime-test", "1.0.0", "test", "while-runtime"))
+            .categories(List.of(new CatalogCategoryDescriptor("flow", "Flow", "Operations for compiled while runtime tests.", 1)))
+            .capabilities(List.of(
+                new CatalogCapabilityDescriptor(CapabilityId.of("flow.control"), 1, false, InspectorFallback.GENERIC),
+                new CatalogCapabilityDescriptor(CapabilityId.of("loop.runtime.test"), 1, false, InspectorFallback.GENERIC),
+                new CatalogCapabilityDescriptor(CapabilityId.of("generic-editor"), 1, false, InspectorFallback.READ_ONLY_FIELD)))
+            .definitions(definitions).runtimeRequirements(operations).build();
+        CatalogSnapshot catalog = new CatalogCompiler(version, CatalogBindingProof.live(registry))
+            .compile(List.of(contribution), 1).snapshot().orElseThrow();
+        GraphDocument graph = new GraphDocument(RESOURCE, 1,
+            CatalogBinding.of(catalog.generation(), catalog.contentChecksum(), catalog.bindingManifestHash()), nodes, candidate.connections());
+        return new GraphCompiler(registry.snapshot().manifest()).compile(graph, catalog);
+    }
+
     private static RuntimeBindingRegistry registry(RuntimeBinding... bindings) {
         RuntimeBindingRegistry registry = RuntimeTestSupport.registry();
         RuntimeSemantics.UnloadPolicy unloadPolicy = bindings.length == 0
@@ -887,8 +1016,12 @@ class CompiledExecutionRunnerLoopTest {
                                                             RuntimeSemantics.UnloadPolicy unloadPolicy) {
         List<RuntimeOperationDescriptor.Pin> pins = new ArrayList<>();
         pins.add(pin(FLOW, true, EXECUTION));
-        pins.add(pin(kind == CompiledExecutionStep.LoopControl.Kind.COUNT ? COUNT : LIST, true,
-            kind == CompiledExecutionStep.LoopControl.Kind.COUNT ? NUMBER : LIST_TEXT));
+        pins.add(pin(kind == CompiledExecutionStep.LoopControl.Kind.COUNT ? COUNT : kind == CompiledExecutionStep.LoopControl.Kind.WHILE ? CONDITION : LIST, true,
+            kind == CompiledExecutionStep.LoopControl.Kind.COUNT ? NUMBER : kind == CompiledExecutionStep.LoopControl.Kind.WHILE ? BOOLEAN : LIST_TEXT));
+        if (kind == CompiledExecutionStep.LoopControl.Kind.WHILE) {
+            pins.add(pin(INTERVAL, true, NUMBER));
+            pins.add(pin(MAXIMUM, true, NUMBER));
+        }
         pins.add(pin(LOOP, false, EXECUTION));
         pins.add(pin(DONE, false, EXECUTION));
         pins.add(pin(INDEX, false, NUMBER));
@@ -897,7 +1030,7 @@ class CompiledExecutionRunnerLoopTest {
         }
         pins.add(pin(COMPLETED, false, BOOLEAN));
         return new RuntimeOperationDescriptor(LOOP_CAPABILITY,
-            kind == CompiledExecutionStep.LoopControl.Kind.COUNT ? LOOP_COUNT : LOOP_FOR_EACH,
+            kind == CompiledExecutionStep.LoopControl.Kind.COUNT ? LOOP_COUNT : kind == CompiledExecutionStep.LoopControl.Kind.WHILE ? LOOP_WHILE : LOOP_FOR_EACH,
             pins, semantics(cancellation, unloadPolicy, Set.of()));
     }
 
@@ -965,7 +1098,7 @@ class CompiledExecutionRunnerLoopTest {
     }
 
     private static PinId sourcePin(RuntimeOperationDescriptor operation) {
-        return operation.operation().equals(LOOP_COUNT) ? COUNT : LIST;
+        return operation.operation().equals(LOOP_COUNT) ? COUNT : operation.operation().equals(LOOP_WHILE) ? CONDITION : LIST;
     }
 
     private static int index(RuntimeInvocation invocation) {

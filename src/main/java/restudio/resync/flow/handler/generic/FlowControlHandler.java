@@ -18,10 +18,6 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.BiConsumer;
 
 public class FlowControlHandler implements NodeHandler {
-    private static final Set<String> SUPPORTED_OPERATIONS = Set.of(
-        "if", "switch_case", "branch_random", "branch_all", "break_loop", "continue_loop",
-        "loop", "loop_count", "loop_for_each", "loop_for_each_player", "loop_for_each_entity", "loop_interval", "loop_while"
-    );
     private final Map<String, BiConsumer<FlowContext, FlowNode>> operations = new ConcurrentHashMap<>();
 
     public FlowControlHandler() {
@@ -66,6 +62,17 @@ public class FlowControlHandler implements NodeHandler {
 
         operations.put("loop_count", FlowControlHandler::admitCompiledLoop);
         operations.put("loop_for_each", FlowControlHandler::admitCompiledLoop);
+        operations.put("loop_for_each_player", FlowControlHandler::admitCompiledLoop);
+        operations.put("loop_for_each_entity", FlowControlHandler::admitCompiledLoop);
+        operations.put("loop_while", (ctx, node) -> {
+            int interval = ctx.getInputValue(node, "interval_ticks", Integer.class, 1);
+            int maximum = ctx.getInputValue(node, "max_iterations", Integer.class, 0);
+            if (interval < 1) throw new IllegalArgumentException("Loop interval must be positive");
+            if (maximum < 0) throw new IllegalArgumentException("Maximum loop iterations cannot be negative");
+            if (Boolean.TRUE.equals(ctx.getInputValue(node, "condition", Boolean.class, false))) {
+                ctx.runLaterBeforeContinuation(() -> {}, interval);
+            }
+        });
 
         operations.put("break_loop", (ctx, node) -> {
             if (!ctx.getRuntime().requestLoopBreak()) {
@@ -180,7 +187,7 @@ public class FlowControlHandler implements NodeHandler {
 
     @Override
     public Set<String> getSupportedOperations() {
-        return SUPPORTED_OPERATIONS;
+        return Set.copyOf(operations.keySet());
     }
 
     @Override

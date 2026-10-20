@@ -163,6 +163,23 @@ class GraphCompilerLoopControlTest {
     }
 
     @Test
+    void executorOnlyLoopsFailCompilationBeforeRuntimeDispatch() {
+        for (String operation : List.of("loop_for_each_player", "loop_for_each_entity")) {
+            CatalogSnapshot catalog = catalog(descriptor("executor-loop", LOOP_CAPABILITY, operation,
+                List.of(pin("flow", CatalogNodeDescriptor.Direction.INPUT, EXECUTION))));
+            GraphDocument graph = graph(catalog, List.of(node(LOOP, "executor-loop")), List.of());
+
+            GraphCompilationResult result = new GraphCompiler().compileResult(graph, catalog);
+
+            assertFalse(result.compiled());
+            assertTrue(result.validation().diagnostics().stream().anyMatch(diagnostic ->
+                diagnostic.code().equals("GRAPH.RUNTIME_BINDING_UNAVAILABLE")
+                    && String.valueOf(diagnostic.evidence().get("reason")).contains(operation)),
+                result.validation().diagnostics().toString());
+        }
+    }
+
+    @Test
     void exactLoopOperationRejectsInvalidPinSignature() {
         CatalogSnapshot catalog = catalog(countLoop(BOOLEAN));
         GraphDocument graph = graph(catalog, List.of(node(LOOP, "count-loop")), List.of());

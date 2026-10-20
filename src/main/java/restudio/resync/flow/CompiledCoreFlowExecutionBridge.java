@@ -43,7 +43,7 @@ import java.util.function.Supplier;
 public final class CompiledCoreFlowExecutionBridge implements FlowExecutionBridge {
     private static final ContentHash AUTHORITY_HASH = ContentHash.of(CanonicalJson.sha256(
         "compiled-bridge",
-        Map.of("implementation", "restudio.resync.compiled-core-flow-execution-bridge", "version", 3)));
+        Map.of("implementation", "restudio.resync.compiled-core-flow-execution-bridge", "version", 4)));
     private final Supplier<CatalogSnapshot> catalogSupplier;
     private final Supplier<RuntimeBindingManifest> runtimeManifestSupplier;
     private final Supplier<CatalogRuntimeActivation.ActivationRecord> activationSupplier;

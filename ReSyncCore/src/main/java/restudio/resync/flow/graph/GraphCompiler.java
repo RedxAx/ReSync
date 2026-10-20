@@ -52,6 +52,9 @@ public final class GraphCompiler {
     private static final TypeExpr BOOLEAN_TYPE = TypeExpr.named(TypeReference.of("builtin", "boolean"));
     private static final PinId ENTRY_INPUT = PinId.of("flow");
     private static final PinId COUNT_INPUT = PinId.of("count");
+    private static final PinId CONDITION_INPUT = PinId.of("condition");
+    private static final PinId INTERVAL_INPUT = PinId.of("interval_ticks");
+    private static final PinId MAXIMUM_INPUT = PinId.of("max_iterations");
     private static final PinId LIST_INPUT = PinId.of("list");
     private static final PinId BODY_OUTPUT = PinId.of("loop");
     private static final PinId DONE_OUTPUT = PinId.of("done");
@@ -320,8 +323,9 @@ public final class GraphCompiler {
                 .filter(nested -> !nested.controller.equals(scope.controller) && scope.body.contains(nested.controller))
                 .forEach(nested -> immediate.removeAll(nested.body));
             List<NodeInstanceId> bodySteps = order.stream().filter(immediate::contains).toList();
+            List<NodeInstanceId> conditionSteps = order.stream().filter(scope.condition::contains).toList();
             controls.put(scope.controller, new CompiledExecutionStep.LoopControl(scope.kind, ENTRY_INPUT, scope.sourceInput, BODY_OUTPUT,
-                DONE_OUTPUT, INDEX_OUTPUT, scope.elementOutput, COMPLETED_OUTPUT, scope.sourceType, scope.elementType, bodySteps));
+                DONE_OUTPUT, INDEX_OUTPUT, scope.elementOutput, COMPLETED_OUTPUT, scope.sourceType, scope.elementType, bodySteps, conditionSteps));
         }
         return Map.copyOf(controls);
     }
@@ -332,12 +336,18 @@ public final class GraphCompiler {
             return null;
         }
         String operation = handler.operation().id().canonicalText();
-        if (!operation.equals("loop_count") && !operation.equals("loop_for_each")) {
+        if (Set.of("loop", "loop_for_each_player", "loop_for_each_entity", "loop_interval").contains(operation)) {
+            throw new LoopCompilationException("GRAPH.RUNTIME_BINDING_UNAVAILABLE", node.instanceId(), null,
+                "Loop Operation Is Unavailable In The Compiled Runtime: " + operation);
+        }
+        if (!Set.of("loop_count", "loop_for_each", "loop_while").contains(operation)) {
             return null;
         }
         Map<PinId, CatalogNodeDescriptor.Pin> pins = exactPins(node.instanceId(), definition,
             operation.equals("loop_count") ? Set.of(ENTRY_INPUT, COUNT_INPUT, BODY_OUTPUT, DONE_OUTPUT, INDEX_OUTPUT, COMPLETED_OUTPUT)
-                : Set.of(ENTRY_INPUT, LIST_INPUT, BODY_OUTPUT, DONE_OUTPUT, INDEX_OUTPUT, ELEMENT_OUTPUT, COMPLETED_OUTPUT));
+                : operation.equals("loop_while")
+                    ? Set.of(ENTRY_INPUT, CONDITION_INPUT, INTERVAL_INPUT, MAXIMUM_INPUT, BODY_OUTPUT, DONE_OUTPUT, INDEX_OUTPUT, COMPLETED_OUTPUT)
+                    : Set.of(ENTRY_INPUT, LIST_INPUT, BODY_OUTPUT, DONE_OUTPUT, INDEX_OUTPUT, ELEMENT_OUTPUT, COMPLETED_OUTPUT));
         requirePin(node.instanceId(), pins, ENTRY_INPUT, CatalogNodeDescriptor.Direction.INPUT, EXECUTION_TYPE);
         requirePin(node.instanceId(), pins, BODY_OUTPUT, CatalogNodeDescriptor.Direction.OUTPUT, EXECUTION_TYPE);
         requirePin(node.instanceId(), pins, DONE_OUTPUT, CatalogNodeDescriptor.Direction.OUTPUT, EXECUTION_TYPE);
@@ -346,6 +356,12 @@ public final class GraphCompiler {
         if (operation.equals("loop_count")) {
             requirePin(node.instanceId(), pins, COUNT_INPUT, CatalogNodeDescriptor.Direction.INPUT, NUMBER_TYPE);
             return new LoopScope(node.instanceId(), CompiledExecutionStep.LoopControl.Kind.COUNT, COUNT_INPUT, null, NUMBER_TYPE, null);
+        }
+        if (operation.equals("loop_while")) {
+            requirePin(node.instanceId(), pins, CONDITION_INPUT, CatalogNodeDescriptor.Direction.INPUT, BOOLEAN_TYPE);
+            requirePin(node.instanceId(), pins, INTERVAL_INPUT, CatalogNodeDescriptor.Direction.INPUT, NUMBER_TYPE);
+            requirePin(node.instanceId(), pins, MAXIMUM_INPUT, CatalogNodeDescriptor.Direction.INPUT, NUMBER_TYPE);
+            return new LoopScope(node.instanceId(), CompiledExecutionStep.LoopControl.Kind.WHILE, CONDITION_INPUT, null, BOOLEAN_TYPE, null);
         }
         CatalogNodeDescriptor.Pin source = requirePin(node.instanceId(), pins, LIST_INPUT, CatalogNodeDescriptor.Direction.INPUT, null);
         if (!(source.type() instanceof TypeExpr.ListType listType)) {
@@ -396,6 +412,10 @@ public final class GraphCompiler {
         Set<PinId> iterationOutputs = scope.elementOutput == null ? Set.of(INDEX_OUTPUT) : Set.of(INDEX_OUTPUT, scope.elementOutput);
         Set<NodeInstanceId> iterationData = topology.dataReach(scope.controller, iterationOutputs);
         iterationData.stream().filter(requiredData::contains).forEach(body::add);
+        if (scope.kind == CompiledExecutionStep.LoopControl.Kind.WHILE) {
+            scope.condition = topology.conditionDependencies(scope.controller);
+            requiredData.stream().filter(topology::dataOnly).filter(node -> !scope.condition.contains(node)).forEach(body::add);
+        }
         body.remove(scope.controller);
         scope.body = Set.copyOf(body);
 
@@ -513,6 +533,7 @@ public final class GraphCompiler {
         private final TypeExpr sourceType;
         private final TypeExpr elementType;
         private Set<NodeInstanceId> body = Set.of();
+        private Set<NodeInstanceId> condition = Set.of();
 
         private LoopScope(NodeInstanceId controller, CompiledExecutionStep.LoopControl.Kind kind, PinId sourceInput,
                           PinId elementOutput, TypeExpr sourceType, TypeExpr elementType) {
@@ -592,6 +613,26 @@ public final class GraphCompiler {
                 .sorted()
                 .toList();
             return reach(seeds, dataOutgoing);
+        }
+
+        private boolean dataOnly(NodeInstanceId node) {
+            return definitions.get(node).pins().stream().noneMatch(pin -> pin.type().equals(EXECUTION_TYPE));
+        }
+
+        private Set<NodeInstanceId> conditionDependencies(NodeInstanceId controller) {
+            LinkedHashSet<NodeInstanceId> dependencies = new LinkedHashSet<>();
+            ArrayDeque<NodeInstanceId> queue = new ArrayDeque<>();
+            dataIncoming.getOrDefault(controller, List.of()).stream()
+                .filter(connection -> connection.target().pinId().equals(CONDITION_INPUT))
+                .map(connection -> connection.source().nodeId()).forEach(queue::addLast);
+            while (!queue.isEmpty()) {
+                NodeInstanceId node = queue.removeFirst();
+                if (dataOnly(node) && dependencies.add(node)) {
+                    dataIncoming.getOrDefault(node, List.of()).stream()
+                        .map(connection -> connection.source().nodeId()).forEach(queue::addLast);
+                }
+            }
+            return Set.copyOf(dependencies);
         }
 
         private Set<NodeInstanceId> reverseDataDependencies(Set<NodeInstanceId> seeds) {

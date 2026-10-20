@@ -204,7 +204,14 @@ public final class CompiledExecutionStep {
 
     public record LoopControl(Kind kind, PinId entryInput, PinId sourceInput, PinId bodyOutput, PinId doneOutput,
                               PinId indexOutput, PinId elementOutput, PinId completedOutput, TypeExpr sourceType,
-                              TypeExpr elementType, List<NodeInstanceId> bodySteps) {
+                              TypeExpr elementType, List<NodeInstanceId> bodySteps, List<NodeInstanceId> conditionSteps) {
+        public LoopControl(Kind kind, PinId entryInput, PinId sourceInput, PinId bodyOutput, PinId doneOutput,
+                           PinId indexOutput, PinId elementOutput, PinId completedOutput, TypeExpr sourceType,
+                           TypeExpr elementType, List<NodeInstanceId> bodySteps) {
+            this(kind, entryInput, sourceInput, bodyOutput, doneOutput, indexOutput, elementOutput, completedOutput,
+                sourceType, elementType, bodySteps, List.of());
+        }
+
         public LoopControl {
             kind = Objects.requireNonNull(kind, "loop kind");
             entryInput = Objects.requireNonNull(entryInput, "loop entry input");
@@ -215,14 +222,22 @@ public final class CompiledExecutionStep {
             completedOutput = Objects.requireNonNull(completedOutput, "loop completed output");
             sourceType = Objects.requireNonNull(sourceType, "loop source type");
             bodySteps = List.copyOf(Objects.requireNonNull(bodySteps, "loop body steps"));
-            if (kind == Kind.COUNT && (elementOutput != null || elementType != null)) {
-                throw new IllegalArgumentException("Count Loop Control Cannot Declare An Element Output");
+            conditionSteps = List.copyOf(Objects.requireNonNull(conditionSteps, "loop condition steps"));
+            if (kind != Kind.FOR_EACH && (elementOutput != null || elementType != null)) {
+                throw new IllegalArgumentException("This Loop Control Cannot Declare An Element Output");
             }
             if (kind == Kind.FOR_EACH && (elementOutput == null || elementType == null)) {
                 throw new IllegalArgumentException("For Each Loop Control Requires An Element Output");
             }
-            if (bodySteps.stream().distinct().count() != bodySteps.size()) {
-                throw new IllegalArgumentException("Loop Control Body Steps Must Be Unique");
+            if (bodySteps.stream().distinct().count() != bodySteps.size()
+                || conditionSteps.stream().distinct().count() != conditionSteps.size()) {
+                throw new IllegalArgumentException("Loop Control Steps Must Be Unique");
+            }
+            if (kind != Kind.WHILE && !conditionSteps.isEmpty()) {
+                throw new IllegalArgumentException("Only While Control Can Declare Condition Steps");
+            }
+            if (conditionSteps.stream().anyMatch(bodySteps::contains)) {
+                throw new IllegalArgumentException("Loop Body And Condition Steps Must Be Separate");
             }
         }
 
@@ -243,12 +258,16 @@ public final class CompiledExecutionStep {
                 values.put("elementType", elementType.canonicalValue());
             }
             values.put("bodySteps", bodySteps.stream().map(NodeInstanceId::canonicalText).toList());
+            if (kind == Kind.WHILE) {
+                values.put("conditionSteps", conditionSteps.stream().map(NodeInstanceId::canonicalText).toList());
+            }
             return Map.copyOf(values);
         }
 
         public enum Kind {
             COUNT,
-            FOR_EACH
+            FOR_EACH,
+            WHILE
         }
     }
 }

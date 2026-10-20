@@ -52,6 +52,10 @@ public class Codec {
         return maxEncodedFrameBytes;
     }
 
+    public int getMaxDecompressedPayloadBytes() {
+        return maxDecompressedPayloadBytes;
+    }
+
     public byte[] encodeFrame(Message message, int channel, boolean compress) {
         return encodeFrame(message, channel, compress, false);
     }

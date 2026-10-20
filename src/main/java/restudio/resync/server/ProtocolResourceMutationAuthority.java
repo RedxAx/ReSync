@@ -7,6 +7,7 @@ import restudio.resync.flow.identity.ResourceTypeId;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.protocol.ResourceDocument;
+import restudio.resync.flow.protocol.ResourceAuthoringQuery;
 import restudio.resync.flow.protocol.ProtocolEnvelope;
 import restudio.resync.flow.protocol.ProtocolRejectionCode;
 import restudio.resync.flow.protocol.ResourceOperation;
@@ -25,6 +26,12 @@ public interface ProtocolResourceMutationAuthority {
                                                           ResourceOperation operation) {
         return ProtocolEnvelopeDispatchResult.rejected(ProtocolRejectionCode.AUTHORIZATION_DENIED,
             "Local operator resource admission is unavailable");
+    }
+
+    default Map<String, Object> inspectAuthoring(ConnectionInfo connection, Session session,
+                                                 ProtocolEnvelope<Map<String, Object>> envelope,
+                                                 ResourceAuthoringQuery query) {
+        throw new IllegalStateException("Resource authoring inspection is unavailable");
     }
 
     default boolean authoritativeReads() {

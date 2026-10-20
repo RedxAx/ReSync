@@ -34,7 +34,7 @@ class ReSyncProtocolInventoryTest {
         assertEquals("server-durable-when-advertised", envelope.get("resourceAuthority"));
         assertEquals(Map.of("generation", ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION.generation(),
             "minor", ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION.minor()), envelope.get("resourceContractVersion"));
-        assertEquals(List.of("option_queries", "resource_activation", "resource_create_presentation"),
+        assertEquals(List.of("option_queries", "resource_activation", "resource_authoring", "resource_create_presentation"),
             envelope.get("resourceCapabilities"));
         assertEquals(Map.of("read", "compatibility-projection", "save", "blocked", "delete", "blocked"),
             envelope.get("legacyResourceRoutes"));

@@ -36,9 +36,11 @@ import restudio.resync.flow.protocol.ProtocolBody;
 import restudio.resync.flow.protocol.ProtocolEnvelope;
 import restudio.resync.flow.protocol.ProtocolRejectionCode;
 import restudio.resync.flow.protocol.ResourceCreateRequest;
+import restudio.resync.flow.protocol.ResourceAuthoringQuery;
 import restudio.resync.flow.protocol.ResourceCreateResult;
 import restudio.resync.flow.protocol.ResourceDeleteRequest;
 import restudio.resync.flow.protocol.ResourceDocument;
+import restudio.resync.flow.protocol.ResourceLoadRequest;
 import restudio.resync.flow.protocol.ResourceDuplicateRequest;
 import restudio.resync.flow.protocol.ResourceActivateRequest;
 import restudio.resync.flow.protocol.ResourceActivationState;
@@ -645,6 +647,97 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             Log.error("Resource mutation failed: " + safeMessage(exception), exception);
             return unavailable(ProtocolRejectionCode.RESOURCE_MUTATION_FAILED, "Resource mutation failed");
         }
+    }
+
+    @Override
+    public synchronized Map<String, Object> inspectAuthoring(ConnectionInfo connectionInfo, Session session,
+                                                              ProtocolEnvelope<Map<String, Object>> envelope,
+                                                              ResourceAuthoringQuery query) {
+        String actor = ProtocolRequestAuthority.trustedClientId(connectionInfo, session);
+        if (actor == null || !connectionInfo.hasProtocolResourceAccess()
+            || !connectionInfo.hasNegotiatedFlowCapability(ResourceAuthoringQuery.CAPABILITY.id().value())
+            || envelope.kind() != ProtocolEnvelope.Kind.REQUEST
+            || !ReSyncProtocolContract.supportsGenericResourceContract(envelope.contractVersion())
+            || !ResourceAuthoringQuery.OPERATION.equals(envelope.operation()) || !ResourceAuthoringQuery.TYPE.equals(envelope.payloadType())
+            || !envelope.capabilities().contains(ResourceAuthoringQuery.CAPABILITY)
+            || !serverId.equals(query.resource().serverId()) || envelope.resource() != null || envelope.mutationId() != null
+            || envelope.revision() != 0L || !(envelope.body() instanceof ProtocolBody.ControlRequest body)
+            || !query.equals(ResourceAuthoringQuery.decode(body))
+            || !serverId.equals(envelope.serverId()) || !authorityEpoch.acceptsTyped(envelope.authorityEpoch())
+            || !isCoreResource(query.resource()) || persistenceState != PersistenceState.OPEN || connection == null
+            || !authorizer.authorize(connectionInfo, session, envelope, new ResourceLoadRequest(query.resource()))) {
+            throw new SecurityException("Resource authoring authority is unavailable");
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("resource", query.resource().canonicalText());
+        result.put("mutationId", query.mutationId().toString());
+        result.put("authorityEpoch", Long.toString(authorityEpoch.current()));
+        if (query.kind() == ResourceAuthoringQuery.Kind.STATUS) {
+            try {
+                MutationRow row = mutation(query.mutationId());
+                if (row == null) {
+                    result.put("status", "unknown");
+                    result.put("settled", false);
+                    result.put("reason", "No accepted mutation with this identity was found");
+                } else {
+                    if (!sameReplayActor(row.actorId(), actor) || !query.resource().canonicalText().equals(row.responseResource())) {
+                        throw new SecurityException("Mutation identity belongs to a different actor or resource");
+                    }
+                    CoreTransitionProof proof = coreTransitionProof(row.mutationId());
+                    AggregateReceipt aggregate = aggregateReceipt(row.mutationId());
+                    boolean deliveryPending = row.status() == Status.APPLIED
+                        && (proof == null || !proof.published() || aggregate != null && !aggregatePublished(row.mutationId()));
+                    result.put("status", deliveryPending ? "pending" : row.status().name().toLowerCase(Locale.ROOT));
+                    result.put("settled", row.status() != Status.PENDING && !deliveryPending);
+                    result.put("revision", Long.toString(row.resultRevision()));
+                    result.put("payloadHash", row.resultHash() == null ? "" : row.resultHash());
+                    result.put("deleted", row.resultDeleted());
+                    result.put("reason", row.status() == Status.PENDING || deliveryPending
+                        ? "Durable mutation recovery or publication is pending. Reconnect and query this mutation again"
+                        : row.errorMessage() == null ? "" : boundedAuthoringText(row.errorMessage()));
+                }
+            } catch (SQLException failure) {
+                throw new IllegalStateException("The durable mutation receipt could not be read", failure);
+            }
+            return Map.copyOf(result);
+        }
+        if (!authoritativeCoreReads()) {
+            throw new IllegalStateException("Resource validation is awaiting durable recovery");
+        }
+        ResourceDocument<Map<String, Object>> current = load(query.resource());
+        long revision = current == null ? 0L : current.revision();
+        result.put("revision", Long.toString(revision));
+        result.put("payloadHash", query.payload().checksum().canonicalText());
+        List<Map<String, Object>> diagnostics = new ArrayList<>();
+        boolean conflict = revision != query.expectedRevision()
+            || query.kind() == ResourceAuthoringQuery.Kind.CREATE && current != null && !current.deleted()
+            || query.kind() == ResourceAuthoringQuery.Kind.SAVE && (current == null || current.deleted());
+        if (conflict) {
+            diagnostics.add(Map.of("code", "RESOURCE.REVISION_CONFLICT", "message", "The authoritative resource head differs from the proposed baseline"));
+        } else {
+            try {
+                ResourceOperation operation = query.kind() == ResourceAuthoringQuery.Kind.CREATE
+                    ? new ResourceCreateRequest<>(query.resource(), query.payload(), query.mutationId())
+                    : new ResourceSaveRequest<>(query.resource(), query.expectedRevision(), query.payload(), query.mutationId());
+                decodeCorePayload(command(envelope, operation), revision);
+            } catch (CoreGraphMutationValidationException failure) {
+                failure.diagnostics().stream().limit(50).forEach(diagnostic -> diagnostics.add(Map.of(
+                    "code", diagnostic.code(), "message", boundedAuthoringText(diagnostic.message()))));
+            } catch (IllegalArgumentException failure) {
+                diagnostics.add(Map.of("code", "RESOURCE.INVALID_PAYLOAD", "message", boundedAuthoringText(failure.getMessage())));
+            }
+        }
+        result.put("status", conflict ? "conflict" : diagnostics.isEmpty() ? "valid" : "invalid");
+        result.put("valid", diagnostics.isEmpty());
+        result.put("diagnostics", List.copyOf(diagnostics));
+        return Map.copyOf(result);
+    }
+
+    private static String boundedAuthoringText(String value) {
+        if (value == null) {
+            return "The graph payload is invalid";
+        }
+        return value.substring(0, Math.min(512, value.length()));
     }
 
     @Override

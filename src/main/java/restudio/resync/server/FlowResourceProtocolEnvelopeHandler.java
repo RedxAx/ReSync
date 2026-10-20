@@ -26,6 +26,7 @@ import restudio.resync.flow.protocol.ProtocolBody;
 import restudio.resync.flow.protocol.ProtocolEnvelope;
 import restudio.resync.flow.protocol.ProtocolRejectionCode;
 import restudio.resync.flow.protocol.ResourceActivateRequest;
+import restudio.resync.flow.protocol.ResourceAuthoringQuery;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceCreateRequest;
 import restudio.resync.flow.protocol.ResourceDeleteRequest;
@@ -71,7 +72,7 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
     private static final Set<String> SUPPORTED_CAPABILITIES = Set.of(
         "resources", "resource_revisions", "resource_events", "opaque_resources", "authorization", "asset_integrity",
         "transaction_recovery", "deltas", "diagnostics", "resource_activation", "resource_create_presentation",
-        "option_queries"
+        "option_queries", "resource_authoring"
     );
     private static final ContractRef<CapabilityId> AUTHORING_CAPABILITY = ContractRef.of(PROTOCOL_OWNER,
         new CapabilityId("catalog_authoring"));
@@ -160,7 +161,11 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
     public boolean supports(ProtocolEnvelope<Map<String, Object>> envelope) {
         long started = TemporaryLifecycleDiagnostics.start();
         boolean supported;
-        if (isAuthoringTemplate(envelope)) {
+        if (isResourceAuthoring(envelope)) {
+            supported = ReSyncProtocolContract.supportsGenericResourceContract(envelope.contractVersion())
+                && envelope.capabilities().contains(ResourceAuthoringQuery.CAPABILITY)
+                && capabilitiesSupported(envelope.capabilities());
+        } else if (isAuthoringTemplate(envelope)) {
             supported = authoringContractSupported(envelope) && authoringCapabilitiesSupported(envelope.capabilities());
         } else if (envelope != null && envelope.body() instanceof ProtocolBody.OptionQueryRequest) {
             supported = envelope.kind() == ProtocolEnvelope.Kind.REQUEST
@@ -182,6 +187,12 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
             TemporaryLifecycleDiagnostics.with(handlerDiagnosticIdentity(envelope), "outcome",
                 supported ? "supported" : "unsupported", "matchedHandler", supported));
         return supported;
+    }
+
+    private static boolean isResourceAuthoring(ProtocolEnvelope<Map<String, Object>> envelope) {
+        return envelope != null && envelope.kind() == ProtocolEnvelope.Kind.REQUEST
+            && envelope.body() instanceof ProtocolBody.ControlRequest
+            && ResourceAuthoringQuery.OPERATION.equals(envelope.operation()) && ResourceAuthoringQuery.TYPE.equals(envelope.payloadType());
     }
 
     private boolean payloadTypeMatches(ProtocolEnvelope<Map<String, Object>> envelope) {
@@ -208,6 +219,18 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
                                       ProtocolEnvelope<Map<String, Object>> envelope) {
         if (!supports(envelope)) {
             return false;
+        }
+        if (isResourceAuthoring(envelope)) {
+            try {
+                ResourceAuthoringQuery query = ResourceAuthoringQuery.decode((ProtocolBody.ControlRequest) envelope.body());
+                return ProtocolRequestAuthority.trustedClientId(connection, session) != null
+                    && connection.hasNegotiatedFlowCapability(ResourceAuthoringQuery.CAPABILITY.id().value())
+                    && serverId.equals(query.resource().serverId()) && serverId.equals(envelope.serverId())
+                    && envelope.resource() == null && envelope.mutationId() == null && envelope.revision() == 0L
+                    && authorizer.authorize(connection, session, envelope, new ResourceLoadRequest(query.resource()));
+            } catch (RuntimeException failure) {
+                return false;
+            }
         }
         if (isAuthoringTemplate(envelope)) {
             String clientId = ProtocolRequestAuthority.trustedClientId(connection, session);
@@ -250,6 +273,25 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
                                                   ProtocolEnvelope<Map<String, Object>> envelope) {
         if (!supports(envelope)) {
             return reject(ProtocolRejectionCode.UNSUPPORTED_GENERATION, "Protocol envelope operation is unsupported");
+        }
+        if (isResourceAuthoring(envelope)) {
+            if (!authorizeInternal(connection, session, envelope)) {
+                return reject(ProtocolRejectionCode.AUTHORIZATION_DENIED, "Resource authoring query is not authorized");
+            }
+            try {
+                ResourceAuthoringQuery query = ResourceAuthoringQuery.decode((ProtocolBody.ControlRequest) envelope.body());
+                Map<String, Object> values = mutationAuthority.inspectAuthoring(connection, session, envelope, query);
+                return ProtocolEnvelopeDispatchResult.handled(new ProtocolEnvelope<>(ProtocolEnvelope.Kind.RESPONSE,
+                    envelope.contractVersion(), UUID.randomUUID(), envelope.requestId(), envelope.correlationId(), envelope.traceId(),
+                    serverId, null, 0L, authorityEpoch.current(), null, ResourceAuthoringQuery.OPERATION,
+                    Set.of(ResourceAuthoringQuery.CAPABILITY), ResourceAuthoringQuery.TYPE, null, null, false,
+                    null, null, null, null, null, 0L, ProtocolEnvelope.Status.OK, List.of(), Map.of(),
+                    new ProtocolBody.ControlResponse(query.kind().name().toLowerCase(Locale.ROOT), values)));
+            } catch (SecurityException failure) {
+                return reject(ProtocolRejectionCode.AUTHORIZATION_DENIED, "Resource authoring query is not authorized");
+            } catch (RuntimeException failure) {
+                return reject(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE, "Resource authoring inspection is unavailable");
+            }
         }
         if (isAuthoringTemplate(envelope)) {
             String clientId = ProtocolRequestAuthority.trustedClientId(connection, session);

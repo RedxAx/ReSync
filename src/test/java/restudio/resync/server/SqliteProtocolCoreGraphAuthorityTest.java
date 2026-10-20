@@ -38,6 +38,7 @@ import restudio.resync.flow.protocol.ProtocolBody;
 import restudio.resync.flow.protocol.ProtocolEnvelope;
 import restudio.resync.flow.protocol.ResourceActivateRequest;
 import restudio.resync.flow.protocol.ResourceActivationState;
+import restudio.resync.flow.protocol.ResourceAuthoringQuery;
 import restudio.resync.flow.protocol.ResourceCreateRequest;
 import restudio.resync.flow.protocol.ResourceDeleteRequest;
 import restudio.resync.flow.protocol.ResourceDocument;
@@ -49,6 +50,7 @@ import restudio.resync.modules.flow.CoreResourceMutationBus;
 import restudio.resync.modules.flow.CoreResourceMutationTransition;
 import restudio.resync.modules.flow.FlowResourceRegistry;
 import restudio.resync.protocol.FrameSender;
+import restudio.resync.protocol.ProtocolEnvelopeBoundary;
 import restudio.resync.protocol.ReSyncProtocolContract;
 import restudio.resync.security.ClientIdentity;
 import restudio.resync.storage.AssetPersistenceGate;
@@ -199,24 +201,36 @@ class SqliteProtocolCoreGraphAuthorityTest {
         UUID mutationId = UUID.fromString("55555555-5555-4555-8555-555555555555");
         CoreGraphStorageBoundary boundary = new CoreGraphStorageBoundary();
         CoreGraphResourceAuthority core = new FlowStorageCoreGraphResourceAuthority(storage, SERVER);
-        ProtocolEnvelope<Map<String, Object>> request = create(resource,
-            graph(resource, 1L, core.activeCatalogBinding().orElseThrow()), mutationId, boundary);
+        CanonicalPayload<Map<String, Object>> proposed = payload(boundary.encode(
+            graph(resource, 1L, core.activeCatalogBinding().orElseThrow()),
+            new CoreGraphStorageBoundary.AssetMetadata("command", 1L, mutationId, ResourceActivationState.ACTIVE), resource));
+        ProtocolEnvelope<Map<String, Object>> request = envelope(resource, new ResourceCreateRequest<>(resource, proposed, mutationId));
+        ResourceAuthoringQuery validation = new ResourceAuthoringQuery(ResourceAuthoringQuery.Kind.CREATE, resource, 0L, mutationId, proposed);
+        ResourceAuthoringQuery status = new ResourceAuthoringQuery(ResourceAuthoringQuery.Kind.STATUS, resource, 0L, mutationId, null);
         List<CoreResourceMutationTransition> initial = new ArrayList<>();
         registry.addCoreMutationListener(initial::add);
 
         try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory, core)) {
+            assertEquals(true, authoring(authority, validation).get("valid"));
+            assertNull(authority.load(resource));
+            assertTrue(initial.isEmpty());
+            assertEquals("unknown", authoring(authority, status).get("status"));
             assertTrue(mutate(authority, request).handled());
             assertEquals(1, initial.size());
-        }
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("resource.db"));
-             PreparedStatement crash = connection.prepareStatement("""
-                 UPDATE resource_mutation_receipt
-                 SET transition_published = 0, transition_envelope = ?
-                 WHERE mutation_id = ? AND status = 'APPLIED'
-                 """)) {
-            crash.setString(1, initial.getFirst().canonicalEnvelope());
-            crash.setString(2, mutationId.toString());
-            assertEquals(1, crash.executeUpdate());
+            assertEquals("applied", authoring(authority, status).get("status"));
+            try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("resource.db"));
+                 PreparedStatement crash = connection.prepareStatement("""
+                     UPDATE resource_mutation_receipt
+                     SET transition_published = 0, transition_envelope = ?
+                     WHERE mutation_id = ? AND status = 'APPLIED'
+                     """)) {
+                crash.setString(1, initial.getFirst().canonicalEnvelope());
+                crash.setString(2, mutationId.toString());
+                assertEquals(1, crash.executeUpdate());
+            }
+            Map<String, Object> pending = authoring(authority, status);
+            assertEquals("pending", pending.get("status"));
+            assertEquals(false, pending.get("settled"));
         }
 
         FlowResourceRegistry recoveredRegistry = new FlowResourceRegistry();
@@ -224,6 +238,10 @@ class SqliteProtocolCoreGraphAuthorityTest {
         recoveredRegistry.addCoreMutationListener(recovered::add);
         try (SqliteProtocolResourceMutationAuthority authority = authority(recoveredRegistry, directory, core)) {
             assertEquals(1, recovered.size());
+            Map<String, Object> settled = authoring(authority, status);
+            assertEquals("applied", settled.get("status"));
+            assertEquals(true, settled.get("settled"));
+            assertEquals(proposed.checksum().canonicalText(), settled.get("payloadHash"));
             assertTransition(recovered.getFirst(), resource, 1L, mutationId, false, ResourceActivationState.ACTIVE);
             ProtocolEnvelopeDispatchResult replay = mutate(authority, request);
             assertTrue(replay.handled(), replay.code() + ": " + replay.message());
@@ -621,6 +639,35 @@ class SqliteProtocolCoreGraphAuthorityTest {
 
     private static ProtocolEnvelopeDispatchResult mutate(SqliteProtocolResourceMutationAuthority authority,
                                                           ProtocolEnvelope<Map<String, Object>> request) {
+        ConnectionInfo connection = connection();
+        Session session = new Session("core-session", "core-test", connection,
+            new ClientIdentity("core-test", "2.1.0"));
+        return authority.mutate(connection, session, request,
+            ((ProtocolBody.ResourceRequest) request.body()).operation());
+    }
+
+    private static Map<String, Object> authoring(SqliteProtocolResourceMutationAuthority authority, ResourceAuthoringQuery query) {
+        ConnectionInfo connection = connection();
+        connection.setNegotiatedFlowCapabilities(Set.of(ResourceAuthoringQuery.CAPABILITY.id().value()));
+        Session session = new Session("core-session", "core-test", connection, new ClientIdentity("core-test", "2.1.0"));
+        ProtocolEnvelope<Map<String, Object>> request = new ProtocolEnvelope<>(ProtocolEnvelope.Kind.REQUEST,
+            ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+            SERVER, null, 0L, 1L, null, ResourceAuthoringQuery.OPERATION,
+            Set.of(ResourceAuthoringQuery.CAPABILITY), ResourceAuthoringQuery.TYPE, null, null, false, null, null, null,
+            null, null, 0L, ProtocolEnvelope.Status.ACCEPTED, List.of(), Map.of(), query.body());
+        ProtocolEnvelopeBoundary wire = new ProtocolEnvelopeBoundary();
+        ProtocolEnvelopeDispatchResult result = new ProtocolEnvelopeDispatchBoundary(new FlowResourceProtocolEnvelopeHandler(
+            new FlowResourceRegistry(), SERVER, authority, ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L)))
+            .dispatch(connection, session, wire.encode(request));
+        assertTrue(result.handled(), result.message());
+        ProtocolEnvelope<Map<String, Object>> response = wire.decode(wire.encode(result.response()));
+        assertNull(response.resource());
+        assertNull(response.mutationId());
+        assertEquals(0L, response.revision());
+        return ((ProtocolBody.ControlResponse) response.body()).values();
+    }
+
+    private static ConnectionInfo connection() {
         ConnectionInfo connection = new ConnectionInfo(null, new FrameSender() {
             @Override
             public void send(byte[] frame) {
@@ -634,10 +681,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
         connection.setClientVersion("2.1.0");
         connection.setState(ConnectionState.AUTHENTICATED);
         connection.setProtocolResourceAccess(true);
-        Session session = new Session("core-session", "core-test", connection,
-            new ClientIdentity("core-test", "2.1.0"));
-        return authority.mutate(connection, session, request,
-            ((ProtocolBody.ResourceRequest) request.body()).operation());
+        return connection;
     }
 
     private static ResourceDocumentView document(ProtocolEnvelopeDispatchResult result) {

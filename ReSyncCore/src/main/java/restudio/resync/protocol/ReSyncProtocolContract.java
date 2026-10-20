@@ -1,6 +1,7 @@
 package restudio.resync.protocol;
 
 import restudio.resync.flow.catalog.CatalogVersion;
+import restudio.resync.flow.protocol.ResourceAuthoringQuery;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.OwnerId;
@@ -31,7 +32,8 @@ public final class ReSyncProtocolContract {
         Set.of(
             ContractRef.of(new OwnerId("restudio.resync"), CapabilityId.of("resource_activation")),
             ContractRef.of(new OwnerId("restudio.resync"), CapabilityId.of("resource_create_presentation")),
-            ContractRef.of(new OwnerId("restudio.resync"), CapabilityId.of("option_queries"))
+            ContractRef.of(new OwnerId("restudio.resync"), CapabilityId.of("option_queries")),
+            ResourceAuthoringQuery.CAPABILITY
         )
     );
     public static final CatalogVersion GENERIC_RESOURCE_CONTRACT_VERSION = GENERIC_RESOURCE_CONTRACT.version();
@@ -50,8 +52,8 @@ public final class ReSyncProtocolContract {
     public static final FlowContract FLOW_CONTRACT = new FlowContract(
         2,
         2,
-        List.of("nodes", "types", "categories", "properties", "resources", "catalogs", "conversions", "extensions", "deltas", "diagnostics", "contextual_catalogs", "authorization", "destructive_safety", "function_tests", "jobs", "job_events", FLOW_TRIGGER_UPDATE_CAPABILITY, "resource_revisions", "asset_integrity", "transaction_recovery", "migration_fencing", "opaque_resources", "collaboration_presence", "collaboration_chat", "resource_events", "live_workspace", RESOURCE_ACTIVATION_CAPABILITY.id().value(), RESOURCE_CREATE_PRESENTATION_CAPABILITY.id().value(), OPTION_QUERIES_CAPABILITY.id().value()),
-        List.of("nodes", "types", "categories", "properties", "resources", "catalogs", "conversions", "extensions", "deltas", "diagnostics", "contextual_catalogs", "authorization", "destructive_safety", "function_tests", "jobs", "job_events", FLOW_TRIGGER_UPDATE_CAPABILITY, "resource_operation_diagnostics", "extension_validators", "resource_revisions", "asset_integrity", "transaction_recovery", "migration_fencing", "opaque_resources", "collaboration_presence", "collaboration_chat", "resource_events", "live_workspace", RESOURCE_ACTIVATION_CAPABILITY.id().value(), RESOURCE_CREATE_PRESENTATION_CAPABILITY.id().value(), OPTION_QUERIES_CAPABILITY.id().value()),
+        List.of("nodes", "types", "categories", "properties", "resources", "catalogs", "conversions", "extensions", "deltas", "diagnostics", "contextual_catalogs", "authorization", "destructive_safety", "function_tests", "jobs", "job_events", FLOW_TRIGGER_UPDATE_CAPABILITY, "resource_revisions", "asset_integrity", "transaction_recovery", "migration_fencing", "opaque_resources", "collaboration_presence", "collaboration_chat", "resource_events", "live_workspace", RESOURCE_ACTIVATION_CAPABILITY.id().value(), RESOURCE_CREATE_PRESENTATION_CAPABILITY.id().value(), OPTION_QUERIES_CAPABILITY.id().value(), ResourceAuthoringQuery.CAPABILITY.id().value()),
+        List.of("nodes", "types", "categories", "properties", "resources", "catalogs", "conversions", "extensions", "deltas", "diagnostics", "contextual_catalogs", "authorization", "destructive_safety", "function_tests", "jobs", "job_events", FLOW_TRIGGER_UPDATE_CAPABILITY, "resource_operation_diagnostics", "extension_validators", "resource_revisions", "asset_integrity", "transaction_recovery", "migration_fencing", "opaque_resources", "collaboration_presence", "collaboration_chat", "resource_events", "live_workspace", RESOURCE_ACTIVATION_CAPABILITY.id().value(), RESOURCE_CREATE_PRESENTATION_CAPABILITY.id().value(), OPTION_QUERIES_CAPABILITY.id().value(), ResourceAuthoringQuery.CAPABILITY.id().value()),
         List.of("nodes", "types", "categories", "properties", "resources", "catalogs", "conversions", "extensions", "deltas", "diagnostics")
     );
     public static final String CHANNEL_FLOW = "flow";

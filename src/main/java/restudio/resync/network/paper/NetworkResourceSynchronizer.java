@@ -35,8 +35,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -60,6 +63,12 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
     private final Set<CompletableFuture<LocalSnapshot>> snapshots = ConcurrentHashMap.newKeySet();
     private final Set<CompletableFuture<Void>> queuedApplies = new LinkedHashSet<>();
     private final Object lifecycleMonitor = new Object();
+    private final ThreadPoolExecutor mutations = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+        new ArrayBlockingQueue<>(128), task -> {
+            Thread thread = new Thread(task, "ReSync-Network-Resources");
+            thread.setDaemon(true);
+            return thread;
+        });
     private final AtomicBoolean synchronizing = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicBoolean started = new AtomicBoolean();
@@ -166,6 +175,7 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
     }
 
     public void finalizeShutdown() {
+        mutations.shutdown();
         if (coreRegistration != null) {
             coreRegistration.close();
             coreRegistration = null;
@@ -261,14 +271,7 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
         if (closed.get() || persistenceQuiesced.get() || !syncable(registry.get(resource.type())) || resource.originNodeId().equals(agent.nodeId())) {
             return;
         }
-        NetworkResourceManifestStore.Entry known = manifest.get(resource.type(), resource.resourceId());
-        if (known != null && resource.revision() <= known.revision()) {
-            return;
-        }
-        if (blocked(resource.metadata())) {
-            return;
-        }
-        enqueue(resource.metadata().key(), () -> apply(resource));
+        enqueue(resource.metadata().key(), () -> apply(resource, null, true));
     }
 
     public Map<String, String> blockedResources() {
@@ -688,13 +691,13 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
             return CompletableFuture.completedFuture(null);
         }
         NetworkResourceMutation request = new NetworkResourceMutation(mutation.type(), mutation.resourceId(), expectedRevision, mutation.payload(), mutation.deleted());
-        return agent.setResource(request).thenAccept(resource -> {
+        return agent.setResource(request).thenAcceptAsync(resource -> {
             if (snapshot != null) {
                 snapshot.requireCurrent(mutation.key(), coordinator, registry);
             }
             manifest.put(resource.metadata());
             pending.remove(mutation.key(), mutation);
-        }).exceptionallyCompose(throwable -> {
+        }, mutations).exceptionallyComposeAsync(throwable -> {
             if (staleSnapshot(throwable)) {
                 return CompletableFuture.failedFuture(throwable);
             }
@@ -717,22 +720,19 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
             }
             return apply(current, snapshot);
             });
-        });
-    }
-
-    private CompletableFuture<Void> apply(NetworkResource resource) {
-        return apply(resource, null);
+        }, mutations);
     }
 
     private CompletableFuture<Void> apply(NetworkResource resource, LocalSnapshot snapshot) {
+        return apply(resource, snapshot, false);
+    }
+
+    private CompletableFuture<Void> apply(NetworkResource resource, LocalSnapshot snapshot, boolean changedOnly) {
         if (persistenceQuiesced.get()) {
             return CompletableFuture.failedFuture(new IllegalStateException("ReSync network resource persistence is quiesced"));
         }
         if (!agent.networkId().equals(resource.networkId())) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("Shared Resource Network Does Not Match"));
-        }
-        if (blocked(resource.metadata())) {
-            return CompletableFuture.completedFuture(null);
         }
         CompletableFuture<Void> result = new CompletableFuture<>();
         synchronized (lifecycleMonitor) {
@@ -741,7 +741,7 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
             }
             queuedApplies.add(result);
             try {
-                Bukkit.getScheduler().runTask(plugin, () -> {
+                mutations.execute(() -> {
                     synchronized (lifecycleMonitor) {
                         if (!queuedApplies.remove(result) || result.isDone()) {
                             return;
@@ -766,8 +766,13 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
                     }
                     applying.set(true);
                     try {
+                        if (blocked(resource.metadata())) {
+                            result.complete(null);
+                            return;
+                        }
                         NetworkResourceManifestStore.Entry known = manifest.get(resource.type(), resource.resourceId());
-                        if (known != null && resource.revision() < known.revision()) {
+                        if (known != null && (resource.revision() < known.revision()
+                            || changedOnly && resource.revision() == known.revision())) {
                             result.complete(null);
                             return;
                         }
@@ -795,9 +800,7 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
                                 throw new IllegalStateException(saved.message());
                             }
                         }
-                        refresh.accept(resource);
-                        manifest.put(resource.metadata());
-                        result.complete(null);
+                        refresh(resource, result);
                     } catch (RuntimeException exception) {
                         if (exception instanceof FlowResourceAdapter.BlockedNetworkResource blocked
                             && blocked.resourceType().equals(resource.type())
@@ -826,6 +829,41 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
         return result;
     }
 
+    private void refresh(NetworkResource resource, CompletableFuture<Void> result) {
+        synchronized (lifecycleMonitor) {
+            if (closed.get() || persistenceQuiesced.get()) {
+                result.completeExceptionally(new IllegalStateException("ReSync network resource persistence is quiesced"));
+                return;
+            }
+            queuedApplies.add(result);
+            try {
+                Bukkit.getScheduler().runTask(plugin, () -> {
+                    synchronized (lifecycleMonitor) {
+                        if (!queuedApplies.remove(result) || result.isDone()) {
+                            return;
+                        }
+                    }
+                    try {
+                        refresh.accept(resource);
+                        mutations.execute(() -> {
+                            try {
+                                manifest.put(resource.metadata());
+                                result.complete(null);
+                            } catch (RuntimeException exception) {
+                                result.completeExceptionally(exception);
+                            }
+                        });
+                    } catch (RuntimeException exception) {
+                        result.completeExceptionally(exception);
+                    }
+                });
+            } catch (RuntimeException exception) {
+                queuedApplies.remove(result);
+                result.completeExceptionally(exception);
+            }
+        }
+    }
+
     private void flushPending() {
         List.copyOf(pending.values()).forEach(mutation -> enqueue(mutation.key(), () -> publish(mutation)));
     }
@@ -835,29 +873,43 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
         if (persistenceDrain != null && lease == null) {
             return;
         }
-        work.compute(key, (ignored, previous) -> {
-            CompletableFuture<Void> base = previous == null ? CompletableFuture.completedFuture(null) : previous.handle((unused, throwable) -> null);
-            CompletableFuture<Void> next = base.thenCompose(unused -> {
-                if (closed.get()) {
-                    return CompletableFuture.completedFuture(null);
-                }
-                try {
-                    return operation.get();
-                } catch (RuntimeException exception) {
-                    return CompletableFuture.failedFuture(exception);
-                }
+        try {
+            work.compute(key, (ignored, previous) -> {
+                CompletableFuture<Void> base = previous == null ? CompletableFuture.completedFuture(null)
+                    : previous.handle((unused, throwable) -> null);
+                CompletableFuture<Void> next = base.thenComposeAsync(unused -> {
+                    if (closed.get() || persistenceQuiesced.get()) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    try {
+                        return operation.get();
+                    } catch (RuntimeException exception) {
+                        return CompletableFuture.failedFuture(exception);
+                    }
+                }, mutations);
+                next.whenComplete((unused, throwable) -> {
+                    work.remove(key, next);
+                    if (lease != null) {
+                        lease.close();
+                    }
+                    if (throwable != null) {
+                        retryOperation(key, throwable);
+                    }
+                });
+                return next;
             });
-            next.whenComplete((unused, throwable) -> {
-                work.remove(key, next);
-                if (lease != null) {
-                    lease.close();
-                }
-                if (throwable != null) {
-                    Log.warn("ReSync shared resource operation failed for " + key + ": " + rootMessage(throwable));
-                }
-            });
-            return next;
-        });
+        } catch (RuntimeException exception) {
+            if (lease != null) {
+                lease.close();
+            }
+            retryOperation(key, exception);
+        }
+    }
+
+    private void retryOperation(String key, Throwable failure) {
+        Log.warn("ReSync shared resource operation failed for " + key + ": " + rootMessage(failure));
+        ready = false;
+        scheduleRetry();
     }
 
     private NetworkPersistenceDrainController.Lease admit(String operation) {

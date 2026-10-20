@@ -1,6 +1,7 @@
 package restudio.resync.modules;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonObject;
 import restudio.resync.Log;
 import restudio.resync.core.Session;
 import restudio.resync.flow.jobs.FlowJobRegistry;
@@ -114,6 +115,13 @@ public class WorldManagementModule implements Module, WorldManagementListener {
 
     @Override
     public void onSubscribe(Session session, SubscribeRequest req) {
+        if (req.getData() != null && !req.getData().isBlank()) {
+            JsonObject data = gson.fromJson(req.getData(), JsonObject.class);
+            if (data != null && data.has("mode") && "control".equals(data.get("mode").getAsString())) {
+                subscribedSessions.remove(session);
+                return;
+            }
+        }
         subscribedSessions.add(session);
         send(session, WorldChannelMessage.response("snapshot", true, "Snapshot", worldManagementService.createSnapshot()));
     }

@@ -30,6 +30,7 @@ import restudio.resync.migration.ReSyncPersistenceCoordinator;
 import restudio.resync.protocol.Codec;
 import restudio.resync.protocol.messages.DataMessage;
 import restudio.resync.protocol.messages.SubscribeRequest;
+import restudio.resync.protocol.messages.UnsubscribeRequest;
 import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
 import restudio.resync.server.AuthorityEpoch;
 import restudio.resync.server.TemporaryLifecycleDiagnostics;
@@ -338,7 +339,19 @@ public class WorldGenModule implements Module {
 
     @Override
     public void onSubscribe(Session session, SubscribeRequest req) {
+        if (req.getData() != null && !req.getData().isBlank()) {
+            JsonObject data = gson.fromJson(req.getData(), JsonObject.class);
+            if (data != null && data.has("mode") && "control".equals(data.get("mode").getAsString())) {
+                subscribedSessions.remove(session);
+                return;
+            }
+        }
         subscribedSessions.add(session);
+    }
+
+    @Override
+    public void onUnsubscribe(Session session, UnsubscribeRequest req) {
+        subscribedSessions.remove(session);
     }
 
     @Override

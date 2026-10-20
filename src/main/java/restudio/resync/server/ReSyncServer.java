@@ -3490,14 +3490,11 @@ public class ReSyncServer {
             return;
         }
 
-        session.subscribeChannel(req.getChannelId());
+        boolean added = session.trySubscribeChannel(req.getChannelId());
         session.addModule(module);
-        module.onSubscribe(session, req);
-
         ChannelMuxer.Channel channel = channelMuxer.getChannel(req.getChannelId());
-        if (channel != null) {
-            channel.incrementSubscribers();
-        }
+        if (added && channel != null) channel.incrementSubscribers();
+        module.onSubscribe(session, req);
     }
 
     private void handleUnsubscribe(ConnectionInfo info, UnsubscribeRequest req) {
@@ -3511,13 +3508,16 @@ public class ReSyncServer {
             return;
         }
 
-        module.onUnsubscribe(session, req);
-        session.unsubscribeChannel(req.getChannelId());
-        session.removeModule(req.getChannelId());
-
-        ChannelMuxer.Channel channel = channelMuxer.getChannel(req.getChannelId());
-        if (channel != null) {
-            channel.decrementSubscribers();
+        if (!session.tryUnsubscribeChannel(req.getChannelId())) return;
+        try {
+            module.onUnsubscribe(session, req);
+        } finally {
+            try {
+                session.removeModule(req.getChannelId());
+            } finally {
+                ChannelMuxer.Channel channel = channelMuxer.getChannel(req.getChannelId());
+                if (channel != null) channel.decrementSubscribers();
+            }
         }
     }
 

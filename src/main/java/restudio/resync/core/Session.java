@@ -64,13 +64,23 @@ public class Session {
     }
 
     public void subscribeChannel(String channelId) {
-        subscribedChannels.add(channelId);
+        trySubscribeChannel(channelId);
+    }
+
+    public boolean trySubscribeChannel(String channelId) {
+        boolean added = subscribedChannels.add(channelId);
         updateActivity();
+        return added;
     }
 
     public void unsubscribeChannel(String channelId) {
-        subscribedChannels.remove(channelId);
+        tryUnsubscribeChannel(channelId);
+    }
+
+    public boolean tryUnsubscribeChannel(String channelId) {
+        boolean removed = subscribedChannels.remove(channelId);
         updateActivity();
+        return removed;
     }
 
     public void addModule(Module module) {

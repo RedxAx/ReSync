@@ -1,3 +1,7 @@
+import org.gradle.api.attributes.LibraryElements
+import org.gradle.api.attributes.Usage
+import org.gradle.api.attributes.Category
+import org.gradle.api.component.AdhocComponentWithVariants
 import org.gradle.api.publish.maven.MavenPublication
 
 plugins {
@@ -87,4 +91,27 @@ val browserJar by tasks.registering(Jar::class) {
     exclude("**/flow/runtime/RuntimeUnload*")
     exclude("**/flow/runtime/RuntimeRegistrySnapshot*")
     exclude("**/flow/runtime/RuntimeLeaseInput*")
+}
+
+
+val browserElements by configurations.creating {
+    isCanBeConsumed = true
+    isCanBeResolved = false
+    attributes {
+        attribute(Category.CATEGORY_ATTRIBUTE, objects.named(Category.LIBRARY))
+        attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage::class.java, "restudio-browser"))
+        attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.JAR))
+    }
+}
+
+artifacts {
+    add(browserElements.name, browserJar)
+}
+
+
+components.named<AdhocComponentWithVariants>("java") {
+    addVariantsFromConfiguration(browserElements) {
+        mapToMavenScope("compile")
+        mapToOptional()
+    }
 }

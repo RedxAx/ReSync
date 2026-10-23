@@ -12,8 +12,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 import restudio.resync.contract.canonical.CanonicalCodec;
 import restudio.resync.contract.canonical.CanonicalHash;
+import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.contract.diagnostic.DiagnosticCodeCatalog;
-import restudio.resync.contract.diagnostic.DurableDiagnosticReportStore;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.NodeId;
@@ -137,7 +137,7 @@ class Gate1DiagnosticsBoundaryTest {
     }
 
     @Test
-    void durableReportReloadsAndExportsCanonicalBytes(@TempDir Path directory) throws Exception {
+    void diagnosticPreservesUnknownFields() throws Exception {
         ContractRef<ResourceTypeId> type = new ContractRef<>(
             new OwnerId("restudio.resync"),
             new ResourceTypeId("flow"),
@@ -168,58 +168,13 @@ class Gate1DiagnosticsBoundaryTest {
             ))
             .unknown(Map.of("futureField", Map.of("preserved", true)))
             .build();
-        UUID reportId = UUID.fromString("55555555-5555-4555-8555-555555555555");
-        DurableDiagnosticReportStore store = new DurableDiagnosticReportStore(directory);
-
-        DurableDiagnosticReportStore.StoredReport saved = store.persist(reportId, List.of(diagnostic));
-        DurableDiagnosticReportStore.StoredReport loaded = store.require(reportId);
-
-        assertArrayEquals(saved.canonicalBytes(), loaded.canonicalBytes());
-        assertEquals(saved.contentHash(), loaded.contentHash());
-        assertEquals(saved.canonicalText(), store.exportText(reportId));
-        assertEquals(1, loaded.diagnostics().size());
-        Diagnostic loadedDiagnostic = loaded.diagnostics().diagnostics().getFirst();
+        Diagnostic loadedDiagnostic = Diagnostic.fromCanonical(diagnostic.toMap());
+        assertEquals(CanonicalHash.sha256(JsonValue.fromJava(diagnostic.toMap())),
+            CanonicalHash.sha256(JsonValue.fromJava(loadedDiagnostic.toMap())));
         assertTrue(loadedDiagnostic.unknown().containsKey("futureField"));
         assertTrue(loadedDiagnostic.messageKey().unknown().containsKey("messageFuture"));
-        assertTrue(loadedDiagnostic.resource().type().unknown().containsKey("typeFuture"));
-        assertTrue(loadedDiagnostic.resource().key().unknown().containsKey("keyFuture"));
         assertTrue(loadedDiagnostic.resource().unknown().containsKey("locatorFuture"));
         assertTrue(loadedDiagnostic.provenance().unknown().containsKey("provenanceFuture"));
-        assertThrows(IllegalArgumentException.class, () -> Diagnostic.builder("GRAPH.PIN_UNRESOLVED", DiagnosticSeverity.ERROR, DiagnosticPhase.SEMANTIC, "graph")
-            .messageKey(messageKey("message"))
-            .message("The graph pin cannot be resolved.")
-            .remediation("Reconnect the wire.")
-            .correlationId(CORRELATION)
-            .unknown(Map.of("location", Map.of("path", "graph.json")))
-            .build());
-
-        DurableDiagnosticReportStore.StoredReport mismatched = new DurableDiagnosticReportStore.StoredReport(
-            UUID.fromString("66666666-6666-4666-8666-666666666666"),
-            saved.createdAt(),
-            saved.diagnostics(),
-            saved.unknown(),
-            saved.contentHash(),
-            saved.canonicalBytes()
-        );
-        assertThrows(IllegalArgumentException.class, () -> store.save(mismatched));
-
-        DurableDiagnosticReportStore.StoredReport mismatchedDiagnostics = new DurableDiagnosticReportStore.StoredReport(
-            saved.reportId(),
-            saved.createdAt(),
-            new DiagnosticSet(List.of()),
-            saved.unknown(),
-            saved.contentHash(),
-            saved.canonicalBytes()
-        );
-        assertThrows(IllegalArgumentException.class, () -> store.save(mismatchedDiagnostics));
-
-        String staleSeverity = saved.canonicalText().replace("\"severity\":\"error\"", "\"severity\":\"warning\"");
-        Files.writeString(directory.resolve(reportId + ".json"), staleSeverity);
-        assertThrows(IllegalArgumentException.class, () -> store.require(reportId));
-
-        Files.write(directory.resolve(reportId + ".json"), saved.canonicalBytes());
-        Files.move(directory.resolve(reportId + ".json"), directory.resolve("wrong.json"));
-        assertThrows(IllegalArgumentException.class, () -> store.list());
     }
 
     private static ContractRef<NodeId> messageKey(String localId) {

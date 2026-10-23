@@ -1,5 +1,6 @@
 package restudio.resync.flow.diagnostics;
 
+import restudio.resync.migration.MigrationPaths;
 import restudio.resync.migration.RebindablePersistenceParticipant;
 import restudio.resync.migration.PersistenceOwnershipContext;
 import restudio.resync.migration.PersistenceOwnershipIndex;
@@ -8,39 +9,33 @@ import restudio.resync.migration.ScopedPersistenceParticipant;
 
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.Objects;
 
-public final class DiagnosticReportPersistenceParticipant
+public final class DiagnosticArchiveParticipant
     implements RebindablePersistenceParticipant, PersistenceOwnershipProvider {
     public static final String OWNER = "resync.diagnostics";
     private final ScopedPersistenceParticipant delegate;
 
-    public DiagnosticReportPersistenceParticipant(Path dataRoot, Path root, StructuredFlowDiagnosticReporter reporter) {
-        Objects.requireNonNull(reporter, "Diagnostic reporter is required");
+    public DiagnosticArchiveParticipant(Path dataRoot, Path root) throws IOException {
+        MigrationPaths.requireNoSymlinkTraversal(dataRoot, root);
         this.delegate = new ScopedPersistenceParticipant(OWNER, dataRoot, root, new ScopedPersistenceParticipant.Lifecycle() {
             @Override
             public void flush(Path activeRoot) {
-                reporter.flush();
             }
 
             @Override
             public void quiesce(Path activeRoot) {
-                reporter.quiesce();
             }
 
             @Override
             public void resume(Path activeRoot) {
-                reporter.resume();
             }
 
             @Override
             public void rebind(Path previousRoot, Path nextRoot) {
-                reporter.rebind(nextRoot);
             }
 
             @Override
             public void healthCheck(Path activeRoot) {
-                reporter.healthCheck();
             }
         });
     }

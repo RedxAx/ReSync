@@ -55,6 +55,8 @@ final class LifecycleDiagnosticPolicy {
         "(?i)(?:^|\\s)(?:at\\s+[A-Za-z0-9_$.-]+\\.[A-Za-z0-9_$.-]+\\(|[A-Za-z0-9_$.-]+Exception(?:\\s|$))"
     );
     private static final Pattern FAILURE_TYPE = Pattern.compile("[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)*");
+    private static final Pattern FIELD_BOUNDARY = Pattern.compile("([a-z0-9])([A-Z])");
+    private static final Pattern FIELD_SEPARATOR = Pattern.compile("[_\\-.]");
 
     private LifecycleDiagnosticPolicy() {
     }
@@ -149,9 +151,9 @@ final class LifecycleDiagnosticPolicy {
         if (SENSITIVE_FIELDS.contains(normalized)) {
             return true;
         }
-        String tokenized = field.strip().replaceAll("([a-z0-9])([A-Z])", "$1_$2")
+        String tokenized = FIELD_BOUNDARY.matcher(field.strip()).replaceAll("$1_$2")
             .toLowerCase(Locale.ROOT);
-        for (String token : tokenized.split("[_\\-.]")) {
+        for (String token : FIELD_SEPARATOR.split(tokenized)) {
             if (SENSITIVE_FIELDS.contains(token)) {
                 return true;
             }

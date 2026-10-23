@@ -6,7 +6,7 @@ import java.util.Objects;
 
 public final class RuntimeBoundaryHealth {
     private final FlowRuntimeSecurityBoundary security;
-    private final StructuredRuntimeAuditBoundary audit;
+    private final ReceiptRuntimeAuditBoundary audit;
     private final FlowRuntimeExecutionBoundary execution;
     private final RuntimeBindingRegistry registry;
     private final RuntimeReceiptStore receiptStore;
@@ -14,7 +14,7 @@ public final class RuntimeBoundaryHealth {
 
     public RuntimeBoundaryHealth(
         FlowRuntimeSecurityBoundary security,
-        StructuredRuntimeAuditBoundary audit,
+        ReceiptRuntimeAuditBoundary audit,
         FlowRuntimeExecutionBoundary execution,
         RuntimeBindingRegistry registry,
         RuntimeReceiptStore receiptStore
@@ -30,7 +30,7 @@ public final class RuntimeBoundaryHealth {
     public record Prepared(RuntimeBoundaryHealth owner, RuntimeRegistrySnapshot runtime,
                            DurableRuntimeReceiptStore.Observation receipts, boolean receiptsStable,
                            boolean receiptAvailable, boolean receiptQuiesced, boolean receiptDurable,
-                           int pendingAudits, StructuredRuntimeAuditBoundary.PreparedAvailability audit) {
+                           int pendingAudits, ReceiptRuntimeAuditBoundary.PreparedAvailability audit) {
     }
 
     public Prepared prepare() {
@@ -40,7 +40,7 @@ public final class RuntimeBoundaryHealth {
         boolean receiptQuiesced = receiptStore.quiesced();
         boolean receiptDurable = receiptStore.durable();
         int pendingAudits = receiptStore.retryPendingAudits();
-        StructuredRuntimeAuditBoundary.PreparedAvailability preparedAudit = audit.prepareAvailability();
+        ReceiptRuntimeAuditBoundary.PreparedAvailability preparedAudit = audit.prepareAvailability();
         DurableRuntimeReceiptStore.Observation after = observedReceipts == null ? null : observedReceipts.observation();
         boolean stable = before != null && before == after && before.stable();
         return new Prepared(this, runtime, after, stable, receiptAvailable, receiptQuiesced, receiptDurable,

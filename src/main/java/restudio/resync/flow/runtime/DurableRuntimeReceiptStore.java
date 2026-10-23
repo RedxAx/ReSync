@@ -231,6 +231,25 @@ public final class DurableRuntimeReceiptStore
         return true;
     }
 
+    public void requireCommittedAudit(RuntimeLeaseInput.AuditEvent event) {
+        Objects.requireNonNull(event, "Runtime Audit Event Is Required");
+        RuntimeExecutionProvenance provenance = Objects.requireNonNull(event.provenance(), "Runtime Audit Provenance Is Required");
+        synchronized (monitor) {
+            requireOperational();
+            for (IdempotencyKind kind : IdempotencyKind.values()) {
+                Key key = new Key(provenance.provider(), provenance.planFingerprint(), provenance.binding(),
+                    provenance.executionFingerprint(), provenance.authorityIdentity(), provenance.idempotencyKey(),
+                    provenance.principal().canonical(), kind);
+                Entry entry = entries.get(key);
+                if (entry != null && entry.state == State.COMPLETED && event.equals(entry.audit)
+                    && provenance.equals(entry.provenance)) {
+                    return;
+                }
+            }
+            throw new IllegalStateException("Runtime Audit Does Not Match A Committed Receipt");
+        }
+    }
+
     @Override
     public void reserve(Key key, ContentHash inputHash, RuntimeExecutionProvenance provenance,
                         RuntimeLeaseInput.AuditEvent auditAttempt) {

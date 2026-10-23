@@ -3,7 +3,6 @@ package restudio.resync.flow.runtime;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import restudio.resync.flow.canonical.CanonicalJson;
-import restudio.resync.flow.diagnostics.StructuredFlowDiagnosticReporter;
 import restudio.resync.flow.runtime.CompiledRuntimeContext;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.ContentHash;
@@ -103,9 +102,7 @@ class RuntimeProductionBoundaryTest {
             return CompletableFuture.completedFuture(RuntimeResult.success());
         });
         DurableRuntimeReceiptStore receipts = new DurableRuntimeReceiptStore(temporary);
-        StructuredFlowDiagnosticReporter reporter = new StructuredFlowDiagnosticReporter(temporary.resolve("diagnostics"));
-        StructuredRuntimeAuditBoundary audit = new StructuredRuntimeAuditBoundary(
-            reporter, ServerId.deterministic("durable-replay"));
+        ReceiptRuntimeAuditBoundary audit = new ReceiptRuntimeAuditBoundary(receipts);
         AtomicReference<RuntimeBindingRegistry> firstReference = new AtomicReference<>();
         FlowRuntimeSecurityBoundary firstSecurity = new FlowRuntimeSecurityBoundary(AUTHORITY,
             () -> firstReference.get() == null ? null : firstReference.get().snapshot(), principals);
@@ -123,7 +120,7 @@ class RuntimeProductionBoundaryTest {
         AtomicReference<RuntimeBindingRegistry> secondReference = new AtomicReference<>();
         FlowRuntimeSecurityBoundary secondSecurity = new FlowRuntimeSecurityBoundary(AUTHORITY,
             () -> secondReference.get() == null ? null : secondReference.get().snapshot(), principals);
-        RuntimeBindingRegistry second = new RuntimeBindingRegistry(secondSecurity, audit,
+        RuntimeBindingRegistry second = new RuntimeBindingRegistry(secondSecurity, new ReceiptRuntimeAuditBoundary(restartedReceipts),
             new FlowRuntimeExecutionBoundary(Runnable::run, Runnable::run, () -> true), restartedReceipts, principals);
         secondReference.set(second);
         second.activate(provider(), List.of(binding));
@@ -136,7 +133,8 @@ class RuntimeProductionBoundaryTest {
         assertTrue(firstResult.successful());
         assertTrue(replay.successful());
         assertEquals(1, calls.get());
-        assertEquals(1, reporter.store().list().size());
+        assertEquals(0, restartedReceipts.retryPendingAudits());
+        assertFalse(Files.exists(temporary.resolve("diagnostics")));
     }
 
     @Test
@@ -481,50 +479,13 @@ class RuntimeProductionBoundaryTest {
     }
 
     @Test
-    void structuredAuditIsDurablyPersisted(@TempDir Path temporary) {
-        StructuredFlowDiagnosticReporter reporter = new StructuredFlowDiagnosticReporter(temporary.resolve("diagnostics"));
-        StructuredRuntimeAuditBoundary audit = new StructuredRuntimeAuditBoundary(reporter, ServerId.deterministic("runtime-boundary-test"));
-        RuntimeLeaseInput.AuditEvent event = RuntimeAuditEvent.create(
-            UUID.randomUUID(), AUTHORITY, operation("audit", RuntimeSemantics.ThreadMode.CURRENT, RuntimeSemantics.Audit.METADATA).key(),
-            "operation-1", RuntimeResult.Status.SUCCESS, false).leaseEvent();
-
-        audit.record(event);
-
-        assertEquals(1, reporter.store().list().size());
-        assertEquals("RUNTIME.INVOCATION_AUDIT", reporter.store().list().getFirst().diagnostics().diagnostics().getFirst().code());
-    }
-
-    @Test
-    void structuredAuditSurvivesReporterRestart(@TempDir Path temporary) {
-        Path directory = temporary.resolve("diagnostics");
-        StructuredRuntimeAuditBoundary first = new StructuredRuntimeAuditBoundary(
-            new StructuredFlowDiagnosticReporter(directory), ServerId.deterministic("runtime-boundary-restart"));
-        RuntimeLeaseInput.AuditEvent event = RuntimeAuditEvent.create(
-            UUID.randomUUID(), AUTHORITY, operation("restart-audit", RuntimeSemantics.ThreadMode.CURRENT,
-                RuntimeSemantics.Audit.METADATA).key(), "operation-1", RuntimeResult.Status.SUCCESS, false).leaseEvent();
-
-        first.record(event);
-
-        StructuredFlowDiagnosticReporter restartedReporter = new StructuredFlowDiagnosticReporter(directory);
-        StructuredRuntimeAuditBoundary restarted = new StructuredRuntimeAuditBoundary(
-            restartedReporter, ServerId.deterministic("runtime-boundary-restart"));
-
-        assertTrue(restarted.available());
-        assertEquals(1, restartedReporter.store().list().size());
-        restarted.record(event);
-        assertEquals(1, restartedReporter.store().list().size());
-    }
-
-    @Test
     void boundaryHealthReportsInjectedProductionBoundaries(@TempDir Path temporary) {
         AtomicReference<RuntimeBindingRegistry> registryReference = new AtomicReference<>();
         FlowRuntimeSecurityBoundary security = new FlowRuntimeSecurityBoundary(AUTHORITY,
             () -> registryReference.get() == null ? null : registryReference.get().snapshot());
-        StructuredRuntimeAuditBoundary audit = new StructuredRuntimeAuditBoundary(
-            new StructuredFlowDiagnosticReporter(temporary.resolve("diagnostics")),
-            ServerId.deterministic("runtime-boundary-health"));
+        DurableRuntimeReceiptStore receipts = new DurableRuntimeReceiptStore(temporary);
+        ReceiptRuntimeAuditBoundary audit = new ReceiptRuntimeAuditBoundary(receipts);
         FlowRuntimeExecutionBoundary execution = new FlowRuntimeExecutionBoundary(Runnable::run, Runnable::run, () -> true);
-        RuntimeReceiptStore receipts = RuntimeReceiptStore.inMemory(false);
         RuntimeBindingRegistry registry = new RuntimeBindingRegistry(security, audit, execution, receipts);
         registryReference.set(registry);
         RuntimeBoundaryHealth health = new RuntimeBoundaryHealth(security, audit, execution, registry, receipts);
@@ -532,7 +493,7 @@ class RuntimeProductionBoundaryTest {
         assertTrue(health.ready());
         assertTrue((Boolean) ((Map<?, ?>) health.snapshot().get("security")).get("available"));
         assertTrue((Boolean) ((Map<?, ?>) health.snapshot().get("audit")).get("available"));
-        assertFalse((Boolean) ((Map<?, ?>) health.snapshot().get("receipts")).get("durable"));
+        assertTrue((Boolean) ((Map<?, ?>) health.snapshot().get("receipts")).get("durable"));
     }
 
     @Test
@@ -540,11 +501,9 @@ class RuntimeProductionBoundaryTest {
         AtomicReference<RuntimeBindingRegistry> registryReference = new AtomicReference<>();
         FlowRuntimeSecurityBoundary security = new FlowRuntimeSecurityBoundary(AUTHORITY,
             () -> registryReference.get() == null ? null : registryReference.get().snapshot());
-        StructuredRuntimeAuditBoundary audit = new StructuredRuntimeAuditBoundary(
-            new StructuredFlowDiagnosticReporter(temporary.resolve("diagnostics")),
-            ServerId.deterministic("runtime-boundary-unavailable"));
+        DurableRuntimeReceiptStore receipts = new DurableRuntimeReceiptStore(temporary);
+        ReceiptRuntimeAuditBoundary audit = new ReceiptRuntimeAuditBoundary(receipts);
         FlowRuntimeExecutionBoundary execution = new FlowRuntimeExecutionBoundary(null, null, () -> true);
-        RuntimeReceiptStore receipts = RuntimeReceiptStore.inMemory(false);
         RuntimeBindingRegistry registry = new RuntimeBindingRegistry(security, audit, execution, receipts);
         registryReference.set(registry);
         RuntimeBoundaryHealth health = new RuntimeBoundaryHealth(security, audit, execution, registry, receipts);

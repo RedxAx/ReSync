@@ -1,17 +1,6 @@
 package restudio.resync.flow.migration;
 
-import restudio.resync.contract.canonical.CanonicalHash;
-import restudio.resync.contract.canonical.JsonValue;
-import restudio.resync.contract.diagnostic.DiagnosticCodeCatalog;
-import restudio.resync.flow.diagnostic.Diagnostic;
-import restudio.resync.flow.diagnostic.DiagnosticPhase;
-import restudio.resync.flow.diagnostic.DiagnosticProvenance;
-import restudio.resync.flow.diagnostic.DiagnosticRedaction;
-import restudio.resync.flow.diagnostic.DiagnosticSourceKind;
-import restudio.resync.flow.diagnostics.StructuredFlowDiagnosticReporter;
-import restudio.resync.flow.identity.ContractRef;
-import restudio.resync.flow.identity.OperationId;
-import restudio.resync.flow.identity.OwnerId;
+import restudio.resync.migration.MigrationActivationMarker;
 
 import java.io.File;
 import java.io.IOException;
@@ -20,20 +9,12 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.UUID;
-
-import restudio.resync.migration.MigrationActivationMarker;
 
 public final class LegacyRuntimeActivationGate {
     public static final String MARKER_FILE = "assets/.migrations/replacement-activation.marker";
     private static final String QUARANTINE_FILE = "assets/.quarantine/legacy-runtime/policy.txt";
-    private static final String DIAGNOSTIC_DIRECTORY = "diagnostics";
-    private static final OwnerId OWNER = OwnerId.of("resync");
-    private static final ContractRef<OperationId> MESSAGE_KEY = ContractRef.of(OWNER, OperationId.of("legacy-runtime-boundary"));
 
     public record Decision(boolean allowed, String code, String detail) {
         public Decision {
@@ -123,40 +104,6 @@ public final class LegacyRuntimeActivationGate {
             Files.writeString(quarantine, line, StandardCharsets.UTF_8,
                 StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
         } catch (IOException | RuntimeException ignored) {
-        }
-        persistStructuredDiagnostic(action);
-    }
-
-    private void persistStructuredDiagnostic(String operation) {
-        try {
-            Map<String, Object> evidence = new LinkedHashMap<>();
-            evidence.put("operation", operation);
-            evidence.put("decisionCode", decision.code());
-            evidence.put("decisionDetail", decision.detail());
-            evidence.put("marker", markerPath(dataFolder).toString());
-            evidence.put("replacementActivated", isReplacementActivated());
-            evidence.put("compatibilityMode", compatibilityMode);
-            String sourceHash = CanonicalHash.sha256(JsonValue.fromJava(evidence));
-            UUID correlationId = UUID.nameUUIDFromBytes((decision.code() + "|" + operation + "|" + sourceHash)
-                .getBytes(StandardCharsets.UTF_8));
-            DiagnosticCodeCatalog catalog = DiagnosticCodeCatalog.defaultCatalog();
-            Diagnostic diagnostic = Diagnostic.builder(
-                    "MIGRATION.RUNTIME_LEGACY_INPUT",
-                    catalog.require("MIGRATION.RUNTIME_LEGACY_INPUT").severity(),
-                    DiagnosticPhase.SYNTACTIC,
-                    "root-marker")
-                .catalog(catalog)
-                .messageKey(MESSAGE_KEY)
-                .evidence(evidence)
-                .correlationId(correlationId)
-                .provenance(new DiagnosticProvenance(OWNER, DiagnosticSourceKind.LOCAL, "legacy-runtime", sourceHash,
-                    "replacement-boundary", "resync", null))
-                .durable(true)
-                .redaction(DiagnosticRedaction.PUBLIC)
-                .build();
-            new StructuredFlowDiagnosticReporter(dataFolder.resolve(DIAGNOSTIC_DIRECTORY), catalog)
-                .reportDiagnostics(List.of(diagnostic));
-        } catch (RuntimeException ignored) {
         }
     }
 

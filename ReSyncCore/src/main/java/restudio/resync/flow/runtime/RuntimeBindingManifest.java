@@ -4,12 +4,16 @@ import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.diagnostic.Diagnostic;
 import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.ContentHash;
+import restudio.resync.flow.identity.CapabilityId;
+import restudio.resync.flow.identity.ContractRef;
+import restudio.resync.flow.identity.ProviderId;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -21,6 +25,9 @@ public final class RuntimeBindingManifest {
     public static final int VERSION = 1;
     private final List<RuntimeProviderDescriptor> providers;
     private final List<RuntimeBindingDescriptor> bindings;
+    private final Map<RuntimeBindingKey, RuntimeBindingDescriptor> bindingsByKey;
+    private final Map<ContractRef<ProviderId>, RuntimeProviderDescriptor> providersByKey;
+    private final Set<ContractRef<CapabilityId>> activeCapabilities;
     private final Map<RuntimeBindingKey, ContentHash> executionFingerprints;
     private final Map<RuntimeBindingKey, Map<String, Object>> invalidationInputs;
     private final List<Diagnostic> diagnostics;
@@ -51,6 +58,20 @@ public final class RuntimeBindingManifest {
     ) {
         this.providers = sortedProviders(providers);
         this.bindings = sortedBindings(bindings);
+        Map<RuntimeBindingKey, RuntimeBindingDescriptor> bindingIndex = new LinkedHashMap<>();
+        this.bindings.forEach(binding -> bindingIndex.put(binding.key(), binding));
+        bindingsByKey = Map.copyOf(bindingIndex);
+        Map<ContractRef<ProviderId>, RuntimeProviderDescriptor> providerIndex = new LinkedHashMap<>();
+        this.providers.forEach(provider -> providerIndex.put(provider.provider(), provider));
+        providersByKey = Map.copyOf(providerIndex);
+        Set<ContractRef<CapabilityId>> capabilities = new HashSet<>();
+        this.bindings.forEach(binding -> {
+            RuntimeProviderDescriptor provider = providersByKey.get(binding.provider());
+            if (binding.available() && provider != null && provider.state() == RuntimeProviderState.ACTIVE) {
+                capabilities.add(binding.capability());
+            }
+        });
+        activeCapabilities = Set.copyOf(capabilities);
         this.executionFingerprints = sortedFingerprints(executionFingerprints);
         this.invalidationInputs = sortedInvalidationInputs(invalidationInputs, this.bindings);
         SortedDiagnostics sortedDiagnostics = sortedDiagnostics(diagnostics, diagnosticCanonicalValues);
@@ -262,7 +283,15 @@ public final class RuntimeBindingManifest {
 
     public Optional<RuntimeBindingDescriptor> binding(RuntimeBindingKey key) {
         Objects.requireNonNull(key, "Binding Key Is Required");
-        return bindings.stream().filter(value -> value.key().equals(key)).findFirst();
+        return Optional.ofNullable(bindingsByKey.get(key));
+    }
+
+    public Optional<RuntimeProviderDescriptor> provider(ContractRef<ProviderId> provider) {
+        return Optional.ofNullable(providersByKey.get(Objects.requireNonNull(provider, "Provider Is Required")));
+    }
+
+    public boolean hasActiveCapability(ContractRef<?> capability) {
+        return capability != null && activeCapabilities.contains(capability);
     }
 
     public Map<RuntimeBindingKey, ContentHash> executionFingerprints() {

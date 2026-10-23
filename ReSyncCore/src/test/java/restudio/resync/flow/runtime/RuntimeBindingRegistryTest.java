@@ -75,8 +75,10 @@ class RuntimeBindingRegistryTest {
 
         try (RuntimeBindingRegistry.StagedProvider staged = registry.stage(provider(candidateProvider), List.of(candidate))) {
             ContentHash admitted = staged.bindings().getFirst().executionFingerprint();
+            ContentHash definition = staged.bindings().getFirst().descriptor().definitionFingerprint();
             threshold.replace("2");
             assertNotEquals(admitted, staged.bindings().getFirst().descriptor().executionFingerprint());
+            assertNotEquals(definition, staged.bindings().getFirst().descriptor().definitionFingerprint());
 
             assertThrows(IllegalArgumentException.class, () -> registry.activate(staged));
 

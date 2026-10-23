@@ -3,7 +3,6 @@ package restudio.resync.flow.runtime;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import restudio.resync.flow.canonical.CanonicalJson;
-import restudio.resync.flow.diagnostics.StructuredFlowDiagnosticReporter;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
@@ -68,7 +67,7 @@ class RuntimeBoundaryHealthObservationTest {
     }
 
     @Test
-    void completionDoesNotAcquireReceiptOrReporterMonitors(@TempDir Path directory) throws Exception {
+    void completionDoesNotAcquireReceiptMonitor(@TempDir Path directory) throws Exception {
         Fixture fixture = fixture(directory);
         RuntimeBoundaryHealth.Prepared prepared = fixture.health().prepare();
         Field field = DurableRuntimeReceiptStore.class.getDeclaredField("monitor");
@@ -78,10 +77,8 @@ class RuntimeBoundaryHealthObservationTest {
         CountDownLatch release = new CountDownLatch(1);
         CompletableFuture<Void> holder = CompletableFuture.runAsync(() -> {
             synchronized (receiptMonitor) {
-                synchronized (fixture.reporter()) {
-                    held.countDown();
-                    await(release);
-                }
+                held.countDown();
+                await(release);
             }
         });
         try {
@@ -94,32 +91,6 @@ class RuntimeBoundaryHealthObservationTest {
             release.countDown();
             holder.get(5, TimeUnit.SECONDS);
         }
-    }
-
-    @Test
-    void reporterQuiesceResumeAndRebindRejectOldEvidence(@TempDir Path directory) throws Exception {
-        Fixture fixture = fixture(directory);
-        RuntimeBoundaryHealth.Prepared prepared = fixture.health().prepare();
-        fixture.reporter().quiesce();
-        fixture.reporter().resume();
-
-        Map<String, Object> stale = fixture.health().snapshot(prepared);
-        assertFalse(flag(stale, "audit", "available"));
-        assertFalse(flag(stale, "audit", "current"));
-        assertTrue(flag(stale, "receipts", "available"));
-        assertFalse(flag(fixture.health().snapshot(fixture.health().prepare()), "audit", "available"));
-        fixture.reporter().healthCheck();
-        assertTrue(flag(fixture.health().snapshot(fixture.health().prepare()), "audit", "available"));
-
-        prepared = fixture.health().prepare();
-        fixture.reporter().quiesce();
-        fixture.reporter().rebind(directory.resolve("rebound-diagnostics"));
-        assertFalse(flag(fixture.health().snapshot(fixture.health().prepare()), "audit", "available"));
-        fixture.reporter().resume();
-        assertFalse(flag(fixture.health().snapshot(prepared), "audit", "available"));
-        assertFalse(flag(fixture.health().snapshot(fixture.health().prepare()), "audit", "available"));
-        fixture.reporter().healthCheck();
-        assertTrue(flag(fixture.health().snapshot(fixture.health().prepare()), "audit", "available"));
     }
 
     @Test
@@ -153,7 +124,7 @@ class RuntimeBoundaryHealthObservationTest {
     }
 
     @Test
-    void receiptFaultAndReporterReadFailureCannotAdvertiseOldHealth(@TempDir Path directory) throws Exception {
+    void receiptFaultCannotAdvertiseOldHealth(@TempDir Path directory) throws Exception {
         Fixture fixture = fixture(directory);
         RuntimeBoundaryHealth.Prepared prepared = fixture.health().prepare();
         Files.delete(fixture.receipts().root());
@@ -161,14 +132,7 @@ class RuntimeBoundaryHealthObservationTest {
         assertFalse(flag(fixture.health().snapshot(prepared), "receipts", "available"));
         assertFalse(flag(fixture.health().snapshot(fixture.health().prepare()), "receipts", "available"));
 
-        Fixture auditFixture = fixture(directory.resolve("audit-failure"));
-        RuntimeBoundaryHealth.Prepared auditPrepared = auditFixture.health().prepare();
-        Path reports = auditFixture.reporter().store().directory();
-        Files.move(reports, directory.resolve("previous-diagnostics"));
-        Files.writeString(reports, "unavailable");
-        assertThrows(RuntimeException.class, auditFixture.reporter()::healthCheck);
-        assertFalse(flag(auditFixture.health().snapshot(auditPrepared), "audit", "available"));
-        assertFalse(flag(auditFixture.health().snapshot(auditFixture.health().prepare()), "audit", "available"));
+
     }
 
     @Test
@@ -266,8 +230,7 @@ class RuntimeBoundaryHealthObservationTest {
 
     private static Fixture fixture(Path directory) {
         DurableRuntimeReceiptStore receipts = new DurableRuntimeReceiptStore(directory);
-        StructuredFlowDiagnosticReporter reporter = new StructuredFlowDiagnosticReporter(directory.resolve("diagnostics"));
-        StructuredRuntimeAuditBoundary audit = new StructuredRuntimeAuditBoundary(reporter, ServerId.deterministic("health-observation"));
+        ReceiptRuntimeAuditBoundary audit = new ReceiptRuntimeAuditBoundary(receipts);
         AtomicReference<RuntimeBindingRegistry> reference = new AtomicReference<>();
         AtomicInteger securityReads = new AtomicInteger();
         AtomicInteger executionReads = new AtomicInteger();
@@ -284,7 +247,7 @@ class RuntimeBoundaryHealthObservationTest {
         RuntimeBindingRegistry registry = new RuntimeBindingRegistry(security, audit, execution, receipts);
         reference.set(registry);
         RuntimeBoundaryHealth health = new RuntimeBoundaryHealth(security, audit, execution, registry, receipts);
-        return new Fixture(health, receipts, reporter, registry, securityReads, executionReads, enabled);
+        return new Fixture(health, receipts, registry, securityReads, executionReads, enabled);
     }
 
     private static boolean flag(Map<String, Object> snapshot, String boundary, String key) {
@@ -332,7 +295,7 @@ class RuntimeBoundaryHealthObservationTest {
     }
 
     private record Fixture(RuntimeBoundaryHealth health, DurableRuntimeReceiptStore receipts,
-                           StructuredFlowDiagnosticReporter reporter, RuntimeBindingRegistry registry,
+                           RuntimeBindingRegistry registry,
                            AtomicInteger securityReads, AtomicInteger executionReads, AtomicBoolean enabled) {
     }
 }

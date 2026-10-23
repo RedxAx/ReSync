@@ -48,6 +48,9 @@ class RuntimeContractShapeTest {
         RuntimeBinding runtime = new RuntimeBinding(descriptor,
             invocation -> CompletableFuture.completedFuture(RuntimeResult.success()));
         ContentHash expected = descriptor.executionFingerprint();
+        ContentHash definition = new RuntimeOperationDescriptor(descriptor.capability(), descriptor.operation(),
+            descriptor.pins(), descriptor.semantics(), descriptor.unknown()).executionFingerprint();
+        assertEquals(definition, descriptor.definitionFingerprint());
         ContentHash retained = runtime.executionFingerprint();
         assertEquals(expected, retained);
         for (int index = 0; index < 1000; index++) {
@@ -55,11 +58,13 @@ class RuntimeContractShapeTest {
         }
         source.put("value", "changed");
         assertEquals(expected, descriptor.executionFingerprint());
+        assertEquals(definition, descriptor.definitionFingerprint());
         assertEquals(expected, runtime.executionFingerprint());
         RuntimeBindingDescriptor changed = binding(operation(Map.of()), Map.of("futureExecution", source));
         RuntimeBinding replacement = new RuntimeBinding(changed,
             invocation -> CompletableFuture.completedFuture(RuntimeResult.success()));
         assertNotEquals(retained, replacement.executionFingerprint());
+        assertNotEquals(definition, changed.definitionFingerprint());
     }
 
     @Test

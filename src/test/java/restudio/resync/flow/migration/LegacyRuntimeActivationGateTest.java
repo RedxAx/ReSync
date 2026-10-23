@@ -3,7 +3,6 @@ package restudio.resync.flow.migration;
 import com.google.gson.Gson;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.contract.diagnostic.DurableDiagnosticReportStore;
 import restudio.resync.flow.FlowStorage;
 import restudio.resync.migration.MigrationActivationMarker;
 import restudio.resync.storage.AssetTransactionCoordinator;
@@ -95,16 +94,10 @@ class LegacyRuntimeActivationGateTest {
     }
 
     @Test
-    void blockedLegacyOperationIsPersistedAsStructuredDiagnostic() {
+    void blockedLegacyOperationDoesNotCreateAnErrorArchive() {
         LegacyRuntimeActivationGate gate = LegacyRuntimeActivationGate.runtime(temporary);
-
         gate.recordBlocked("startup graph migration");
-
-        DurableDiagnosticReportStore store = new DurableDiagnosticReportStore(temporary.resolve("diagnostics"));
-        assertTrue(store.list().stream()
-            .flatMap(report -> report.diagnostics().diagnostics().stream())
-            .anyMatch(diagnostic -> "MIGRATION.RUNTIME_LEGACY_INPUT".equals(diagnostic.code())
-                && "startup graph migration".equals(diagnostic.evidence().get("operation"))));
+        assertFalse(Files.exists(temporary.resolve("diagnostics")));
     }
 
     @Test

@@ -504,7 +504,7 @@ public class ModuleRegistry {
 
     public void cleanupSession(Session session) {
         for (Module module : startOrder) {
-            module.cleanup(session);
+            module.cleanupSession(session);
         }
     }
 

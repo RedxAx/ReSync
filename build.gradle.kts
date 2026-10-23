@@ -1,4 +1,5 @@
 import groovy.json.JsonSlurper
+import java.util.jar.Manifest
 import java.util.zip.ZipFile
 
 plugins {
@@ -256,8 +257,14 @@ tasks {
         archiveClassifier.set("")
         isPreserveFileTimestamps = false
         isReproducibleFileOrder = true
+        manifest.attributes["paperweight-mappings-namespace"] = "mojang"
+        minimize {
+            include(dependency("org.bouncycastle:.*:.*"))
+        }
         mergeServiceFiles()
         exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA")
+        exclude("META-INF/versions/**")
+        exclude("META-INF/services/java.security.Provider")
         exclude("restudio/resync/upgrade/adapter/**")
         exclude("restudio/resync/upgrade/command/**")
         exclude("restudio/resync/upgrade/flow/**")
@@ -311,6 +318,7 @@ val verifyUniversalJar by tasks.registering {
     inputs.file(universalJar)
     doLast {
         val requiredEntries = setOf(
+            "META-INF/MANIFEST.MF",
             "plugin.yml",
             "velocity-plugin.json",
             "restudio/resync/ReSync.class",
@@ -319,6 +327,7 @@ val verifyUniversalJar by tasks.registering {
             "META-INF/services/java.sql.Driver"
         )
         val forbiddenEntryNames = setOf(
+            "META-INF/services/java.security.Provider",
             "META-INF/services/restudio.resync.upgrade.adapter.OfflineUpgradeAdapterProvider",
             "META-INF/services/restudio.resync.upgrade.flow.ManagedFlowFileMigrationProvider",
             "restudio/resync/flow/migration/FlowGraphMigrationSchemaCatalog.class",
@@ -330,6 +339,7 @@ val verifyUniversalJar by tasks.registering {
             "restudio/resync/flow/migration/flow-node-id-map-v1.json"
         )
         val forbiddenEntryPrefixes = setOf(
+            "META-INF/versions/",
             "nodes/migrated/",
             "restudio/resync/upgrade/adapter/",
             "restudio/resync/upgrade/command/",
@@ -339,6 +349,10 @@ val verifyUniversalJar by tasks.registering {
         ZipFile(universalJar.get().asFile).use { archive ->
             val missingEntries = requiredEntries.filter { archive.getEntry(it) == null }
             check(missingEntries.isEmpty()) { "Universal ReSync jar is missing ${missingEntries.joinToString()}" }
+            val manifest = archive.getInputStream(archive.getEntry("META-INF/MANIFEST.MF")).use(::Manifest)
+            check(manifest.mainAttributes.getValue("paperweight-mappings-namespace") == "mojang") {
+                "Universal ReSync jar must declare its Mojang mapping namespace"
+            }
             val forbiddenEntries = archive.entries().asSequence().map { it.name }.filter { entry ->
                 entry in forbiddenEntryNames || forbiddenEntryPrefixes.any(entry::startsWith)
             }.toList()

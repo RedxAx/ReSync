@@ -58,7 +58,7 @@ import restudio.resync.flow.runtime.CompiledRuntimeContext;
 import restudio.resync.flow.FlowNodeAuditRecord;
 import restudio.resync.flow.diagnostics.FlowDebugService;
 import restudio.resync.flow.diagnostics.FlowTraceService;
-import restudio.resync.flow.diagnostics.StructuredFlowDiagnosticReporter;
+import restudio.resync.flow.diagnostics.FlowDiagnostics;
 import restudio.resync.flow.FlowRegistry;
 import restudio.resync.flow.FlowRuntimeAccess;
 import restudio.resync.flow.FlowStorage;
@@ -304,7 +304,7 @@ public class FlowRuntimeModule implements Module {
     private VariableService automationVariables;
     private ScheduleHandler scheduleHandler;
     private FlowGraphValidationRegistry graphValidationRegistry;
-    private StructuredFlowDiagnosticReporter diagnosticReporter;
+    private FlowDiagnostics diagnosticReporter;
     private HandlerRegistry handlerRegistry;
     private RegionHandler regionHandler;
     private RegionPersistenceParticipant regionPersistenceParticipant;
@@ -487,9 +487,9 @@ public class FlowRuntimeModule implements Module {
         FlowDataObjectAdapter.setTypeRegistry(typeRegistry);
         NodeDefinitionLoader jsonLoader = new NodeDefinitionLoader();
         jsonLoader.setValidator(new NodeDefinitionValidator(handlerRegistry, optionCatalogRegistry, true));
-        diagnosticReporter = context.getService(StructuredFlowDiagnosticReporter.class);
+        diagnosticReporter = context.getService(FlowDiagnostics.class);
         if (diagnosticReporter == null) {
-            diagnosticReporter = new StructuredFlowDiagnosticReporter(dataRoot.resolve("diagnostics"));
+            diagnosticReporter = new FlowDiagnostics();
         }
         reportInitializationStage("registry_runtime", initializationStageStarted, initializationStageCpuStarted);
         long catalogPreparationStarted = TemporaryLifecycleDiagnostics.start();
@@ -659,13 +659,6 @@ public class FlowRuntimeModule implements Module {
             executor,
             compiledMetadataProvider,
             compiledBridge,
-            (reportId, diagnostics) -> {
-                if (!diagnosticsPublicationReady) {
-                    return null;
-                }
-                var stored = diagnosticReporter.reportDiagnostics(reportId, diagnostics);
-                return stored == null ? null : stored.reportId();
-            },
             runtimePrincipalAuthority,
             compiledPlanRepository);
         delegate.setCompiledTriggerExecution(compiledTriggerExecution);
@@ -692,7 +685,7 @@ public class FlowRuntimeModule implements Module {
         context.registerService(FlowTraceService.class, traceService);
         context.registerService(FlowDebugService.class, debugService);
         context.registerService(FlowGraphValidator.class, graphValidator);
-        context.registerService(StructuredFlowDiagnosticReporter.class, diagnosticReporter);
+        context.registerService(FlowDiagnostics.class, diagnosticReporter);
         context.registerService(FlowGraphValidationRegistry.class, graphValidationRegistry);
         context.registerService(FlowResourceRegistry.class, resourceRegistry);
         context.registerService(FlowValueCodecRegistry.class, valueCodecs);

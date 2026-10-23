@@ -1,8 +1,11 @@
 package restudio.resync.core;
 
 import org.java_websocket.WebSocket;
+import org.java_websocket.WebSocketImpl;
+import restudio.resync.protocol.Codec;
 import restudio.resync.protocol.FrameSender;
 
+import java.nio.ByteBuffer;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -24,17 +27,7 @@ public class ConnectionInfo {
     private volatile Set<String> negotiatedFlowCapabilities = Set.of();
 
     public ConnectionInfo(WebSocket webSocket, int connectionId) {
-        this(webSocket, new FrameSender() {
-            @Override
-            public void send(byte[] frame) {
-                webSocket.send(frame);
-            }
-
-            @Override
-            public void close(int code, String reason) {
-                webSocket.close(code, reason);
-            }
-        }, connectionId);
+        this(webSocket, new SocketSender(webSocket), connectionId);
     }
 
     public ConnectionInfo(WebSocket webSocket, FrameSender frameSender, int connectionId) {
@@ -90,6 +83,10 @@ public class ConnectionInfo {
 
     public synchronized void setState(ConnectionState state) {
         this.state = state;
+        if ((state == ConnectionState.CLOSING || state == ConnectionState.CLOSED || state == ConnectionState.TIMED_OUT)
+            && frameSender instanceof SocketSender sender) {
+            sender.retire();
+        }
     }
 
     public boolean hasProtocolResourceAccess() {
@@ -170,6 +167,99 @@ public class ConnectionInfo {
             if (lastInboundDataSequence.compareAndSet(current, sequence)) {
                 return true;
             }
+        }
+    }
+
+    private static final class SocketSender implements FrameSender {
+        private static final int MAX_SOCKET_FRAMES = 64;
+        private static final int MAX_BULK_FRAMES = 16;
+        private static final int MAX_BULK_FRAME_BYTES = 32 * 1024;
+        private static final long MAX_BULK_BYTES = 96L * 1024L;
+        private static final int SOCKET_HEADER_BYTES = 14;
+        private static final long MAX_SOCKET_BYTES = (long) Codec.DEFAULT_MAX_ENCODED_FRAME_BYTES + SOCKET_HEADER_BYTES;
+        private final WebSocket socket;
+        private volatile boolean closed;
+
+        private SocketSender(WebSocket socket) {
+            this.socket = socket;
+        }
+
+        @Override
+        public void send(byte[] frame) {
+            SendResult result = trySend(frame);
+            if (result != SendResult.ACCEPTED) {
+                if (result == SendResult.BACKPRESSURED) {
+                    close(1013, "ReSync Output Queue Full");
+                }
+                throw new IllegalStateException("ReSync Output Was Not Admitted");
+            }
+        }
+
+        @Override
+        public synchronized SendResult trySend(byte[] frame) {
+            return admit(frame, false);
+        }
+
+        @Override
+        public synchronized SendResult trySendBulk(byte[] frame) {
+            return admit(frame, true);
+        }
+
+        private SendResult admit(byte[] frame, boolean bulk) {
+            if (closed || socket == null || !socket.isOpen()) {
+                return SendResult.CLOSED;
+            }
+            int frameLimit = bulk ? MAX_BULK_FRAME_BYTES : getMaxEncodedFrameBytes();
+            if (frame == null || frame.length == 0 || frame.length > frameLimit) {
+                close(1009, "ReSync Output Frame Too Large");
+                return SendResult.CLOSED;
+            }
+            long bytes = (long) frame.length + SOCKET_HEADER_BYTES;
+            long byteLimit = bulk ? MAX_BULK_BYTES : MAX_SOCKET_BYTES;
+            int frameCount = 1;
+            int countLimit = bulk ? MAX_BULK_FRAMES : MAX_SOCKET_FRAMES;
+            if (socket instanceof WebSocketImpl connection) {
+                for (ByteBuffer queued : connection.outQueue) {
+                    bytes += queued.capacity();
+                    if (++frameCount > countLimit || bytes > byteLimit) {
+                        return SendResult.BACKPRESSURED;
+                    }
+                }
+            } else if (socket.hasBufferedData()) {
+                return SendResult.BACKPRESSURED;
+            }
+            if (bytes > byteLimit) {
+                return SendResult.BACKPRESSURED;
+            }
+            try {
+                socket.send(frame);
+                return SendResult.ACCEPTED;
+            } catch (RuntimeException exception) {
+                close(1011, "ReSync Output Unavailable");
+                return SendResult.CLOSED;
+            }
+        }
+
+        @Override
+        public synchronized void close(int code, String reason) {
+            closed = true;
+            if (socket != null) {
+                socket.close(code, reason);
+            }
+        }
+
+        private void retire() {
+            closed = true;
+        }
+
+        @Override
+        public int getMaxEncodedFrameBytes() {
+            return Codec.DEFAULT_MAX_ENCODED_FRAME_BYTES;
+        }
+
+        @Override
+        public int getMaxBulkEncodedFrameBytes() {
+            return MAX_BULK_FRAME_BYTES;
         }
     }
 }

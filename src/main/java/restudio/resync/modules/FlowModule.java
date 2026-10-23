@@ -950,7 +950,7 @@ public class FlowModule implements Module {
         collaboration.subscribe(session);
         catalogPublicationHandler.resetSession(session);
         catalogPublicationPolicy.resetForReconnect(session);
-        boolean admitted = catalogPublicationPolicy.admitInitial(session);
+        boolean admitted = catalogPublicationPolicy.admitInitial(session, req == null ? null : req.getData());
         if (TemporaryLifecycleDiagnostics.enabled()) {
             FlowCatalogPublicationPacketHandler.DiagnosticSnapshot snapshot = catalogPublicationHandler.diagnosticSnapshot();
             Map<String, Object> diagnostic = TemporaryLifecycleDiagnostics.with(

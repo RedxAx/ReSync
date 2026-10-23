@@ -23,6 +23,7 @@ import restudio.resync.migration.RewriteGraphsV2;
 import restudio.resync.selection.InteractiveSelectionManager;
 import restudio.resync.server.ReSyncServer;
 import restudio.resync.server.ConfigLoader;
+import restudio.resync.server.JvmCanonicalDigests;
 import restudio.resync.server.ReSyncConfig;
 import restudio.resync.server.ReSyncWebSocketListener;
 import restudio.resync.server.ReSyncTlsIdentity;
@@ -94,6 +95,7 @@ public class ReSync extends JavaPlugin {
         webSocketApiReady = false;
         tlsIdentity = null;
         Log.init(getLogger());
+        JvmCanonicalDigests.install();
         DiagnosticCodeCatalogFiles.installConfiguredDefault();
 
         Path originalDataRoot = getDataFolder().toPath().toAbsolutePath().normalize();

@@ -47,7 +47,6 @@ val browserJar by tasks.registering(Jar::class) {
     exclude("**/restore/**")
     exclude("**/upgrade/**")
     exclude("**/flow/migration/**")
-    exclude("**/contract/diagnostic/DurableDiagnosticReportStore*")
     exclude("**/contract/diagnostic/DiagnosticCodeCatalogFiles*")
     exclude("**/flow/cache/CatalogCachePublicationTransport*")
     exclude("**/flow/cache/CatalogPublicationReceiptStore*")

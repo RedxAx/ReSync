@@ -59,9 +59,17 @@ public interface Module {
     default void onData(Session session, DataMessage req) {
     }
 
+    default boolean onUnsubscribedData(Session session, DataMessage req) {
+        return false;
+    }
+
     default void onTick() {
     }
 
     default void cleanup(Session session) {
+    }
+
+    default void cleanupSession(Session session) {
+        cleanup(session);
     }
 }

@@ -2,6 +2,7 @@ package restudio.resync.modules;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonElement;
 import io.papermc.paper.datacomponent.DataComponentTypes;
 import io.papermc.paper.datacomponent.item.ChargedProjectiles;
 import io.papermc.paper.datacomponent.item.Consumable;
@@ -99,6 +100,7 @@ import restudio.resync.player.PlayerTrackingService;
 import restudio.resync.player.PlayerTrackingUpdate;
 import restudio.resync.player.PlayerControlAuthorizer;
 import restudio.resync.protocol.Codec;
+import restudio.resync.protocol.FrameSender;
 import restudio.resync.protocol.messages.DataMessage;
 import restudio.resync.protocol.messages.SubscribeRequest;
 import restudio.resync.protocol.messages.UnsubscribeRequest;
@@ -132,6 +134,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private final Set<Session> batchSessions = ConcurrentHashMap.newKeySet();
     private final Set<Session> diagnosticSessions = ConcurrentHashMap.newKeySet();
     private final Map<Session, List<PendingFrame>> pendingFrames = new HashMap<>();
+    private final Map<Session, LiveStream> liveStreams = new HashMap<>();
+    private long liveSampleVersion;
     private int flushTaskId = -1;
     private boolean flushing;
     private long metricsAt;
@@ -167,7 +171,6 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private final Map<UUID, PendingLive> pendingLiveBroadcasts = new HashMap<>();
     private final Map<UUID, Long> lastLiveBroadcastAt = new ConcurrentHashMap<>();
     private final Map<UUID, Long> stateRevisions = new ConcurrentHashMap<>();
-    private final Map<UUID, Long> inventoryRevisions = new ConcurrentHashMap<>();
     private final Map<UUID, InventoryState> inventories = new ConcurrentHashMap<>();
     private final Map<UUID, Map<String, Object>> lastScopedStates = new ConcurrentHashMap<>();
     private int liveStateTaskId = -1;
@@ -229,6 +232,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         batchSessions.clear();
         diagnosticSessions.clear();
         pendingFrames.clear();
+        liveStreams.clear();
         roster.clear();
         mapLocations.clear();
         watchedPlayers.clear();
@@ -247,7 +251,6 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         pendingLiveBroadcasts.clear();
         lastLiveBroadcastAt.clear();
         stateRevisions.clear();
-        inventoryRevisions.clear();
         inventories.clear();
         lastScopedStates.clear();
     }
@@ -276,12 +279,31 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     private void subscribe(Session session, SubscribeRequest req) {
-        if (!session.getConnection().isOpen()) return;
+        if (!currentSession(session)) return;
+        LiveStream previousLive = liveStreams.get(session);
+        if (previousLive != null && previousLive.terminal) return;
         subscribedSessions.add(session);
         boolean scoped = isScopedSubscription(req.getData());
         if (scoped) {
+            legacyBroadSessions.remove(session);
             watchedPlayers.computeIfAbsent(session, ignored -> ConcurrentHashMap.newKeySet());
             JsonObject payload = gson.fromJson(req.getData(), JsonObject.class);
+            LiveStream live = liveStreams.get(session);
+            if (versionOne(payload, "liveVersion")) {
+                if (live == null) {
+                    live = new LiveStream();
+                    liveStreams.put(session, live);
+                }
+                if (watchedPlayers.get(session).size() > 64) {
+                    closeLive(session, 1008, "Player Watch Limit Exceeded");
+                    return;
+                }
+                live.active = true;
+            } else if (live != null) {
+                live.active = false;
+                live.pending.clear();
+                invalidateBaselines(live);
+            }
             if (payload.has("batchVersion") && payload.get("batchVersion").getAsInt() == 1) batchSessions.add(session);
             if (payload.has("diagnosticsVersion") && payload.get("diagnosticsVersion").getAsInt() == 1) {
                 diagnosticSessions.removeIf(value -> !value.getConnection().isOpen());
@@ -297,6 +319,12 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                 streamSessions.remove(session);
             }
         } else {
+            LiveStream live = liveStreams.get(session);
+            if (live != null) {
+                live.active = false;
+                live.pending.clear();
+                invalidateBaselines(live);
+            }
             legacyBroadSessions.add(session);
             sendSnapshot(session);
         }
@@ -326,6 +354,15 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         batchSessions.remove(session);
         diagnosticSessions.remove(session);
         pendingFrames.remove(session);
+        LiveStream live = liveStreams.get(session);
+        if (live != null) {
+            live.active = false;
+            live.pending.clear();
+            invalidateBaselines(live);
+            live.baselineEpochs.clear();
+            live.dossiers.clear();
+            live.oneShots.clear();
+        }
         watchedPlayers.remove(session);
         visualWatches.remove(session);
         releaseVisuals();
@@ -340,12 +377,45 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     @Override
-    public void onData(Session session, DataMessage req) {
-        onServer(() -> acceptData(session, req));
+    public void cleanupSession(Session session) {
+        onServer(() -> {
+            removeSubscription(session);
+            liveStreams.remove(session);
+            sessionLinkService.unlinkSession(session);
+        });
     }
 
-    private void acceptData(Session session, DataMessage req) {
-        if (!session.getConnection().isOpen() || !subscribedSessions.contains(session)) return;
+    @Override
+    public boolean onUnsubscribedData(Session session, DataMessage req) {
+        byte[] payload = req.getPayload();
+        if (payload == null || payload.length == 0 || payload.length > 512) return false;
+        LiveAck ack;
+        try {
+            ack = liveAck(gson.fromJson(new String(payload, StandardCharsets.UTF_8), JsonObject.class));
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+        if (ack == null) return false;
+        onServer(() -> acceptLiveAck(session, ack));
+        return true;
+    }
+
+    @Override
+    public void onData(Session session, DataMessage req) {
+        long receivedAt = System.currentTimeMillis();
+        onServer(() -> acceptData(session, req, receivedAt));
+    }
+
+    private void acceptData(Session session, DataMessage req, long receivedAt) {
+        if (!currentSession(session)) return;
+        if (req.getPayload() != null && req.getPayload().length > 0) {
+            try {
+                JsonObject payload = gson.fromJson(new String(req.getPayload(), StandardCharsets.UTF_8), JsonObject.class);
+                if (acceptLiveData(session, payload, receivedAt)) return;
+            } catch (RuntimeException ignored) {
+            }
+        }
+        if (!subscribedSessions.contains(session)) return;
         if (req.getPayload() == null || req.getPayload().length == 0) {
             sendSnapshot(session);
             return;
@@ -366,13 +436,22 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                 case "dossier" -> sendDossier(session, request.playerId);
                 case "capabilities" -> sendCapabilities(session);
                 case "watchRoster" -> { streamSessions.add(session); sendRoster(session); }
-                case "unwatchRoster" -> streamSessions.remove(session);
+                case "unwatchRoster" -> {
+                    streamSessions.remove(session);
+                    LiveStream live = activeLive(session);
+                    if (live != null) live.pending.keySet().removeIf(key -> "roster".equals(key.category()) || "heartbeat".equals(key.category()));
+                }
                 case "watch" -> watchPlayer(session, request.playerId);
                 case "unwatch" -> unwatchPlayer(session, request.playerId);
                 case "watchVisuals" -> watchVisuals(session, request.playerId);
                 case "unwatchVisuals" -> unwatchVisuals(session, request.playerId);
                 case "watchMap" -> { mapSessions.add(session); sendLocations(session); }
-                case "unwatchMap" -> mapSessions.remove(session);
+                case "unwatchMap" -> {
+                    mapSessions.remove(session);
+                    LiveStream live = activeLive(session);
+                    if (live != null) live.pending.keySet().removeIf(key -> "location".equals(key.category())
+                        && !watchedPlayers.getOrDefault(session, Set.of()).contains(key.playerId()) && !live.oneShots.containsKey(key.playerId()));
+                }
                 case "link" -> linkSession(session, request.playerId);
                 case "unlink" -> unlinkSession(session, request.playerId);
                 default -> sendSnapshot(session);
@@ -402,6 +481,10 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         else Bukkit.getScheduler().runTask(context.getPlugin(), () -> {
             if (running && ticket == lifecycle) action.run();
         });
+    }
+
+    private boolean currentSession(Session session) {
+        return session.getConnection().isOpen() && context.getSessionManager().getSession(session.getConnection()) == session;
     }
 
     @Override
@@ -681,7 +764,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         if (to == null || from.getX() == to.getX() && from.getY() == to.getY() && from.getZ() == to.getZ() && from.getYaw() == to.getYaw() && from.getPitch() == to.getPitch()) {
             return;
         }
-        scheduleThrottledLivePlayerDataBroadcast(event.getPlayer(), 500L);
+        if (hasLegacyLiveWatch(event.getPlayer().getUniqueId())) scheduleThrottledLivePlayerDataBroadcast(event.getPlayer(), 500L);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -705,7 +788,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     private void sendSnapshot(Session session) {
-        if (streamSessions.contains(session)) {
+        if (activeLive(session) != null || streamSessions.contains(session)) {
             sendRoster(session);
             return;
         }
@@ -729,7 +812,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private void sendRoster(Session session) {
         PlayerTrackingUpdate update = PlayerTrackingUpdate.snapshot(List.copyOf(roster.values()));
         update.setType("roster");
-        send(session, update);
+        sendReplaceable(session, null, "roster", update, System.currentTimeMillis(), null);
     }
 
     private PlayerDossier location(Player player) {
@@ -747,9 +830,20 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     private void sendLocations(Session session) {
+        if (activeLive(session) != null) {
+            for (Player player : Bukkit.getOnlinePlayers()) sendLocation(session, player);
+            return;
+        }
         PlayerTrackingUpdate update = PlayerTrackingUpdate.snapshot(Bukkit.getOnlinePlayers().stream().map(this::location).toList());
         update.setType("locations");
         send(session, update);
+    }
+
+    private void sendLocation(Session session, Player player) {
+        long sampledAt = System.currentTimeMillis();
+        PlayerTrackingUpdate update = PlayerTrackingUpdate.delta("location", location(player));
+        update.setType("location");
+        sendReplaceable(session, player.getUniqueId(), "location", update, sampledAt, null);
     }
 
     private void sendDossier(Session session, String playerId) {
@@ -758,10 +852,36 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             sendSnapshot(session);
             return;
         }
-        PlayerDossier dossier = trackingService.getDossier(uuid);
-        if (dossier != null) {
-            send(session, PlayerTrackingUpdate.delta("dossier", enrichDossier(dossier)));
+        LiveStream live = activeLive(session);
+        if (live != null) {
+            boolean watched = watchedPlayers.getOrDefault(session, Set.of()).contains(uuid);
+            boolean oneShot = live.oneShots.containsKey(uuid);
+            Player player = Bukkit.getPlayer(uuid);
+            boolean online = player != null && player.isOnline();
+            if (!watched && !oneShot && online) {
+                if (live.oneShots.size() >= 64) {
+                    closeLive(session, 1008, "Player Read Limit Exceeded");
+                    return;
+                }
+                live.oneShots.put(uuid, 0L);
+            }
+            if (watched ? live.dossiers.add(uuid) : !oneShot) {
+                PlayerDossier dossier = trackingService.getDossier(uuid);
+                if (dossier != null) {
+                    dossier.getFacets().remove("playerData");
+                    dossier.getFacets().remove("worldLocation");
+                    send(session, PlayerTrackingUpdate.delta("dossier", dossier));
+                    flushFrames(session);
+                }
+            }
+            if (online) {
+                sendLocation(session, player);
+                queueCurrentPlayerData(session, uuid);
+            }
+            return;
         }
+        PlayerDossier dossier = trackingService.getDossier(uuid);
+        if (dossier != null) send(session, PlayerTrackingUpdate.delta("dossier", enrichDossier(dossier)));
     }
 
     private void sendCapabilities(Session session) {
@@ -775,6 +895,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         response.put("playerVisuals", true);
         response.put("playerContainers", true);
         response.put("playerBatchVersion", 1);
+        response.put("playerLiveVersion", 1);
         response.put("playerDiagnosticsVersion", 1);
         sendRaw(session, response);
     }
@@ -1151,6 +1272,10 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     private Map<String, Object> livePlayerData(Player player) {
+        return livePlayerData(player, true);
+    }
+
+    private Map<String, Object> livePlayerData(Player player, boolean includeInventory) {
         long started = System.nanoTime();
         syncInventoryRevisionIfChanged(player);
         InventoryState inventory = inventories.get(player.getUniqueId());
@@ -1169,10 +1294,12 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         data.put("inventoryRevision", inventoryRevision(player.getUniqueId()));
         data.put("selectedSlot", player.getInventory().getHeldItemSlot());
         data.put("location", locationData(player.getLocation()));
-        data.put("inventory", inventory.storage.items);
-        data.put("armor", inventory.armor.items);
-        data.put("offhand", inventory.offhand.items);
-        data.put("enderChest", inventory.ender.items);
+        if (includeInventory) {
+            data.put("inventory", inventory.storage.items);
+            data.put("armor", inventory.armor.items);
+            data.put("offhand", inventory.offhand.items);
+            data.put("enderChest", inventory.ender.items);
+        }
         data.put("effects", player.getActivePotionEffects().stream().map(effect -> {
             LinkedHashMap<String, Object> out = new LinkedHashMap<>();
             out.put("id", effect.getType().getKey().toString());
@@ -1277,8 +1404,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         if (payload != null) {
             response.putAll(payload);
         }
+        UUID playerId = parsePlayerId(request.playerId);
+        discardLiveState(session, playerId);
         sendRaw(session, response);
         flushFrames(session);
+        refreshLiveState(session, playerId);
     }
 
     private void linkSession(Session session, String playerId) {
@@ -1317,12 +1447,33 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             if (previous == null || previous.isOnline() != value.isOnline() || !Objects.equals(previous.getPlayerName(), value.getPlayerName())) {
                 PlayerTrackingUpdate change = PlayerTrackingUpdate.delta(update.getReason(), value);
                 change.setType("presence");
+                for (Map.Entry<Session, LiveStream> entry : liveStreams.entrySet()) {
+                    if (entry.getValue().active && entry.getValue().pending.containsKey(new LiveKey(null, "roster"))) sendRoster(entry.getKey());
+                }
                 for (Session session : streamSessions) send(session, change);
             }
         }
         for (Session session : subscribedSessions) {
             Set<UUID> watched = watchedPlayers.get(session);
-            if (legacyBroadSessions.contains(session) || playerId != null && watched != null && watched.contains(playerId)) send(session, update);
+            LiveStream live = activeLive(session);
+            boolean oneShotOffline = live != null && dossier != null && !dossier.isOnline() && live.oneShots.containsKey(playerId);
+            if (!legacyBroadSessions.contains(session) && !oneShotOffline && (playerId == null || watched == null || !watched.contains(playerId))) continue;
+            if (live == null || dossier == null) {
+                send(session, update);
+            } else {
+                discardLiveState(session, playerId);
+                PlayerDossier history = dossier.copy();
+                history.getFacets().remove("playerData");
+                history.getFacets().remove("worldLocation");
+                send(session, PlayerTrackingUpdate.delta(update.getReason(), history));
+                flushFrames(session);
+                if (!dossier.isOnline()) {
+                    live.oneShots.remove(playerId);
+                    invalidateBaseline(live, playerId);
+                    if (watched == null || !watched.contains(playerId)) live.baselineEpochs.remove(playerId);
+                }
+                refreshLiveState(session, playerId);
+            }
         }
     }
 
@@ -1330,25 +1481,36 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         if (subscribedSessions.isEmpty()) {
             return;
         }
+        for (Session session : new ArrayList<>(subscribedSessions)) if (!session.getConnection().isOpen()) {
+            removeSubscription(session);
+        }
         long now = System.currentTimeMillis();
         if (now >= heartbeatAt) {
             heartbeatAt = now + 5000;
             PlayerTrackingUpdate heartbeat = new PlayerTrackingUpdate();
             heartbeat.setType("heartbeat");
-            for (Session session : streamSessions) send(session, heartbeat);
+            for (Session session : streamSessions) sendReplaceable(session, null, "heartbeat", heartbeat, now, null);
             publishMetrics();
         }
-        if (!mapSessions.isEmpty()) {
+        Set<Session> locationSessions = ConcurrentHashMap.newKeySet();
+        locationSessions.addAll(mapSessions);
+        for (Session session : watchedPlayers.keySet()) if (activeLive(session) != null) locationSessions.add(session);
+        if (!locationSessions.isEmpty()) {
             Set<UUID> online = ConcurrentHashMap.newKeySet();
             for (Player player : Bukkit.getOnlinePlayers()) {
                 UUID id = player.getUniqueId();
                 online.add(id);
                 PlayerDossier value = location(player);
                 Map<String, Object> data = value.getFacets().get("worldLocation").getData();
-                if (Objects.equals(mapLocations.put(id, data), data)) continue;
+                boolean changed = !Objects.equals(mapLocations.put(id, data), data);
                 PlayerTrackingUpdate change = PlayerTrackingUpdate.delta("location", value);
                 change.setType("location");
-                for (Session session : mapSessions) send(session, change);
+                for (Session session : locationSessions) {
+                    Set<UUID> watched = watchedPlayers.get(session);
+                    if ((changed || activeLive(session) != null) && (mapSessions.contains(session) || watched != null && watched.contains(id))) {
+                        sendReplaceable(session, id, "location", change, now, null);
+                    }
+                }
             }
             mapLocations.keySet().retainAll(online);
         } else mapLocations.clear();
@@ -1365,9 +1527,12 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         for (UUID playerId : scopedTargets) {
             Player player = Bukkit.getPlayer(playerId);
             if (player == null || !player.isOnline()) continue;
-            Map<String, Object> data = livePlayerData(player);
-            if (Objects.equals(lastScopedStates.get(playerId), data)) continue;
-            sendLivePlayerData(player, "livePlayerData", data);
+            long sampledAt = System.currentTimeMillis();
+            Map<String, Object> data = livePlayerData(player, hasLegacyLiveWatch(playerId));
+            boolean changed = !Objects.equals(lastScopedStates.get(playerId), data);
+            if (!changed && !hasNegotiatedWatch(playerId)) continue;
+            if (changed) data.put("stateRevision", bumpStateRevision(playerId));
+            sendLivePlayerData(player, "livePlayerData", data, sampledAt);
         }
     }
 
@@ -1408,11 +1573,12 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                     pendingLiveBroadcasts.remove(entry.getKey());
                     Player player = Bukkit.getPlayer(entry.getKey());
                     if (player != entry.getValue().player() || !player.isOnline() || !hasLiveWatch(entry.getKey())) continue;
-                    Map<String, Object> data = livePlayerData(player);
+                    long sampledAt = System.currentTimeMillis();
+                    Map<String, Object> data = livePlayerData(player, hasLegacyLiveWatch(entry.getKey()));
                     if (Objects.equals(lastScopedStates.get(entry.getKey()), data)) continue;
                     data.put("stateRevision", bumpStateRevision(entry.getKey()));
                     lastLiveBroadcastAt.put(entry.getKey(), System.currentTimeMillis());
-                    sendLivePlayerData(player, "livePlayerData", data);
+                    sendLivePlayerData(player, "livePlayerData", data, sampledAt);
                 }
                 for (Map.Entry<UUID, VisualState> entry : visualStates.entrySet()) {
                     if (entry.getValue().pendingContainer == null) continue;
@@ -1420,9 +1586,10 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                     if (player != null && player.isOnline() && hasVisualWatch(entry.getKey())) refreshContainer(player, entry.getValue());
                 }
                 for (Session session : new ArrayList<>(pendingFrames.keySet())) flushFrames(session);
+                for (Session session : new ArrayList<>(liveStreams.keySet())) flushLive(session);
             } finally {
                 flushing = false;
-                if (!pendingLiveBroadcasts.isEmpty() || !pendingFrames.isEmpty()) queueFlush();
+                if (!pendingLiveBroadcasts.isEmpty() || !pendingFrames.isEmpty() || hasLiveCredit()) queueFlush();
             }
         }, 1L);
     }
@@ -1432,15 +1599,12 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     private long inventoryRevision(UUID uuid) {
-        return uuid == null ? 0L : inventoryRevisions.getOrDefault(uuid, 0L);
+        InventoryState inventory = uuid == null ? null : inventories.get(uuid);
+        return inventory == null ? 0L : inventory.revision();
     }
 
     private long bumpStateRevision(UUID uuid) {
         return uuid == null ? 0L : stateRevisions.merge(uuid, 1L, Long::sum);
-    }
-
-    private long bumpInventoryRevision(UUID uuid) {
-        return uuid == null ? 0L : inventoryRevisions.merge(uuid, 1L, Long::sum);
     }
 
     private void syncInventoryRevisionIfChanged(Player player) {
@@ -1452,9 +1616,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         ItemState offhand = captureItems(previous == null ? null : previous.offhand, new ItemStack[]{player.getInventory().getItemInOffHand()}, -106);
         ItemState ender = captureItems(previous == null ? null : previous.ender, player.getEnderChest().getContents(), 0);
         if (previous != null && previous.storage == storage && previous.armor == armor && previous.offhand == offhand && previous.ender == ender) return;
-        InventoryState current = new InventoryState(storage, armor, offhand, ender);
+        long revision = previous == null ? 0L : Math.addExact(previous.revision(), 1L);
+        String encoded = gson.toJson(Map.of("inventory", storage.items, "armor", armor.items, "offhand", offhand.items, "enderChest", ender.items));
+        InventoryState current = new InventoryState(storage, armor, offhand, ender, revision,
+            encoded.substring(1, encoded.length() - 1).getBytes(StandardCharsets.UTF_8));
         inventories.put(uuid, current);
-        if (previous != null) bumpInventoryRevision(uuid);
     }
 
     private ItemState captureItems(ItemState previous, ItemStack[] contents, int offset) {
@@ -1479,32 +1645,55 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     private void sendLivePlayerData(Player player, String reason) {
         if (player == null || !hasLiveWatch(player.getUniqueId())) return;
-        sendLivePlayerData(player, reason, livePlayerData(player));
+        long sampledAt = System.currentTimeMillis();
+        sendLivePlayerData(player, reason, livePlayerData(player, hasLegacyLiveWatch(player.getUniqueId())), sampledAt);
     }
 
-    private void sendLivePlayerData(Player player, String reason, Map<String, Object> data) {
+    private void sendLivePlayerData(Player player, String reason, Map<String, Object> data, long sampledAt) {
         if (player == null || !hasLiveWatch(player.getUniqueId())) {
             return;
         }
-        PlayerDossier dossier = trackingService.getDossier(player.getUniqueId());
-        if (dossier == null) {
-            trackingService.markOnline(player, "live");
-            dossier = trackingService.getDossier(player.getUniqueId());
-        }
-        if (dossier != null) {
-            PlayerFacetState facet = new PlayerFacetState();
-            facet.setFacetId("playerData");
-            facet.setModuleId(getModuleId());
-            facet.setUpdatedAt(System.currentTimeMillis());
-            facet.setData(data);
-            dossier.getFacets().put("playerData", facet);
-            lastScopedStates.put(player.getUniqueId(), data);
-            PlayerTrackingUpdate update = PlayerTrackingUpdate.delta(reason, dossier);
-            for (Session session : subscribedSessions) {
-                Set<UUID> watched = watchedPlayers.get(session);
-                if (legacyBroadSessions.contains(session) || watched != null && watched.contains(player.getUniqueId())) send(session, update);
+        UUID uuid = player.getUniqueId();
+        lastScopedStates.put(uuid, data);
+        PlayerDossier legacy = null;
+        for (Session session : subscribedSessions) {
+            Set<UUID> watched = watchedPlayers.get(session);
+            if (!legacyBroadSessions.contains(session) && (watched == null || !watched.contains(uuid))) continue;
+            if (activeLive(session) != null) {
+                queuePlayerData(session, player, reason, data, sampledAt);
+            } else {
+                if (legacy == null) {
+                    legacy = trackingService.getDossier(uuid);
+                    if (legacy == null) continue;
+                    legacy.getFacets().put("playerData", playerFacet(data, sampledAt));
+                }
+                send(session, PlayerTrackingUpdate.delta(reason, legacy));
             }
         }
+    }
+
+    private PlayerFacetState playerFacet(Map<String, Object> data, long sampledAt) {
+        PlayerFacetState facet = new PlayerFacetState();
+        facet.setFacetId("playerData");
+        facet.setModuleId(getModuleId());
+        facet.setUpdatedAt(sampledAt);
+        facet.setData(data);
+        return facet;
+    }
+
+    private boolean hasNegotiatedWatch(UUID playerId) {
+        for (Map.Entry<Session, Set<UUID>> watched : watchedPlayers.entrySet()) {
+            if (activeLive(watched.getKey()) != null && watched.getValue().contains(playerId)) return true;
+        }
+        return false;
+    }
+
+    private boolean hasLegacyLiveWatch(UUID playerId) {
+        if (!legacyBroadSessions.isEmpty()) return true;
+        for (Map.Entry<Session, Set<UUID>> watched : watchedPlayers.entrySet()) {
+            if (activeLive(watched.getKey()) == null && watched.getValue().contains(playerId)) return true;
+        }
+        return false;
     }
 
     private boolean hasLiveWatch(UUID playerId) {
@@ -1517,7 +1706,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         UUID uuid = parsePlayerId(playerId);
         if (uuid == null) return;
         Map<UUID, VisualLease> watched = visualWatches.computeIfAbsent(session, ignored -> new ConcurrentHashMap<>());
-        if (watched.containsKey(uuid) || watched.size() >= 64) return;
+        if (watched.containsKey(uuid)) return;
+        if (watched.size() >= 64) {
+            if (activeLive(session) != null) closeLive(session, 1008, "Player Visual Watch Limit Exceeded");
+            return;
+        }
         VisualState state = visualStates.computeIfAbsent(uuid, ignored -> new VisualState());
         Player player = Bukkit.getPlayer(uuid);
         if (player != null && player.isOnline()) refreshContainer(player, state);
@@ -1542,6 +1735,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         Map<UUID, VisualLease> watched = visualWatches.get(session);
         if (watched != null && uuid != null) {
             watched.remove(uuid);
+            LiveStream live = liveStreams.get(session);
+            if (live != null) {
+                live.pending.remove(new LiveKey(uuid, "pose"));
+                live.prepared = null;
+            }
             if (watched.isEmpty()) visualWatches.remove(session);
         }
         releaseVisuals();
@@ -1576,10 +1774,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             if ((tick & 1) != 0) continue;
             refreshContainer(player, state);
             Map<String, Object> pose = visualPose(player, state);
-            if (pose.equals(state.pose)) continue;
+            boolean changed = !pose.equals(state.pose);
+            if (!changed && tick % 20 != 0) continue;
             state.pose = pose;
             for (Map.Entry<Session, Map<UUID, VisualLease>> watch : visualWatches.entrySet()) {
-                if (watch.getValue().containsKey(entry.getKey())) sendVisual(watch.getKey(), player, "pose", "main", pose);
+                if ((changed || activeLive(watch.getKey()) != null) && watch.getValue().containsKey(entry.getKey())) sendVisual(watch.getKey(), player, "pose", "main", pose);
             }
         }
     }
@@ -1979,20 +2178,423 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         value.put("leftHanded", player.getMainHand() == MainHand.LEFT);
         value.putAll(data);
         Map<UUID, VisualLease> watched = visualWatches.get(session);
-        sendFrame(session, value, player.getUniqueId(), watched == null ? null : watched.get(player.getUniqueId()));
+        VisualLease lease = watched == null ? null : watched.get(player.getUniqueId());
+        if ("pose".equals(action)) {
+            sendReplaceable(session, player.getUniqueId(), "pose", value, (long) value.get("timestamp"), lease);
+        } else {
+            LiveStream live = activeLive(session);
+            if (live != null) live.pending.remove(new LiveKey(player.getUniqueId(), "pose"));
+            sendFrame(session, value, player.getUniqueId(), lease);
+            if (live != null && lease != null) {
+                flushFrames(session);
+                VisualState state = visualStates.get(player.getUniqueId());
+                if (state != null) {
+                    sampleVisualPosition(player, state);
+                    sendVisual(session, player, "pose", "main", visualPose(player, state));
+                }
+            }
+        }
     }
 
     private void watchPlayer(Session session, String playerId) {
         UUID uuid = parsePlayerId(playerId);
         if (uuid == null) return;
-        watchedPlayers.computeIfAbsent(session, ignored -> ConcurrentHashMap.newKeySet()).add(uuid);
+        Set<UUID> watched = watchedPlayers.computeIfAbsent(session, ignored -> ConcurrentHashMap.newKeySet());
+        LiveStream live = activeLive(session);
+        if (live != null && watched.contains(uuid)) return;
+        if (live != null && watched.size() >= 64) {
+            closeLive(session, 1008, "Player Watch Limit Exceeded");
+            return;
+        }
+        watched.add(uuid);
+        if (live != null) invalidateBaseline(live, uuid);
         sendDossier(session, playerId);
     }
 
     private void unwatchPlayer(Session session, String playerId) {
         UUID uuid = parsePlayerId(playerId);
         Set<UUID> watched = watchedPlayers.get(session);
-        if (uuid != null && watched != null) watched.remove(uuid);
+        if (uuid != null && watched != null && watched.remove(uuid)) {
+            LiveStream live = liveStreams.get(session);
+            if (live != null) {
+                live.dossiers.remove(uuid);
+                live.resyncing.remove(uuid);
+                if (live.oneShots.containsKey(uuid)) {
+                    invalidateBaseline(live, uuid);
+                    refreshLiveState(session, uuid);
+                } else {
+                    live.baselines.remove(uuid);
+                    live.baselineEpochs.remove(uuid);
+                    live.baselineStamp++;
+                    live.prepared = null;
+                    live.pending.keySet().removeIf(key -> uuid.equals(key.playerId()) && !"pose".equals(key.category())
+                        && (!"location".equals(key.category()) || !mapSessions.contains(session)));
+                }
+            }
+        }
+    }
+
+    private void discardLiveState(Session session, UUID playerId) {
+        LiveStream live = activeLive(session);
+        if (live == null || playerId == null) return;
+        live.pending.keySet().removeIf(key -> playerId.equals(key.playerId()));
+        live.prepared = null;
+    }
+
+    private void refreshLiveState(Session session, UUID playerId) {
+        LiveStream live = activeLive(session);
+        if (live == null || playerId == null) return;
+        Player player = Bukkit.getPlayer(playerId);
+        if (player == null || !player.isOnline()) return;
+        boolean watched = watchedPlayers.getOrDefault(session, Set.of()).contains(playerId) || live.oneShots.containsKey(playerId);
+        if (watched || mapSessions.contains(session)) sendLocation(session, player);
+        if (watched) queueCurrentPlayerData(session, playerId);
+        VisualState state = visualStates.get(playerId);
+        if (state != null && visualWatches.getOrDefault(session, Map.of()).containsKey(playerId)) {
+            sampleVisualPosition(player, state);
+            sendVisual(session, player, "pose", "main", visualPose(player, state));
+        }
+    }
+
+    private LiveStream activeLive(Session session) {
+        LiveStream live = liveStreams.get(session);
+        return live != null && live.active && subscribedSessions.contains(session) ? live : null;
+    }
+
+    private boolean versionOne(JsonObject value, String key) {
+        JsonElement version = value == null ? null : value.get(key);
+        return version != null && version.isJsonPrimitive() && version.getAsJsonPrimitive().isNumber() && "1".equals(version.getAsString());
+    }
+
+    private String exactString(JsonObject value, String key) {
+        JsonElement field = value == null ? null : value.get(key);
+        return field != null && field.isJsonPrimitive() && field.getAsJsonPrimitive().isString() ? field.getAsString() : null;
+    }
+
+    private boolean acceptLiveData(Session session, JsonObject request, long receivedAt) {
+        String action = exactString(request, "action");
+        if (!"liveAck".equals(action) && !"liveResync".equals(action) && !"clockProbe".equals(action)) return false;
+        if ("liveAck".equals(action)) {
+            LiveAck ack = liveAck(request);
+            if (ack != null) acceptLiveAck(session, ack);
+            return true;
+        }
+        LiveStream live = activeLive(session);
+        if (live == null || !versionOne(request, "liveVersion")) return true;
+        if ("clockProbe".equals(action)) {
+            String nonce = exactString(request, "nonce");
+            if (!live.active || nonce == null || nonce.isEmpty() || nonce.length() > 64) return true;
+            flushFrames(session);
+            sendPayload(session, Map.of("type", "player_clock", "liveVersion", 1, "nonce", nonce,
+                "receivedAt", receivedAt, "sentAt", System.currentTimeMillis()));
+            return true;
+        }
+        if (!live.id.equals(exactString(request, "streamId"))) return true;
+        if ("liveResync".equals(action)) {
+            UUID playerId = parsePlayerId(exactString(request, "playerId"));
+            Set<UUID> watched = watchedPlayers.get(session);
+            if (!live.active || playerId == null || (watched == null || !watched.contains(playerId)) && !live.oneShots.containsKey(playerId)
+                || !live.resyncing.add(playerId)) return true;
+            invalidateBaseline(live, playerId);
+            queueCurrentPlayerData(session, playerId);
+            return true;
+        }
+        return true;
+    }
+
+    private LiveAck liveAck(JsonObject request) {
+        if (!"liveAck".equals(exactString(request, "action")) || !versionOne(request, "liveVersion")) return null;
+        String streamId = exactString(request, "streamId");
+        String sequence = exactString(request, "sequence");
+        JsonElement applied = request.get("applied");
+        if (streamId == null || streamId.length() != 36 || sequence == null || sequence.isEmpty() || sequence.length() > 19
+            || sequence.charAt(0) < '1' || sequence.charAt(0) > '9'
+            || applied == null || !applied.isJsonPrimitive() || !applied.getAsJsonPrimitive().isBoolean()) return null;
+        for (int i = 1; i < sequence.length(); i++) {
+            if (sequence.charAt(i) < '0' || sequence.charAt(i) > '9') return null;
+        }
+        try {
+            if (!UUID.fromString(streamId).toString().equals(streamId) || Long.parseLong(sequence) <= 0) return null;
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+        return new LiveAck(streamId, sequence, applied.getAsBoolean());
+    }
+
+    private void acceptLiveAck(Session session, LiveAck ack) {
+        if (!currentSession(session)) return;
+        LiveStream live = liveStreams.get(session);
+        if (live == null || !live.id.equals(ack.streamId())) return;
+        LiveBatch batch = live.outstanding.remove(ack.sequence());
+        if (batch == null) return;
+        boolean active = live.active && subscribedSessions.contains(session) && session.getSubscribedChannels().contains(getChannelId());
+        if (!ack.applied()) {
+            invalidateBaselines(live);
+            if (active) {
+                Set<UUID> targets = ConcurrentHashMap.newKeySet();
+                targets.addAll(watchedPlayers.getOrDefault(session, Set.of()));
+                targets.addAll(live.oneShots.keySet());
+                for (UUID playerId : targets) queueCurrentPlayerData(session, playerId);
+            }
+        } else if (active) {
+            Set<UUID> watched = watchedPlayers.getOrDefault(session, Set.of());
+            for (LiveReceipt receipt : batch.receipts()) {
+                UUID playerId = receipt.playerId();
+                if (receipt.revision() < 0 || playerId == null || !watched.contains(playerId) && !live.oneShots.containsKey(playerId)
+                    || !Objects.equals(live.baselineEpochs.get(playerId), receipt.epoch())) continue;
+                if (receipt.baseline()) {
+                    Long previous = live.baselines.get(playerId);
+                    if (previous == null || previous < receipt.revision()) {
+                        live.baselines.put(playerId, receipt.revision());
+                        live.baselineStamp++;
+                        live.prepared = null;
+                    }
+                    live.resyncing.remove(playerId);
+                }
+                if (Objects.equals(live.oneShots.get(playerId), receipt.version())) {
+                    live.oneShots.remove(playerId);
+                    if (!watched.contains(playerId)) {
+                        live.baselines.remove(playerId);
+                        live.baselineEpochs.remove(playerId);
+                        live.resyncing.remove(playerId);
+                        live.baselineStamp++;
+                        live.prepared = null;
+                    }
+                }
+            }
+        }
+        if (active) queueFlush();
+    }
+
+    private void invalidateBaseline(LiveStream live, UUID playerId) {
+        live.baselines.remove(playerId);
+        live.baselineEpochs.put(playerId, ++live.epoch);
+        live.baselineStamp++;
+        live.prepared = null;
+    }
+
+    private void invalidateBaselines(LiveStream live) {
+        live.baselines.clear();
+        live.resyncing.clear();
+        live.baselineStamp++;
+        live.prepared = null;
+        live.baselineEpochs.replaceAll((playerId, epoch) -> ++live.epoch);
+    }
+
+    private void queueCurrentPlayerData(Session session, UUID playerId) {
+        Player player = Bukkit.getPlayer(playerId);
+        if (player == null || !player.isOnline() || activeLive(session) == null) return;
+        long sampledAt = System.currentTimeMillis();
+        queuePlayerData(session, player, "livePlayerData", livePlayerData(player, false), sampledAt);
+    }
+
+    private void queuePlayerData(Session session, Player player, String reason, Map<String, Object> data, long sampledAt) {
+        LiveStream live = activeLive(session);
+        if (live == null) return;
+        UUID playerId = player.getUniqueId();
+        InventoryState inventory = inventories.get(playerId);
+        if (inventory == null) return;
+        LinkedHashMap<String, Object> scalar = new LinkedHashMap<>(data);
+        scalar.keySet().removeAll(List.of("inventory", "armor", "offhand", "enderChest"));
+        scalar.put("inventoryRevision", inventory.revision());
+        String fields = gson.toJson(scalar);
+        String identity = gson.toJson(Map.of("playerId", playerId.toString(), "playerName", player.getName(), "online", true));
+        String update = gson.toJson(Map.of("type", "playerData", "reason", reason, "playerId", playerId.toString(), "sampledAt", sampledAt));
+        String facet = gson.toJson(Map.of("facetId", "playerData", "moduleId", getModuleId(), "updatedAt", sampledAt));
+        String prefix = update.substring(0, update.length() - 1) + ",\"dossier\":" + identity.substring(0, identity.length() - 1)
+            + ",\"facets\":{\"playerData\":" + facet.substring(0, facet.length() - 1) + ",\"data\":" + fields.substring(0, fields.length() - 1);
+        long epoch = live.baselineEpochs.computeIfAbsent(playerId, ignored -> ++live.epoch);
+        long version = ++liveSampleVersion;
+        if (live.oneShots.containsKey(playerId)) live.oneShots.put(playerId, version);
+        putLive(session, new LiveKey(playerId, "playerData"), new LiveSample(version, sampledAt,
+            prefix.getBytes(StandardCharsets.UTF_8), null, inventory, epoch));
+    }
+
+    private void sendReplaceable(Session session, UUID playerId, String category, Object payload, long sampledAt, VisualLease lease) {
+        LiveStream live = activeLive(session);
+        if (live == null) {
+            if (lease == null) sendRaw(session, payload);
+            else sendFrame(session, payload, playerId, lease);
+            return;
+        }
+        JsonObject isolated = gson.toJsonTree(payload).getAsJsonObject();
+        isolated.addProperty("sampledAt", sampledAt);
+        putLive(session, new LiveKey(playerId, category), new LiveSample(++liveSampleVersion, sampledAt,
+            gson.toJson(isolated).getBytes(StandardCharsets.UTF_8), lease, null, 0));
+    }
+
+    private void putLive(Session session, LiveKey key, LiveSample sample) {
+        LiveStream live = activeLive(session);
+        if (live == null) return;
+        live.pending.put(key, sample);
+        if (live.prepared != null && live.prepared.selected().containsKey(key)) live.prepared = null;
+        long bytes = 0;
+        for (LiveSample pending : live.pending.values()) {
+            bytes += pending.encoded().length;
+            if (pending.inventory() != null) bytes += pending.inventory().encoded().length;
+        }
+        if (live.pending.size() > 4096 || bytes > Math.max(1L, liveLimit(session)) * 8L) {
+            closeLive(session, 1009, "Pending Player State Exceeds Connection Limit");
+            return;
+        }
+        queueFlush();
+    }
+
+    private int liveLimit(Session session) {
+        return Math.min(Math.min(codec.getMaxEncodedFrameBytes(), codec.getMaxDecompressedPayloadBytes()),
+            session.getConnection().getMaxEncodedFrameBytes()) - 128;
+    }
+
+    private boolean currentSample(Session session, LiveKey key, LiveSample sample) {
+        if (key.playerId() != null) {
+            Player player = Bukkit.getPlayer(key.playerId());
+            if (player == null || !player.isOnline()) return false;
+        }
+        if ("pose".equals(key.category())) {
+            Map<UUID, VisualLease> watched = visualWatches.get(session);
+            return sample.lease() != null && watched != null && sample.lease().equals(watched.get(key.playerId()));
+        }
+        if ("playerData".equals(key.category())) {
+            LiveStream live = activeLive(session);
+            return live != null && (watchedPlayers.getOrDefault(session, Set.of()).contains(key.playerId()) || live.oneShots.containsKey(key.playerId()))
+                && Objects.equals(live.baselineEpochs.get(key.playerId()), sample.epoch());
+        }
+        if ("location".equals(key.category())) {
+            LiveStream live = activeLive(session);
+            return mapSessions.contains(session) || watchedPlayers.getOrDefault(session, Set.of()).contains(key.playerId())
+                || live != null && live.oneShots.containsKey(key.playerId());
+        }
+        if ("status".equals(key.category())) return diagnosticSessions.contains(session);
+        return "roster".equals(key.category()) || streamSessions.contains(session);
+    }
+
+    private byte[] encodeLiveSample(LiveStream live, LiveKey key, LiveSample sample, List<LiveReceipt> receipts) {
+        InventoryState inventory = sample.inventory();
+        if (inventory == null) {
+            receipts.add(new LiveReceipt(key.playerId(), sample.version(), -1, 0, false));
+            return sample.encoded();
+        }
+        boolean baseline = !Objects.equals(live.baselines.get(key.playerId()), inventory.revision());
+        String suffix = ",\"inventoryBaseline\":" + baseline + ",\"inventoryBaseRevision\":\"" + inventory.revision() + "\"";
+        ByteArrayOutputStream value = new ByteArrayOutputStream();
+        value.writeBytes(sample.encoded());
+        value.writeBytes(suffix.getBytes(StandardCharsets.UTF_8));
+        if (baseline) {
+            value.write(',');
+            value.writeBytes(inventory.encoded());
+        }
+        value.writeBytes("}}}}}".getBytes(StandardCharsets.UTF_8));
+        receipts.add(new LiveReceipt(key.playerId(), sample.version(), inventory.revision(), sample.epoch(), baseline));
+        return value.toByteArray();
+    }
+
+    private boolean hasLiveCredit() {
+        for (Map.Entry<Session, LiveStream> entry : liveStreams.entrySet()) {
+            LiveStream live = entry.getValue();
+            if (live.active && entry.getKey().getConnection().isOpen() && live.outstanding.size() < 2 && !live.pending.isEmpty()) return true;
+        }
+        return false;
+    }
+
+    private void closeLive(Session session, int code, String reason) {
+        LiveStream live = liveStreams.get(session);
+        if (live != null) live.terminal = true;
+        removeSubscription(session);
+        session.getConnection().getFrameSender().close(code, reason);
+    }
+
+    private boolean currentCandidate(Session session, LiveStream live, LiveCandidate candidate) {
+        if (candidate.baselineStamp() != live.baselineStamp || candidate.limit() != liveLimit(session)
+            || !candidate.sequence().equals(Long.toString(live.sequence + 1))) return false;
+        for (Map.Entry<LiveKey, Long> entry : candidate.selected().entrySet()) {
+            LiveSample sample = live.pending.get(entry.getKey());
+            if (sample == null || sample.version() != entry.getValue() || !currentSample(session, entry.getKey(), sample)) return false;
+        }
+        return true;
+    }
+
+    private void flushLive(Session session) {
+        LiveStream live = activeLive(session);
+        if (live == null || !session.getConnection().isOpen()) return;
+        while (live.outstanding.size() < 2 && !live.pending.isEmpty()) {
+            if (live.sequence == Long.MAX_VALUE) {
+                closeLive(session, 1011, "Player Stream Sequence Exhausted");
+                return;
+            }
+            if (live.prepared == null || !currentCandidate(session, live, live.prepared)) live.prepared = prepareLive(session, live);
+            LiveCandidate candidate = live.prepared;
+            if (candidate == null || !live.active) return;
+            FrameSender.SendResult result;
+            try {
+                result = session.getConnection().getFrameSender().trySend(candidate.frame());
+            } catch (RuntimeException failure) {
+                closeLive(session, 1011, "Player State Could Not Be Sent");
+                return;
+            }
+            if (result == FrameSender.SendResult.BACKPRESSURED) return;
+            if (result == FrameSender.SendResult.CLOSED) {
+                closeLive(session, 1011, "Player Stream Closed");
+                return;
+            }
+            sentBytes += candidate.frame().length;
+            sentFrames++;
+            live.sequence++;
+            live.outstanding.put(candidate.sequence(), new LiveBatch(candidate.receipts()));
+            for (LiveKey key : candidate.selected().keySet()) live.pending.remove(key);
+            live.prepared = null;
+        }
+    }
+
+    private LiveCandidate prepareLive(Session session, LiveStream live) {
+        long started = System.nanoTime();
+        try {
+            String sequence = Long.toString(live.sequence + 1);
+            List<LiveReceipt> receipts = new ArrayList<>();
+            Map<LiveKey, Long> selected = new LinkedHashMap<>();
+            ByteArrayOutputStream updates = new ByteArrayOutputStream();
+            long sampledAt = Long.MAX_VALUE;
+            int limit = liveLimit(session);
+            for (Map.Entry<LiveKey, LiveSample> entry : new ArrayList<>(live.pending.entrySet())) {
+                if (!currentSample(session, entry.getKey(), entry.getValue())) {
+                    live.pending.remove(entry.getKey());
+                    continue;
+                }
+                List<LiveReceipt> next = new ArrayList<>();
+                byte[] encoded = encodeLiveSample(live, entry.getKey(), entry.getValue(), next);
+                if (encoded.length + 512 > limit) {
+                    closeLive(session, 1009, "Player State Exceeds Live Frame Limit");
+                    return null;
+                }
+                if (!selected.isEmpty() && (selected.size() == 64 || updates.size() + encoded.length + 513 > limit)) break;
+                if (!selected.isEmpty()) updates.write(',');
+                updates.writeBytes(encoded);
+                selected.put(entry.getKey(), entry.getValue().version());
+                receipts.addAll(next);
+                sampledAt = Math.min(sampledAt, entry.getValue().sampledAt());
+            }
+            if (selected.isEmpty()) return null;
+            String prefix = "{\"type\":\"player_tracking_live\",\"version\":1,\"streamId\":\"" + live.id
+                + "\",\"sequence\":\"" + sequence + "\",\"sampledAt\":" + sampledAt + ",\"serverTick\":" + Bukkit.getCurrentTick()
+                + ",\"sentAt\":" + System.currentTimeMillis() + ",\"updates\":[";
+            ByteArrayOutputStream payload = new ByteArrayOutputStream();
+            payload.writeBytes(prefix.getBytes(StandardCharsets.UTF_8));
+            payload.writeBytes(updates.toByteArray());
+            payload.writeBytes("]}".getBytes(StandardCharsets.UTF_8));
+            DataMessage message = new DataMessage();
+            message.setChannel(channelId);
+            message.setPayload(payload.toByteArray());
+            byte[] frame = codec.encodeFrame(message, channelId, true);
+            if (frame.length > session.getConnection().getMaxEncodedFrameBytes()) {
+                closeLive(session, 1009, "Player State Exceeds Connection Limit");
+                return null;
+            }
+            return new LiveCandidate(sequence, Map.copyOf(selected), List.copyOf(receipts), live.baselineStamp, limit, frame);
+        } catch (RuntimeException failure) {
+            closeLive(session, 1011, "Player State Could Not Be Encoded");
+            return null;
+        } finally {
+            recordEncoding(started);
+        }
     }
 
     private void send(Session session, PlayerTrackingUpdate update) {
@@ -2132,6 +2734,10 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         for (Map<UUID, VisualLease> watched : visualWatches.values()) subscriptions += watched.size();
         int pending = pendingLiveBroadcasts.size();
         for (List<PendingFrame> frames : pendingFrames.values()) pending += frames.size();
+        for (LiveStream live : liveStreams.values()) {
+            pending += live.pending.size();
+            for (LiveBatch batch : live.outstanding.values()) pending += batch.receipts().size();
+        }
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("type", "player_stream_status");
         data.put("version", 1);
@@ -2145,7 +2751,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         data.put("subscriptions", subscriptions);
         data.put("pendingUpdates", pending);
         resetMetrics(now);
-        for (Session session : diagnosticSessions) sendRaw(session, data);
+        long sampledAt = System.currentTimeMillis();
+        for (Session session : diagnosticSessions) sendReplaceable(session, null, "status", data, sampledAt, null);
     }
 
     private void resetMetrics(long now) {
@@ -2153,13 +2760,37 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         captureNanos = capturePeak = captureCount = encodeNanos = encodePeak = encodeCount = sentBytes = sentFrames = 0;
     }
 
+    private static final class LiveStream {
+        private final String id = UUID.randomUUID().toString();
+        private final Map<LiveKey, LiveSample> pending = new LinkedHashMap<>();
+        private final Map<String, LiveBatch> outstanding = new LinkedHashMap<>();
+        private final Map<UUID, Long> baselines = new HashMap<>();
+        private final Map<UUID, Long> baselineEpochs = new HashMap<>();
+        private final Set<UUID> resyncing = ConcurrentHashMap.newKeySet();
+        private final Set<UUID> dossiers = ConcurrentHashMap.newKeySet();
+        private final Map<UUID, Long> oneShots = new HashMap<>();
+        private LiveCandidate prepared;
+        private long sequence;
+        private long epoch;
+        private long baselineStamp;
+        private boolean active;
+        private boolean terminal;
+    }
+
+    private record LiveKey(UUID playerId, String category) {}
+    private record LiveSample(long version, long sampledAt, byte[] encoded, VisualLease lease, InventoryState inventory, long epoch) {}
+    private record LiveReceipt(UUID playerId, long version, long revision, long epoch, boolean baseline) {}
+    private record LiveBatch(List<LiveReceipt> receipts) {}
+    private record LiveAck(String streamId, String sequence, boolean applied) {}
+    private record LiveCandidate(String sequence, Map<LiveKey, Long> selected, List<LiveReceipt> receipts,
+                                 long baselineStamp, int limit, byte[] frame) {}
     private record VisualLease(long sequence, long startedNanos) {}
     private record PendingFrame(Object payload, UUID visualPlayer, VisualLease visualLease) {}
     private record PendingLive(Player player, int tick) {}
     private record PendingContainer(Player player, InventoryView view, Component title, int tick) {}
 
     private record ItemState(ItemStack[] slots, List<Map<String, Object>> encoded, List<Map<String, Object>> items) {}
-    private record InventoryState(ItemState storage, ItemState armor, ItemState offhand, ItemState ender) {}
+    private record InventoryState(ItemState storage, ItemState armor, ItemState offhand, ItemState ender, long revision, byte[] encoded) {}
 
     private static final class ContainerState {
         private final InventoryView view;

@@ -346,7 +346,7 @@ public final class ExtensionRegistryActivation {
         Map<String, ? extends ExtensionLifecycle> values
     ) {
         Objects.requireNonNull(values, "Extension lifecycles are required");
-        Map<String, ExtensionLifecycle> result = new java.util.LinkedHashMap<>();
+        Map<String, ExtensionLifecycle> result = new LinkedHashMap<>();
         values.forEach((pluginId, lifecycle) -> {
             if (pluginId == null || pluginId.isBlank() || lifecycle == null || !pluginId.equals(lifecycle.extensionId())) {
                 throw new IllegalArgumentException("Extension lifecycle entries require an ID and state");
@@ -406,7 +406,7 @@ public final class ExtensionRegistryActivation {
             this.events = copy(events, detachedAdapters);
             this.flowRegistry = copy(flowRegistry, detachedHandlers);
             this.extensionLifecycles = copyExtensionLifecycles(extensionLifecycles);
-            fingerprint = Map.copyOf(fingerprint());
+            fingerprint = createFingerprint();
         }
 
         private State(State previous,
@@ -466,6 +466,22 @@ public final class ExtensionRegistryActivation {
 
         public OptionCatalogRegistry optionCatalogs() {
             return copy(optionCatalogs);
+        }
+
+        OptionCatalogProvider optionCatalogProvider(String sourceId) {
+            return optionCatalogs.provider(sourceId);
+        }
+
+        List<OptionCatalogProvider> optionCatalogProviders() {
+            return optionCatalogs.providers();
+        }
+
+        List<OptionCatalogRegistry.RegistrationDiagnostic> optionCatalogDiagnostics() {
+            return optionCatalogs.diagnostics();
+        }
+
+        OptionCatalogRegistry.ResolvedCapture resolveOptionCatalogCapture(String sourceId, OptionCatalogQuery query) {
+            return optionCatalogs.resolveCapture(sourceId, query);
         }
 
         public RuntimeDataRegistry runtimeData() {
@@ -591,6 +607,10 @@ public final class ExtensionRegistryActivation {
         }
 
         public Map<String, Object> fingerprint() {
+            return fingerprint;
+        }
+
+        private Map<String, Object> createFingerprint() {
             Map<String, Object> result = new LinkedHashMap<>();
             result.put("extensionLifecycles", sorted(extensionLifecycles.entrySet().stream()
                 .map(entry -> entry.getKey() + ":" + incarnationFingerprint(entry.getValue())).toList()));
@@ -638,7 +658,7 @@ public final class ExtensionRegistryActivation {
         }
 
         private static String nodeFingerprint(NodeDefinition definition) {
-            Map<String, Object> fields = new java.util.LinkedHashMap<>();
+            Map<String, Object> fields = new LinkedHashMap<>();
             fields.put("id", definition.getId());
             fields.put("owner", definition.getOwner());
             fields.put("displayName", definition.getDisplayName());
@@ -682,7 +702,7 @@ public final class ExtensionRegistryActivation {
             if (mapping == null) {
                 return "";
             }
-            Map<String, Object> fields = new java.util.LinkedHashMap<>();
+            Map<String, Object> fields = new LinkedHashMap<>();
             fields.put("sourceSchemaVersion", mapping.sourceSchemaVersion());
             fields.put("targetSchemaVersion", mapping.targetSchemaVersion());
             fields.put("complete", mapping.complete());
@@ -691,7 +711,7 @@ public final class ExtensionRegistryActivation {
         }
 
         private static String pinMigrationFingerprint(NodeDefinition.PinMigrationMapping mapping) {
-            Map<String, Object> fields = new java.util.LinkedHashMap<>();
+            Map<String, Object> fields = new LinkedHashMap<>();
             fields.put("sourcePinId", mapping.sourcePinId().value());
             fields.put("targetPinId", mapping.targetPinId().value());
             fields.put("direction", mapping.direction().name());
@@ -704,7 +724,7 @@ public final class ExtensionRegistryActivation {
             if (availability == null) {
                 return "";
             }
-            Map<String, Object> fields = new java.util.LinkedHashMap<>();
+            Map<String, Object> fields = new LinkedHashMap<>();
             fields.put("plugin", availability.getPlugin());
             fields.put("platform", availability.getPlatform());
             fields.put("minVersion", availability.getMinVersion());
@@ -714,7 +734,7 @@ public final class ExtensionRegistryActivation {
         private static String pinFingerprint(NodeDefinition.PinDefinition pin) {
             NodeDefinition.PinConstraints constraints = pin.getConstraints();
             NodeDefinition.RepeatablePin repeatable = pin.getRepeatable();
-            Map<String, Object> fields = new java.util.LinkedHashMap<>();
+            Map<String, Object> fields = new LinkedHashMap<>();
             fields.put("name", pin.getName());
             fields.put("displayName", pin.getDisplayName());
             fields.put("runtimeName", pin.getRuntimeName());
@@ -738,7 +758,7 @@ public final class ExtensionRegistryActivation {
             if (repeatable == null) {
                 return "";
             }
-            Map<String, Object> fields = new java.util.LinkedHashMap<>();
+            Map<String, Object> fields = new LinkedHashMap<>();
             fields.put("groupId", repeatable.getGroupId());
             fields.put("minItems", repeatable.getMinItems());
             fields.put("maxItems", repeatable.getMaxItems());
@@ -750,7 +770,7 @@ public final class ExtensionRegistryActivation {
             if (constraints == null) {
                 return "";
             }
-            Map<String, Object> fields = new java.util.LinkedHashMap<>();
+            Map<String, Object> fields = new LinkedHashMap<>();
             fields.put("min", constraints.getMin());
             fields.put("max", constraints.getMax());
             fields.put("step", constraints.getStep());
@@ -794,7 +814,7 @@ public final class ExtensionRegistryActivation {
                     .map(entry -> canonical(entry.getKey()) + "=" + canonical(entry.getValue()))
                     .collect(java.util.stream.Collectors.joining(",", "{", "}"));
             }
-            if (value instanceof java.util.Set<?> set) {
+            if (value instanceof Set<?> set) {
                 return set.stream().map(State::canonical).sorted()
                     .collect(java.util.stream.Collectors.joining(",", "[", "]"));
             }

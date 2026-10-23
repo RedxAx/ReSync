@@ -105,9 +105,9 @@ public class OptionCatalogRegistry {
     }
 
     public OptionCatalogProvider provider(String sourceId) {
-        OptionCatalogRegistry activeRegistry = activeRegistry();
-        if (activeRegistry != this) {
-            return activeRegistry.provider(sourceId);
+        ExtensionRegistryActivation current = activation;
+        if (current != null) {
+            return current.snapshot().optionCatalogProvider(sourceId);
         }
         if (sourceId == null) {
             return null;
@@ -116,17 +116,13 @@ public class OptionCatalogRegistry {
     }
 
     public boolean contains(String sourceId) {
-        OptionCatalogRegistry activeRegistry = activeRegistry();
-        if (activeRegistry != this) {
-            return activeRegistry.contains(sourceId);
-        }
         return provider(sourceId) != null;
     }
 
     public List<OptionCatalogProvider> providers() {
-        OptionCatalogRegistry activeRegistry = activeRegistry();
-        if (activeRegistry != this) {
-            return activeRegistry.providers();
+        ExtensionRegistryActivation current = activation;
+        if (current != null) {
+            return current.snapshot().optionCatalogProviders();
         }
         return providers.values().stream().sorted(Comparator.comparing(OptionCatalogProvider::sourceId, String.CASE_INSENSITIVE_ORDER)).toList();
     }
@@ -141,7 +137,7 @@ public class OptionCatalogRegistry {
             return resolveCaptureLocal(sourceId, query);
         }
         ExtensionRegistryActivation.State state = current.snapshot();
-        ResolvedCapture resolved = state.optionCatalogs().resolveCaptureLocal(sourceId, query);
+        ResolvedCapture resolved = state.resolveOptionCatalogCapture(sourceId, query);
         if (current.snapshot() != state) {
             throw new CaptureUnavailable("invalidated", "Option catalog provider changed during capture: " + sourceId);
         }
@@ -168,9 +164,9 @@ public class OptionCatalogRegistry {
     }
 
     public List<RegistrationDiagnostic> diagnostics() {
-        OptionCatalogRegistry activeRegistry = activeRegistry();
-        if (activeRegistry != this) {
-            return activeRegistry.diagnostics();
+        ExtensionRegistryActivation current = activation;
+        if (current != null) {
+            return current.snapshot().optionCatalogDiagnostics();
         }
         return List.copyOf(diagnostics);
     }
@@ -240,11 +236,6 @@ public class OptionCatalogRegistry {
 
     private String normalize(String sourceId) {
         return sourceId.toLowerCase(Locale.ROOT);
-    }
-
-    private OptionCatalogRegistry activeRegistry() {
-        ExtensionRegistryActivation current = activation;
-        return current != null ? current.snapshot().optionCatalogs() : this;
     }
 
     public record RegistrationDiagnostic(String code, String sourceId, String message) {

@@ -14,7 +14,6 @@ import restudio.resync.core.ConnectionInfo;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.protocol.Codec;
 import restudio.resync.protocol.FrameSender;
-import restudio.resync.protocol.MessageType;
 import restudio.resync.server.ReSyncServer;
 import restudio.resync.server.TemporaryLifecycleDiagnostics;
 
@@ -42,8 +41,9 @@ public class ReSyncPluginMessageBridge implements PluginMessageListener, Listene
     private static final long HELLO_TIMEOUT_NANOS = 10_000_000_000L;
     private static final int MAX_OUTBOUND_QUEUE_PACKETS = 256;
     private static final long MAX_OUTBOUND_QUEUE_BYTES = 4L * 1024L * 1024L;
-    private static final int MAX_BULK_QUEUE_PACKETS = 192;
-    private static final long MAX_BULK_QUEUE_BYTES = 3L * 1024L * 1024L;
+    private static final int MAX_BULK_QUEUE_PACKETS = 64;
+    private static final long MAX_BULK_QUEUE_BYTES = 96L * 1024L;
+    private static final int MAX_BULK_FRAME_BYTES = 32 * 1024;
     private static final int MAX_DRAIN_PACKETS = 24;
     private static final long MAX_DRAIN_BYTES = 384L * 1024L;
     private static final long MAX_DRAIN_NANOS = 2_000_000L;
@@ -230,17 +230,27 @@ public class ReSyncPluginMessageBridge implements PluginMessageListener, Listene
             sender = new FrameSender() {
                 @Override
                 public void send(byte[] frame) {
-                    if (tryEnqueueOutbound(session, generation, ReSyncBridgeEnvelope.DATA, frame) != FrameSender.SendResult.ACCEPTED) {
-                        requestClose(session, generation, "Bridge output unavailable", false);
-                        if (Bukkit.isPrimaryThread()) {
-                            completeClose(session);
-                        }
+                    FrameSender.SendResult result = tryEnqueueOutbound(session, generation, ReSyncBridgeEnvelope.DATA, frame);
+                    if (result != FrameSender.SendResult.ACCEPTED) {
+                        String reason = result == FrameSender.SendResult.BACKPRESSURED ? "Bridge Output Queue Full" : "Bridge Output Unavailable";
+                        requestClose(session, generation, reason, true);
+                        throw new IllegalStateException("Bridge Output Was Not Admitted");
                     }
                 }
 
                 @Override
                 public FrameSender.SendResult trySend(byte[] frame) {
                     return tryEnqueueOutbound(session, generation, ReSyncBridgeEnvelope.DATA, frame);
+                }
+
+                @Override
+                public FrameSender.SendResult trySendBulk(byte[] frame) {
+                    return tryEnqueueOutbound(session, generation, ReSyncBridgeEnvelope.DATA, frame, OutboundPriority.BULK);
+                }
+
+                @Override
+                public int getMaxBulkEncodedFrameBytes() {
+                    return MAX_BULK_FRAME_BYTES;
                 }
 
                 @Override
@@ -501,6 +511,11 @@ public class ReSyncPluginMessageBridge implements PluginMessageListener, Listene
     }
 
     private FrameSender.SendResult tryEnqueueOutbound(BridgeSession session, long expectedGeneration, byte type, byte[] payload) {
+        return tryEnqueueOutbound(session, expectedGeneration, type, payload, OutboundPriority.CONTROL);
+    }
+
+    private FrameSender.SendResult tryEnqueueOutbound(BridgeSession session, long expectedGeneration, byte type,
+                                                     byte[] payload, OutboundPriority priority) {
         List<OutboundPacket> packets;
         synchronized (session.activationFence) {
             if (session.state.get() != BridgeSessionState.OPEN || session.generation.get() != expectedGeneration) {
@@ -512,7 +527,10 @@ public class ReSyncPluginMessageBridge implements PluginMessageListener, Listene
                 return FrameSender.SendResult.CLOSED;
             }
             try {
-                packets = encodeOutbound(session, expectedGeneration, type, payload);
+                if (priority == OutboundPriority.BULK && (payload == null || payload.length > MAX_BULK_FRAME_BYTES)) {
+                    return FrameSender.SendResult.CLOSED;
+                }
+                packets = encodeOutbound(session, expectedGeneration, type, payload, priority);
             } catch (RuntimeException exception) {
                 TemporaryLifecycleDiagnostics.event("bridge_backpressure", 0L,
                     TemporaryLifecycleDiagnostics.with(TemporaryLifecycleDiagnostics.identity(null, "bridge", null,
@@ -534,9 +552,13 @@ public class ReSyncPluginMessageBridge implements PluginMessageListener, Listene
     }
 
     private List<OutboundPacket> encodeOutbound(BridgeSession session, long generation, byte type, byte[] payload) {
+        return encodeOutbound(session, generation, type, payload, OutboundPriority.CONTROL);
+    }
+
+    private List<OutboundPacket> encodeOutbound(BridgeSession session, long generation, byte type, byte[] payload,
+                                                OutboundPriority priority) {
         List<OutboundPacket> packets = new ArrayList<>();
         int sequence = session.sequence.getAndIncrement();
-        OutboundPriority priority = outboundPriority(type, payload);
         session.chunker.send(session.sessionId, sequence, type, payload,
             envelope -> packets.add(new OutboundPacket(generation, type, priority, envelope.encode())));
         return packets;
@@ -553,10 +575,16 @@ public class ReSyncPluginMessageBridge implements PluginMessageListener, Listene
                 bulkBytes += packet.encoded().length;
             }
         }
-        if (packets.size() > MAX_OUTBOUND_QUEUE_PACKETS - session.outbound.size()
-            || bytes > MAX_OUTBOUND_QUEUE_BYTES - session.outboundBytes
-            || bulkPackets > MAX_BULK_QUEUE_PACKETS - session.bulkPackets
-            || bulkBytes > MAX_BULK_QUEUE_BYTES - session.bulkBytes) {
+        OutboundPacket inFlight = session.inFlight;
+        int pendingPackets = session.outbound.size() + (inFlight == null ? 0 : 1);
+        long pendingBytes = session.outboundBytes + (inFlight == null ? 0L : inFlight.encoded().length);
+        boolean bulkInFlight = inFlight != null && inFlight.priority() == OutboundPriority.BULK;
+        int pendingBulkPackets = session.bulkPackets + (bulkInFlight ? 1 : 0);
+        long pendingBulkBytes = session.bulkBytes + (bulkInFlight ? inFlight.encoded().length : 0L);
+        if (packets.size() > MAX_OUTBOUND_QUEUE_PACKETS - pendingPackets
+            || bytes > MAX_OUTBOUND_QUEUE_BYTES - pendingBytes
+            || bulkPackets > MAX_BULK_QUEUE_PACKETS - pendingBulkPackets
+            || bulkBytes > MAX_BULK_QUEUE_BYTES - pendingBulkBytes) {
             return false;
         }
         session.outbound.addAll(packets);
@@ -571,18 +599,6 @@ public class ReSyncPluginMessageBridge implements PluginMessageListener, Listene
         session.outboundBytes = 0L;
         session.bulkPackets = 0;
         session.bulkBytes = 0L;
-    }
-
-    private OutboundPriority outboundPriority(byte bridgeType, byte[] payload) {
-        if (bridgeType != ReSyncBridgeEnvelope.DATA || payload == null || payload.length < 2) {
-            return OutboundPriority.CONTROL;
-        }
-        try {
-            MessageType messageType = MessageType.fromValue(payload[1]);
-            return messageType == MessageType.DATA ? OutboundPriority.BULK : OutboundPriority.CONTROL;
-        } catch (RuntimeException exception) {
-            return OutboundPriority.CONTROL;
-        }
     }
 
     private boolean scheduleDrain(BridgeSession session) {

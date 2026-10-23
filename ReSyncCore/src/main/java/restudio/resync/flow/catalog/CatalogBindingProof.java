@@ -83,8 +83,7 @@ public interface CatalogBindingProof {
                         .filter(provider -> provider.state() == RuntimeProviderState.ACTIVE)
                         .isPresent())
                     .map(RuntimeBinding::descriptor)
-                    .map(CatalogBindingProof::runtimeOperation)
-                    .map(RuntimeOperationDescriptor::executionFingerprint);
+                    .map(RuntimeBindingDescriptor::definitionFingerprint);
             }
 
             @Override
@@ -92,11 +91,6 @@ public interface CatalogBindingProof {
                 return Optional.of(snapshot.bindingManifestHash());
             }
         };
-    }
-
-    private static RuntimeOperationDescriptor runtimeOperation(RuntimeBindingDescriptor descriptor) {
-        return new RuntimeOperationDescriptor(descriptor.capability(), descriptor.operation(), descriptor.pins(),
-            descriptor.semantics(), descriptor.unknown());
     }
 
     static CatalogBindingProof fixed(Map<RuntimeBindingKey, ContentHash> fingerprints) {

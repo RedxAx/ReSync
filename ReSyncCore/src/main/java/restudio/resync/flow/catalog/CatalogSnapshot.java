@@ -1,5 +1,6 @@
 package restudio.resync.flow.catalog;
 
+import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.flow.diagnostic.Diagnostic;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.ContentHash;
@@ -10,6 +11,7 @@ import restudio.resync.flow.inspector.InspectorDescriptor;
 import restudio.resync.flow.inspector.InspectorOptionSource;
 import restudio.resync.flow.inspector.InspectorValidationRule;
 import restudio.resync.flow.runtime.RuntimeOperationDescriptor;
+import restudio.resync.flow.runtime.RuntimeBindingKey;
 import restudio.resync.flow.type.ConversionGraph;
 import restudio.resync.flow.type.TypeDescriptor;
 
@@ -19,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -48,6 +51,8 @@ public final class CatalogSnapshot {
     private final List<CatalogProvenance> provenance;
     private final List<Diagnostic> diagnostics;
     private final String canonicalContent;
+    private volatile byte[] encodedContent;
+    private volatile JsonValue.JsonObject authoringSections;
     private final Map<ContractRef<?>, CatalogOwned<CatalogNodeDescriptor>> definitionsByKey;
     private final Map<ContractRef<?>, CatalogOwned<InspectorDescriptor>> inspectorsByKey;
     private final Map<ContractRef<?>, CatalogOwned<CatalogCapabilityDescriptor>> capabilitiesByKey;
@@ -55,6 +60,7 @@ public final class CatalogSnapshot {
     private final Map<ContractRef<?>, CatalogOwned<InspectorValidationRule>> validatorsByKey;
     private final Map<ContractRef<?>, CatalogOwned<InspectorCapability>> editorsByKey;
     private final Map<ContractRef<?>, CatalogOwned<InspectorCapability>> previewsByKey;
+    private final Map<RuntimeBindingKey, RuntimeOperationDescriptor> runtimeByKey;
 
     public CatalogSnapshot(long generation, CatalogVersion contractVersion, ContentHash contentChecksum, ContentHash bindingManifestHash, Set<ContractRef<CapabilityId>> minimumClientCapabilities, List<CatalogContribution> contributions, List<CatalogOwned<CatalogNodeDescriptor>> definitions, List<CatalogOwned<TypeDescriptor>> types, List<CatalogOwned<ConversionGraph.ConversionEdge>> conversions, List<CatalogOwned<CatalogCategoryDescriptor>> categories, List<CatalogOwned<InspectorDescriptor>> inspectors, List<CatalogOwned<CatalogCapabilityDescriptor>> capabilities, List<CatalogOwned<RuntimeOperationDescriptor>> runtimeRequirements, List<CatalogOwned<CatalogMigrationEdge>> migrations, List<CatalogProvenance> provenance, List<Diagnostic> diagnostics, String canonicalContent) {
         this(generation, contractVersion, contentChecksum, bindingManifestHash, minimumClientCapabilities, contributions, definitions, types, conversions, categories, inspectors, capabilities, runtimeRequirements, List.of(), List.of(), List.of(), List.of(), migrations, provenance, diagnostics, canonicalContent);
@@ -103,6 +109,7 @@ public final class CatalogSnapshot {
         this.validatorsByKey = index(this.validators);
         this.editorsByKey = index(this.editors);
         this.previewsByKey = index(this.previews);
+        this.runtimeByKey = runtimeIndex(this.runtimeRequirements);
     }
 
     CatalogSnapshot(long generation, CatalogVersion contractVersion,
@@ -143,6 +150,7 @@ public final class CatalogSnapshot {
         this.validatorsByKey = index(this.validators);
         this.editorsByKey = index(this.editors);
         this.previewsByKey = index(this.previews);
+        this.runtimeByKey = runtimeIndex(this.runtimeRequirements);
     }
 
     public static CatalogSnapshot empty(CatalogVersion contractVersion) {
@@ -173,7 +181,32 @@ public final class CatalogSnapshot {
     public List<CatalogProvenance> provenance() { return provenance; }
     public List<Diagnostic> diagnostics() { return diagnostics; }
     public String canonicalContent() { return canonicalContent; }
-    public byte[] canonicalBytes() { return canonicalContent.getBytes(StandardCharsets.UTF_8).clone(); }
+
+    public JsonValue.JsonObject authoringSections() {
+        JsonValue.JsonObject retained = authoringSections;
+        if (retained != null) {
+            return retained;
+        }
+        synchronized (this) {
+            if (authoringSections == null) {
+                authoringSections = CatalogCanonicalizer.authoringSections(contributions);
+            }
+            return authoringSections;
+        }
+    }
+    public byte[] canonicalBytes() {
+        byte[] current = encodedContent;
+        if (current == null) {
+            synchronized (this) {
+                current = encodedContent;
+                if (current == null) {
+                    current = canonicalContent.getBytes(StandardCharsets.UTF_8);
+                    encodedContent = current;
+                }
+            }
+        }
+        return current.clone();
+    }
 
     public CatalogSnapshot withGeneration(long generation) {
         if (generation < 1L) {
@@ -192,6 +225,16 @@ public final class CatalogSnapshot {
     public Optional<CatalogOwned<InspectorValidationRule>> validator(ContractRef<?> key) { return Optional.ofNullable(validatorsByKey.get(key)); }
     public Optional<CatalogOwned<InspectorCapability>> editor(ContractRef<?> key) { return Optional.ofNullable(editorsByKey.get(key)); }
     public Optional<CatalogOwned<InspectorCapability>> preview(ContractRef<?> key) { return Optional.ofNullable(previewsByKey.get(key)); }
+
+    public Optional<RuntimeOperationDescriptor> runtimeRequirement(RuntimeBindingKey key) {
+        return Optional.ofNullable(runtimeByKey.get(Objects.requireNonNull(key, "Runtime binding key is required")));
+    }
+
+    private static Map<RuntimeBindingKey, RuntimeOperationDescriptor> runtimeIndex(List<CatalogOwned<RuntimeOperationDescriptor>> requirements) {
+        Map<RuntimeBindingKey, RuntimeOperationDescriptor> result = new LinkedHashMap<>();
+        requirements.forEach(value -> result.putIfAbsent(value.descriptor().key(), value.descriptor()));
+        return Map.copyOf(result);
+    }
 
     private CatalogSnapshot(CatalogSnapshot source, long generation) {
         this.generation = generation;
@@ -215,6 +258,7 @@ public final class CatalogSnapshot {
         this.provenance = source.provenance;
         this.diagnostics = source.diagnostics;
         this.canonicalContent = CatalogCanonicalizer.rebaseSnapshotGeneration(source.canonicalContent, generation);
+        this.authoringSections = source.authoringSections;
         this.definitionsByKey = source.definitionsByKey;
         this.inspectorsByKey = source.inspectorsByKey;
         this.capabilitiesByKey = source.capabilitiesByKey;
@@ -222,6 +266,7 @@ public final class CatalogSnapshot {
         this.validatorsByKey = source.validatorsByKey;
         this.editorsByKey = source.editorsByKey;
         this.previewsByKey = source.previewsByKey;
+        this.runtimeByKey = source.runtimeByKey;
     }
 
     private static <T> List<T> immutable(Collection<T> values) {

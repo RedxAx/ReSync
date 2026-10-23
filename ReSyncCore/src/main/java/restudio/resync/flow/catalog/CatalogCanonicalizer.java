@@ -1,6 +1,7 @@
 package restudio.resync.flow.catalog;
 
 import restudio.resync.flow.canonical.CanonicalJson;
+import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.flow.canonical.CanonicalLimits;
 import restudio.resync.flow.diagnostic.Diagnostic;
 import restudio.resync.flow.identity.ContentHash;
@@ -67,6 +68,20 @@ public final class CatalogCanonicalizer {
 
     public static String canonicalContribution(CatalogContribution contribution) {
         return canonical(canonicalContributionObject(Objects.requireNonNull(contribution, "contribution")));
+    }
+
+    static JsonValue.JsonObject authoringSections(Collection<CatalogContribution> contributions) {
+        Map<String, List<Object>> sections = new LinkedHashMap<>();
+        for (String field : List.of("types", "conversions", "categories", "optionSources", "validators", "editors", "previews", "capabilities")) {
+            sections.put(field, new ArrayList<>());
+        }
+        for (CatalogContribution contribution : contributions) {
+            Map<String, Object> projection = contribution.startupData().projection();
+            sections.forEach((field, values) -> addOwnedProjection(values, contribution.ownerId(), projection, field));
+        }
+        Map<String, Object> fields = new LinkedHashMap<>();
+        sections.forEach((field, values) -> fields.put(field, sorted(values)));
+        return (JsonValue.JsonObject) CanonicalJson.parseTree(canonical(fields), CATALOG_LIMITS);
     }
 
     static StartupContracts startupContracts(CatalogContribution contribution) {
@@ -232,6 +247,42 @@ public final class CatalogCanonicalizer {
             return content;
         }
         return content.substring(0, valueStart) + replacement + content.substring(valueEnd);
+    }
+
+    static String compactSnapshotContent(String canonicalContent) {
+        int start = topLevelField(canonicalContent, "definitions");
+        int end = topLevelField(canonicalContent, "diagnostics");
+        if (end <= start) {
+            throw new IllegalArgumentException("Catalog snapshot fields are not in canonical order");
+        }
+        return canonicalContent.substring(0, start) + canonicalContent.substring(end);
+    }
+
+    static Map<String, Object> expandSnapshotContent(Map<?, ?> snapshot) {
+        if (snapshot.containsKey("definitions") || !(snapshot.get("contributions") instanceof List<?> contributions)) {
+            throw new IllegalArgumentException("Compact catalog snapshot is invalid");
+        }
+        List<Object> definitions = new ArrayList<>();
+        for (Object value : contributions) {
+            if (!(value instanceof Map<?, ?> contribution) || !(contribution.get("ownerId") instanceof String owner)
+                || !(contribution.get("definitions") instanceof List<?> nodes)) {
+                throw new IllegalArgumentException("Compact catalog contribution is invalid");
+            }
+            OwnerId.of(owner);
+            for (Object node : nodes) {
+                if (!(node instanceof Map<?, ?> descriptor) || descriptor.containsKey("ownerId")) {
+                    throw new IllegalArgumentException("Compact catalog definition is invalid");
+                }
+                Map<String, Object> fields = new LinkedHashMap<>();
+                descriptor.forEach((key, entry) -> fields.put((String) key, entry));
+                fields.put("ownerId", owner);
+                definitions.add(prepared(fields));
+            }
+        }
+        Map<String, Object> fields = new LinkedHashMap<>();
+        snapshot.forEach((key, value) -> fields.put((String) key, value));
+        fields.put("definitions", sorted(definitions));
+        return fields;
     }
 
     private static int topLevelField(String json, String field) {

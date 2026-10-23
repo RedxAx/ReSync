@@ -1,8 +1,11 @@
 package restudio.resync.flow.protocol;
 
 import restudio.resync.flow.canonical.CanonicalJson;
+import restudio.resync.flow.cache.CatalogCacheKey;
+import restudio.resync.flow.catalog.CatalogVersion;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.ContractRef;
+import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.OperationId;
 import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.ResourceTypeId;
@@ -17,27 +20,39 @@ import java.util.Set;
 import java.util.UUID;
 
 public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, long expectedRevision,
-                                     UUID mutationId, CanonicalPayload<Map<String, Object>> payload) {
+                                     UUID mutationId, CanonicalPayload<Map<String, Object>> payload, Resolution resolution) {
     private static final OwnerId OWNER = OwnerId.of("restudio.resync");
     public static final ContractRef<CapabilityId> CAPABILITY = ContractRef.of(OWNER, CapabilityId.of("resource_authoring"));
     public static final ContractRef<OperationId> OPERATION = ContractRef.of(OWNER, OperationId.of("resource.authoring"));
     public static final ContractRef<ResourceTypeId> TYPE = ContractRef.of(OWNER, ResourceTypeId.of("resource.authoring"));
     public static final int MAX_PAYLOAD_BYTES = 131072;
+    public static final String NO_ADMISSION = "RESOURCE_MUTATION_NOT_ADMITTED";
     private static final Set<String> GRAPH_TYPES = Set.of("flow", "function", "command");
+
+    public ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, long expectedRevision,
+                                  UUID mutationId, CanonicalPayload<Map<String, Object>> payload) {
+        this(kind, resource, expectedRevision, mutationId, payload, null);
+    }
 
     public ResourceAuthoringQuery {
         Objects.requireNonNull(kind, "kind");
         Objects.requireNonNull(resource, "resource");
         Objects.requireNonNull(mutationId, "mutationId");
-        if (!OWNER.equals(resource.owner()) || !GRAPH_TYPES.contains(resource.resourceType().value())
+        boolean validation = kind == Kind.CREATE || kind == Kind.SAVE;
+        if (!OWNER.equals(resource.owner()) || validation && !GRAPH_TYPES.contains(resource.resourceType().value())
             || expectedRevision < 0 || expectedRevision == Long.MAX_VALUE) {
             throw new IllegalArgumentException("Invalid graph identity");
         }
-        if ((kind != Kind.STATUS && payload == null) || (kind == Kind.STATUS && payload != null)) {
+        if (validation != (payload != null) || (kind == Kind.RESOLVE) != (resolution != null)) {
             throw new IllegalArgumentException("Validation requires a payload and status requires none");
         }
         if (payload != null && CanonicalJson.canonicalBytes(payload.value()).length > MAX_PAYLOAD_BYTES) {
             throw new IllegalArgumentException("Graph payload is too large");
+        }
+        if (resolution != null && (resource.canonicalText().length() > 2048 || !resource.serverId().equals(resolution.catalogKey().serverId())
+            || resolution.source() != null && (!resource.serverId().equals(resolution.source().serverId())
+                || !resource.owner().equals(resolution.source().owner())))) {
+            throw new IllegalArgumentException("Original mutation belongs to another server");
         }
     }
 
@@ -50,6 +65,17 @@ public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, 
             values.put("payload", payload.value());
             values.put("payloadHash", payload.checksum().canonicalText());
         }
+        if (resolution != null) {
+            values.put("originalClientId", resolution.clientId());
+            values.put("originalRequestId", resolution.requestId().toString());
+            values.put("originalEpoch", Long.toString(resolution.authorityEpoch()));
+            values.put("originalContract", resolution.contractVersion().toString());
+            values.put("originalCatalog", resolution.catalogKey().canonicalText());
+            values.put("originalOperation", resolution.operation().name());
+            values.put("originalSource", resolution.source() == null ? "" : resolution.source().canonicalText());
+            values.put("originalActivation", resolution.activationState() == null ? "" : resolution.activationState().wireName());
+            values.put("originalFingerprint", resolution.fingerprint().canonicalText());
+        }
         return new ProtocolBody.ControlRequest(kind.name().toLowerCase(Locale.ROOT), values, Map.of());
     }
 
@@ -60,14 +86,17 @@ public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, 
             throw new IllegalArgumentException("Unexpected authoring query fields");
         }
         Map<String, Object> values = body.values();
-        Set<String> allowed = kind == Kind.STATUS
-            ? Set.of("resource", "expectedRevision", "mutationId")
-            : Set.of("resource", "expectedRevision", "mutationId", "payload", "payloadHash");
+        Set<String> allowed = switch (kind) {
+            case STATUS -> Set.of("resource", "expectedRevision", "mutationId");
+            case RESOLVE -> Set.of("resource", "expectedRevision", "mutationId", "originalClientId", "originalRequestId",
+                "originalEpoch", "originalContract", "originalCatalog", "originalOperation", "originalSource", "originalActivation", "originalFingerprint");
+            case CREATE, SAVE -> Set.of("resource", "expectedRevision", "mutationId", "payload", "payloadHash");
+        };
         if (!allowed.equals(values.keySet())) {
             throw new IllegalArgumentException("Unexpected authoring query fields");
         }
         CanonicalPayload<Map<String, Object>> payload = null;
-        if (kind != Kind.STATUS) {
+        if (kind == Kind.CREATE || kind == Kind.SAVE) {
             if (!(values.get("payload") instanceof Map<?, ?> raw)) {
                 throw new IllegalArgumentException("Payload is required");
             }
@@ -79,8 +108,60 @@ public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, 
             }
         }
         return new ResourceAuthoringQuery(kind, ServerResourceLocator.parseCanonicalText((String) values.get("resource")),
-            Long.parseLong((String) values.get("expectedRevision")), UUID.fromString((String) values.get("mutationId")), payload);
+            Long.parseLong((String) values.get("expectedRevision")), UUID.fromString((String) values.get("mutationId")), payload,
+            kind == Kind.RESOLVE ? new Resolution((String) values.get("originalClientId"), UUID.fromString((String) values.get("originalRequestId")),
+                Long.parseLong((String) values.get("originalEpoch")), version((String) values.get("originalContract")),
+                CatalogCacheKey.parseCanonicalText((String) values.get("originalCatalog")), ResourceOperationKind.valueOf((String) values.get("originalOperation")),
+                "".equals(values.get("originalSource")) ? null : ServerResourceLocator.parseCanonicalText((String) values.get("originalSource")),
+                "".equals(values.get("originalActivation")) ? null : ResourceActivationState.fromWireName((String) values.get("originalActivation")),
+                new ContentHash((String) values.get("originalFingerprint"))) : null);
     }
 
-    public enum Kind { CREATE, SAVE, STATUS }
+    private static CatalogVersion version(String text) {
+        String[] parts = Objects.requireNonNull(text).split("\\.", -1);
+        if (parts.length != 2) throw new IllegalArgumentException("Original contract is invalid");
+        CatalogVersion version = new CatalogVersion(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]));
+        if (!version.toString().equals(text)) throw new IllegalArgumentException("Original contract is invalid");
+        return version;
+    }
+
+    public record Resolution(String clientId, UUID requestId, long authorityEpoch, CatalogVersion contractVersion,
+                             CatalogCacheKey catalogKey, ResourceOperationKind operation, ServerResourceLocator source,
+                             ResourceActivationState activationState, ContentHash fingerprint) {
+        public Resolution {
+            if (clientId == null || clientId.isBlank() || clientId.length() > 2048
+                || authorityEpoch < 1L || catalogKey == null || catalogKey.canonicalText().length() > 2048
+                || source != null && source.canonicalText().length() > 2048) {
+                throw new IllegalArgumentException("Original mutation identity is invalid");
+            }
+            Objects.requireNonNull(requestId);
+            Objects.requireNonNull(contractVersion);
+            Objects.requireNonNull(fingerprint);
+            if (!Set.of(ResourceOperationKind.CREATE, ResourceOperationKind.SAVE, ResourceOperationKind.DELETE,
+                ResourceOperationKind.DUPLICATE, ResourceOperationKind.ACTIVATE).contains(operation)
+                || (operation == ResourceOperationKind.DUPLICATE) != (source != null)
+                || (operation == ResourceOperationKind.ACTIVATE) != (activationState != null)) {
+                throw new IllegalArgumentException("Original mutation operation is invalid");
+            }
+        }
+
+        public static Resolution from(ProtocolEnvelope<Map<String, Object>> original, String clientId, String catalogKey) {
+            if (original.kind() != ProtocolEnvelope.Kind.REQUEST || !(original.body() instanceof ProtocolBody.ResourceRequest request)) {
+                throw new IllegalArgumentException("Original mutation request is invalid");
+            }
+            return new Resolution(clientId, original.requestId(), original.authorityEpoch(), original.contractVersion(),
+                CatalogCacheKey.parseCanonicalText(catalogKey), request.operation().kind(),
+                request.operation() instanceof ResourceDuplicateRequest duplicate ? duplicate.source() : null,
+                request.operation() instanceof ResourceActivateRequest activate ? activate.targetState() : null,
+                fingerprint(original, clientId, catalogKey));
+        }
+
+        public static ContentHash fingerprint(ProtocolEnvelope<Map<String, Object>> original, String clientId, String catalogKey) {
+            String canonical = new ProtocolEnvelopeCodec<>(ResourcePayloadCodecs.json()).encodeText(original);
+            return new ContentHash(CanonicalJson.sha256("resource-no-admission-v1",
+                Map.of("clientId", clientId, "catalogKey", catalogKey, "envelope", canonical)));
+        }
+    }
+
+    public enum Kind { CREATE, SAVE, STATUS, RESOLVE }
 }

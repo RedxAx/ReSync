@@ -226,11 +226,7 @@ public final class GraphValidator {
     private static void validateRuntimeBinding(GraphNode node, CatalogNodeDescriptor definition, CatalogSnapshot catalog,
                                                RuntimeBindingManifest manifest, List<Diagnostic> diagnostics) {
         RuntimeBindingKey key = new RuntimeBindingKey(definition.handler().capability(), definition.handler().operation());
-        RuntimeOperationDescriptor requirement = catalog.runtimeRequirements().stream()
-            .map(CatalogOwned::descriptor)
-            .filter(value -> value.key().equals(key))
-            .findFirst()
-            .orElse(null);
+        RuntimeOperationDescriptor requirement = catalog.runtimeRequirement(key).orElse(null);
         if (requirement == null) {
             diagnostics.add(error("GRAPH.RUNTIME_BINDING_MISSING", node.instanceId(), null));
         } else {
@@ -841,13 +837,11 @@ public final class GraphValidator {
     }
 
     private static boolean runtimeCapabilityAvailable(ContractRef<?> capability, RuntimeBindingManifest manifest) {
-        return manifest.bindings().stream().anyMatch(binding -> binding.capability().equals(capability)
-            && binding.available() && provider(manifest, binding) != null
-            && provider(manifest, binding).state() == RuntimeProviderState.ACTIVE);
+        return manifest.hasActiveCapability(capability);
     }
 
     private static RuntimeProviderDescriptor provider(RuntimeBindingManifest manifest, RuntimeBindingDescriptor binding) {
-        return manifest.providers().stream().filter(value -> value.provider().equals(binding.provider())).findFirst().orElse(null);
+        return manifest.provider(binding.provider()).orElse(null);
     }
 
     private static List<TypeExpr> inputTypes(CatalogNodeDescriptor definition) {

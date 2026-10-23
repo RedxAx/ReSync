@@ -6,6 +6,7 @@ import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.canonical.CanonicalLimits;
 import restudio.resync.flow.identity.BranchId;
 import restudio.resync.flow.identity.CapabilityId;
+import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.NodeId;
@@ -127,7 +128,7 @@ class CatalogCompilerIndexIntegrityTest {
         assertEquals(expected.canonicalContent(), restored.canonicalContent());
         String[] record = Files.readString(directory.resolve(CatalogStartupIndex.FILE_NAME)).split("\n", 7);
         assertEquals("6", record[2]);
-        assertEquals(expected.canonicalContent(), record[6]);
+        assertEquals(CatalogCanonicalizer.compactSnapshotContent(expected.canonicalContent()), record[6]);
     }
 
     @Test
@@ -149,14 +150,13 @@ class CatalogCompilerIndexIntegrityTest {
         Path file = directory.resolve(CatalogStartupIndex.FILE_NAME);
         String[] record = Files.readString(file).split("\n", 7);
         record[6] = "{ " + record[6].substring(1);
-        record[5] = CanonicalJson.genericCanonicalContentHash(record[6].getBytes(StandardCharsets.UTF_8));
         Files.writeString(file, String.join("\n", record));
         CatalogStartupIndex.invalidate(directory);
 
         CatalogSnapshot restored = compiler(current).compile(List.of(current), 4, directory).snapshot().orElseThrow();
 
         assertEquals(expected.canonicalContent(), restored.canonicalContent());
-        assertEquals(expected.canonicalContent(), Files.readString(file).split("\n", 7)[6]);
+        assertEquals(CatalogCanonicalizer.compactSnapshotContent(expected.canonicalContent()), Files.readString(file).split("\n", 7)[6]);
     }
 
     @Test
@@ -173,15 +173,24 @@ class CatalogCompilerIndexIntegrityTest {
 
         String rebased = CatalogCanonicalizer.rebaseSnapshotGeneration(original.canonicalContent(), 9);
         assertEquals(rebased, restored.canonicalContent());
-        assertEquals(rebased, Files.readString(file).split("\n", 7)[6]);
+        assertEquals(CatalogCanonicalizer.compactSnapshotContent(rebased), Files.readString(file).split("\n", 7)[6]);
     }
 
     @Test
     void aVerifiedColdSnapshotCanRebaseWithoutChangingItsStoredAuthority() throws Exception {
-        CatalogContribution current = contribution("Runs a current authored operation with clear behavior.", Map.of(), null);
+        CatalogContribution current = contribution("Runs a current authored operation with clear behavior.",
+            Map.of("future", Map.of("text", "retained 😀", "values", List.of(1, true))), null);
         CatalogSnapshot original = compiler(current).compile(List.of(current), 4, directory).snapshot().orElseThrow();
         Path file = directory.resolve(CatalogStartupIndex.FILE_NAME);
         String committed = Files.readString(file);
+        String[] legacy = committed.split("\n", 7);
+        assertEquals("catalog-startup-index-3", legacy[0]);
+        assertTrue(legacy[6].length() < original.canonicalContent().length());
+        CatalogBinding binding = new CatalogBinding(original.generation(), original.contentChecksum(), original.bindingManifestHash());
+        assertEquals(original.canonicalContent(), CatalogStartupIndex.readCommitted(directory, binding).canonicalContent());
+        legacy[0] = "catalog-startup-index-2";
+        legacy[6] = original.canonicalContent();
+        Files.writeString(file, String.join("\n", legacy));
         CatalogStartupIndex.invalidate(directory);
 
         CatalogSnapshot restored = compiler(current).compile(List.of(current), 9, directory).snapshot().orElseThrow();

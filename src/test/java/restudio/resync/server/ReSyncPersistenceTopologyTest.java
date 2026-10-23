@@ -2,8 +2,7 @@ package restudio.resync.server;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.flow.diagnostics.DiagnosticReportPersistenceParticipant;
-import restudio.resync.flow.diagnostics.StructuredFlowDiagnosticReporter;
+import restudio.resync.flow.diagnostics.DiagnosticArchiveParticipant;
 import restudio.resync.flow.cache.CatalogPublicationReceiptStore;
 import restudio.resync.flow.runtime.DurableRuntimeReceiptStore;
 import restudio.resync.migration.MigrationFence;
@@ -534,23 +533,22 @@ class ReSyncPersistenceTopologyTest {
         Path dataRoot = Files.createDirectory(temporary.resolve("resync-bounded"));
         Path diagnosticsRoot = Files.createDirectory(dataRoot.resolve("diagnostics"));
         ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-        StructuredFlowDiagnosticReporter reporter = new StructuredFlowDiagnosticReporter(diagnosticsRoot);
 
         ReSyncPersistenceTopology.Registration result = ReSyncPersistenceTopology.register(
             coordinator,
             dataRoot,
             List.of(
                 ReSyncPersistenceTopology.requiredForRestore(
-                    DiagnosticReportPersistenceParticipant.OWNER,
+                    DiagnosticArchiveParticipant.OWNER,
                     diagnosticsRoot,
-                    new DiagnosticReportPersistenceParticipant(dataRoot, diagnosticsRoot, reporter)),
+                    new DiagnosticArchiveParticipant(dataRoot, diagnosticsRoot)),
                 ReSyncPersistenceTopology.unavailable(
                     "resync.network", dataRoot.resolve("network"), "Live services cannot atomically rebind")));
 
         assertFalse(result.sealed());
-        assertEquals(List.of(DiagnosticReportPersistenceParticipant.OWNER), result.registeredOwners());
+        assertEquals(List.of(DiagnosticArchiveParticipant.OWNER), result.registeredOwners());
         assertEquals(List.of("resync.network"), result.unavailableOwners());
-        assertEquals(List.of(DiagnosticReportPersistenceParticipant.OWNER), coordinator.registeredParticipants().stream()
+        assertEquals(List.of(DiagnosticArchiveParticipant.OWNER), coordinator.registeredParticipants().stream()
             .map(PersistenceParticipant::owner).toList());
         assertFalse(coordinator.sealed());
     }
@@ -560,7 +558,6 @@ class ReSyncPersistenceTopologyTest {
         Path dataRoot = Files.createDirectory(temporary.resolve("resync-writer-gaps"));
         Path diagnosticsRoot = Files.createDirectory(dataRoot.resolve("diagnostics"));
         ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-        StructuredFlowDiagnosticReporter reporter = new StructuredFlowDiagnosticReporter(diagnosticsRoot);
         List<PersistenceRootReadiness.UncoveredWriter> inventory = List.of(
             PersistenceRootReadiness.UncoveredWriter.of(
                 "resync.network", dataRoot.resolve("network"), "Network writer has no common lifecycle owner"),
@@ -572,9 +569,9 @@ class ReSyncPersistenceTopologyTest {
             dataRoot,
             List.of(
                 ReSyncPersistenceTopology.requiredForRestore(
-                    DiagnosticReportPersistenceParticipant.OWNER,
+                    DiagnosticArchiveParticipant.OWNER,
                     diagnosticsRoot,
-                    new DiagnosticReportPersistenceParticipant(dataRoot, diagnosticsRoot, reporter)),
+                    new DiagnosticArchiveParticipant(dataRoot, diagnosticsRoot)),
                 ReSyncPersistenceTopology.unavailable(
                     "resync.network", dataRoot.resolve("network"), "Network writer has no common lifecycle owner"),
                 ReSyncPersistenceTopology.unavailable(

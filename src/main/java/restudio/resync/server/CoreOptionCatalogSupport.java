@@ -162,6 +162,7 @@ final class CoreOptionCatalogSupport {
                                 String field, ContractRef<InspectorFieldId> sourceRef, List<String> sources) {
         List<CatalogNodeDescriptor.Pin> pins = node.pins().stream()
             .filter(pin -> pin.direction() == direction).toList();
+        if (pins.stream().noneMatch(pin -> sourceRef.equals(pin.optionSource()))) return;
         List<?> authoredPins = authoredPins(node, field);
         if (authoredPins == null || authoredPins.size() != pins.size()) {
             if (pins.stream().anyMatch(pin -> sourceRef.equals(pin.optionSource()))) {

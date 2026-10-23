@@ -1050,7 +1050,9 @@ class SqliteProtocolResourceMutationAuthorityTest {
                 ProtocolEnvelopeDispatchResult retry = mutate(authority, request);
                 assertFalse(retry.handled(), mismatch.name());
                 assertEquals("RESOURCE_RECOVERY_BLOCKED", retry.code(), mismatch.name());
-                assertFalse(authority.durable(), mismatch.name());
+                assertTrue(authority.durable(), mismatch.name());
+                adapter.stampMismatch = null;
+                assertTrue(mutate(authority, create(resource("healthy-" + mismatch.name().toLowerCase()), "Healthy")).handled());
             }
         }
     }
@@ -1256,7 +1258,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
             assertFalse(retry.handled());
             assertEquals(503, retry.transportCode());
             assertEquals("RESOURCE_RECOVERY_BLOCKED", retry.code());
-            assertFalse(authority.durable());
+            assertTrue(authority.durable());
             assertEquals(2, adapter.saves);
         }
 
@@ -1294,7 +1296,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
             assertFalse(result.handled());
             assertEquals(503, result.transportCode());
             assertEquals("RESOURCE_RECOVERY_BLOCKED", result.code());
-            assertFalse(authority.durable());
+            assertTrue(authority.durable());
             assertEquals(2, adapter.saves);
             assertEquals(false, values.get(resource.id()).get("enabled").getAsBoolean());
             assertEquals(7, values.get(resource.id()).get("resourceRevision").getAsInt());

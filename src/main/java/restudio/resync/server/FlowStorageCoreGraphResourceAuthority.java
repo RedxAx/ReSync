@@ -72,7 +72,7 @@ public final class FlowStorageCoreGraphResourceAuthority implements CoreGraphRes
         requireResource(resource);
         try {
             return storage.getCoreGraph(resource.resourceType().value(), resource.id())
-                .map(decoded -> canonicalDecoded(resource, decoded));
+                .map(decoded -> storedGraph(resource, decoded));
         } catch (IllegalStateException exception) {
             throw unavailableFailure(exception);
         }
@@ -109,7 +109,7 @@ public final class FlowStorageCoreGraphResourceAuthority implements CoreGraphRes
                 continue;
             }
             storage.getCoreGraph(type, id)
-                .map(decoded -> canonicalDecoded(resource, decoded))
+                .map(decoded -> storedGraph(resource, decoded))
                 .map(CoreGraphResourceState::live)
                 .ifPresent(states::add);
         }
@@ -197,6 +197,9 @@ public final class FlowStorageCoreGraphResourceAuthority implements CoreGraphRes
             return false;
         }
     }
+
+    @Override
+    public boolean tracksMutationEffects() { return true; }
 
     @Override
     public CoreGraphStorageBoundary.Decoded save(ServerResourceLocator resource, byte[] canonicalEnvelope,
@@ -502,6 +505,14 @@ public final class FlowStorageCoreGraphResourceAuthority implements CoreGraphRes
     private CoreGraphStorageBoundary.Decoded requireLoaded(ServerResourceLocator resource) {
         return load(resource).orElseThrow(() -> new IllegalStateException("Core graph resource is not available: "
             + resource.canonicalText()));
+    }
+
+    private CoreGraphStorageBoundary.Decoded storedGraph(ServerResourceLocator resource,
+                                                         CoreGraphStorageBoundary.Decoded decoded) {
+        if (!resource.equals(payloadResource(decoded))) {
+            throw new IllegalStateException("Core graph payload locator does not match the requested resource");
+        }
+        return decoded;
     }
 
     private CoreGraphStorageBoundary.Decoded canonicalDecoded(ServerResourceLocator resource,

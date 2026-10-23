@@ -456,12 +456,13 @@ public final class ProviderOptionQueryService implements AutoCloseable {
     private ActivationCache buildActivationCache(CatalogRuntimeActivation.ActivationRecord activation) {
         CatalogCacheKey key = activation.publicationKey().orElseThrow();
         if (activationCache != null && activationCache.key().equals(key)) {
-            return new ActivationCache(activation, key, activationCache.canonicalSources(), activationCache.bindings());
+            return new ActivationCache(activation, key, activationCache.canonicalSources(), activationCache.bindings(),
+                activationCache.bindingFailures());
         }
         Map<String, String> sources = new LinkedHashMap<>();
         activation.catalog().optionSources().forEach(owned -> sources.put(owned.key().canonicalText(),
             CatalogCanonicalizer.canonicalOptionSourceContent(owned.key().owner(), owned.descriptor())));
-        return new ActivationCache(activation, key, Map.copyOf(sources), new HashMap<>());
+        return new ActivationCache(activation, key, Map.copyOf(sources), new HashMap<>(), new HashMap<>());
     }
 
     private CatalogRuntimeActivation.ActivationRecord activeActivation() {
@@ -499,10 +500,23 @@ public final class ProviderOptionQueryService implements AutoCloseable {
                             ContractRef<InspectorFieldId> sourceRef, ContractRef<CapabilityId> query) {
         synchronized (stateFence) {
             ActivationCache cache = requireCurrentActivationLocked(activation);
+            CatalogOwned<InspectorOptionSource> owned = activation.catalog().optionSource(sourceRef)
+                .orElseThrow(() -> rejected(ProtocolRejectionCode.RESOURCE_TYPE_UNAVAILABLE, "Option source is unavailable"));
+            if (!owned.descriptor().capability().equals(query) || !owned.key().owner().equals(sourceRef.owner())) {
+                throw rejected(ProtocolRejectionCode.RESOURCE_TYPE_UNAVAILABLE,
+                    "Option source does not own the requested query capability");
+            }
             Binding binding = cache.bindings().get(sourceRef);
             if (binding == null) {
-                CoreOptionCatalogSupport.Binding resolved = CoreOptionCatalogSupport.binding(activation.catalog(), sourceRef, query);
-                binding = new Binding(resolved.descriptor(), resolved.providerSourceId());
+                BindingFailure failure = cache.bindingFailures().get(sourceRef);
+                if (failure != null) throw rejected(failure.code(), failure.message());
+                try {
+                    CoreOptionCatalogSupport.Binding resolved = CoreOptionCatalogSupport.binding(activation.catalog(), sourceRef, query);
+                    binding = new Binding(resolved.descriptor(), resolved.providerSourceId());
+                } catch (OptionQueryAuthority.Rejected rejection) {
+                    cache.bindingFailures().put(sourceRef, new BindingFailure(rejection.code(), rejection.getMessage()));
+                    throw rejection;
+                }
                 cache.bindings().put(sourceRef, binding);
             }
             if (!binding.descriptor().capability().equals(query)) {
@@ -668,10 +682,14 @@ public final class ProviderOptionQueryService implements AutoCloseable {
 
     private record ActivationCache(CatalogRuntimeActivation.ActivationRecord activation,
                                    CatalogCacheKey key, Map<String, String> canonicalSources,
-                                   Map<ContractRef<InspectorFieldId>, Binding> bindings) {
+                                   Map<ContractRef<InspectorFieldId>, Binding> bindings,
+                                   Map<ContractRef<InspectorFieldId>, BindingFailure> bindingFailures) {
     }
 
     private record Binding(InspectorOptionSource descriptor, String providerSourceId) {
+    }
+
+    private record BindingFailure(ProtocolRejectionCode code, String message) {
     }
 
     private record SourceKey(CatalogCacheKey publicationKey, ContractRef<InspectorFieldId> sourceRef,

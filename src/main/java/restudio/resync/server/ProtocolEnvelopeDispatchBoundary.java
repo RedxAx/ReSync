@@ -88,6 +88,8 @@ public final class ProtocolEnvelopeDispatchBoundary {
                 "Protocol envelope authority epoch is stale");
         }
         gate(identity, started, "authority_epoch", true, null);
+        boolean dispatched = false;
+        ProtocolEnvelopeDispatchResult result = null;
         try {
             if (!handler.supports(envelope)) {
                 gate(identity, started, "support", false, ProtocolRejectionCode.UNSUPPORTED_GENERATION);
@@ -102,8 +104,11 @@ public final class ProtocolEnvelopeDispatchBoundary {
             }
             gate(identity, started, "authorization", true, null);
             long handlerStarted = TemporaryLifecycleDiagnostics.start();
-            ProtocolEnvelopeDispatchResult result = handler.handle(connection, session, envelope);
+            dispatched = true;
+            result = handler.handle(connection, session, envelope);
             if (result == null) {
+                if (envelope.mutationId() != null) return reject(envelope, ProtocolRejectionCode.RESOURCE_MUTATION_PENDING,
+                    "Original Mutation Status Is Available By Its Mutation ID");
                 TemporaryLifecycleDiagnostics.event("protocol_handler_settlement", handlerStarted,
                     TemporaryLifecycleDiagnostics.with(identity, "outcome", "missing",
                         "diagnosticCode", ProtocolRejectionCode.INVALID_PAYLOAD, "responsePrepared", false));
@@ -125,6 +130,9 @@ public final class ProtocolEnvelopeDispatchBoundary {
                     "responseMutationId", stamped.response() == null ? null : stamped.response().mutationId()));
             return stamped;
         } catch (SecurityException exception) {
+            if (result != null && result.handled()) return result;
+            if (dispatched && envelope.mutationId() != null) return reject(envelope, ProtocolRejectionCode.RESOURCE_MUTATION_PENDING,
+                "Resource Status Is Unavailable. Retry The Original Request");
             TemporaryLifecycleDiagnostics.event("protocol_handler_settlement", started,
                 TemporaryLifecycleDiagnostics.with(identity, "outcome", "rejected",
                     "diagnosticCode", ProtocolRejectionCode.AUTHORIZATION_DENIED,
@@ -132,6 +140,9 @@ public final class ProtocolEnvelopeDispatchBoundary {
             return reject(envelope, ProtocolRejectionCode.AUTHORIZATION_DENIED,
                 "Protocol envelope operation is not authorized");
         } catch (RuntimeException exception) {
+            if (result != null && result.handled()) return result;
+            if (dispatched && envelope.mutationId() != null) return reject(envelope, ProtocolRejectionCode.RESOURCE_MUTATION_PENDING,
+                "Resource Status Is Unavailable. Retry The Original Request");
             TemporaryLifecycleDiagnostics.event("protocol_handler_settlement", started,
                 TemporaryLifecycleDiagnostics.with(identity, "outcome", "failed",
                     "diagnosticCode", ProtocolRejectionCode.RESOURCE_OPERATION_FAILED,

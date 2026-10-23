@@ -21,6 +21,8 @@ public interface CoreGraphResourceAuthority {
 
     boolean available();
 
+    default boolean tracksMutationEffects() { return false; }
+
     default List<String> types() {
         return List.of("flow", "function", "command");
     }

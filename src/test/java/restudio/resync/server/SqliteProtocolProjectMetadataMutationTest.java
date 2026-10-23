@@ -247,6 +247,26 @@ class SqliteProtocolProjectMetadataMutationTest {
             storage.saveProjectMetadata("{\"serverId\":\"project\",\"resources\":[]}", UUID.randomUUID(), 0L);
             try (SqliteProtocolResourceMutationAuthority authority = authority(registry(storage), directory)) {
                 assertEquals(1L, authority.list(SERVER, TYPE, "").getFirst().revision());
+                assertEquals(1L, authority.list(SERVER, TYPE, "").getFirst().revision());
+                String key = new ServerResourceLocator(SERVER, TYPE, SERVER.canonicalText()).canonicalText();
+                String persisted;
+                try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("resource.db"));
+                     PreparedStatement read = connection.prepareStatement("SELECT payload FROM resource_mutation_state WHERE resource = ?")) {
+                    read.setString(1, key);
+                    try (var result = read.executeQuery()) {
+                        assertTrue(result.next());
+                        persisted = result.getString(1);
+                    }
+                    try (PreparedStatement update = connection.prepareStatement("UPDATE resource_mutation_state SET payload = ? WHERE resource = ?")) {
+                        update.setString(1, "{}");
+                        update.setString(2, key);
+                        assertEquals(1, update.executeUpdate());
+                        assertThrows(IllegalStateException.class, () -> authority.list(SERVER, TYPE, ""));
+                        update.setString(1, persisted);
+                        assertEquals(1, update.executeUpdate());
+                    }
+                }
+                assertEquals(1L, authority.list(SERVER, TYPE, "").getFirst().revision());
                 FlowStorage.ProjectMetadataObservation baseline = storage.readProjectMetadataObservation(SERVER.canonicalText());
                 AssetTransactionCoordinator.Snapshot snapshot = coordinator.read(current -> current);
                 coordinator.transact(new AssetTransactionCoordinator.TransactionRequest(UUID.randomUUID(), snapshot.project(),
@@ -1211,11 +1231,15 @@ class SqliteProtocolProjectMetadataMutationTest {
                  ReSyncResourceCatalog.TEXT_TEMPLATE, coordinator)) {
             FlowStorage storage = storage(directory, coordinator);
             FlowResourceRegistry registry = legacyRegistry(storage, legacy);
-            try (SqliteProtocolResourceMutationAuthority authority = authority(registry, runtime)) {
-                assertEquals(!unrelatedBaseline, authority.durable());
-                assertEquals(unrelatedBaseline ? "PENDING" : "APPLIED", mutationStatus(database, alphaMutation));
-                assertEquals(unrelatedBaseline ? "PENDING" : "APPLIED", mutationStatus(database, betaMutation));
+            if (unrelatedBaseline) {
+                assertThrows(IllegalStateException.class, () -> authority(registry, runtime));
+            } else {
+                try (SqliteProtocolResourceMutationAuthority authority = authority(registry, runtime)) {
+                    assertTrue(authority.durable());
+                }
             }
+            assertEquals(unrelatedBaseline ? "PENDING" : "APPLIED", mutationStatus(database, alphaMutation));
+            assertEquals(unrelatedBaseline ? "PENDING" : "APPLIED", mutationStatus(database, betaMutation));
             FlowStorage.ResourceIdentity metadata = storage.readProjectMetadataIdentity(SERVER.canonicalText());
             assertEquals(baselineMetadataRevision + 2L, metadata.revision());
             assertEquals(betaMutation.toString(), metadata.mutationId());

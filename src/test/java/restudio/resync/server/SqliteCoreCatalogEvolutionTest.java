@@ -18,8 +18,7 @@ import restudio.resync.flow.FlowStorage;
 import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.catalog.CatalogVersion;
 import restudio.resync.flow.command.CommandGraphContract;
-import restudio.resync.flow.diagnostics.DiagnosticReportPersistenceParticipant;
-import restudio.resync.flow.diagnostics.StructuredFlowDiagnosticReporter;
+import restudio.resync.flow.diagnostics.DiagnosticArchiveParticipant;
 import restudio.resync.flow.function.FunctionLocator;
 import restudio.resync.flow.function.FunctionRevision;
 import restudio.resync.flow.function.FunctionSignature;
@@ -1086,8 +1085,7 @@ class SqliteCoreCatalogEvolutionTest {
         private final TestCoreAuthority core = new TestCoreAuthority(CoreCatalogEvolutionTest.proof());
         private final FlowStorage storage;
         private final ConfigurationPersistenceParticipant configuration;
-        private final StructuredFlowDiagnosticReporter reporter;
-        private final DiagnosticReportPersistenceParticipant diagnostics;
+        private final DiagnosticArchiveParticipant diagnostics;
         private AssetsPersistenceParticipant assets;
         private final List<String> transitionEvents = new ArrayList<>();
 
@@ -1116,8 +1114,7 @@ class SqliteCoreCatalogEvolutionTest {
                 assertEquals(CoreCatalogEvolutionTest.SERVER.canonicalText(), snapshot.metadata().document().get("serverId").getAsString());
             }
             configuration = ConfigLoader.load(activeRoot).getPersistenceParticipant();
-            reporter = new StructuredFlowDiagnosticReporter(activeRoot.resolve("diagnostics"));
-            diagnostics = new DiagnosticReportPersistenceParticipant(activeRoot, activeRoot.resolve("diagnostics"), reporter);
+            diagnostics = new DiagnosticArchiveParticipant(activeRoot, Files.createDirectories(activeRoot.resolve("diagnostics")));
             storage = new FlowStorage(activeRoot.toFile(), LegacyRuntimeActivationGate.runtime(activeRoot), gate,
                 configuration, CoreCatalogEvolutionTest.SERVER, coordinator);
             core.backing = new FlowStorageCoreGraphResourceAuthority(storage, CoreCatalogEvolutionTest.SERVER);
@@ -1192,7 +1189,7 @@ class SqliteCoreCatalogEvolutionTest {
                 for (Path file : files.filter(Files::isRegularFile).sorted().toList()) {
                     String relative = activeRoot.relativize(file).toString().replace('\\', '/');
                     String expected = relative.startsWith("assets/") ? AssetsPersistenceParticipant.OWNER
-                        : relative.startsWith("diagnostics/") ? DiagnosticReportPersistenceParticipant.OWNER
+                        : relative.startsWith("diagnostics/") ? DiagnosticArchiveParticipant.OWNER
                         : relative.equals(ConfigurationPersistenceParticipant.FILE_NAME) ? ConfigurationPersistenceParticipant.OWNER
                         : Set.of("runtime/resource-mutations.db", "runtime/resource-mutations.db-wal",
                             "runtime/resource-mutations.db-shm").contains(relative)
@@ -1266,7 +1263,6 @@ class SqliteCoreCatalogEvolutionTest {
 
         @Override
         public void close() throws Exception {
-            reporter.quiesce();
             configuration.quiesce();
             if (assets != null) {
                 try {

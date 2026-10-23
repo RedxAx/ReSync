@@ -48,8 +48,8 @@ import restudio.resync.flow.protocol.ProtocolBody;
 import restudio.resync.flow.catalog.CatalogActivationAuthority;
 import restudio.resync.flow.catalog.CatalogStartupIndex;
 import restudio.resync.flow.catalog.CatalogStartupIndexPersistenceParticipant;
-import restudio.resync.flow.diagnostics.DiagnosticReportPersistenceParticipant;
-import restudio.resync.flow.diagnostics.StructuredFlowDiagnosticReporter;
+import restudio.resync.flow.diagnostics.DiagnosticArchiveParticipant;
+import restudio.resync.flow.diagnostics.FlowDiagnostics;
 import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
 import restudio.resync.flow.runtime.ReplacementRuntimeProviderAuthority;
 import restudio.resync.flow.runtime.DurableRuntimeReceiptStore;
@@ -64,7 +64,7 @@ import restudio.resync.flow.runtime.RuntimePrincipal;
 import restudio.resync.flow.runtime.RuntimePrincipalAuthority;
 import restudio.resync.flow.runtime.RuntimeReceiptStore;
 import restudio.resync.flow.runtime.RuntimeSecurityBoundary;
-import restudio.resync.flow.runtime.StructuredRuntimeAuditBoundary;
+import restudio.resync.flow.runtime.ReceiptRuntimeAuditBoundary;
 import restudio.resync.flow.triggers.TriggerPersistenceParticipant;
 import restudio.resync.flow.triggers.TriggerRegistry;
 import restudio.resync.flow.util.TextFormatter;
@@ -274,7 +274,7 @@ public class ReSyncServer {
     private volatile ReSyncPersistenceTopology.Registration persistenceRegistration;
     private volatile ManagedFlowFileCapability managedFlowFileCapability;
     private volatile ManagedFlowFilePersistenceParticipant managedFlowFilePersistenceParticipant;
-    private volatile DiagnosticReportPersistenceParticipant diagnosticsPersistenceParticipant;
+    private volatile DiagnosticArchiveParticipant diagnosticsPersistenceParticipant;
     private ScopedPersistenceParticipant startupDiagnostics;
     private volatile ProductionAuthorityBundlePersistenceParticipant authorityBundlePersistenceParticipant;
     private final ProductionAuthorityIssuer authorityIssuer;
@@ -852,11 +852,11 @@ public class ReSyncServer {
             Map.of("stageName", "activationAuthority", "outcome", "complete"));
         AssetPersistenceGate assetsGate = new AssetPersistenceGate(dataRoot);
         stageStarted = TemporaryLifecycleDiagnostics.start();
-        StructuredFlowDiagnosticReporter diagnosticReporter = new StructuredFlowDiagnosticReporter(dataRoot.resolve("diagnostics"));
+        FlowDiagnostics diagnosticReporter = new FlowDiagnostics();
         TemporaryLifecycleDiagnostics.event("core_service_stage", stageStarted,
             Map.of("stageName", "diagnostics", "outcome", "complete"));
         stageStarted = TemporaryLifecycleDiagnostics.start();
-        initializePersistenceCoordinator(diagnosticReporter, serverIdentity.freshInstall(), activationAuthority);
+        initializePersistenceCoordinator(serverIdentity.freshInstall(), activationAuthority);
         TemporaryLifecycleDiagnostics.event("core_service_stage", stageStarted,
             Map.of("stageName", "persistenceParticipants", "outcome", "complete"));
         moduleContext.registerService(ReSyncPersistenceCoordinator.class, persistence);
@@ -924,10 +924,9 @@ public class ReSyncServer {
             runtimeAuthority,
             () -> runtimeRegistryReference.get() == null ? null : runtimeRegistryReference.get().snapshot(),
             principalAuthority);
-        StructuredRuntimeAuditBoundary runtimeAudit = new StructuredRuntimeAuditBoundary(
-            diagnosticReporter, serverIdentity.serverId());
+        DurableRuntimeReceiptStore runtimeReceipts = new DurableRuntimeReceiptStore(dataRoot);
+        ReceiptRuntimeAuditBoundary runtimeAudit = new ReceiptRuntimeAuditBoundary(runtimeReceipts);
         FlowRuntimeExecutionBoundary runtimeExecution = FlowRuntimeExecutionBoundary.bukkit(plugin);
-        RuntimeReceiptStore runtimeReceipts = new DurableRuntimeReceiptStore(dataRoot);
         RuntimeBindingRegistry runtimeRegistry = new RuntimeBindingRegistry(
             runtimeSecurity, runtimeAudit, runtimeExecution, runtimeReceipts, principalAuthority);
         runtimeRegistryReference.set(runtimeRegistry);
@@ -947,7 +946,7 @@ public class ReSyncServer {
         moduleContext.registerService(ReSyncExtensionData.class, new ReSyncExtensionData());
         moduleContext.registerService(ReSyncJsonResourceStorage.class, jsonResourceStorage);
         moduleContext.registerService(AssetPersistenceGate.class, assetsGate);
-        moduleContext.registerService(StructuredFlowDiagnosticReporter.class, diagnosticReporter);
+        moduleContext.registerService(FlowDiagnostics.class, diagnosticReporter);
         moduleContext.registerService(MessageLogService.class, new MessageLogService());
         moduleContext.registerService(RuntimeNotificationService.class, new RuntimeNotificationService(moduleContext));
         ReTextService reTextService = new ReTextService(jsonResourceStorage);
@@ -989,8 +988,7 @@ public class ReSyncServer {
         }
     }
 
-    private void initializePersistenceCoordinator(StructuredFlowDiagnosticReporter diagnosticReporter,
-                                                  boolean freshInstall,
+    private void initializePersistenceCoordinator(boolean freshInstall,
                                                   CatalogActivationAuthority activationAuthority) {
         try {
             ServerIdentityStore identity = moduleContext.getRequiredService(ServerIdentityStore.class);
@@ -1018,7 +1016,9 @@ public class ReSyncServer {
             }
             moduleContext.registerService(CatalogPublicationReceiptStore.class, publicationReceiptStore);
             Path diagnosticsRoot = dataRoot.resolve("diagnostics").toAbsolutePath().normalize();
-            diagnosticsPersistenceParticipant = new DiagnosticReportPersistenceParticipant(dataRoot, diagnosticsRoot, diagnosticReporter);
+            if (Files.exists(diagnosticsRoot, LinkOption.NOFOLLOW_LINKS)) {
+                diagnosticsPersistenceParticipant = new DiagnosticArchiveParticipant(dataRoot, diagnosticsRoot);
+            }
             persistenceRegistration = ReSyncPersistenceTopology.failClosed(dataRoot, "Persistence topology registration is pending",
                 uncoveredDataRootWriters(dataRoot));
         } catch (Exception exception) {
@@ -1304,12 +1304,6 @@ public class ReSyncServer {
                                               AssetsPersistenceParticipant assetsParticipant,
                                               WorldManagementPersistenceParticipant.Controller worldManagementController,
                                               String assetsReason) {
-        if (diagnosticsPersistenceParticipant == null) {
-            String reason = "ReSync persistence topology remains unavailable: diagnostics participant is not initialized";
-            persistenceRegistration = ReSyncPersistenceTopology.failClosed(dataRoot, reason, uncoveredDataRootWriters(dataRoot));
-            Log.warn(reason);
-            return;
-        }
         List<ReSyncPersistenceTopology.Binding> bindings = new ArrayList<>();
         ServerIdentityStore identity = moduleContext.getService(ServerIdentityStore.class);
         if (identity != null) {
@@ -1390,10 +1384,10 @@ public class ReSyncServer {
                 dataRoot.resolve("tls/resync-server.p12"), "TLS Identity Persistence Is Unavailable"));
         }
         Path diagnosticsRoot = dataRoot.resolve("diagnostics").toAbsolutePath().normalize();
-        bindings.add(ReSyncPersistenceTopology.requiredForRestore(
-            DiagnosticReportPersistenceParticipant.OWNER,
-            diagnosticsRoot,
-            diagnosticsPersistenceParticipant));
+        if (diagnosticsPersistenceParticipant != null) {
+            bindings.add(ReSyncPersistenceTopology.requiredForRestore(
+                DiagnosticArchiveParticipant.OWNER, diagnosticsRoot, diagnosticsPersistenceParticipant));
+        }
         Path retainedDiagnostics = dataRoot.resolve(FreshInstallInputs.DIAGNOSTICS_DIRECTORY);
         if (startupDiagnostics != null || Files.exists(retainedDiagnostics, LinkOption.NOFOLLOW_LINKS)) {
             if (startupDiagnostics == null) startupDiagnostics = retainedDiagnostics(dataRoot, retainedDiagnostics);
@@ -3008,11 +3002,17 @@ public class ReSyncServer {
     }
 
     private void failAuthoringHandshake(ConnectionInfo info, String reason) {
-        protocolEnvelopeMailbox.retire(info);
-        info.clearProtocolSession();
-        info.setState(ConnectionState.CLOSING);
-        sendError(info, 503, reason);
-        info.getFrameSender().close(1011, reason);
+        try {
+            sendError(info, 503, reason);
+        } finally {
+            try {
+                protocolEnvelopeMailbox.retire(info);
+                info.clearProtocolSession();
+                info.setState(ConnectionState.CLOSING);
+            } finally {
+                info.getFrameSender().close(1011, reason);
+            }
+        }
     }
 
     private void handleBridgeHandshake(ConnectionInfo info, Player player, HandshakeRequest req) {
@@ -3537,6 +3537,7 @@ public class ReSyncServer {
             return;
         }
         if (!session.getSubscribedChannels().contains(channel.getId())) {
+            if (module.onUnsubscribedData(session, req)) return;
             sendError(info, 403, "Channel subscription required: " + channel.getId());
             return;
         }
@@ -3587,11 +3588,16 @@ public class ReSyncServer {
         try {
             EncodedProtocolDelivery encoded = prepareProtocolDeliveryFrame(info, protocolIngress.session(), result,
                 protocolIngress.authorityEpoch(), ingressFence);
-            encoded.delivery().tryDeliver();
+            FrameSender.SendResult outcome = encoded.delivery().tryDeliver();
+            if (outcome != FrameSender.SendResult.ACCEPTED) {
+                closeProtocolIngress(info, protocolIngress, outcome == FrameSender.SendResult.BACKPRESSURED ? 1013 : 1011,
+                    "Protocol Rejection Unavailable");
+            }
         } catch (RuntimeException exception) {
             TemporaryLifecycleDiagnostics.event("response_dispatch", 0L,
                 TemporaryLifecycleDiagnostics.with(protocolDiagnosticIdentity(info, result.response()),
                     "outcome", "encode_failed", "failure", exception.getClass().getSimpleName()));
+            closeProtocolIngress(info, protocolIngress, 1011, "Protocol Rejection Unavailable");
         }
     }
 

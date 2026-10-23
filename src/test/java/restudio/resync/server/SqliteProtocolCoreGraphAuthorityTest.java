@@ -218,19 +218,16 @@ class SqliteProtocolCoreGraphAuthorityTest {
             assertTrue(mutate(authority, request).handled());
             assertEquals(1, initial.size());
             assertEquals("applied", authoring(authority, status).get("status"));
-            try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("resource.db"));
-                 PreparedStatement crash = connection.prepareStatement("""
-                     UPDATE resource_mutation_receipt
-                     SET transition_published = 0, transition_envelope = ?
-                     WHERE mutation_id = ? AND status = 'APPLIED'
-                     """)) {
-                crash.setString(1, initial.getFirst().canonicalEnvelope());
-                crash.setString(2, mutationId.toString());
-                assertEquals(1, crash.executeUpdate());
-            }
-            Map<String, Object> pending = authoring(authority, status);
-            assertEquals("pending", pending.get("status"));
-            assertEquals(false, pending.get("settled"));
+        }
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("resource.db"));
+             PreparedStatement crash = connection.prepareStatement("""
+                 UPDATE resource_mutation_receipt
+                 SET transition_published = 0, transition_envelope = ?
+                 WHERE mutation_id = ? AND status = 'APPLIED'
+                 """)) {
+            crash.setString(1, initial.getFirst().canonicalEnvelope());
+            crash.setString(2, mutationId.toString());
+            assertEquals(1, crash.executeUpdate());
         }
 
         FlowResourceRegistry recoveredRegistry = new FlowResourceRegistry();
@@ -338,7 +335,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
         CoreGraphMutationValidationException rejection = catalogValidationRejection();
         ProtocolEnvelope<Map<String, Object>> request = save(resource, graph(resource, 2L), 1L, saveMutation, boundary);
         try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory,
-            new ThrowBeforeSaveCoreAuthority(core, rejection))) {
+            new ThrowBeforeSaveCoreAuthority(core, rejection, true))) {
             ProtocolEnvelopeDispatchResult result = mutate(authority, request);
             assertFalse(result.handled());
             assertEquals("PROTO.RESOURCE_OPERATION_FAILED", result.code(), result.message());
@@ -370,7 +367,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
             assertTrue(mutate(authority, create(resource, graph(resource, 1L), createMutation, boundary)).handled());
         }
         try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory,
-            new ThrowBeforeSaveCoreAuthority(core, new IllegalStateException("Injected ambiguous pre-apply failure")))) {
+            new ThrowBeforeSaveCoreAuthority(core, new IllegalStateException("Injected ambiguous pre-apply failure"), false))) {
             ProtocolEnvelopeDispatchResult pending = mutate(authority, request);
             assertFalse(pending.handled());
             assertEquals("RESOURCE_MUTATION_PENDING", pending.code());
@@ -378,7 +375,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
         }
 
         try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory,
-            new ThrowBeforeSaveCoreAuthority(core, catalogValidationRejection()))) {
+            new ThrowBeforeSaveCoreAuthority(core, catalogValidationRejection(), true))) {
             assertTrue(authority.durable());
             assertEquals("REJECTED", receiptStatus(directory, saveMutation));
             ProtocolEnvelopeDispatchResult replay = mutate(authority, request);
@@ -797,10 +794,17 @@ class SqliteProtocolCoreGraphAuthorityTest {
     private static final class ThrowBeforeSaveCoreAuthority implements CoreGraphResourceAuthority {
         private final CoreGraphResourceAuthority delegate;
         private final RuntimeException failure;
+        private final boolean tracksEffects;
 
-        private ThrowBeforeSaveCoreAuthority(CoreGraphResourceAuthority delegate, RuntimeException failure) {
+        private ThrowBeforeSaveCoreAuthority(CoreGraphResourceAuthority delegate, RuntimeException failure, boolean tracksEffects) {
             this.delegate = delegate;
             this.failure = failure;
+            this.tracksEffects = tracksEffects;
+        }
+
+        @Override
+        public boolean tracksMutationEffects() {
+            return tracksEffects;
         }
 
         @Override

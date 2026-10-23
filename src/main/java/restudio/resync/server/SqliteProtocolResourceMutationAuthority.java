@@ -7,6 +7,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import restudio.flow.data.FlowOperationResult;
+import restudio.resync.storage.AssetMutationEffect;
 import restudio.resync.Log;
 import restudio.resync.core.ConnectionInfo;
 import restudio.resync.core.Session;
@@ -143,6 +144,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     private final ResourcePayloadCodec<Map<String, Object>> payloadCodec = ResourcePayloadCodecs.json();
     private final Map<UUID, State> coupledProjectMetadataRepairs = new LinkedHashMap<>();
     private ProjectMetadataCache projectMetadataCache;
+    private MetadataState metadataState;
     private NetworkCoreCache networkCoreCache;
     private long networkGeneration;
     private boolean recoveryBlocked;
@@ -465,7 +467,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 Set<ServerResourceLocator> blockedTransitions = recoverCommittedCoreTransitions();
                 TemporaryLifecycleDiagnostics.event("transition_recovery_check", recoveryStarted,
                     TemporaryLifecycleDiagnostics.with(diagnosticIdentity, "blockedCount", blockedTransitions.size()));
-                if (blockedTransitions.contains(command.responseResource())) {
+                if (blockedTransitions.contains(command.responseResource()) || !deliverAggregatePublications(command.responseResource())) {
                     return unavailable(ProtocolRejectionCode.RESOURCE_MUTATION_PENDING,
                         "An earlier Core resource transition is awaiting delivery");
                 }
@@ -492,6 +494,13 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 TemporaryLifecycleDiagnostics.event("mutation_conflict", 0L,
                     TemporaryLifecycleDiagnostics.with(diagnosticIdentity, "conflict", "actor"));
                 return actorConflict();
+            }
+            if (previous != null && ResourceAuthoringQuery.NO_ADMISSION.equals(previous.errorCode())) {
+                if (!matchesNoAdmission(previous, envelope, clientId)) {
+                    return ProtocolEnvelopeDispatchResult.rejected(ProtocolRejectionCode.RESOURCE_IDEMPOTENCY_CONFLICT,
+                        "Original mutation request differs from its closed identity");
+                }
+                return storedResponse(envelope, command.kind(), previous);
             }
             String requestFingerprint = fingerprint(command, clientId);
             if (previous != null && !previous.fingerprint().equals(requestFingerprint)) {
@@ -631,8 +640,8 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                             "responsePrepared", true, "resultRevision", committed.resultRevision()));
                     return storedResponse(envelope, command.kind(), committed);
                 } catch (RuntimeException exception) {
-                    blockRecovery("Resource mutation " + pending.mutationId() + " cannot be committed: " + safeMessage(exception));
-                    Log.error(recoveryReason, exception);
+                    blockResourceRecovery(pending, "Resource mutation " + pending.mutationId() + " cannot be committed: " + safeMessage(exception));
+                    Log.error("Original resource mutation remains pending: " + pending.mutationId(), exception);
                     return unavailable(ProtocolRejectionCode.RESOURCE_RECOVERY_BLOCKED,
                         "Resource mutation recovery is blocked");
                 }
@@ -640,6 +649,16 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 lease.close();
             }
         } catch (RuntimeException exception) {
+            if (envelope.mutationId() != null) {
+                try {
+                    MutationRow stored = mutation(envelope.mutationId());
+                    if (stored != null && sameReplayActor(stored.actorId(), clientId)) {
+                        return unavailable(ProtocolRejectionCode.RESOURCE_MUTATION_PENDING, "Original Mutation Status Is Available By Its Mutation ID");
+                    }
+                } catch (RuntimeException receiptFailure) {
+                    return unavailable(ProtocolRejectionCode.RESOURCE_MUTATION_PENDING, "Original Mutation Status Could Not Be Read. Retry The Original Request");
+                }
+            }
             if (exception instanceof CoreGraphMutationValidationException validationFailure) {
                 return ProtocolEnvelopeDispatchResult.rejected(ProtocolRejectionCode.RESOURCE_OPERATION_FAILED,
                     validationFailure.actionableMessage());
@@ -664,7 +683,9 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             || envelope.revision() != 0L || !(envelope.body() instanceof ProtocolBody.ControlRequest body)
             || !query.equals(ResourceAuthoringQuery.decode(body))
             || !serverId.equals(envelope.serverId()) || !authorityEpoch.acceptsTyped(envelope.authorityEpoch())
-            || !isCoreResource(query.resource()) || persistenceState != PersistenceState.OPEN || connection == null
+            || query.kind() != ResourceAuthoringQuery.Kind.RESOLVE && !ownsType(query.resource().type())
+            || (query.kind() == ResourceAuthoringQuery.Kind.CREATE || query.kind() == ResourceAuthoringQuery.Kind.SAVE) && !isCoreResource(query.resource())
+            || persistenceState != PersistenceState.OPEN || connection == null
             || !authorizer.authorize(connectionInfo, session, envelope, new ResourceLoadRequest(query.resource()))) {
             throw new SecurityException("Resource authoring authority is unavailable");
         }
@@ -672,9 +693,10 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         result.put("resource", query.resource().canonicalText());
         result.put("mutationId", query.mutationId().toString());
         result.put("authorityEpoch", Long.toString(authorityEpoch.current()));
-        if (query.kind() == ResourceAuthoringQuery.Kind.STATUS) {
+        if (query.kind() == ResourceAuthoringQuery.Kind.STATUS || query.kind() == ResourceAuthoringQuery.Kind.RESOLVE) {
             try {
-                MutationRow row = mutation(query.mutationId());
+                MutationRow row = query.kind() == ResourceAuthoringQuery.Kind.RESOLVE
+                    ? resolveUnadmitted(connectionInfo, session, envelope, query, actor) : mutation(query.mutationId());
                 if (row == null) {
                     result.put("status", "unknown");
                     result.put("settled", false);
@@ -683,14 +705,18 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                     if (!sameReplayActor(row.actorId(), actor) || !query.resource().canonicalText().equals(row.responseResource())) {
                         throw new SecurityException("Mutation identity belongs to a different actor or resource");
                     }
+                    row = recoverInspectedMutation(row);
                     CoreTransitionProof proof = coreTransitionProof(row.mutationId());
                     AggregateReceipt aggregate = aggregateReceipt(row.mutationId());
                     boolean deliveryPending = row.status() == Status.APPLIED
-                        && (proof == null || !proof.published() || aggregate != null && !aggregatePublished(row.mutationId()));
+                        && (aggregate != null ? !aggregatePublished(row.mutationId())
+                            : isCoreResource(query.resource()) && (proof == null || !proof.published()));
                     result.put("status", deliveryPending ? "pending" : row.status().name().toLowerCase(Locale.ROOT));
                     result.put("settled", row.status() != Status.PENDING && !deliveryPending);
                     result.put("revision", Long.toString(row.resultRevision()));
-                    result.put("payloadHash", row.resultHash() == null ? "" : row.resultHash());
+                    String hash = isCoreResource(query.resource()) && row.resultDeleted()
+                        ? row.resultCorePayloadHash() : row.resultHash();
+                    result.put("payloadHash", hash == null ? "" : hash);
                     result.put("deleted", row.resultDeleted());
                     result.put("reason", row.status() == Status.PENDING || deliveryPending
                         ? "Durable mutation recovery or publication is pending. Reconnect and query this mutation again"
@@ -731,6 +757,71 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         result.put("valid", diagnostics.isEmpty());
         result.put("diagnostics", List.copyOf(diagnostics));
         return Map.copyOf(result);
+    }
+
+    private MutationRow resolveUnadmitted(ConnectionInfo connectionInfo, Session session,
+                                          ProtocolEnvelope<Map<String, Object>> envelope,
+                                          ResourceAuthoringQuery query, String actor) throws SQLException {
+        ResourceAuthoringQuery.Resolution resolution = Objects.requireNonNull(query.resolution());
+        if (!actor.equals(resolution.clientId()) || !serverId.equals(resolution.catalogKey().serverId())
+            || !validProjectMetadataLocator(query.resource()) || resolution.source() != null
+                && (!serverId.equals(resolution.source().serverId()) || !PROTOCOL_OWNER.equals(resolution.source().owner())
+                    || !validProjectMetadataLocator(resolution.source())
+                    || !authorizer.authorize(connectionInfo, session, envelope, new ResourceLoadRequest(resolution.source())))) {
+            throw new SecurityException("Original mutation authority is unavailable");
+        }
+        String proof = CanonicalJson.canonicalize(query.body().values());
+        if (!connection.getAutoCommit()) throw new IllegalStateException("Mutation receipt transaction is already active");
+        try {
+            connection.setAutoCommit(false);
+            MutationRow previous = mutation(query.mutationId());
+            if (previous != null) {
+                if (!sameReplayActor(previous.actorId(), resolution.clientId())
+                    || !query.resource().canonicalText().equals(previous.responseResource())
+                    || !resolution.operation().name().equals(previous.operation()) || query.expectedRevision() != previous.expectedRevision()
+                    || !Objects.equals(resolution.source() == null ? null : resolution.source().canonicalText(), previous.sourceResource())
+                    || resolution.activationState() != previous.targetActivationState()
+                    || ResourceAuthoringQuery.NO_ADMISSION.equals(previous.errorCode())
+                        && (!resolution.fingerprint().canonicalText().equals(previous.fingerprint()) || !proof.equals(previous.preconditionHash()))) {
+                    throw new SecurityException("Original mutation identity differs");
+                }
+                connection.commit();
+                return previous;
+            }
+            if (mutationAdmissionClosed || recoveryBlocked || catalogSettlementPending || persistenceState != PersistenceState.OPEN
+                || !authorityEpoch.acceptsTyped(envelope.authorityEpoch())
+                || !actor.equals(ProtocolRequestAuthority.trustedClientId(connectionInfo, session))) {
+                throw new IllegalStateException("Mutation receipt authority is unavailable");
+            }
+            long now = Instant.now().toEpochMilli();
+            MutationRow rejected = new MutationRow(query.mutationId(), resolution.clientId(), resolution.fingerprint().canonicalText(), resolution.operation().name(),
+                query.resource().canonicalText(), query.resource().canonicalText(),
+                resolution.source() == null ? null : resolution.source().canonicalText(), query.resource().canonicalText(),
+                resolution.activationState(), query.expectedRevision(), proof, Status.REJECTED, 0L, query.mutationId().toString(),
+                "", false, null, null, 0L, ResourceAuthoringQuery.NO_ADMISSION,
+                "Original Resource Change Was Not Admitted. Its Request Is Closed", now, now);
+            writeMutation(rejected, false);
+            if (!authorityEpoch.acceptsTyped(envelope.authorityEpoch())
+                || !actor.equals(ProtocolRequestAuthority.trustedClientId(connectionInfo, session))) {
+                throw new IllegalStateException("Mutation receipt authority changed");
+            }
+            connection.commit();
+            return rejected;
+        } catch (SQLException | RuntimeException failure) {
+            rollback();
+            throw failure;
+        } finally {
+            resetAutoCommit();
+        }
+    }
+
+    private boolean matchesNoAdmission(MutationRow row, ProtocolEnvelope<Map<String, Object>> original, String actor) {
+        ResourceAuthoringQuery proof = ResourceAuthoringQuery.decode(new ProtocolBody.ControlRequest("resolve", payload(CanonicalJson.parse(row.preconditionHash()))));
+        ResourceAuthoringQuery.Resolution resolution = proof.resolution();
+        return row.status() == Status.REJECTED && row.actorId().equals(actor) && resolution.clientId().equals(actor)
+            && proof.resource().equals(original.resource()) && proof.mutationId().equals(original.mutationId())
+            && proof.expectedRevision() == original.revision() && row.fingerprint().equals(resolution.fingerprint().canonicalText())
+            && resolution.equals(ResourceAuthoringQuery.Resolution.from(original, actor, resolution.catalogKey().canonicalText()));
     }
 
     private static String boundedAuthoringText(String value) {
@@ -910,6 +1001,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         }
         invalidateNetworkCore();
         projectMetadataCache = null;
+        metadataState = null;
         if (connection == null) {
             persistenceState = PersistenceState.CLOSED;
             publishDurability();
@@ -1039,6 +1131,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         Connection previousConnection = connection;
         invalidateNetworkCore();
         projectMetadataCache = null;
+        metadataState = null;
         Path previousDatabase = databasePath;
         Path previousScope = activeScopeRoot;
         boolean previousRecoveryBlocked = recoveryBlocked;
@@ -1720,12 +1813,12 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                     recovered++;
                     continue;
                 }
-                blockRecovery("Pending resource mutation " + row.mutationId() + " cannot be reconciled: " + safeMessage(exception));
+                blockResourceRecovery(row, "Pending resource mutation " + row.mutationId() + " cannot be reconciled: " + safeMessage(exception));
                 TemporaryLifecycleDiagnostics.event("pending_receipt_recovery", started,
                     TemporaryLifecycleDiagnostics.with(TemporaryLifecycleDiagnostics.identity(serverId, null, null, null,
                         null, null, authorityEpoch.current(), null), "outcome", "blocked", "pendingCount", pending.size(),
                         "recoveredCount", recovered, "skippedCount", skipped, "failure", exception.getClass().getSimpleName()));
-                return;
+                skipped++;
             } finally {
                 if (lease != null) {
                     lease.close();
@@ -2514,8 +2607,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                     throw new IllegalStateException("Committed aggregate Core publication remains pending");
                 }
             } catch (RuntimeException failure) {
-                blockRecovery("Committed aggregate Core publication recovery failed: " + failure.getClass().getSimpleName());
-                return;
+                blockResourceRecovery(row, "Committed aggregate Core publication recovery failed: " + failure.getClass().getSimpleName());
             }
         }
     }
@@ -3272,15 +3364,21 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             }
         }
         for (StoredCoreTransition stored : unpublished) {
-            verifyEvolutionReceipt(stored.row(), false);
-            CoreResourceMutationTransition transition = storedCoreTransition(stored);
-            if (blocked.contains(transition.locator())) {
-                continue;
-            }
-            CoreResourceMutationBus.Publication publication = publishCoreTransition(stored.row(), transition, true);
-            if (publication == CoreResourceMutationBus.Publication.FAILED
-                || publication == CoreResourceMutationBus.Publication.STALE) {
-                blocked.add(transition.locator());
+            ServerResourceLocator resource = locator(stored.row().responseResource());
+            try {
+                verifyEvolutionReceipt(stored.row(), false);
+                CoreResourceMutationTransition transition = storedCoreTransition(stored);
+                if (blocked.contains(transition.locator())) {
+                    continue;
+                }
+                CoreResourceMutationBus.Publication publication = publishCoreTransition(stored.row(), transition, true);
+                if (publication == CoreResourceMutationBus.Publication.FAILED
+                    || publication == CoreResourceMutationBus.Publication.STALE) {
+                    blocked.add(transition.locator());
+                }
+            } catch (RuntimeException failure) {
+                blocked.add(resource);
+                blockResourceRecovery(stored.row(), "Committed Core resource transition is awaiting delivery: " + safeMessage(failure));
             }
         }
         Set<ServerResourceLocator> result = Set.copyOf(blocked);
@@ -3325,6 +3423,34 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         return transition;
     }
 
+    private MutationRow recoverInspectedMutation(MutationRow row) {
+        try {
+            if (row.status() == Status.PENDING && !recoveryBlocked && !catalogSettlementPending) {
+                Command command = command(row);
+                List<FlowResourceKey> keys = mutationKeys(command);
+                if (!keys.isEmpty() && !hasDuplicateKeys(keys)) {
+                    Optional<FlowResourceMutationLease> acquired = registry.mutationAdmission().tryAcquire(keys,
+                        row.mutationId().toString(), FlowResourceMutationAdmission.AdmissionKind.NEW);
+                    if (acquired.isPresent()) try (FlowResourceMutationLease lease = acquired.orElseThrow()) {
+                        if (isCoreResource(command.responseResource()) && command.presentation() == null) recoverCore(row, lease);
+                        else recover(row, lease);
+                    }
+                }
+            }
+            MutationRow current = mutation(row.mutationId());
+            if (current == null) throw new IllegalStateException("Original Mutation Receipt Is Missing");
+            if (current.status() == Status.APPLIED) {
+                if (isCoreResource(locator(current.responseResource()))) recoverCommittedCoreTransitions();
+                if (aggregateReceipt(current.mutationId()) != null) publishAggregateCommitted(current);
+            }
+            return current;
+        } catch (SQLException | RuntimeException failure) {
+            Log.error("Original resource mutation remains available for recovery: " + row.mutationId(), failure);
+            MutationRow current = mutation(row.mutationId());
+            return current == null ? row : current;
+        }
+    }
+
     private ProtocolEnvelopeDispatchResult reconcilePending(ProtocolEnvelope<Map<String, Object>> envelope, Command command,
                                                               MutationRow row, FlowResourceMutationLease lease) {
         try {
@@ -3334,7 +3460,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 recover(row, lease);
             }
         } catch (RuntimeException exception) {
-            blockRecovery("Pending resource mutation " + row.mutationId() + " cannot be reconciled: " + safeMessage(exception));
+            blockResourceRecovery(row, "Pending resource mutation " + row.mutationId() + " cannot be reconciled: " + safeMessage(exception));
             return unavailable(ProtocolRejectionCode.RESOURCE_RECOVERY_BLOCKED,
                 "Resource mutation recovery is blocked");
         }
@@ -3394,14 +3520,18 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 return storedResponse(envelope, command.kind(), terminal);
             }
             MutationRow pending = insertCorePending(command, clientId, requestFingerprint, outcome);
-            try {
-                applyCore(command, outcome);
-            } catch (CoreGraphMutationValidationException rejection) {
-                MutationRow rejected = finishCoreValidationRejected(pending, rejection);
-                return storedResponse(envelope, command.kind(), rejected);
-            } catch (RuntimeException exception) {
-                return unavailable(ProtocolRejectionCode.RESOURCE_MUTATION_PENDING,
-                    "Resource mutation is awaiting durable recovery");
+            try (AssetMutationEffect effect = new AssetMutationEffect()) {
+                if (!coreAuthority.tracksMutationEffects()) AssetMutationEffect.entering();
+                try {
+                    applyCore(command, outcome);
+                } catch (RuntimeException failure) {
+                    if (effect.possible()) return unavailable(ProtocolRejectionCode.RESOURCE_MUTATION_PENDING,
+                        "Resource mutation is awaiting durable recovery");
+                    MutationRow rejected = failure instanceof CoreGraphMutationValidationException validation
+                        ? finishCoreValidationRejected(pending, validation)
+                        : finishRejected(pending, ProtocolRejectionCode.RESOURCE_MUTATION_FAILED.legacyValue(), safeMessage(failure));
+                    return storedResponse(envelope, command.kind(), rejected);
+                }
             }
             try {
                 CoreState after = coreAppliedState(command, outcome);
@@ -3409,7 +3539,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 MutationRow committed = commitCoreApplied(pending, after);
                 return storedResponse(envelope, command.kind(), committed);
             } catch (RuntimeException exception) {
-                blockRecovery("Core graph mutation " + pending.mutationId()
+                blockResourceRecovery(pending, "Core graph mutation " + pending.mutationId()
                     + " cannot be committed: " + safeMessage(exception));
                 return unavailable(ProtocolRejectionCode.RESOURCE_RECOVERY_BLOCKED,
                     "Resource mutation recovery is blocked");
@@ -3678,19 +3808,21 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         }
         verifyCoreExternalPrecondition(command, precondition);
         CoreOutcome outcome = coreOutcome(row, precondition);
-        try {
-            if (compatibleCatalogActor(row)) {
-                CoreGraphStorageBoundary.Decoded candidate = coreBoundary.decode(CanonicalJson.canonicalBytes(outcome.payload()), command.responseResource());
-                saveCatalogProjection(row, candidate);
-            } else {
-                applyCore(command, outcome);
+        try (AssetMutationEffect effect = new AssetMutationEffect()) {
+            if (!coreAuthority.tracksMutationEffects()) AssetMutationEffect.entering();
+            try {
+                if (compatibleCatalogActor(row)) {
+                    CoreGraphStorageBoundary.Decoded candidate = coreBoundary.decode(CanonicalJson.canonicalBytes(outcome.payload()), command.responseResource());
+                    saveCatalogProjection(row, candidate);
+                } else {
+                    applyCore(command, outcome);
+                }
+            } catch (RuntimeException failure) {
+                if (effect.possible() || CoreCatalogEvolution.isActor(row.actorId()) || compatibleCatalogActor(row)) throw failure;
+                if (failure instanceof CoreGraphMutationValidationException validation) finishCoreValidationRejected(row, validation);
+                else finishRejected(row, ProtocolRejectionCode.RESOURCE_MUTATION_FAILED.legacyValue(), safeMessage(failure));
+                return;
             }
-        } catch (CoreGraphMutationValidationException rejection) {
-            if (CoreCatalogEvolution.isActor(row.actorId()) || compatibleCatalogActor(row)) {
-                throw rejection;
-            }
-            finishCoreValidationRejected(row, rejection);
-            return;
         }
         CoreState after = coreAppliedState(command, outcome);
         verifyCorePostApply(command, outcome, after);
@@ -4065,7 +4197,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             if (recovery) {
                 throw new IllegalStateException("Failed To Mark Recovered Core Resource Transition", exception);
             }
-            blockRecovery("Core resource mutation " + row.mutationId()
+            blockResourceRecovery(row, "Core resource mutation " + row.mutationId()
                 + " transition marker cannot be committed: " + exception.getMessage());
             TemporaryLifecycleDiagnostics.event("mutation_receipt_publication", started,
                 TemporaryLifecycleDiagnostics.with(diagnosticIdentity(row), "outcome", "failed",
@@ -4909,6 +5041,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     private void writeState(State state) throws SQLException {
         if (isProjectMetadata(state.resource())) {
             projectMetadataCache = null;
+            metadataState = null;
         }
         try (PreparedStatement statement = connection.prepareStatement("""
             INSERT INTO resource_mutation_state(resource, revision, mutation_id, payload_hash, deleted, payload, activation_state,
@@ -4950,13 +5083,37 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         if (resource == null) {
             return null;
         }
-        try (PreparedStatement statement = connection.prepareStatement("SELECT * FROM resource_mutation_state WHERE resource = ?")) {
-            statement.setString(1, resource.canonicalText());
-            try (ResultSet result = statement.executeQuery()) {
-                return result.next() ? readState(result, resource) : null;
+        try {
+            boolean resident = isProjectMetadata(resource) && connection.getAutoCommit();
+            long version = resident ? dataVersion() : 0L;
+            MetadataState cached = metadataState;
+            if (resident && cached != null && cached.connection() == connection && cached.version() == version
+                && cached.resource().equals(resource)) {
+                return cached.state();
             }
+            State state;
+            try (PreparedStatement statement = connection.prepareStatement("SELECT * FROM resource_mutation_state WHERE resource = ?")) {
+                statement.setString(1, resource.canonicalText());
+                try (ResultSet result = statement.executeQuery()) {
+                    state = result.next() ? readState(result, resource) : null;
+                }
+            }
+            if (resident) {
+                metadataState = dataVersion() == version ? new MetadataState(connection, version, resource, state) : null;
+            }
+            return state;
         } catch (SQLException exception) {
+            metadataState = null;
             throw new IllegalStateException("Failed To Read Resource Mutation State", exception);
+        }
+    }
+
+    private long dataVersion() throws SQLException {
+        try (Statement statement = connection.createStatement(); ResultSet result = statement.executeQuery("PRAGMA main.data_version")) {
+            if (!result.next()) {
+                throw new SQLException("Resource database change version is unavailable");
+            }
+            return result.getLong(1);
         }
     }
 
@@ -6138,9 +6295,13 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             return registry.delete(type, command.responseResource().id(), context);
         }
         if ("ACTIVATE".equals(command.operationName())) {
-            String serialized = registry.setEnabledAuthoritative(context, type, command.responseResource().id(),
-                command.activationState() == ResourceActivationState.ACTIVE);
-            return FlowOperationResult.success(serialized);
+            try {
+                String serialized = registry.setEnabledAuthoritative(context, type, command.responseResource().id(),
+                    command.activationState() == ResourceActivationState.ACTIVE);
+                return FlowOperationResult.success(serialized);
+            } catch (FlowResourceAdapter.PreCommitRejection rejection) {
+                return FlowOperationResult.failure("RESOURCE_ACTIVATION_REJECTED", safeMessage(rejection), Map.of("resourceType", type));
+            }
         }
         return registry.duplicate(type, command.source().id(), command.responseResource().id(), context);
     }
@@ -6208,16 +6369,14 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         Set<String> resources = new LinkedHashSet<>();
         resources.add(command.resource().canonicalText());
         resources.add(command.responseResource().canonicalText());
-        if (command.source() != null) {
-            resources.add(command.source().canonicalText());
-        }
-        if (command.target() != null) {
-            resources.add(command.target().canonicalText());
-        }
+        if (command.source() != null) resources.add(command.source().canonicalText());
+        if (command.target() != null) resources.add(command.target().canonicalText());
+        boolean metadata = mutationKeys(command).contains(new FlowResourceKey(PROJECT_METADATA_TYPE, serverId.canonicalText()));
+        if (metadata) resources.add(projectMetadataResource().canonicalText());
         try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT requested_resource, response_resource, source_resource, target_resource
-            FROM resource_mutation_receipt
-            WHERE status = 'PENDING' AND mutation_id <> ?
+            SELECT r.requested_resource, r.response_resource, r.source_resource, r.target_resource, r.operation, a.metadata_resource
+            FROM resource_mutation_receipt r LEFT JOIN resource_create_aggregate_receipt a ON a.mutation_id = r.mutation_id
+            WHERE r.status = 'PENDING' AND r.mutation_id <> ?
             """)) {
             statement.setString(1, command.mutationId().toString());
             try (ResultSet result = statement.executeQuery()) {
@@ -6225,8 +6384,11 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                     if (resources.contains(result.getString("requested_resource"))
                         || resources.contains(result.getString("response_resource"))
                         || resources.contains(result.getString("source_resource"))
-                        || resources.contains(result.getString("target_resource"))) {
-                        return true;
+                        || resources.contains(result.getString("target_resource"))
+                        || metadata && result.getString("metadata_resource") != null) return true;
+                    if (metadata && "DUPLICATE".equals(result.getString("operation"))) {
+                        FlowResourceAdapter<Object> adapter = adapter(locator(result.getString("response_resource")));
+                        if (adapter != null && adapter.supportsAggregateCreate()) return true;
                     }
                 }
             }
@@ -6245,7 +6407,8 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             return unavailable(ProtocolRejectionCode.RESOURCE_NOT_FOUND, "Resource was not found");
         }
         if (row.status() == Status.REJECTED) {
-            return unavailable(ProtocolRejectionCode.fromResourceError(row.errorCode()), row.errorMessage());
+            return unavailable(ResourceAuthoringQuery.NO_ADMISSION.equals(row.errorCode())
+                ? ProtocolRejectionCode.RESOURCE_REVISION_CONFLICT : ProtocolRejectionCode.fromResourceError(row.errorCode()), row.errorMessage());
         }
         if (row.status() == Status.PENDING) {
             return unavailable(ProtocolRejectionCode.RESOURCE_MUTATION_PENDING,
@@ -6270,6 +6433,23 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         }
         return ProtocolEnvelopeDispatchResult.handled(response(envelope, kind, document, ProtocolEnvelope.Kind.ACK,
             ProtocolEnvelope.Status.OK, new ProtocolBody.ResourceDocumentResponse(kind, document, bodyUnknown(envelope))));
+    }
+
+    private boolean deliverAggregatePublications(ServerResourceLocator resource) throws SQLException {
+        List<MutationRow> pending = new ArrayList<>();
+        try (PreparedStatement statement = connection.prepareStatement("""
+            SELECT r.* FROM resource_mutation_receipt r
+            JOIN resource_create_aggregate_receipt a ON a.mutation_id = r.mutation_id
+            WHERE r.status = 'APPLIED' AND a.published = 0 AND r.response_resource = ?
+            ORDER BY r.sequence
+            """)) {
+            statement.setString(1, resource.canonicalText());
+            try (ResultSet result = statement.executeQuery()) {
+                while (result.next()) pending.add(readMutation(result));
+            }
+        }
+        for (MutationRow row : pending) if (!publishAggregateCommitted(row)) return false;
+        return true;
     }
 
     private boolean publishAggregateCommitted(MutationRow row) {
@@ -6690,8 +6870,12 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     }
 
     private boolean mayHaveAppliedExternally(FlowOperationResult<?> result) {
-        String errorCode = result == null ? null : result.errorCode();
-        return errorCode != null && errorCode.endsWith("_FAILED");
+        return result == null || result.effect() == FlowOperationResult.Effect.POSSIBLE;
+    }
+
+    private void blockResourceRecovery(MutationRow row, String reason) {
+        if (CoreCatalogEvolution.isActor(row.actorId()) || compatibleCatalogActor(row)) blockRecovery(reason);
+        else Log.error(reason);
     }
 
     private void blockRecovery(String reason) {
@@ -6701,6 +6885,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     }
 
     private void rollback() {
+        metadataState = null;
         try {
             connection.rollback();
         } catch (SQLException ignored) {
@@ -6806,6 +6991,9 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
 
     private record NetworkCoreCache(long epoch, Connection connection, long generation,
                                     FlowResourceRegistry.NetworkCoreMutations mutations) {
+    }
+
+    private record MetadataState(Connection connection, long version, ServerResourceLocator resource, State state) {
     }
 
     private record ProjectMetadataCache(FlowResourceAdapter<Object> adapter,

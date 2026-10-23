@@ -334,8 +334,9 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
         Map<String, Object> diagnosticIdentity = diagnosticIdentity(connection, envelope, operation);
         TemporaryLifecycleDiagnostics.event("protocol_admission", started,
             TemporaryLifecycleDiagnostics.with(diagnosticIdentity, "operation", operation.kind(), "outcome", "accepted"));
+        ProtocolEnvelopeDispatchResult result = null;
         try {
-            ProtocolEnvelopeDispatchResult result = switch (operation) {
+            result = switch (operation) {
                 case ResourceListRequest list -> list(envelope, list);
                 case ResourceQueryRequest query -> query(envelope, query);
                 case ResourceLoadRequest load -> load(envelope, load);
@@ -359,7 +360,9 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
             TemporaryLifecycleDiagnostics.event("protocol_settlement", started,
                 TemporaryLifecycleDiagnostics.with(diagnosticIdentity, "operation", operation.kind(), "outcome", "failed",
                     "failure", exception.getClass().getSimpleName()));
-            return reject(ProtocolRejectionCode.RESOURCE_OPERATION_FAILED, "Resource operation failed");
+            if (result != null) return result;
+            return reject(envelope.mutationId() == null ? ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE
+                : ProtocolRejectionCode.RESOURCE_MUTATION_PENDING, "Resource Status Is Unavailable. Retry The Original Request");
         }
     }
 

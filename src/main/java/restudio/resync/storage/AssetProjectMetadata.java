@@ -1,5 +1,6 @@
 package restudio.resync.storage;
 
+import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
@@ -18,17 +19,21 @@ public final class AssetProjectMetadata {
     private final JsonObject document;
     private final String canonicalJson;
     private final String serializedJson;
-    private final String hash;
+    private volatile String hash;
+    private volatile String canonicalHash;
 
     private AssetProjectMetadata(JsonObject document) {
         this(document, null);
     }
 
     private AssetProjectMetadata(JsonObject document, String serializedJson) {
-        this.document = canonicalize(document).getAsJsonObject();
+        this(document, serializedJson, false);
+    }
+
+    private AssetProjectMetadata(JsonObject document, String serializedJson, boolean canonical) {
+        this.document = canonical ? document : canonicalize(document).getAsJsonObject();
         this.canonicalJson = this.document.toString();
         this.serializedJson = serializedJson != null ? serializedJson : canonicalJson;
-        this.hash = StorageSafety.sha256(this.serializedJson);
     }
 
     public static AssetProjectMetadata empty() {
@@ -51,7 +56,24 @@ public final class AssetProjectMetadata {
     }
 
     public static AssetProjectMetadata of(JsonObject document) {
-        return new AssetProjectMetadata(Objects.requireNonNull(document, "document").deepCopy());
+        return new AssetProjectMetadata(Objects.requireNonNull(document, "document"));
+    }
+
+    AssetProjectMetadata with(String field, JsonElement value) {
+        Objects.requireNonNull(field, "Field is required");
+        JsonElement canonical = canonicalize(value);
+        if (canonical.equals(document.get(field))) {
+            return this;
+        }
+        Set<String> fields = new TreeSet<>(document.keySet());
+        fields.add(field);
+        JsonObject updated = new JsonObject();
+        fields.forEach(key -> updated.add(key, key.equals(field) ? canonical : document.get(key)));
+        return new AssetProjectMetadata(updated, null, true);
+    }
+
+    String serialize(Gson gson) {
+        return gson.toJson(document);
     }
 
     public JsonObject document() {
@@ -67,11 +89,24 @@ public final class AssetProjectMetadata {
     }
 
     public String canonicalHash() {
-        return StorageSafety.sha256(canonicalJson);
+        if (serializedJson.equals(canonicalJson)) {
+            return hash();
+        }
+        String current = canonicalHash;
+        if (current == null) {
+            current = StorageSafety.sha256(canonicalJson);
+            canonicalHash = current;
+        }
+        return current;
     }
 
     public String hash() {
-        return hash;
+        String current = hash;
+        if (current == null) {
+            current = StorageSafety.sha256(serializedJson);
+            hash = current;
+        }
+        return current;
     }
 
     public AssetProjectMetadata apply(List<Delta> deltas) {

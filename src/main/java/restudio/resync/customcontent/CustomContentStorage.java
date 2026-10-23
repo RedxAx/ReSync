@@ -78,6 +78,7 @@ public class CustomContentStorage implements AutoCloseable {
     private final AssetPersistenceGate assetsGate;
     private volatile GraphAdmission graphAdmission;
     private long bindingGeneration;
+    private ItemCatalogView itemCatalogView;
 
     @FunctionalInterface
     public interface GraphAdmission {
@@ -638,11 +639,25 @@ public class CustomContentStorage implements AutoCloseable {
         requireOpen();
         try (AssetPersistenceGate.MutationLease ignored = assetsGate.acquire()) {
             requireOpen();
-            return new ItemCatalogStamp(getAssetsPath(), bindingGeneration, assetStore.coordinatorSnapshot().rootSequence());
+            Snapshot snapshot = assetStore.coordinatorSnapshot();
+            Path root = getAssetsPath();
+            ItemCatalogView current = itemCatalogView;
+            boolean bound = current != null && current.stamp().root().equals(root)
+                && current.stamp().bindingGeneration() == bindingGeneration;
+            if (bound && current.sequence() == snapshot.rootSequence()) return current.stamp();
+            Map<String, CategoryAsset> assets = currentCategoryAssets(snapshot);
+            if (assets == null) throw new IllegalStateException("Item catalog has incomplete asset lineage");
+            ItemCatalogStamp stamp = bound && current.assets().equals(assets) ? current.stamp()
+                : new ItemCatalogStamp(root, bindingGeneration, snapshot.rootSequence());
+            itemCatalogView = new ItemCatalogView(snapshot.rootSequence(), stamp, assets);
+            return stamp;
         }
     }
 
     public record ItemCatalogStamp(Path root, long bindingGeneration, long sequence) {
+    }
+
+    private record ItemCatalogView(long sequence, ItemCatalogStamp stamp, Map<String, CategoryAsset> assets) {
     }
 
     public List<CustomContentDefinition> readShutdownCleanupProjection() {

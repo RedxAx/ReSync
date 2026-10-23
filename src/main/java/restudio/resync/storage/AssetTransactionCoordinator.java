@@ -6,6 +6,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import restudio.resync.Log;
 import restudio.resync.migration.MigrationPaths;
 import restudio.resync.server.TemporaryLifecycleDiagnostics;
@@ -36,6 +37,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -531,8 +533,10 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         private volatile Snapshot cachedSnapshot;
         private AssetProjectMetadata metadata;
         private HistoryValidation historyValidation;
+        private StateEncoding stateEncoding;
         private long fullValidationPasses = 1L;
         private long incrementalValidationPasses;
+        private long checkpointSequence = -1L;
         private long historyEvidenceScans;
         private int references;
         private volatile int activeDeliveries;
@@ -606,8 +610,13 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                             + Math.max(0L, (System.nanoTime() - checkpointStarted) / 1_000_000L)
                             + " ms [Reused " + checkpoint.reusedFiles() + ", Hashed " + checkpoint.hashedFiles()
                             + ", Hashed Bytes " + checkpoint.hashedBytes() + "]");
-                        return new RootContext(root, coordinatorRoot, gson, clock, channel, processLock, manager,
+                        RootContext context = new RootContext(root, coordinatorRoot, gson, clock, channel, processLock, manager,
                             checkpoint.state(), checkpoint.metadata(), checkpoint.historyValidation(), evidenceWatcher, 1L);
+                        context.checkpointSequence = checkpoint.checkpoint().rootSequence();
+                        if (context.checkpointSequence != checkpoint.state().rootSequence()) {
+                            context.persistHistoryCheckpoint(checkpoint.historyValidation().journals.checkpointTip.stateIdentity());
+                        }
+                        return context;
                     }
                 }
                 EvidenceSnapshot evidence = captureEvidenceSnapshot(root, manager, adoption, observer);
@@ -782,8 +791,9 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 CapturedContent stateContent = evidence.captured(stateFile);
                 CoordinatorState state = readState(stateContent.bytes(), stateFile);
                 String stateIdentity = stateIdentity(stateContent.bytes(), stateFile);
-                if (checkpoint.rootSequence() != state.rootSequence
-                    || !checkpoint.stateHash().equals(StorageSafety.sha256(stateIdentity))) {
+                boolean exactCheckpoint = checkpoint.rootSequence() == state.rootSequence;
+                if (checkpoint.rootSequence() > state.rootSequence
+                    || exactCheckpoint && !checkpoint.stateHash().equals(StorageSafety.sha256(stateIdentity))) {
                     throw new IOException("checkpoint state mismatch");
                 }
                 Set<String> mutations = state.mutations.keySet().stream().map(UUID::toString)
@@ -795,18 +805,30 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 checkpointPhase("content_hash", hashStarted, currentEvidence.size(), evidence.hashBudget().hashed - hashedBefore);
                 String currentEvidenceHash = checkpointEvidenceHash(currentEvidence);
                 long validationStarted = System.nanoTime();
-                if (!mutations.equals(checkpoint.committedIndex().keySet())
-                    || !checkpoint.genesisHash().equals(evidence.captured(coordinatorRoot.resolve("genesis.json")).hash())
-                    || checkpoint.evidenceCount() != currentEvidence.size()
-                    || !checkpoint.evidenceHash().equals(currentEvidenceHash)
-                    || !checkpoint.legacyEvidence().isEmpty() && !checkpoint.legacyEvidence().equals(currentEvidence)) {
-                    throw new IOException("checkpoint evidence mismatch");
+                if (!checkpoint.genesisHash().equals(evidence.captured(coordinatorRoot.resolve("genesis.json")).hash())) {
+                    throw new IOException("checkpoint genesis mismatch");
+                }
+                ValidatedJournals validated;
+                Map<String, AssetTransactionManager.CommittedIndexEntry> committedIndex;
+                if (exactCheckpoint) {
+                    if (!mutations.equals(checkpoint.committedIndex().keySet())
+                        || checkpoint.evidenceCount() != currentEvidence.size()
+                        || !checkpoint.evidenceHash().equals(currentEvidenceHash)
+                        || !checkpoint.legacyEvidence().isEmpty() && !checkpoint.legacyEvidence().equals(currentEvidence)) {
+                        throw new IOException("checkpoint evidence mismatch");
+                    }
+                    committedIndex = checkpoint.committedIndex();
+                    validated = new ValidatedJournals(Set.copyOf(state.mutations.keySet()), Map.of(),
+                        Set.of(), committedIndex.size(), -1L, null, Map.of(), evidence.genesis(), Map.of(),
+                        new CheckpointTip(state.rootSequence, state, stateIdentity));
+                } else {
+                    CheckpointTail tail = validateCheckpointTail(root, manager, checkpoint, state, stateIdentity,
+                        evidence, currentEvidence, gson);
+                    validated = tail.journals();
+                    committedIndex = tail.committedIndex();
                 }
                 AssetProjectMetadata metadata = readMetadata(evidence.contentOrNull(projectFile), projectFile);
                 validatePair(true, evidence.isRegularFile(projectFile), state, metadata);
-                ValidatedJournals validated = new ValidatedJournals(Set.copyOf(state.mutations.keySet()), Map.of(),
-                    Set.of(), checkpoint.committedIndex().size(), -1L, null, Map.of(), evidence.genesis(), Map.of(),
-                    new CheckpointTip(state.rootSequence, state, stateIdentity));
                 validateDurableHistory(state, stateIdentity, validated);
                 validateAssets(root, state, evidence);
                 validateFinalAssetEvidence(state, evidence);
@@ -818,7 +840,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 checkpointPhase("evidence_promotion", watchStarted, evidenceWatcher.registeredPaths.size(), 0L);
                 startupWatcher = null;
                 requireUnchangedStartupNamespace(evidenceWatcher, "checkpoint watcher handoff");
-                manager.trustCommittedIndex(checkpoint.committedIndex());
+                manager.trustCommittedIndex(committedIndex);
                 writeHistoryEvidenceIndex(historyEvidenceIndexFile(root), currentEvidence);
                 EvidenceWatcher acceptedWatcher = evidenceWatcher;
                 evidenceWatcher = null;
@@ -831,7 +853,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                         "failure", failure.getClass().getSimpleName(), "reason", Objects.toString(failure.getMessage(), "")));
                 Log.info("Asset history checkpoint fallback after "
                     + Math.max(0L, (System.nanoTime() - checkpointStarted) / 1_000_000L)
-                    + " ms [" + failure.getClass().getSimpleName() + "]");
+                    + " ms [" + failure.getClass().getSimpleName() + ": " + Objects.toString(failure.getMessage(), "") + "]");
                 return null;
             } finally {
                 if (startupWatcher != null) {
@@ -880,6 +902,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 throw new IOException("Asset history checkpoint changed during publication: "
                     + evidenceWatcher.changeReason());
             }
+            checkpointSequence = state.rootSequence;
             checkpointPhase("publication", started, evidence.size(), serialized.getBytes(StandardCharsets.UTF_8).length);
         }
 
@@ -953,6 +976,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 if (!existing.intentHash.equals(normalized.intentHash)) {
                     throw new MutationConflictException("Mutation ID was already committed with a different asset transaction: " + request.mutationId());
                 }
+                AssetMutationEffect.entering();
                 return existing.result.replayed();
             }
             if (expectedSequence != null && state.rootSequence != expectedSequence) {
@@ -1035,7 +1059,10 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             nextMutations.put(request.mutationId(), new MutationRecord(normalized.intentHash, clock.instant(), result));
             CoordinatorState nextState = new CoordinatorState(nextSequence, nextProject, nextResources, nextMutations,
                 state.blocked);
-            writes.put(stateFile, serializeState(nextState, gson).getBytes(StandardCharsets.UTF_8));
+            StateEncoding nextEncoding = encodeResidentState(nextState, gson, stateEncoding);
+            EncodedState encodedState = nextEncoding.encoded();
+            nextState.validate();
+            writes.put(stateFile, encodedState.bytes.clone());
             boolean projectExistedBefore = Files.isRegularFile(projectFile, LinkOption.NOFOLLOW_LINKS);
             boolean projectWritten = false;
             if (nextMetadata != metadata) {
@@ -1063,10 +1090,9 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 }
                 phaseTimings.beginAcceptedTip();
                 ValidatedJournals appended = validateCommittedAppend(root, manager, trustedHistory.journals,
-                    committed.inspection(), gson);
+                    committed.inspection(), encodedState, gson);
                 PreparedTransition appendedTransition = appended.transitions.get(nextSequence);
-                if (appendedTransition == null || !applyTransition(state, appendedTransition).equals(nextState)
-                    || !appendedTransition.stateIdentity.equals(stateIdentity(stateFile))) {
+                if (appendedTransition == null || !applyTransition(state, appendedTransition).equals(nextState)) {
                     throw new IOException("Incremental coordinator journal does not advance the trusted durable tip");
                 }
                 if (!appended.coordinatorJournals.equals(nextState.mutations.keySet())) {
@@ -1084,10 +1110,13 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                     throw new IOException("Asset transaction evidence changed during the local commit: "
                         + evidenceWatcher.changeReason());
                 }
+                if (!StorageSafety.sha256(writes.get(stateFile)).equals(evidenceWatcher.acceptedFileHash(stateFile))) {
+                    throw new IOException("Committed asset state does not match the validated transaction bytes");
+                }
                 historyValidation = new HistoryValidation(compactValidatedJournals(appended, nextState,
                     appendedTransition.stateIdentity));
                 publishState(nextState, nextMetadata);
-                persistHistoryCheckpoint(appendedTransition.stateIdentity);
+                stateEncoding = nextEncoding;
                 phaseTimings.finishAcceptedTip();
                 incrementalValidationPasses++;
                 AssetTransactionManager.IoMetrics io = manager.ioMetrics();
@@ -1466,7 +1495,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         private void validateMetadataFileNow() throws IOException {
             boolean projectExists = Files.exists(projectFile, LinkOption.NOFOLLOW_LINKS);
             if ((projectExists && (!Files.isRegularFile(projectFile, LinkOption.NOFOLLOW_LINKS)
-                || Files.isSymbolicLink(projectFile) || !metadata.hash().equals(readMetadata(projectFile).hash())))
+                || Files.isSymbolicLink(projectFile) || !metadata.hash().equals(StorageSafety.sha256(Files.readAllBytes(projectFile)))))
                 || (!projectExists && (state.rootSequence != 0L || !metadata.hash().equals(AssetProjectMetadata.empty().hash())))) {
                 throw new IOException("Asset project metadata changed outside the coordinator");
             }
@@ -1476,6 +1505,10 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                     return;
                 }
                 throw new IOException("Asset coordinator state disappeared from the active root context");
+            }
+            if (historyValidation != null && evidenceWatcher.hasAcceptedFile(stateFile)) {
+                evidenceWatcher.validateAcceptedFile(stateFile);
+                return;
             }
             CoordinatorState durable = readState(stateFile, gson);
             if (durable.rootSequence != state.rootSequence || !durable.project.equals(state.project)
@@ -1509,6 +1542,9 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         }
 
         private void publishState(CoordinatorState nextState, AssetProjectMetadata nextMetadata) {
+            if (state != nextState) {
+                stateEncoding = null;
+            }
             Snapshot nextSnapshot = state == nextState && metadata == nextMetadata
                 ? cachedSnapshot : nextState.snapshot(nextMetadata, root);
             state = nextState;
@@ -1524,6 +1560,9 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
 
         private void flush() throws IOException {
             healthCheck();
+            if (checkpointSequence != state.rootSequence) {
+                persistHistoryCheckpoint();
+            }
             StorageSafety.forceDirectory(root);
             StorageSafety.forceDirectory(coordinatorRoot);
             StorageSafety.forceDirectory(coordinatorRoot.resolve("bindings"));
@@ -1576,9 +1615,17 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             }
             IOException failure = null;
             try {
+                if (checkpointSequence != state.rootSequence && historyValidation != null && !evidenceWatcher.changed()) {
+                    persistHistoryCheckpoint();
+                }
+            } catch (IOException checkpointFailure) {
+                failure = checkpointFailure;
+            }
+            try {
                 processLock.release();
             } catch (IOException releaseFailure) {
-                failure = releaseFailure;
+                if (failure == null) failure = releaseFailure;
+                else failure.addSuppressed(releaseFailure);
             }
             try {
                 lockChannel.close();
@@ -1779,6 +1826,24 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 throw new IOException("Asset transaction evidence watcher is closed", failure);
             }
             return changed;
+        }
+
+        private boolean hasAcceptedFile(Path path) {
+            EvidenceIdentity evidence = accepted.get(path);
+            return evidence != null && evidence.regularFile() && !evidence.hash().isEmpty();
+        }
+
+        private String acceptedFileHash(Path path) throws IOException {
+            if (!hasAcceptedFile(path)) throw new IOException("Asset file has no accepted content identity: " + path);
+            return accepted.get(path).hash();
+        }
+
+        private void validateAcceptedFile(Path path) throws IOException {
+            acceptedFileHash(path);
+            EvidenceHashBudget budget = new EvidenceHashBudget(HASHED_EVIDENCE_FILE_LIMIT, HASHED_EVIDENCE_TOTAL_LIMIT);
+            if (!accepted.get(path).equals(identity(path, budget, true))) {
+                throw new IOException("Asset file changed outside the coordinator: " + path);
+            }
         }
 
         private boolean acceptCommit(Set<Path> expected) throws IOException {
@@ -2294,6 +2359,120 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         Genesis genesis = readGenesis(genesisContent.bytes(), genesisFile);
         return new EvidenceSnapshot(normalizedRoot, paths, contents, List.of(), historyEvidence(normalizedRoot, paths),
             genesis, 1L, null, limits, hashBudget);
+    }
+
+    private static CheckpointTail validateCheckpointTail(Path root, AssetTransactionManager manager,
+                                                          HistoryCheckpoint checkpoint, CoordinatorState state,
+                                                          String stateIdentity, EvidenceSnapshot evidence,
+                                                          Map<String, CheckpointEvidence> currentEvidence, Gson gson)
+        throws IOException {
+        long count = Math.subtractExact(state.rootSequence, checkpoint.rootSequence());
+        if (count < 1L || count > 64L) {
+            throw new IOException("Checkpoint journal tail exceeds its bounded replay window");
+        }
+        Map<String, CheckpointEvidence> previous = checkpoint.legacyEvidence().isEmpty()
+            ? readHistoryEvidenceIndex(historyEvidenceIndexFile(root)) : checkpoint.legacyEvidence();
+        if (previous.size() != checkpoint.evidenceCount()
+            || !checkpointEvidenceHash(previous).equals(checkpoint.evidenceHash())) {
+            throw new IOException("Checkpoint journal tail has no verified history evidence index");
+        }
+        String statePath = ".asset-coordinator/state.json";
+        for (Map.Entry<String, CheckpointEvidence> entry : previous.entrySet()) {
+            if (!entry.getKey().equals(statePath) && !entry.getValue().equals(currentEvidence.get(entry.getKey()))) {
+                throw new IOException("Checkpoint history prefix changed: " + entry.getKey());
+            }
+        }
+        Set<String> transactionIds = new LinkedHashSet<>();
+        for (Map.Entry<String, CheckpointEvidence> entry : currentEvidence.entrySet()) {
+            String path = entry.getKey();
+            if (entry.getValue().directory() && path.startsWith(".transactions/")
+                && path.indexOf('/', ".transactions/".length()) < 0 && !previous.containsKey(path)) {
+                transactionIds.add(path.substring(".transactions/".length()));
+            }
+        }
+        if (transactionIds.size() != count) {
+            throw new IOException("Checkpoint journal tail does not match the durable sequence");
+        }
+        List<AssetTransactionManager.TransactionInspection> inspections = manager.inspectTransactions(transactionIds);
+        Map<String, AssetTransactionManager.CommittedIndexEntry> committedIndex = new LinkedHashMap<>(checkpoint.committedIndex());
+        Set<String> allowed = new LinkedHashSet<>(previous.keySet());
+        AssetTransactionManager.TransactionInspection first = null;
+        long firstSequence = Long.MAX_VALUE;
+        for (AssetTransactionManager.TransactionInspection inspection : inspections) {
+            var visibility = inspection.visibility();
+            UUID mutationId = UUID.fromString(visibility.mutationId());
+            MutationRecord mutation = state.mutations.get(mutationId);
+            if (!COMMITTED.equals(visibility.state()) || mutation == null
+                || mutation.result.rootSequence() <= checkpoint.rootSequence()
+                || committedIndex.putIfAbsent(mutationId.toString(), new AssetTransactionManager.CommittedIndexEntry(
+                    visibility.transactionId(), visibility.descriptor().fingerprint())) != null) {
+                throw new IOException("Checkpoint journal tail has an invalid committed mutation");
+            }
+            if (mutation.result.rootSequence() < firstSequence) {
+                firstSequence = mutation.result.rootSequence();
+                first = inspection;
+            }
+            String transaction = ".transactions/" + visibility.transactionId();
+            allowed.add(transaction);
+            String journal = transaction + "/journal.json";
+            allowed.add(journal);
+            if (!inspection.journalEvidence().journalIdentity().hash().equals(currentEvidence.get(journal).hash())) {
+                throw new IOException("Checkpoint journal tail changed during inspection");
+            }
+            allowed.add(".asset-coordinator/bindings/" + mutationId + ".json");
+            for (var entry : inspection.journalEvidence().entries()) {
+                if (!entry.delete()) {
+                    String staged = transaction + "/" + entry.staged();
+                    allowed.add(staged);
+                    if (!entry.stagedIdentity().hash().equals(currentEvidence.get(staged).hash())) {
+                        throw new IOException("Checkpoint staged tail content changed during inspection");
+                    }
+                }
+                if (Boolean.TRUE.equals(entry.existed())) {
+                    String snapshot = ".snapshots/" + visibility.transactionId() + "/" + entry.target();
+                    while (snapshot.startsWith(".snapshots/")) {
+                        allowed.add(snapshot);
+                        snapshot = snapshot.substring(0, snapshot.lastIndexOf('/'));
+                    }
+                }
+            }
+        }
+        if (first == null || firstSequence != Math.addExact(checkpoint.rootSequence(), 1L)
+            || !allowed.equals(currentEvidence.keySet())) {
+            throw new IOException("Checkpoint journal tail namespace is incomplete or contains unexpected evidence");
+        }
+        Path previousStatePath = root.resolve(".snapshots").resolve(first.visibility().transactionId()).resolve(statePath);
+        EvidencePath previousPath = evidence.path(previousStatePath);
+        evidence.requireNoSymlinkTraversal(previousStatePath);
+        if (previousPath.symbolicLink() || !previousPath.regularFile()) {
+            throw new IOException("Checkpoint journal tail has no safe prior state snapshot");
+        }
+        byte[] previousBytes = readRetainedBytes(previousStatePath, previousPath.size());
+        evidence.hashBudget().reserve(previousPath.size());
+        requireUnchangedEvidence(previousStatePath, relativeEvidencePath(root, previousStatePath), previousPath);
+        CheckpointEvidence previousStateEvidence = previous.get(statePath);
+        if (previousStateEvidence == null || !previousStateEvidence.hash().equals(StorageSafety.sha256(previousBytes))) {
+            throw new IOException("Checkpoint journal tail prior state does not match checkpoint evidence");
+        }
+        CoordinatorState prior = readState(previousBytes, previousStatePath);
+        String priorIdentity = stateIdentity(previousBytes, previousStatePath);
+        if (prior.rootSequence != checkpoint.rootSequence()
+            || !checkpoint.stateHash().equals(StorageSafety.sha256(priorIdentity))
+            || !prior.mutations.keySet().stream().map(UUID::toString).collect(Collectors.toSet())
+                .equals(checkpoint.committedIndex().keySet())) {
+            throw new IOException("Checkpoint journal tail does not continue the checkpoint state");
+        }
+        ValidatedJournals prefix = new ValidatedJournals(Set.copyOf(prior.mutations.keySet()), Map.of(), Set.of(),
+            checkpoint.committedIndex().size(), -1L, null, Map.of(), evidence.genesis(), Map.of(),
+            new CheckpointTip(prior.rootSequence, prior, priorIdentity));
+        ValidatedJournals appended = validateInspectionsContent(root, manager, inspections, prefix, null, null, gson);
+        validateDurableHistory(state, stateIdentity, appended);
+        manager.validateFrozenControlEvidence(inspections);
+        return new CheckpointTail(compactValidatedJournals(appended, state, stateIdentity), Map.copyOf(committedIndex));
+    }
+
+    private record CheckpointTail(ValidatedJournals journals,
+                                  Map<String, AssetTransactionManager.CommittedIndexEntry> committedIndex) {
     }
 
     private static Map<String, CheckpointEvidence> checkpointEvidence(Path root, EvidenceSnapshot snapshot)
@@ -3273,7 +3452,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                                                          Gson gson)
         throws IOException {
         try {
-            return validateInspectionsContent(root, manager, inspections, null, null, gson);
+            return validateInspectionsContent(root, manager, inspections, null, null, null, gson);
         } catch (IOException failure) {
             throw failure;
         } catch (RuntimeException failure) {
@@ -3285,7 +3464,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                                                          List<AssetTransactionManager.TransactionInspection> inspections,
                                                          EvidenceSnapshot evidence, Gson gson) throws IOException {
         try {
-            return validateInspectionsContent(root, manager, inspections, null, evidence, gson);
+            return validateInspectionsContent(root, manager, inspections, null, evidence, null, gson);
         } catch (IOException failure) {
             throw failure;
         } catch (RuntimeException failure) {
@@ -3296,14 +3475,14 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
     private static ValidatedJournals validateCommittedAppend(Path root, AssetTransactionManager manager,
                                                              ValidatedJournals trusted,
                                                              AssetTransactionManager.TransactionInspection inspection,
-                                                             Gson gson)
+                                                             EncodedState encodedState, Gson gson)
         throws IOException {
         if (trusted == null || !trusted.preparedFingerprints.isEmpty()
             || !COMMITTED.equals(inspection.visibility().state())) {
             throw new IOException("Asset transaction history cannot accept an incremental commit");
         }
         try {
-            return validateInspectionsContent(root, manager, List.of(inspection), trusted, null, gson);
+            return validateInspectionsContent(root, manager, List.of(inspection), trusted, null, encodedState, gson);
         } catch (IOException failure) {
             throw failure;
         } catch (RuntimeException failure) {
@@ -3314,7 +3493,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
     private static ValidatedJournals validateInspectionsContent(Path root, AssetTransactionManager manager,
                                                                 List<AssetTransactionManager.TransactionInspection> inspections,
                                                                 ValidatedJournals trusted, EvidenceSnapshot evidence,
-                                                                Gson gson)
+                                                                EncodedState encodedState, Gson gson)
         throws IOException {
         Genesis genesis = trusted == null ? evidence == null ? readGenesis(root) : evidence.genesis() : trusted.genesis;
         Set<UUID> coordinatorJournals = new LinkedHashSet<>(trusted == null ? Set.of() : trusted.coordinatorJournals);
@@ -3384,10 +3563,13 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 || !baseDescriptor.operations().equals(operations(binding.getAsJsonArray("baseOperations")))) {
                 throw new IOException("Coordinator journal operation binding does not match staged content: " + mutationId);
             }
-            JsonObject stagedState = validateStateDocument(stateBytes);
+            if (encodedState != null && !Arrays.equals(encodedState.bytes, stateBytes)) {
+                throw new IOException("Committed coordinator state differs from its admitted bytes: " + mutationId);
+            }
+            JsonObject stagedState = encodedState == null ? validateStateDocument(stateBytes) : encodedState.document;
             validateBindingIntent(root, binding, intent, baseDescriptor.operations(), stagedState, intentHash, mutationId,
                 sequenceAfter);
-            PreparedTransition transition = preparedTransition(intent, stagedState, stateBytes, mutationId);
+            PreparedTransition transition = preparedTransition(intent, stagedState, stateBytes, mutationId, encodedState);
             if (transitions.putIfAbsent(sequenceAfter, transition) != null) {
                 throw new IOException("Coordinator journal transition sequence is duplicated: " + sequenceAfter);
             }
@@ -3446,8 +3628,8 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
     }
 
     private static PreparedTransition preparedTransition(JsonObject intent, JsonObject stagedState, byte[] stateBytes,
-                                                         UUID mutationId) throws IOException {
-        CoordinatorState staged = coordinatorState(stagedState);
+                                                         UUID mutationId, EncodedState encodedState) throws IOException {
+        CoordinatorState staged = encodedState == null ? coordinatorState(stagedState) : encodedState.state;
         MutationRecord mutation = staged.mutations.get(mutationId);
         if (mutation == null) {
             throw new IOException("Prepared coordinator state has no bound mutation: " + mutationId);
@@ -3464,7 +3646,8 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             }
         }
         return new PreparedTransition(mutationId, expectedProject(intent.getAsJsonObject("expectedProject")), staged,
-            Map.copyOf(assets), AssetProjectMetadata.of(stagedState).canonicalJson(), StorageSafety.sha256(stateBytes));
+            Map.copyOf(assets), encodedState == null ? AssetProjectMetadata.of(stagedState).canonicalJson()
+                : encodedState.canonicalJson, StorageSafety.sha256(stateBytes));
     }
 
     private static void validateBindingIntent(Path root, JsonObject binding, JsonObject intent,
@@ -4284,8 +4467,21 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         if (validated.checkpointTip != null) {
             CheckpointTip tip = validated.checkpointTip;
             if (!validated.preparedFingerprints.isEmpty() || validated.preparedTransition != null
-                || !validated.transitions.isEmpty() || tip.sequence != current.rootSequence || !tip.state.equals(current)
-                || requireIdentity && !tip.stateIdentity.equals(currentIdentity)
+                || tip.sequence != tip.state.rootSequence || current.rootSequence < tip.sequence
+                || validated.transitions.size() != current.rootSequence - tip.sequence) {
+                throw new IOException("Durable coordinator state has an incomplete trusted checkpoint tail");
+            }
+            CoordinatorState chained = tip.state;
+            String identity = tip.stateIdentity;
+            for (long sequence = Math.addExact(tip.sequence, 1L); sequence <= current.rootSequence; sequence++) {
+                PreparedTransition transition = validated.transitions.get(sequence);
+                if (transition == null) {
+                    throw new IOException("Coordinator checkpoint tail has a sequence gap: " + sequence);
+                }
+                chained = applyTransition(chained, transition);
+                identity = transition.stateIdentity;
+            }
+            if (!chained.equals(current) || requireIdentity && !identity.equals(currentIdentity)
                 || !validated.coordinatorJournals.equals(current.mutations.keySet())) {
                 throw new IOException("Durable coordinator state does not match its trusted history checkpoint");
             }
@@ -4691,40 +4887,169 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
     }
 
     private static String serializeState(CoordinatorState state, Gson gson) {
+        return encodeState(state, gson).serializedJson;
+    }
+
+    private static EncodedState encodeState(CoordinatorState state, Gson gson) {
         JsonObject object = new JsonObject();
         object.addProperty("version", STATE_VERSION);
         object.addProperty("format", STATE_FORMAT);
         object.addProperty("rootSequence", state.rootSequence);
         object.add("project", expectedProjectJson(state.project));
         JsonArray resources = new JsonArray();
-        state.resources.values().stream().sorted(Comparator.comparing(entry -> entry.key.canonical())).forEach(entry -> {
-            JsonObject item = new JsonObject();
-            item.addProperty("type", entry.key.type());
-            item.addProperty("id", entry.key.id());
-            item.addProperty("path", entry.path);
-            item.add("state", expectedStateJson(entry.state));
-            item.addProperty("mutationId", entry.mutationId.value());
-            if (entry.deletionProvenance != null) {
-                item.add("deletionProvenance", deletionProvenanceJson(entry.deletionProvenance));
-            }
-            resources.add(item);
-        });
+        state.resources.values().stream().sorted(Comparator.comparing(entry -> entry.key.canonical()))
+            .map(AssetTransactionCoordinator::resourceStateJson).forEach(resources::add);
         object.add("resources", resources);
         JsonArray mutations = new JsonArray();
-        state.mutations.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
-            JsonObject item = new JsonObject();
-            item.addProperty("mutationId", entry.getKey().toString());
-            item.addProperty("intentHash", entry.getValue().intentHash);
-            item.addProperty("committedAt", entry.getValue().committedAt.toString());
-            item.add("result", transactionResultJson(entry.getValue().result));
-            mutations.add(item);
-        });
+        state.mutations.entrySet().stream().sorted(Map.Entry.comparingByKey())
+            .map(entry -> mutationStateJson(entry.getKey(), entry.getValue())).forEach(mutations::add);
         object.add("mutations", mutations);
         JsonArray blocked = new JsonArray();
         state.blocked.stream().map(AssetTransactionCoordinator::blockedAdoptionJson).forEach(blocked::add);
         object.add("blocked", blocked);
-        object.addProperty("stateHash", StorageSafety.sha256(AssetProjectMetadata.of(object).canonicalJson()));
-        return gson.toJson(AssetProjectMetadata.of(object).document());
+        AssetProjectMetadata content = AssetProjectMetadata.of(object);
+        String stateHash = content.hash();
+        object.addProperty("stateHash", stateHash);
+        AssetProjectMetadata canonical = content.with("stateHash", new JsonPrimitive(stateHash));
+        String serialized = canonical.serialize(gson);
+        return new EncodedState(state, object, canonical.canonicalJson(), serialized,
+            serialized.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private record EncodedState(CoordinatorState state, JsonObject document, String canonicalJson,
+                                String serializedJson, byte[] bytes) {
+    }
+
+    private static StateEncoding encodeResidentState(CoordinatorState state, Gson gson, StateEncoding previous) {
+        StateEncoding admitted = previous != null && previous.gson() == gson ? previous : null;
+        boolean compact = admitted != null ? admitted.compact() : compactStateSerialization(gson);
+        Map<AssetKey, StatePart<ResourceEntry>> resources = new LinkedHashMap<>();
+        state.resources.values().stream().sorted(Comparator.comparing(entry -> entry.key.canonical())).forEach(entry -> {
+            StatePart<ResourceEntry> resident = admitted == null ? null : admitted.resources().get(entry.key);
+            if (resident == null || !resident.stamp().equals(entry)) {
+                resident = statePart(entry, resourceStateJson(entry), gson, compact);
+            }
+            resources.put(entry.key, resident);
+        });
+        Map<UUID, StatePart<MutationRecord>> mutations = new LinkedHashMap<>();
+        state.mutations.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
+            StatePart<MutationRecord> resident = admitted == null ? null : admitted.mutations().get(entry.getKey());
+            if (resident == null || !resident.stamp().equals(entry.getValue())) {
+                resident = statePart(entry.getValue(), mutationStateJson(entry.getKey(), entry.getValue()), gson, compact);
+            }
+            mutations.put(entry.getKey(), resident);
+        });
+        JsonObject header = new JsonObject();
+        JsonArray blocked = new JsonArray();
+        state.blocked.stream().map(AssetTransactionCoordinator::blockedAdoptionJson).forEach(blocked::add);
+        header.add("blocked", blocked);
+        header.addProperty("format", STATE_FORMAT);
+        header.add("project", expectedProjectJson(state.project));
+        header.addProperty("rootSequence", state.rootSequence);
+        header.addProperty("version", STATE_VERSION);
+        header = AssetProjectMetadata.of(header).document();
+        JsonObject document = new JsonObject();
+        document.add("blocked", header.get("blocked"));
+        document.add("format", header.get("format"));
+        JsonArray mutationArray = new JsonArray();
+        mutations.values().forEach(part -> mutationArray.add(part.document()));
+        document.add("mutations", mutationArray);
+        document.add("project", header.get("project"));
+        JsonArray resourceArray = new JsonArray();
+        resources.values().forEach(part -> resourceArray.add(part.document()));
+        document.add("resources", resourceArray);
+        document.add("rootSequence", header.get("rootSequence"));
+        StringBuilder canonical = new StringBuilder();
+        canonical.append("{\"blocked\":").append(header.get("blocked"))
+            .append(",\"format\":").append(header.get("format")).append(",\"mutations\":");
+        appendStateParts(canonical, mutations.values(), false);
+        canonical.append(",\"project\":").append(header.get("project")).append(",\"resources\":");
+        appendStateParts(canonical, resources.values(), false);
+        canonical.append(",\"rootSequence\":").append(header.get("rootSequence"));
+        int hashOffset = canonical.length();
+        canonical.append(",\"version\":").append(STATE_VERSION).append('}');
+        String hash = StorageSafety.sha256(canonical.toString());
+        canonical.insert(hashOffset, ",\"stateHash\":\"" + hash + '"');
+        document.addProperty("stateHash", hash);
+        document.add("version", header.get("version"));
+        String serialized = compact ? serializeResidentState(document, gson, resources.values(), mutations.values(), canonical.length())
+            : gson.toJson(document);
+        EncodedState encoded = new EncodedState(state, document, canonical.toString(), serialized,
+            serialized.getBytes(StandardCharsets.UTF_8));
+        return new StateEncoding(encoded, Map.copyOf(resources), Map.copyOf(mutations), gson, compact);
+    }
+
+    private static boolean compactStateSerialization(Gson gson) {
+        JsonObject probe = new JsonObject();
+        JsonArray values = new JsonArray();
+        values.add(true);
+        probe.add("probe", values);
+        return "{\"probe\":[true]}".equals(gson.toJson(probe));
+    }
+
+    private static String serializeResidentState(JsonObject document, Gson gson,
+            Collection<StatePart<ResourceEntry>> resources, Collection<StatePart<MutationRecord>> mutations, int capacity) {
+        StringBuilder output = new StringBuilder(capacity).append('{');
+        for (Map.Entry<String, JsonElement> field : document.entrySet()) {
+            if (output.length() > 1) output.append(',');
+            output.append(gson.toJson(new JsonPrimitive(field.getKey()))).append(':');
+            switch (field.getKey()) {
+                case "resources" -> appendStateParts(output, resources, true);
+                case "mutations" -> appendStateParts(output, mutations, true);
+                default -> output.append(gson.toJson(field.getValue()));
+            }
+        }
+        return output.append('}').toString();
+    }
+
+    private static <T> StatePart<T> statePart(T stamp, JsonObject document, Gson gson, boolean compact) {
+        AssetProjectMetadata canonical = AssetProjectMetadata.of(document);
+        JsonObject value = canonical.document();
+        String serialized = compact ? gson.toJson(value) : null;
+        if (canonical.canonicalJson().equals(serialized)) serialized = canonical.canonicalJson();
+        return new StatePart<>(stamp, value, canonical.canonicalJson(), serialized);
+    }
+
+    private static JsonObject resourceStateJson(ResourceEntry entry) {
+        JsonObject item = new JsonObject();
+        item.addProperty("type", entry.key.type());
+        item.addProperty("id", entry.key.id());
+        item.addProperty("path", entry.path);
+        item.add("state", expectedStateJson(entry.state));
+        item.addProperty("mutationId", entry.mutationId.value());
+        if (entry.deletionProvenance != null) {
+            item.add("deletionProvenance", deletionProvenanceJson(entry.deletionProvenance));
+        }
+        return item;
+    }
+
+    private static JsonObject mutationStateJson(UUID mutationId, MutationRecord mutation) {
+        JsonObject item = new JsonObject();
+        item.addProperty("mutationId", mutationId.toString());
+        item.addProperty("intentHash", mutation.intentHash);
+        item.addProperty("committedAt", mutation.committedAt.toString());
+        item.add("result", transactionResultJson(mutation.result));
+        return item;
+    }
+
+    private static void appendStateParts(StringBuilder output, Collection<? extends StatePart<?>> parts, boolean serialized) {
+        output.append('[');
+        boolean first = true;
+        for (StatePart<?> part : parts) {
+            if (!first) {
+                output.append(',');
+            }
+            output.append(serialized ? part.serializedJson() : part.canonicalJson());
+            first = false;
+        }
+        output.append(']');
+    }
+
+    private record StatePart<T>(T stamp, JsonObject document, String canonicalJson, String serializedJson) {
+    }
+
+    private record StateEncoding(EncodedState encoded, Map<AssetKey, StatePart<ResourceEntry>> resources,
+                                 Map<UUID, StatePart<MutationRecord>> mutations, Gson gson, boolean compact) {
     }
 
     private static AssetProjectMetadata readMetadata(Path projectFile) throws IOException {

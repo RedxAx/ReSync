@@ -1035,6 +1035,9 @@ class AssetTransactionCoordinatorTest {
         assertFalse(checkpoint.has("evidence"));
         assertTrue(Files.isRegularFile(root.resolve(".asset-coordinator/history-evidence-index-v1.json")));
 
+        byte[] checkpointBytes = Files.readAllBytes(checkpointFile);
+        Path evidenceIndex = root.resolve(".asset-coordinator/history-evidence-index-v1.json");
+        byte[] indexBytes = Files.readAllBytes(evidenceIndex);
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(root, GSON)) {
             AssetTransactionCoordinator.ValidationMetrics metrics = coordinator.validationMetrics();
             assertEquals(0L, metrics.managerFullJournalPasses());
@@ -1050,15 +1053,32 @@ class AssetTransactionCoordinatorTest {
             assertEquals(evidenceDirectories, metrics.watcherRegisteredDirectories());
             assertTrue(coordinator.transact(request).replay());
             assertEquals(1L, coordinator.committedSequence());
-            AssetTransactionCoordinator.TransactionRequest next = request("d2000000-0000-4000-8000-000000000004",
-                coordinator.read(AssetTransactionCoordinator.Snapshot::project),
-                AssetTransactionCoordinator.AssetDelta.write(new AssetTransactionCoordinator.AssetKey("flow", "next"),
-                    Path.of("next.json"), AssetTransactionCoordinator.Missing.INSTANCE,
-                    "next".getBytes(StandardCharsets.UTF_8)));
-            assertFalse(coordinator.transact(next).replay());
-            assertEquals(2L, coordinator.committedSequence());
+            for (int sequence = 2; sequence <= 12; sequence++) {
+                String id = sequence == 2 ? "next" : "next-" + sequence;
+                AssetTransactionCoordinator.TransactionRequest next = request(UUID.randomUUID().toString(),
+                    coordinator.read(AssetTransactionCoordinator.Snapshot::project),
+                    AssetTransactionCoordinator.AssetDelta.write(new AssetTransactionCoordinator.AssetKey("flow", id),
+                        Path.of(id + ".json"), AssetTransactionCoordinator.Missing.INSTANCE,
+                        "next".getBytes(StandardCharsets.UTF_8)));
+                assertFalse(coordinator.transact(next).replay());
+            }
+            assertEquals(12L, coordinator.committedSequence());
             assertTrue(coordinator.validationMetrics().managerIndexedMutationLookups() > 0L);
         }
+        Files.write(checkpointFile, checkpointBytes);
+        Files.write(evidenceIndex, indexBytes);
+        try (AssetTransactionCoordinator recovered = AssetTransactionCoordinator.open(root, GSON)) {
+            assertEquals(12L, recovered.committedSequence());
+            assertEquals("next", Files.readString(root.resolve("next.json")));
+            assertTrue(recovered.transact(request).replay());
+            assertEquals(0L, recovered.validationMetrics().managerFullJournalPasses());
+            assertEquals(12L, JsonParser.parseString(Files.readString(checkpointFile)).getAsJsonObject()
+                .get("rootSequence").getAsLong());
+        }
+        Files.write(checkpointFile, checkpointBytes);
+        Files.write(evidenceIndex, indexBytes);
+        Files.writeString(journalForMutation(root, request.mutationId()), "{");
+        assertThrows(IOException.class, () -> AssetTransactionCoordinator.open(root, GSON));
     }
 
     @Test
@@ -1217,6 +1237,7 @@ class AssetTransactionCoordinatorTest {
                 AssetTransactionCoordinator.AssetDelta.write(new AssetTransactionCoordinator.AssetKey("flow", "first"),
                     Path.of("first.json"), AssetTransactionCoordinator.Missing.INSTANCE,
                     "first".getBytes(StandardCharsets.UTF_8))));
+            coordinator.flush();
             stale = Files.readAllBytes(checkpoint);
             coordinator.transact(request("d2000000-0000-4000-8000-000000000003",
                 coordinator.read(AssetTransactionCoordinator.Snapshot::project),

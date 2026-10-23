@@ -56,6 +56,7 @@ class CustomContentProjectionTest {
             OptionCatalogQuery query = new OptionCatalogQuery(category.sourceId(), Map.of());
             OptionCatalogCapture capture = category.capture(query);
             OptionCatalogRegistry.PreparedCaptureProvider prepared = (OptionCatalogRegistry.PreparedCaptureProvider) category;
+            CustomContentStorage.ItemCatalogStamp itemStamp = storage.readItemCatalogStamp();
 
             assertEquals("category_item", record.id());
             assertEquals("resync:custom_items", record.adapterId());
@@ -68,10 +69,12 @@ class CustomContentProjectionTest {
             AssetTransactionCoordinator.Snapshot metadata = coordinator.read(snapshot -> snapshot);
             coordinator.transact(new TransactionRequest(UUID.randomUUID(), metadata.project(), List.of(),
                 List.of(ProjectDelta.set(List.of("unrelated"), new JsonPrimitive("preserved")))));
+            assertEquals(itemStamp, storage.readItemCatalogStamp());
             assertTrue(storage.isRuntimeDataCategoryProjectionCurrent(projection));
             assertEquals(capture, prepared.preparedCapture(query));
 
             storage.save(definition("category_item", "Changed Category Item"));
+            assertNotEquals(itemStamp, storage.readItemCatalogStamp());
             assertFalse(storage.isRuntimeDataCategoryProjectionCurrent(projection));
             assertThrows(OptionCatalogRegistry.CaptureUnavailable.class, () -> prepared.preparedCapture(query));
             OptionCatalogCapture refreshed = category.capture(query);

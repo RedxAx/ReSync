@@ -133,6 +133,7 @@ public final class AssetTransactionManager {
         String safeMutationId = mutationId == null ? "" : mutationId;
         IndexedCommit indexed = indexedCommit(safeMutationId, normalized.descriptor().fingerprint());
         if (indexed != null) {
+            AssetMutationEffect.entering();
             return new CommitResult(indexed.transactionId(), inspectTransaction(indexed.transactionId()), true);
         }
         String transactionId = UUID.randomUUID().toString();
@@ -157,6 +158,7 @@ public final class AssetTransactionManager {
             }
             Journal prepared = journal(transactionId, safeMutationId, PREPARED, entries, normalized.descriptor().fingerprint());
             finishPrepare();
+            AssetMutationEffect.entering();
             writeJournal(transactionDir.resolve("journal.json"), gson.toJson(prepared));
             preparedWritten = true;
             applyMeasured(transactionDir, prepared);
@@ -511,10 +513,22 @@ public final class AssetTransactionManager {
     public synchronized List<TransactionInspection> inspectTransactions() throws IOException {
         ensureInternalRoots();
         fullJournalPasses++;
+        return inspectTransactions(transactionDirectories().stream().sorted().toList(), true);
+    }
+
+    synchronized List<TransactionInspection> inspectTransactions(Set<String> transactionIds) throws IOException {
+        List<Path> directories = new ArrayList<>();
+        for (String id : transactionIds.stream().sorted().toList()) {
+            directories.add(requireTransactionRoot(id));
+        }
+        return inspectTransactions(directories, false);
+    }
+
+    private List<TransactionInspection> inspectTransactions(List<Path> directories, boolean replaceIndex) throws IOException {
         List<TransactionInspection> inspections = new ArrayList<>();
         Map<String, IndexedCommit> inspectedIndex = new LinkedHashMap<>();
         RetentionBudget budget = new RetentionBudget();
-        for (Path transactionDir : transactionDirectories().stream().sorted().toList()) {
+        for (Path transactionDir : directories) {
             Path journalFile = transactionDir.resolve("journal.json");
             Map<String, byte[]> stagedWrites = new LinkedHashMap<>();
             JournalCapture capture = new JournalCapture();
@@ -525,9 +539,11 @@ public final class AssetTransactionManager {
                 addIndexedCommit(inspectedIndex, journal);
             }
         }
-        committedTransactions.clear();
-        committedTransactions.putAll(inspectedIndex);
-        commitIndexTrusted = true;
+        if (replaceIndex) {
+            committedTransactions.clear();
+            committedTransactions.putAll(inspectedIndex);
+            commitIndexTrusted = true;
+        }
         return List.copyOf(inspections);
     }
 
@@ -780,6 +796,7 @@ public final class AssetTransactionManager {
     }
 
     private void applyMeasured(Path transactionDir, Journal journal) throws IOException {
+        AssetMutationEffect.entering();
         long started = System.nanoTime();
         try {
             apply(transactionDir, journal);

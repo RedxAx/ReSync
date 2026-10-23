@@ -1,5 +1,6 @@
 package restudio.resync.migration;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -34,6 +35,14 @@ public final class AtomicDirectoryRootStore implements MigrationStager, Migratio
     }
 
     public synchronized Optional<Path> activeRoot() throws IOException {
+        Optional<Path> active = activeRootPointer();
+        if (active.isPresent()) {
+            MigrationPaths.requireNoSymlinkTree(active.orElseThrow());
+        }
+        return active;
+    }
+
+    public synchronized Optional<Path> activeRootPointer() throws IOException {
         if (!Files.exists(pointerPath, LinkOption.NOFOLLOW_LINKS)) {
             return Optional.empty();
         }
@@ -44,7 +53,7 @@ public final class AtomicDirectoryRootStore implements MigrationStager, Migratio
         if (!Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) {
             throw new MigrationException("Active Root Does Not Exist: " + target);
         }
-        MigrationPaths.requireNoSymlinkTree(target);
+        MigrationPaths.requireDirectory(target, "activeRoot");
         return Optional.of(target);
     }
 
@@ -101,7 +110,7 @@ public final class AtomicDirectoryRootStore implements MigrationStager, Migratio
     }
 
     private String pointerValue(Path root) {
-        String relative = scopeRoot.relativize(root.toAbsolutePath().normalize()).toString().replace(java.io.File.separatorChar, '/');
+        String relative = scopeRoot.relativize(root.toAbsolutePath().normalize()).toString().replace(File.separatorChar, '/');
         String encoded = MigrationCanonical.encode(relative);
         return "format=1\nroot=" + encoded + "\nhash=" + MigrationCanonical.sha256(relative) + "\n";
     }

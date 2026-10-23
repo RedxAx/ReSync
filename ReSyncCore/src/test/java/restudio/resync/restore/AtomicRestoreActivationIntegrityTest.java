@@ -55,6 +55,17 @@ class AtomicRestoreActivationIntegrityTest {
         Path control = temporary.resolve("completed-coordination/restore-control");
         AtomicRestoreActivation activation = new AtomicRestoreActivation(control);
         Path active = activation.initialize(source);
+        Path pointer = new AtomicDirectoryRootStore(control).pointerPath();
+        byte[] admittedPointer = Files.readAllBytes(pointer);
+        assertEquals(Optional.of(active), activation.activeRoot());
+        Files.writeString(pointer, "damaged");
+        assertThrows(MigrationException.class, activation::activeRoot);
+        Files.write(pointer, admittedPointer);
+        assertEquals(Optional.of(active), activation.activeRoot());
+        Path moved = active.resolveSibling("temporarily-moved");
+        Files.move(active, moved);
+        assertThrows(MigrationException.class, activation::activeRoot);
+        Files.move(moved, active);
         Path otherSource = Files.createDirectory(temporary.resolve("different-source"));
         assertThrows(MigrationException.class, () -> activation.initialize(otherSource));
         Path unknown = Files.createDirectories(control.getParent().resolve("unknown"));

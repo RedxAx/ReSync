@@ -36,7 +36,7 @@ public final class AtomicRestoreActivation implements RestoreActivation {
         this.scopeRoot = Objects.requireNonNull(this.controlDirectory.getParent(), "controlDirectory parent");
         roots = new AtomicDirectoryRootStore(this.controlDirectory);
         recovery = new RestoreActivationRecovery(this.controlDirectory.resolve("activation-intent"));
-        this.activeRoots = activeRoots == null ? roots::activeRoot : Objects.requireNonNull(activeRoots, "activeRoots");
+        this.activeRoots = activeRoots == null ? roots::activeRootPointer : Objects.requireNonNull(activeRoots, "activeRoots");
     }
 
     @Override

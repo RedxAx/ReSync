@@ -38,13 +38,17 @@ public final class FlowCatalogPublicationPolicy {
     }
 
     public boolean admitInitial(Session session) {
+        return admitInitial(session, null);
+    }
+
+    public boolean admitInitial(Session session, String subscriptionData) {
         synchronized (stateLock) {
             resetForSessionPublication(session);
             if (session == null) {
                 fail("CATALOG_PUBLICATION.SEND_UNAVAILABLE");
                 return false;
             }
-            boolean admitted = handler.enqueueInitial(session);
+            boolean admitted = handler.enqueueInitial(session, subscriptionData);
             if (!admitted) {
                 fail(handler.lastFailureCode().orElse("CATALOG_PUBLICATION.QUEUE_FULL"));
             } else {

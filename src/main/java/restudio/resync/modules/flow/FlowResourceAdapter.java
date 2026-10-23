@@ -25,7 +25,7 @@ public interface FlowResourceAdapter<T> {
     }
 
     final class PreCommitRejection extends RuntimeException {
-        public PreCommitRejection(IllegalArgumentException cause) {
+        public PreCommitRejection(RuntimeException cause) {
             super(cause.getMessage(), cause);
         }
     }

@@ -18,6 +18,7 @@ import restudio.resync.flow.catalog.CatalogSnapshot;
 import restudio.resync.flow.catalog.CatalogCompiler;
 import restudio.resync.flow.catalog.CatalogRuntimeActivation;
 import restudio.resync.flow.catalog.CatalogVersion;
+import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
@@ -34,6 +35,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -133,6 +135,54 @@ class FlowCatalogPublicationPacketHandlerTest {
             assertEquals(20, frameIndexes.size());
             assertTrue(frameIndexes.stream().allMatch(index -> index >= 0 && index < 20));
             assertEquals(frameIndexes.stream().sorted().toList(), frameIndexes);
+        } finally {
+            handler.shutdown();
+        }
+    }
+
+    @Test
+    void warmInitialRequiresFreshAcknowledgementAndInvalidOffersUseFull() throws Exception {
+        CatalogSnapshot active = CatalogSnapshot.empty(new CatalogVersion(1, 0));
+        CatalogCachePublicationTransport transport = new CatalogCachePublicationTransport(SERVER, () -> active, Set.of());
+        CatalogCachePublication previous = transport.publishFull().orElseThrow();
+        long cachedRevision = previous.revision() + 50L;
+        ConnectionInfo connection = new ConnectionInfo(null, null, 1);
+        connection.setClientCapabilities(Set.of(FlowPacketSender.CATALOG_AUTHORING_CAPABILITY));
+        Session session = new Session("warm", "client", connection);
+        RecordingSender sender = new RecordingSender();
+        FlowCatalogPublicationPacketHandler handler = new FlowCatalogPublicationPacketHandler(sender, transport,
+            receiptStore("warm-initial"));
+        String offer = CanonicalJson.canonicalize(Map.of("catalogCache",
+            Map.of("key", previous.key().canonicalText(), "revision", cachedRevision)));
+        try {
+            assertTrue(handler.enqueueInitial(session, offer));
+            CatalogCachePublication resumed = drainPublication(handler, sender);
+            assertEquals(CatalogCachePublication.Kind.DELTA, resumed.kind());
+            assertTrue(resumed.entries().isEmpty());
+            assertTrue(resumed.hasAuthoringPublication());
+            assertEquals(previous.key(), resumed.key());
+            assertTrue(resumed.revision() > cachedRevision);
+            assertTrue(handler.catalogPublicationForSession(session).isEmpty());
+            assertFalse(handler.acknowledgeCacheApplication(session, resumed.key(), resumed.revision()).accepted());
+            assertTrue(handler.acknowledgeClientReceipt(session, resumed.key(), resumed.revision()).accepted());
+            assertTrue(handler.catalogPublicationForSession(session).isEmpty());
+            assertTrue(handler.acknowledgeCacheApplication(session, resumed.key(), resumed.revision()).accepted());
+            assertEquals(resumed, handler.catalogPublicationForSession(session).orElseThrow());
+
+            CatalogCacheKey other = new CatalogCacheKey(new ServerId(UUID.randomUUID()), previous.key().catalogBinding(),
+                previous.key().projectionVersion());
+            String unsafe = CanonicalJson.canonicalize(Map.of("catalogCache",
+                Map.of("key", previous.key().canonicalText(), "revision", Long.MAX_VALUE - 1L)));
+            List<String> invalidOffers = List.of("", "{", offer.replace(previous.key().canonicalText(), other.canonicalText()),
+                unsafe);
+            for (int index = 0; index < invalidOffers.size(); index++) {
+                sender.payload = new byte[0];
+                assertTrue(handler.enqueueInitial(new Session("fallback-" + index, "client-" + index, null), invalidOffers.get(index)));
+                CatalogCachePublication full = drainPublication(handler, sender);
+                assertEquals(CatalogCachePublication.Kind.FULL, full.kind());
+                assertEquals(previous.key(), full.key());
+                assertTrue(full.revision() < Long.MAX_VALUE - 1L);
+            }
         } finally {
             handler.shutdown();
         }
@@ -548,6 +598,16 @@ class FlowCatalogPublicationPacketHandlerTest {
 
     private static byte[] bytesAfterPacket(byte[] payload) {
         return Arrays.copyOfRange(payload, 1, payload.length);
+    }
+
+    private static CatalogCachePublication drainPublication(FlowCatalogPublicationPacketHandler handler, RecordingSender sender) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (sender.payload.length == 0 && System.nanoTime() < deadline) {
+            handler.drainReady(System.currentTimeMillis());
+            Thread.yield();
+        }
+        assertTrue(sender.payload.length > 0, () -> handler.lastFailureCode().orElse("Catalog publication did not arrive"));
+        return new CatalogCachePublicationCodec().decodeBytes(bytesAfterPacket(sender.payload));
     }
 
     private CatalogPublicationReceiptStore receiptStore(String name) {

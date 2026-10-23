@@ -1863,75 +1863,82 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
 
     private String setEnabledOnRuntime(Session session, String typeId, String resourceId, boolean enabled,
                                        FlowResourceMutationContext context) {
-        ResourceRegistration registration = registration(typeId);
-        FlowResourceAdapter<?> rawAdapter = registration != null ? registration.adapter() : null;
-        if (rawAdapter == null) {
-            throw new IllegalStateException("Resource unavailable");
-        }
-        if (!rawAdapter.supportedOperations().contains("save")) {
-            throw new IllegalStateException("Resource cannot be updated");
-        }
-        if (resourceId == null || resourceId.isBlank()) {
-            throw new IllegalArgumentException("Resource ID is required");
-        }
-        FlowResourceAdapter<Object> adapter = adapter(rawAdapter);
-        boolean exact = context != null && context.isExactMutation();
-        if (exact && !rawAdapter.supportsAuthoritativeMutationIdentity()) {
-            throw new IllegalStateException(FlowResourceAdapter.AUTHORITATIVE_MUTATION_IDENTITY_UNAVAILABLE);
-        }
-        for (int attempt = 0; attempt < 3; attempt++) {
-            Object current = adapter.get(resourceId);
-            if (current == null) {
-                throw new IllegalArgumentException("Resource not found");
+        boolean effect = false;
+        try {
+            ResourceRegistration registration = registration(typeId);
+            FlowResourceAdapter<?> rawAdapter = registration != null ? registration.adapter() : null;
+            if (rawAdapter == null) {
+                throw new IllegalStateException("Resource unavailable");
             }
-            FlowResourceMutationStamp before = exact ? adapter.readMutationStamp(resourceId) : null;
-            if (exact) {
-                validateExactDeleteOrActivationPrecondition(typeId, resourceId, context, before);
+            if (!rawAdapter.supportedOperations().contains("save")) {
+                throw new IllegalStateException("Resource cannot be updated");
             }
-            JsonObject document;
-            try {
-                document = JsonParser.parseString(adapter.serialize(current)).getAsJsonObject();
-            } catch (RuntimeException exception) {
-                throw new IllegalStateException("Resource cannot be updated", exception);
+            if (resourceId == null || resourceId.isBlank()) {
+                throw new IllegalArgumentException("Resource ID is required");
             }
-            boolean currentEnabled = !document.has("enabled") || document.get("enabled").isJsonNull() || document.get("enabled").getAsBoolean();
-            if (currentEnabled == enabled) {
-                return adapter.serialize(current);
+            FlowResourceAdapter<Object> adapter = adapter(rawAdapter);
+            boolean exact = context != null && context.isExactMutation();
+            if (exact && !rawAdapter.supportsAuthoritativeMutationIdentity()) {
+                throw new IllegalStateException(FlowResourceAdapter.AUTHORITATIVE_MUTATION_IDENTITY_UNAVAILABLE);
             }
-            JsonElement previousEnabled = document.has("enabled") ? document.get("enabled").deepCopy() : null;
-            document.addProperty("enabled", enabled);
-            Object updated = adapter.deserialize(document.toString());
-            if (updated == null || !resourceId.equals(adapter.id(updated))) {
-                throw new IllegalStateException("Resource identity changed");
-            }
-            try {
-                if (enabled) {
-                    adapter.validate(updated);
+            for (int attempt = 0; attempt < 3; attempt++) {
+                Object current = adapter.get(resourceId);
+                if (current == null) {
+                    throw new IllegalArgumentException("Resource not found");
                 }
+                FlowResourceMutationStamp before = exact ? adapter.readMutationStamp(resourceId) : null;
                 if (exact) {
-                    String expectedHash = expectedPayloadHash(context);
-                    adapter.save(updated, context.exactMutationId(), context.expectedRevision(), expectedHash);
-                    verifyExactStamp(typeId, resourceId, context.expectedRevision() + 1L, context.exactMutationId(), expectedHash,
-                        false, adapter, updated);
-                } else {
-                    adapter.save(updated);
+                    validateExactDeleteOrActivationPrecondition(typeId, resourceId, context, before);
                 }
-                RefreshOutcome refresh = refreshAfterSaveReliably(adapter, updated);
-                if (!refresh.succeeded()) {
-                    if (!exact) {
-                        rollbackEnabled(adapter, resourceId, previousEnabled);
+                JsonObject document;
+                try {
+                    document = JsonParser.parseString(adapter.serialize(current)).getAsJsonObject();
+                } catch (RuntimeException exception) {
+                    throw new IllegalStateException("Resource cannot be updated", exception);
+                }
+                boolean currentEnabled = !document.has("enabled") || document.get("enabled").isJsonNull() || document.get("enabled").getAsBoolean();
+                if (currentEnabled == enabled) {
+                    return adapter.serialize(current);
+                }
+                JsonElement previousEnabled = document.has("enabled") ? document.get("enabled").deepCopy() : null;
+                document.addProperty("enabled", enabled);
+                Object updated = adapter.deserialize(document.toString());
+                if (updated == null || !resourceId.equals(adapter.id(updated))) {
+                    throw new IllegalStateException("Resource identity changed");
+                }
+                try {
+                    if (enabled) {
+                        adapter.validate(updated);
                     }
-                    throw new IllegalStateException("The live resource could not be refreshed: " + refresh.error());
-                }
-                notifySaved(session, adapter, updated);
-                return adapter.serialize(updated);
-            } catch (ResourceRevisionConflictException exception) {
-                if (exact || attempt == 2) {
-                    throw exception;
+                    String expectedHash = exact ? expectedPayloadHash(context) : "";
+                    effect = true;
+                    if (exact) {
+                        adapter.save(updated, context.exactMutationId(), context.expectedRevision(), expectedHash);
+                        verifyExactStamp(typeId, resourceId, context.expectedRevision() + 1L, context.exactMutationId(), expectedHash,
+                            false, adapter, updated);
+                    } else {
+                        adapter.save(updated);
+                    }
+                    RefreshOutcome refresh = refreshAfterSaveReliably(adapter, updated);
+                    if (!refresh.succeeded()) {
+                        if (!exact) {
+                            rollbackEnabled(adapter, resourceId, previousEnabled);
+                        }
+                        throw new IllegalStateException("The live resource could not be refreshed: " + refresh.error());
+                    }
+                    notifySaved(session, adapter, updated);
+                    return adapter.serialize(updated);
+                } catch (ResourceRevisionConflictException exception) {
+                    if (exact || attempt == 2) {
+                        throw exception;
+                    }
                 }
             }
+            throw new IllegalStateException("Resource could not be updated");
+        } catch (RuntimeException failure) {
+            if (!effect && !(failure instanceof FlowResourceAdapter.PreCommitRejection)) throw new FlowResourceAdapter.PreCommitRejection(failure);
+            throw failure;
         }
-        throw new IllegalStateException("Resource could not be updated");
     }
 
     private RefreshOutcome refreshAfterSaveReliably(FlowResourceAdapter<Object> adapter, Object value) {
@@ -1976,7 +1983,12 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
     }
 
     public FlowOperationResult<FlowResourceReference> create(String typeId, Object value, FlowResourceMutationContext context) {
-        return authorizedMutation(typeId, resourceId(typeId, value), "create", context,
+        String id;
+        try { id = resourceId(typeId, value); }
+        catch (RuntimeException failure) {
+            return FlowOperationResult.failure("RESOURCE_ID_UNAVAILABLE", failureMessage(failure), Map.of("resourceType", text(typeId)));
+        }
+        return authorizedMutation(typeId, id, "create", context,
             resolvedContext -> persist(typeId, value, "create", ExistencePolicy.MISSING, resolvedContext));
     }
 
@@ -1985,7 +1997,12 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
     }
 
     public FlowOperationResult<FlowResourceReference> update(String typeId, Object value, FlowResourceMutationContext context) {
-        return authorizedMutation(typeId, resourceId(typeId, value), "update", context,
+        String id;
+        try { id = resourceId(typeId, value); }
+        catch (RuntimeException failure) {
+            return FlowOperationResult.failure("RESOURCE_ID_UNAVAILABLE", failureMessage(failure), Map.of("resourceType", text(typeId)));
+        }
+        return authorizedMutation(typeId, id, "update", context,
             resolvedContext -> persist(typeId, value, "update", ExistencePolicy.EXISTING, resolvedContext));
     }
 
@@ -2018,6 +2035,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
         if (exact && !rawAdapter.supportsAuthoritativeMutationIdentity()) {
             return authoritativeMutationUnavailable(typeId, operation);
         }
+        boolean effect = false;
         try {
             String id = adapter.id(value);
             if (id == null || id.isBlank()) {
@@ -2043,6 +2061,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
                     Map.of("resourceType", typeId, "operation", operation));
             }
             String expectedHash = exact ? expectedPayloadHash(context) : "";
+            effect = true;
             if (exact) {
                 adapter.save(value, context.exactMutationId(), context.expectedRevision(), expectedHash);
                 verifyExactStamp(typeId, id, context.expectedRevision() + 1L, context.exactMutationId(), expectedHash,
@@ -2060,8 +2079,8 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             return FlowOperationResult.failure("RESOURCE_PAYLOAD_INVALID", failureMessage(rejection),
                 Map.of("resourceType", typeId, "operation", operation));
         } catch (RuntimeException exception) {
-            return FlowOperationResult.failure("RESOURCE_" + operation.toUpperCase(Locale.ROOT) + "_FAILED", failureMessage(exception),
-                Map.of("resourceType", typeId, "operation", operation));
+            return new FlowOperationResult<>(false, null, "RESOURCE_" + operation.toUpperCase(Locale.ROOT) + "_FAILED", failureMessage(exception),
+                Map.of("resourceType", typeId, "operation", operation), effect ? FlowOperationResult.Effect.POSSIBLE : FlowOperationResult.Effect.NONE);
         }
     }
 
@@ -2098,6 +2117,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
                 Map.of("resourceType", typeId, "sourceId", text(sourceId), "targetId", text(targetId)));
         }
         FlowResourceAdapter<Object> adapter = adapter(rawAdapter);
+        boolean effect = false;
         try {
             Object source = adapter.get(sourceId);
             if (source == null) {
@@ -2120,9 +2140,12 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             }
             adapter.validate(copy);
             String expectedHash = exact ? expectedPayloadHash(context) : "";
+            Runnable aggregate = exact && adapter.supportsAggregateCreate()
+                ? prepareDuplicateAggregate(typeId, targetId, copy, context, adapter) : null;
+            effect = true;
             if (exact) {
-                if (adapter.supportsAggregateCreate()) {
-                    duplicateAggregate(typeId, targetId, copy, context, adapter);
+                if (aggregate != null) {
+                    aggregate.run();
                 } else {
                     adapter.save(copy, context.exactMutationId(), 0L, expectedHash);
                 }
@@ -2139,9 +2162,11 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             notifySaved(adapter, copy);
             return new FlowOperationResult<>(true, reference(registration, targetId, true), "", "",
                 mutationDetails(typeId, targetId, true, false, false, adapter, refresh));
+        } catch (FlowResourceAdapter.PreCommitRejection rejection) {
+            return FlowOperationResult.failure("RESOURCE_PAYLOAD_INVALID", failureMessage(rejection), Map.of("resourceType", typeId));
         } catch (RuntimeException exception) {
-            return FlowOperationResult.failure("RESOURCE_DUPLICATE_FAILED", failureMessage(exception),
-                Map.of("resourceType", typeId, "sourceId", sourceId, "targetId", targetId));
+            return new FlowOperationResult<>(false, null, "RESOURCE_DUPLICATE_FAILED", failureMessage(exception),
+                Map.of("resourceType", typeId, "sourceId", sourceId, "targetId", targetId), effect ? FlowOperationResult.Effect.POSSIBLE : FlowOperationResult.Effect.NONE);
         }
     }
 
@@ -2362,6 +2387,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
         if (id == null || id.isBlank()) {
             return FlowOperationResult.failure("RESOURCE_ID_REQUIRED", "Resource ID is required", Map.of("resourceType", typeId));
         }
+        boolean effect = false;
         try {
             FlowResourceAdapter<Object> typedAdapter = adapter(adapter);
             FlowResourceMutationStamp before = exact ? typedAdapter.readMutationStamp(id) : null;
@@ -2370,6 +2396,9 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             }
             if (exact) {
                 validateExactDeletePrecondition(typeId, id, context, before);
+            }
+            effect = true;
+            if (exact) {
                 typedAdapter.delete(id, context.exactMutationId(), context.expectedRevision());
                 verifyExactStamp(typeId, id, context.expectedRevision() + 1L, context.exactMutationId(), context.expectedPayloadHash(),
                     true, typedAdapter, null);
@@ -2380,8 +2409,11 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             notifyDeleted(typeId, id);
             return new FlowOperationResult<>(true, reference(registration, id, false), "", "",
                 mutationDetails(typeId, id, false, false, true, adapter, refresh));
+        } catch (FlowResourceAdapter.PreCommitRejection rejection) {
+            return FlowOperationResult.failure("RESOURCE_PAYLOAD_INVALID", failureMessage(rejection), Map.of("resourceType", typeId));
         } catch (RuntimeException exception) {
-            return FlowOperationResult.failure("RESOURCE_DELETE_FAILED", failureMessage(exception), Map.of("resourceType", typeId, "resourceId", id));
+            return new FlowOperationResult<>(false, null, "RESOURCE_DELETE_FAILED", failureMessage(exception),
+                Map.of("resourceType", typeId, "resourceId", id), effect ? FlowOperationResult.Effect.POSSIBLE : FlowOperationResult.Effect.NONE);
         }
     }
 
@@ -2429,7 +2461,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
         return keys;
     }
 
-    private void duplicateAggregate(String typeId, String targetId, Object copy,
+    private Runnable prepareDuplicateAggregate(String typeId, String targetId, Object copy,
                                     FlowResourceMutationContext context, FlowResourceAdapter<Object> adapter) {
         List<FlowResourceKey> metadataKeys = context.lease().keys().stream()
             .filter(key -> ReSyncResourceCatalog.PROJECT_METADATA.equals(key.typeId()))
@@ -2445,11 +2477,13 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             context.expectedPayloadHash());
         String path = ReSyncResourceCatalog.defaultFolder(typeId) + '/' + AssetFileFormat.idOnlyFileName(targetId);
         ResourcePresentationIntent presentation = new ResourcePresentationIntent(targetId, path, 0);
-        AggregateResourceCreateStorage.Result result = createAdapterAggregate(resource, copy, createContext, presentation);
-        requireAggregateResult(resource, createContext, result);
-        if (!result.primary().stamp().equals(adapter.readMutationStamp(targetId))) {
-            throw new IllegalStateException("Aggregate duplicate result does not match authoritative target state");
-        }
+        return () -> {
+            AggregateResourceCreateStorage.Result result = createAdapterAggregate(resource, copy, createContext, presentation);
+            requireAggregateResult(resource, createContext, result);
+            if (!result.primary().stamp().equals(adapter.readMutationStamp(targetId))) {
+                throw new IllegalStateException("Aggregate duplicate result does not match authoritative target state");
+            }
+        };
     }
 
     private FlowOperationResult<FlowResourceReference> deleteAuthorized(
@@ -2471,6 +2505,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
         if (id == null || id.isBlank()) {
             return FlowOperationResult.failure("RESOURCE_ID_REQUIRED", "Resource ID is required", Map.of("resourceType", typeId));
         }
+        boolean effect = false;
         try {
             FlowResourceAdapter<Object> typedAdapter = adapter(adapter);
             FlowResourceMutationStamp before = exact ? typedAdapter.readMutationStamp(id) : null;
@@ -2480,6 +2515,9 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             }
             if (exact) {
                 validateExactDeletePrecondition(typeId, id, context, before);
+            }
+            effect = true;
+            if (exact) {
                 typedAdapter.delete(id, context.exactMutationId(), context.expectedRevision());
                 verifyExactStamp(typeId, id, context.expectedRevision() + 1L, context.exactMutationId(),
                     context.expectedPayloadHash(), true, typedAdapter, null);
@@ -2499,9 +2537,11 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
                 mutationDetails(typeId, id, false, false, true, adapter, new RefreshOutcome(false, "")));
             details.put("completionPending", true);
             return new FlowOperationResult<>(true, reference(registration, id, false), "", "", Map.copyOf(details));
+        } catch (FlowResourceAdapter.PreCommitRejection rejection) {
+            return FlowOperationResult.failure("RESOURCE_PAYLOAD_INVALID", failureMessage(rejection), Map.of("resourceType", typeId));
         } catch (RuntimeException exception) {
-            return FlowOperationResult.failure("RESOURCE_DELETE_FAILED", failureMessage(exception),
-                Map.of("resourceType", typeId, "resourceId", id));
+            return new FlowOperationResult<>(false, null, "RESOURCE_DELETE_FAILED", failureMessage(exception),
+                Map.of("resourceType", typeId, "resourceId", id), effect ? FlowOperationResult.Effect.POSSIBLE : FlowOperationResult.Effect.NONE);
         }
     }
 
@@ -2590,8 +2630,8 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
                     Map.of("operation", operation, "resourceType", text(typeId), "resourceId", text(resourceId),
                         "mutationId", resolvedContext.mutationId(), "keys", List.copyOf(keys)));
             } else {
+                AtomicReference<FlowOperationResult<T>> actionResult = new AtomicReference<>();
                 try {
-                    AtomicReference<FlowOperationResult<T>> actionResult = new AtomicReference<>();
                     if (resolution.lease() != null) {
                         runWithLease(resolution.lease(), () -> actionResult.set(action.apply(resolvedContext)));
                     } else {
@@ -2599,7 +2639,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
                     }
                     result = actionResult.get();
                 } catch (RuntimeException exception) {
-                    result = FlowOperationResult.failure("RESOURCE_" + operation.toUpperCase(Locale.ROOT) + "_FAILED",
+                    result = actionResult.get() != null ? actionResult.get() : FlowOperationResult.uncertain("RESOURCE_" + operation.toUpperCase(Locale.ROOT) + "_FAILED",
                         failureMessage(exception), Map.of("resourceType", text(typeId), "resourceId", text(resourceId)));
                 } finally {
                     if (resolution.acquired() || resolution.retained()) {

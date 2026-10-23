@@ -2,6 +2,7 @@ package restudio.resync.modules.flow;
 
 import restudio.resync.Log;
 import restudio.resync.core.Session;
+import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.flow.cache.CatalogCacheKey;
 import restudio.resync.flow.cache.CatalogCachePublication;
 import restudio.resync.flow.cache.CatalogCachePublicationTransport;
@@ -11,6 +12,8 @@ import restudio.resync.flow.cache.CatalogPublicationReceiptPacket;
 import restudio.resync.flow.cache.CatalogPublicationReceiptReplay;
 import restudio.resync.flow.cache.CatalogPublicationReceiptStore;
 import restudio.resync.flow.catalog.CatalogRuntimeActivation;
+import restudio.resync.flow.canonical.CanonicalJson;
+import restudio.resync.flow.canonical.CanonicalLimits;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.server.TemporaryLifecycleDiagnostics;
@@ -38,6 +41,8 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public final class FlowCatalogPublicationPacketHandler {
     private static final int MAX_SESSION_PUBLICATION_IDENTITIES = 2048;
+    private static final CanonicalLimits CACHE_OFFER_LIMITS = new CanonicalLimits(
+        4096, 4096, 4, 32, 2048, 4096, 24, 24, 32, 24, 0, true);
     static final int MAX_DISPATCH_QUEUE = 64;
     static final int MAX_OUTBOX_ENTRIES = 256;
     static final long MAX_OUTBOX_BYTES = 64L * 1024L * 1024L;
@@ -112,13 +117,33 @@ public final class FlowCatalogPublicationPacketHandler {
     }
 
     public boolean enqueueInitial(Session session) {
+        return enqueueInitial(session, null);
+    }
+
+    public boolean enqueueInitial(Session session, String subscriptionData) {
         if (session == null || sessionOwner(session) == null || !registerCurrentSession(session)) {
             fail(session == null ? "CATALOG_PUBLICATION.RECEIPT_NO_SESSION"
                 : sessionOwner(session) == null ? ownerFailureCode(session)
                 : "CATALOG_PUBLICATION.RECEIPT_OWNER_STALE");
             return false;
         }
-        return enqueueWork(DispatchWork.initial(session));
+        return enqueueWork(DispatchWork.initial(session, cacheOffer(subscriptionData)));
+    }
+
+    private static CacheOffer cacheOffer(String data) {
+        if (data == null || data.length() > CACHE_OFFER_LIMITS.inputBytes() || data.isBlank()) return null;
+        try {
+            if (!(CanonicalJson.parseTree(data, CACHE_OFFER_LIMITS) instanceof JsonValue.JsonObject root)
+                || !(root.value("catalogCache") instanceof JsonValue.JsonObject offer)
+                || !(offer.value("key") instanceof JsonValue.JsonString text)
+                || !(offer.value("revision") instanceof JsonValue.JsonNumber number)) return null;
+            CatalogCacheKey key = CatalogCacheKey.parseCanonicalText(text.value());
+            long revision = number.value().longValueExact();
+            return key.canonicalText().equals(text.value()) && revision >= 0L && revision < Long.MAX_VALUE
+                ? new CacheOffer(key, revision) : null;
+        } catch (RuntimeException failure) {
+            return null;
+        }
     }
 
     public boolean enqueueRefresh() {
@@ -393,7 +418,9 @@ public final class FlowCatalogPublicationPacketHandler {
         }
         CatalogCachePublicationTransport.PreparationResult result;
         try {
-            result = transport.prepareFullAsync(work.expectedKey()).join();
+            CacheOffer offer = work.cacheOffer();
+            result = offer == null ? transport.prepareFullAsync(work.expectedKey()).join()
+                : transport.prepareResumeAsync(offer.key(), offer.revision()).join();
         } catch (RuntimeException exception) {
             fail("CATALOG_PUBLICATION.PROJECTION_REJECTED");
             deferOrRecord(work, TRANSIENT_RETRY_DELAY_MS, "CATALOG_PUBLICATION.PROJECTION_REJECTED");
@@ -456,7 +483,12 @@ public final class FlowCatalogPublicationPacketHandler {
                                CatalogCachePublicationTransport.PreparedPublication prepared,
                                Session session) {
         CatalogCachePublication publication = prepared.publication();
-        Optional<FlowPacketSender.CatalogPublicationSendPlan> plan = preflightAsync(session, publication);
+        CatalogCachePublication outbound = publicationForSession(session, publication);
+        if (!authoringReady(session, outbound)) {
+            handlePreparationFailure(work, lastFailureCode);
+            return;
+        }
+        Optional<FlowPacketSender.CatalogPublicationSendPlan> plan = preflightAsync(session, outbound);
         if (plan.isEmpty()) {
             handleSendFailure(work, session, sender.lastCatalogPublicationSendFailureCode()
                 .orElse("CATALOG_PUBLICATION.SEND_FAILED"));
@@ -484,6 +516,11 @@ public final class FlowCatalogPublicationPacketHandler {
             releaseReservation(reservation);
             return;
         }
+        if (!recordDispatchIntent(session, sendPlan.publication())) {
+            releaseReservation(reservation);
+            handlePreparationFailure(work, lastFailureCode);
+            return;
+        }
         if (!transport.commitAsyncPreparedPublication(prepared)) {
             releaseReservation(reservation);
             handlePreparationFailure(work, transport.lastFailureCode().orElse("CATALOG_PUBLICATION.ASYNC_STALE"));
@@ -491,11 +528,6 @@ public final class FlowCatalogPublicationPacketHandler {
         }
         CatalogRuntimeActivation.ActivationRecord expectedActivation = transport.committedActivationFor(publication)
             .orElse(prepared.activation());
-        if (!recordDispatchIntent(session, sendPlan.publication())) {
-            releaseReservation(reservation);
-            handlePreparationFailure(work, lastFailureCode);
-            return;
-        }
         if (shuttingDown) {
             releaseReservation(reservation);
             recordDispatchFailure(session, sendPlan.publication(), "CATALOG_PUBLICATION.SHUTDOWN");
@@ -572,14 +604,14 @@ public final class FlowCatalogPublicationPacketHandler {
             releaseReservation(reservation);
             return;
         }
-        if (!transport.commitAsyncPreparedPublication(prepared)) {
-            releaseReservation(reservation);
-            handlePreparationFailure(work, transport.lastFailureCode().orElse("CATALOG_PUBLICATION.ASYNC_STALE"));
-            return;
-        }
         if (!recordDispatchBatch(targets, prepared.publication())) {
             releaseReservation(reservation);
             handlePreparationFailure(work, lastFailureCode);
+            return;
+        }
+        if (!transport.commitAsyncPreparedPublication(prepared)) {
+            releaseReservation(reservation);
+            handlePreparationFailure(work, transport.lastFailureCode().orElse("CATALOG_PUBLICATION.ASYNC_STALE"));
             return;
         }
         if (shuttingDown) {
@@ -2137,8 +2169,11 @@ public final class FlowCatalogPublicationPacketHandler {
         REFRESH
     }
 
+    private record CacheOffer(CatalogCacheKey key, long revision) {
+    }
+
     private record DispatchWork(DispatchType type, Session session, long retryAt, int attempts,
-                                CatalogCachePublication publication, CatalogCacheKey expectedKey) {
+                                CatalogCachePublication publication, CatalogCacheKey expectedKey, CacheOffer cacheOffer) {
         private DispatchWork {
             type = Objects.requireNonNull(type, "Dispatch work type is required");
             if (retryAt < 0L || attempts < 0) {
@@ -2146,26 +2181,26 @@ public final class FlowCatalogPublicationPacketHandler {
             }
         }
 
-        private static DispatchWork initial(Session session) {
+        private static DispatchWork initial(Session session, CacheOffer cacheOffer) {
             return new DispatchWork(DispatchType.INITIAL, Objects.requireNonNull(session, "Initial session is required"),
-                0L, 0, null, null);
+                0L, 0, null, null, cacheOffer);
         }
 
         private static DispatchWork request(Session session, CatalogCacheKey expectedKey) {
             return new DispatchWork(DispatchType.REQUEST, Objects.requireNonNull(session, "Request session is required"),
-                0L, 0, null, expectedKey);
+                0L, 0, null, expectedKey, null);
         }
 
         private static DispatchWork refresh() {
-            return new DispatchWork(DispatchType.REFRESH, null, 0L, 0, null, null);
+            return new DispatchWork(DispatchType.REFRESH, null, 0L, 0, null, null, null);
         }
 
         private DispatchWork retry(long nextRetryAt, int nextAttempts) {
-            return new DispatchWork(type, session, nextRetryAt, nextAttempts, publication, expectedKey);
+            return new DispatchWork(type, session, nextRetryAt, nextAttempts, publication, expectedKey, cacheOffer);
         }
 
         private DispatchWork withPublication(CatalogCachePublication value) {
-            return new DispatchWork(type, session, retryAt, attempts, value, expectedKey);
+            return new DispatchWork(type, session, retryAt, attempts, value, expectedKey, cacheOffer);
         }
     }
 

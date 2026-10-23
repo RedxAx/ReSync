@@ -742,11 +742,7 @@ public final class CatalogAuthoringPublication {
     }
 
     private static JsonValue.JsonObject snapshotObject(CatalogSnapshot snapshot) {
-        JsonValue parsed = CanonicalCodec.decode(snapshot.canonicalBytes(), CanonicalLimits.catalog());
-        if (!(parsed instanceof JsonValue.JsonObject object)) {
-            throw new IllegalArgumentException("Catalog snapshot canonical content must be an object");
-        }
-        return object;
+        return snapshot.authoringSections();
     }
 
     private static Map<ContractRef<CapabilityId>, RawEntry> rawEntries(Section section, JsonValue.JsonObject root) {

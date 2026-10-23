@@ -13,6 +13,7 @@ import restudio.resync.flow.identity.ServerId;
 
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -28,6 +29,7 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 public final class CatalogCachePublicationTransport {
+    private static final long MAX_RESUME_REVISION = (1L << 53) - 1L;
     private static final ExecutorService PREPARATION_EXECUTOR = new ThreadPoolExecutor(
         1, 2, 30L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(8), runnable -> {
             Thread thread = new Thread(runnable, "resync-catalog-preparation");
@@ -241,6 +243,39 @@ public final class CatalogCachePublicationTransport {
                 return CompletableFuture.completedFuture(attempt.result());
             }
             return submitPreparation(attempt.capture());
+        }
+    }
+
+    public CompletableFuture<PreparationResult> prepareResumeAsync(CatalogCacheKey key, long cachedRevision) {
+        synchronized (this) {
+            if (key == null || cachedRevision < 0L || cachedRevision >= MAX_RESUME_REVISION) return prepareFullAsync();
+            CaptureAttempt attempt = captureFull(key);
+            if (attempt.result() != null) {
+                PreparationResult result = attempt.result();
+                if (!result.ready()) {
+                    return "CATALOG_PUBLICATION.KEY_MISMATCH".equals(result.code()) ? prepareFullAsync()
+                        : CompletableFuture.completedFuture(result);
+                }
+                PreparedPublication prepared = result.prepared();
+                long revision = Math.max(cachedRevision + 1L,
+                    Math.max(prepared.publication().revision(), Math.addExact(prepared.baselineRevision(), 1L)));
+                if (revision > MAX_RESUME_REVISION) return prepareFullAsync();
+                CatalogCacheSnapshot projection = new CatalogCacheSnapshot(prepared.publicationKey(), revision,
+                    prepared.projection().entries().values());
+                CatalogCachePublication publication = new CatalogCachePublication(CatalogCachePublication.Kind.DELTA,
+                    prepared.publicationKey(), revision, List.of()).withAuthoringPublication(
+                        prepared.publication().authoringPublication());
+                return CompletableFuture.completedFuture(PreparationResult.ready(new PreparedPublication(publication,
+                    projection, prepared.activation(), prepared.snapshot(), prepared.publicationKey(),
+                    prepared.baselineProjection(), prepared.baselineRevision(), prepared.capabilities())));
+            }
+            PreparationCapture capture = attempt.capture();
+            long revision = Math.max(cachedRevision + 1L,
+                Math.max(capture.revision(), Math.addExact(capture.baselineRevision(), 1L)));
+            if (revision > MAX_RESUME_REVISION) return prepareFullAsync();
+            return submitPreparation(new PreparationCapture(PreparationMode.RESUME, capture.activation(), capture.snapshot(),
+                capture.publicationKey(), capture.baselineProjection(), capture.baselineRevision(), revision,
+                capture.capabilities(), capture.authoring()));
         }
     }
 
@@ -626,9 +661,11 @@ public final class CatalogCachePublicationTransport {
                 ? PreparationResult.rejected("CATALOG_PUBLICATION.AUTHORING_UNAVAILABLE")
                 : PreparationResult.notReady("CATALOG_PUBLICATION.AUTHORING_NOT_READY");
         }
-        PreparedPublication prepared = capture.mode() == PreparationMode.FULL
-            ? buildAsyncFull(capture, authoring.orElseThrow())
-            : buildAsyncRefresh(capture, authoring.orElseThrow());
+        PreparedPublication prepared = switch (capture.mode()) {
+            case FULL -> buildAsyncFull(capture, authoring.orElseThrow());
+            case RESUME -> buildAsyncResume(capture, authoring.orElseThrow());
+            case REFRESH -> buildAsyncRefresh(capture, authoring.orElseThrow());
+        };
         if (prepared == null) {
             return PreparationResult.rejected("CATALOG_PUBLICATION.PROJECTION_REJECTED");
         }
@@ -658,6 +695,26 @@ public final class CatalogCachePublicationTransport {
             return new PreparedPublication(publication, projection, capture.activation(), capture.snapshot(),
                 publicationKey, capture.baselineProjection(), capture.baselineRevision(), capture.capabilities());
         } catch (RuntimeException exception) {
+            return null;
+        }
+    }
+
+    private PreparedPublication buildAsyncResume(
+        PreparationCapture capture,
+        CatalogAuthoringPublication authoring
+    ) {
+        if (!matchesAuthoringBinding(capture.publicationKey(), authoring)) return null;
+        try {
+            CatalogCacheSnapshot baseline = capture.baselineProjection();
+            CatalogCacheSnapshot projection = baseline != null && baseline.key().equals(capture.publicationKey())
+                ? new CatalogCacheSnapshot(capture.publicationKey(), capture.revision(), baseline.entries().values())
+                : CatalogCacheProjector.project(capture.publicationKey(), capture.revision(), capture.snapshot(), capture.capabilities());
+            CatalogCachePublication publication = new CatalogCachePublication(CatalogCachePublication.Kind.DELTA,
+                capture.publicationKey(), capture.revision(), List.of()).withAuthoringPublication(authoring);
+            if (!matchesSnapshotIdentity(capture.publicationKey(), capture.snapshot())) return null;
+            return new PreparedPublication(publication, projection, capture.activation(), capture.snapshot(),
+                capture.publicationKey(), capture.baselineProjection(), capture.baselineRevision(), capture.capabilities());
+        } catch (RuntimeException failure) {
             return null;
         }
     }
@@ -712,7 +769,7 @@ public final class CatalogCachePublicationTransport {
         if (baseline == null || !baseline.key().equals(key)) {
             return active.generation();
         }
-        return Math.max(active.generation(), baseline.revision() + 1);
+        return Math.max(active.generation(), Math.addExact(baseline.revision(), 1L));
     }
 
     private synchronized boolean matchesCaptureCurrent(PreparationCapture capture, boolean requireAuthoring) {
@@ -866,7 +923,7 @@ public final class CatalogCachePublicationTransport {
         }
         try {
             CatalogCacheKey activeKey = activeKey(active);
-            long revision = Math.max(active.generation(), previous.revision() + 1);
+            long revision = Math.max(active.generation(), Math.addExact(previous.revision(), 1L));
             CatalogCacheSnapshot projected = CatalogCacheProjector.project(activeKey, revision, active, capabilitiesFor(active));
             if (!sameSemanticIdentity(previous, active)) {
                 return buildFull(null);
@@ -1107,7 +1164,7 @@ public final class CatalogCachePublicationTransport {
         if (previous == null || !previous.key().equals(key)) {
             return active.generation();
         }
-        return Math.max(active.generation(), previous.revision() + 1);
+        return Math.max(active.generation(), Math.addExact(previous.revision(), 1L));
     }
 
     private long committedBaselineRevision(CatalogCacheKey key) {
@@ -1473,6 +1530,7 @@ public final class CatalogCachePublicationTransport {
 
     private enum PreparationMode {
         FULL,
+        RESUME,
         REFRESH
     }
 

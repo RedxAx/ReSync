@@ -671,7 +671,7 @@ public class FlowPacketSender {
             return CatalogFrameSendResult.failure("CATALOG_PUBLICATION.SEND_TOO_LARGE");
         }
         try {
-            return catalogFrameSendResult(session.getConnection().getFrameSender().trySend(frame));
+            return catalogFrameSendResult(session.getConnection().getFrameSender().trySendBulk(frame));
         } catch (RuntimeException exception) {
             return CatalogFrameSendResult.failure("CATALOG_PUBLICATION.SEND_FAILED");
         }
@@ -715,7 +715,7 @@ public class FlowPacketSender {
             if (!fitsEncodedFrame(session, frame)) {
                 return CatalogFrameSendResult.failure("CATALOG_PUBLICATION.SEND_TOO_LARGE");
             }
-            return catalogFrameSendResult(session.getConnection().getFrameSender().trySend(frame));
+            return catalogFrameSendResult(session.getConnection().getFrameSender().trySendBulk(frame));
         } catch (Codec.FrameTooLargeException exception) {
             return CatalogFrameSendResult.failure("CATALOG_PUBLICATION.SEND_TOO_LARGE");
         } catch (RuntimeException exception) {
@@ -1130,7 +1130,8 @@ public class FlowPacketSender {
         if (session == null || session.getConnection() == null || session.getConnection().getFrameSender() == null) {
             return max;
         }
-        return Math.min(max, session.getConnection().getMaxEncodedFrameBytes());
+        return Math.min(max, Math.min(session.getConnection().getMaxEncodedFrameBytes(),
+            session.getConnection().getFrameSender().getMaxBulkEncodedFrameBytes()));
     }
 
     private int maxEncodedFrameBytesForAllSessions() {
@@ -1139,7 +1140,8 @@ public class FlowPacketSender {
             if (session == null || session.getConnection() == null || session.getConnection().getFrameSender() == null) {
                 continue;
             }
-            max = Math.min(max, session.getConnection().getMaxEncodedFrameBytes());
+            max = Math.min(max, Math.min(session.getConnection().getMaxEncodedFrameBytes(),
+                session.getConnection().getFrameSender().getMaxBulkEncodedFrameBytes()));
         }
         return max;
     }

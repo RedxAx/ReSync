@@ -10,10 +10,18 @@ public interface FrameSender {
         return SendResult.ACCEPTED;
     }
 
+    default SendResult trySendBulk(byte[] frame) {
+        return trySend(frame);
+    }
+
     void close(int code, String reason);
 
     default int getMaxEncodedFrameBytes() {
         return UNBOUNDED_MAX_ENCODED_FRAME_BYTES;
+    }
+
+    default int getMaxBulkEncodedFrameBytes() {
+        return getMaxEncodedFrameBytes();
     }
 
     enum SendResult {

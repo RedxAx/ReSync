@@ -59,6 +59,17 @@ public final class CompiledTriggerExecution {
     private final Map<String, Boolean> synchronousTraits = new ConcurrentHashMap<>();
     private volatile SourceAuthority sourceAuthority;
 
+    public CompiledTriggerExecution(FlowExecutor executor, CompiledGraphMetadataProvider metadataProvider,
+                                    CompiledCoreFlowExecutionBridge bridge, RuntimePrincipalAuthority principalAuthority,
+                                    ServerCompiledPlanRepository planRepository) {
+        this.executor = Objects.requireNonNull(executor, "Compiled Trigger Executor Is Required");
+        this.metadataProvider = Objects.requireNonNull(metadataProvider, "Compiled Trigger Metadata Provider Is Required");
+        this.bridge = Objects.requireNonNull(bridge, "Compiled Trigger Bridge Is Required");
+        this.diagnosticPublisher = null;
+        this.principalAuthority = principalAuthority;
+        this.planRepository = planRepository;
+    }
+
     public CompiledTriggerExecution(
         FlowExecutor executor,
         CompiledGraphMetadataProvider metadataProvider,
@@ -577,7 +588,7 @@ public final class CompiledTriggerExecution {
         CompletableFuture<Void> future;
         UUID reportId = null;
         try {
-            reportId = diagnosticPublisher.publish(invocationId.value(), normalized);
+            if (diagnosticPublisher != null) reportId = diagnosticPublisher.publish(invocationId.value(), normalized);
         } catch (RuntimeException reportFailure) {
             future = CompletableFuture.failedFuture(new FlowExecutor.FlowExecutionException(
                 "CORE_EXECUTION_FAILED",
@@ -612,7 +623,7 @@ public final class CompiledTriggerExecution {
         return future.whenComplete((ignored, failure) -> {
             UUID reportId = existingReportId;
             try {
-                if (reportFailure) {
+                if (reportFailure && diagnosticPublisher != null) {
                     reportId = reportExecutionFailure(graph, sourceDocument, metadata, startNodeId, invocationId, failure);
                 }
             } catch (RuntimeException reportFailureValue) {

@@ -25,6 +25,7 @@ import restudio.resync.storage.AssetIntegrityService;
 import restudio.resync.storage.AssetPersistenceGate;
 import restudio.resync.storage.AssetProjectMetadata;
 import restudio.resync.storage.AssetTransactionCoordinator;
+import restudio.resync.storage.AssetMutationEffect;
 import restudio.resync.storage.AssetTransactionManager;
 import restudio.resync.storage.ProjectMetadataRecovery;
 import restudio.resync.storage.StorageSafety;
@@ -1232,6 +1233,7 @@ public class FlowStorage {
                 if (current.kind() == CoreStateKind.TOMBSTONED) {
                     CoreGraphStorageBoundary.CoreGraphTombstone existing = current.tombstone();
                     if (mutationId.equals(existing.mutationId())) {
+                        AssetMutationEffect.entering();
                         if (expectedRevision != existing.revision() - 1L) {
                             throw new IllegalStateException("Mutation ID was already committed with a different expected revision: "
                                 + mutationId);
@@ -1415,6 +1417,7 @@ public class FlowStorage {
                 }
                 long currentRevision = current.revision();
                 if (current.kind() == CoreStateKind.LIVE && mutationId.toString().equals(current.mutationId())) {
+                    AssetMutationEffect.entering();
                     CoreGraphStorageBoundary.Decoded decoded = current.decoded();
                     if (expectedRevision != currentRevision - 1L) {
                         throw new IllegalStateException("Mutation ID was already committed with a different expected revision: " + mutationId);
@@ -3871,10 +3874,17 @@ public class FlowStorage {
                 return null;
             }
             String resourceId = projectMetadataResourceId();
-            AssetTransactionCoordinator.Snapshot snapshot = requireAssetTransactions().read(Function.identity());
+            AssetTransactionCoordinator coordinator = requireAssetTransactions();
+            AssetTransactionCoordinator.Snapshot snapshot = coordinator.read(Function.identity());
             ResourceIdentity identity = projectMetadataIdentity(snapshot, resourceId);
-            return identity == null || identity.deleted() ? null
-                : canonicalProjectMetadataJson(snapshot.metadata().serializedJson());
+            if (identity == null || identity.deleted()) {
+                return null;
+            }
+            try {
+                return readCoreProjectMetadata(coordinator, snapshot).json();
+            } catch (IOException exception) {
+                throw new IllegalStateException("Failed to read project metadata", exception);
+            }
         }
     }
 
@@ -5897,8 +5907,12 @@ public class FlowStorage {
 
     private synchronized CoreProjectMetadata readCoreProjectMetadata() throws IOException {
         AssetTransactionCoordinator coordinator = requireAssetTransactions();
+        return readCoreProjectMetadata(coordinator, coordinator.read(Function.identity()));
+    }
+
+    private CoreProjectMetadata readCoreProjectMetadata(AssetTransactionCoordinator coordinator,
+                                                       AssetTransactionCoordinator.Snapshot stamp) throws IOException {
         long generation = persistenceGeneration;
-        AssetTransactionCoordinator.Snapshot stamp = coordinator.read(Function.identity());
         ResidentCoreMetadata resident = coreMetadata;
         if (resident != null && resident.coordinator() == coordinator && resident.generation() == generation
             && resident.project().equals(stamp.project()) && Objects.equals(resident.lineage(), stamp.projectLineage())) {

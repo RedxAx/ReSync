@@ -146,7 +146,7 @@ class CompiledTriggerExecutionTest {
 
         assertTrue(execution.contains("diagnosticPublisher.publish(invocationId.value(), normalized)"));
         assertTrue(execution.contains("\"diagnosticReportId\", reportId"));
-        assertTrue(runtimeModule.contains("diagnosticReporter.reportDiagnostics(reportId, diagnostics)"));
+        assertFalse(runtimeModule.contains("diagnosticReporter.reportDiagnostics(reportId, diagnostics)"));
         assertTrue(systemEvents.contains("execution.execute(graph, startNodeId, null, event, eventVars, null, invocationId)"));
         assertTrue(systemEvents.contains("execution.observe(future, invocationId, \"system-event:"));
         assertFalse(systemEvents.contains("Log.warn("));

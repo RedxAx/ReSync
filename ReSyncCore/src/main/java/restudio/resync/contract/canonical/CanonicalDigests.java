@@ -13,16 +13,41 @@ public final class CanonicalDigests {
     };
     private static final int[] SHA1_K = {0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6};
     private static final char[] HEX = "0123456789abcdef".toCharArray();
+    private static volatile Sha256 accelerator;
+
+    @FunctionalInterface
+    public interface Sha256 {
+        byte[] digest(byte[][] parts);
+    }
+
+    public static synchronized void installSha256(Sha256 implementation) {
+        if (implementation == null) throw new IllegalArgumentException("SHA-256 implementation is required");
+        if (accelerator == implementation) return;
+        if (accelerator != null) throw new IllegalStateException("SHA-256 implementation is already installed");
+        byte[][] vectors = {new byte[0], new byte[]{97, 98, 99}, new byte[1024]};
+        for (byte[] vector : vectors) {
+            if (!equal(sha256Parts(vector), implementation.digest(new byte[][]{vector}))) {
+                throw new IllegalArgumentException("SHA-256 implementation does not match the canonical digest");
+            }
+        }
+        byte[][] parts = {new byte[]{97}, new byte[0], new byte[]{98, 99}};
+        if (!equal(sha256Parts(join(parts)), implementation.digest(parts))) {
+            throw new IllegalArgumentException("SHA-256 implementation does not preserve multipart hashing");
+        }
+        accelerator = implementation;
+    }
 
     private CanonicalDigests() {
     }
 
     public static byte[] sha256(byte[] value) {
-        return sha256Parts(value);
+        Sha256 implementation = accelerator;
+        return implementation == null ? sha256Parts(value) : implementation.digest(new byte[][]{value});
     }
 
     public static byte[] sha256(byte[]... parts) {
-        return sha256Parts(join(parts));
+        Sha256 implementation = accelerator;
+        return implementation == null ? sha256Parts(join(parts)) : implementation.digest(parts);
     }
 
     public static byte[] sha1(byte[] value) {

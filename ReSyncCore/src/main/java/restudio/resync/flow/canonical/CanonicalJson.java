@@ -8,13 +8,12 @@ import restudio.resync.contract.canonical.JsonValue;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
-import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CharsetDecoder;
-import java.nio.charset.CharsetEncoder;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -59,8 +58,8 @@ public final class CanonicalJson {
         if (tokens < 0 || maximumDepth < 0) {
             throw new IllegalArgumentException("Canonical fragment accounting must not be negative");
         }
-        byte[] encoded = utf8(Objects.requireNonNull(content, "Canonical content is required"), checkedLimits.canonicalBytes());
-        return new CanonicalFragment(checkedLimits, content, encoded.length, tokens, maximumDepth);
+        int bytes = utf8Length(Objects.requireNonNull(content, "Canonical content is required"), 0, content.length(), checkedLimits.canonicalBytes());
+        return new CanonicalFragment(checkedLimits, content, bytes, tokens, maximumDepth);
     }
 
     public static byte[] canonicalBytes(Object value) {
@@ -139,7 +138,7 @@ public final class CanonicalJson {
     }
 
     public static Object parse(byte[] input, CanonicalLimits limits) {
-        return mutableJava(parseTreeResult(input, limits, false).value());
+        return mutableJava(new Parser(input, limits, false, false).parse().value());
     }
 
     public static Object parseOpaque(byte[] input) {
@@ -147,7 +146,7 @@ public final class CanonicalJson {
     }
 
     public static Object parseOpaque(byte[] input, CanonicalLimits limits) {
-        return mutableJava(parseTreeResult(input, limits, true).value());
+        return mutableJava(new Parser(input, limits, true, false).parse().value());
     }
 
     public static Object parseOpaque(String input) {
@@ -155,9 +154,7 @@ public final class CanonicalJson {
     }
 
     public static Object parseOpaque(String input, CanonicalLimits limits) {
-        Objects.requireNonNull(input, "Input is required");
-        CanonicalLimits checkedLimits = Objects.requireNonNull(limits, "Limits are required");
-        return parseOpaque(utf8(input, checkedLimits.inputBytes()), checkedLimits);
+        return mutableJava(new Parser(input, limits, true, false).parse().value());
     }
 
     public static Object parse(String input) {
@@ -165,8 +162,7 @@ public final class CanonicalJson {
     }
 
     public static Object parse(String input, CanonicalLimits limits) {
-        Objects.requireNonNull(input, "Input is required");
-        return parse(utf8(input, Objects.requireNonNull(limits, "Limits are required").inputBytes()), limits);
+        return mutableJava(new Parser(input, limits, false, false).parse().value());
     }
 
     public static String canonicalizeJson(byte[] input) {
@@ -220,7 +216,7 @@ public final class CanonicalJson {
     }
 
     public static JsonValue parseTree(byte[] input, CanonicalLimits limits) {
-        return parseTreeResult(input, limits).value();
+        return new Parser(input, limits, false, false).parse().value();
     }
 
     public static JsonValue parseTree(String input) {
@@ -228,7 +224,7 @@ public final class CanonicalJson {
     }
 
     public static JsonValue parseTree(String input, CanonicalLimits limits) {
-        return parseTreeResult(input, limits).value();
+        return new Parser(input, limits, false, false).parse().value();
     }
 
     public static ParsedTree parseTreeResult(byte[] input) {
@@ -244,9 +240,7 @@ public final class CanonicalJson {
     }
 
     public static ParsedTree parseOpaqueTreeResult(String input, CanonicalLimits limits) {
-        Objects.requireNonNull(input, "Input is required");
-        CanonicalLimits checkedLimits = Objects.requireNonNull(limits, "Limits are required");
-        return parseTreeResult(utf8(input, checkedLimits.inputBytes()), checkedLimits, true);
+        return new Parser(input, limits, true, true).parse();
     }
 
     public static ParsedTree parseTreeResult(String input) {
@@ -254,13 +248,11 @@ public final class CanonicalJson {
     }
 
     public static ParsedTree parseTreeResult(String input, CanonicalLimits limits) {
-        Objects.requireNonNull(input, "Input is required");
-        CanonicalLimits checkedLimits = Objects.requireNonNull(limits, "Limits are required");
-        return parseTreeResult(utf8(input, checkedLimits.inputBytes()), checkedLimits);
+        return new Parser(input, limits, false, true).parse();
     }
 
     private static ParsedTree parseTreeResult(byte[] input, CanonicalLimits limits, boolean enforceOpaque) {
-        return new Parser(input, limits, enforceOpaque).parse();
+        return new Parser(input, limits, enforceOpaque, true).parse();
     }
 
     private static Object mutableJava(JsonValue value) {
@@ -293,21 +285,35 @@ public final class CanonicalJson {
     }
 
     private static byte[] utf8(String value, int start, int end, int maximumBytes) {
+        utf8Length(value, start, end, maximumBytes);
+        return value.substring(start, end).getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static int utf8Length(String value, int start, int end, int maximumBytes) {
         Objects.requireNonNull(value, "Text is required");
-        CharsetEncoder encoder = StandardCharsets.UTF_8.newEncoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT);
-        try {
-            ByteBuffer encoded = encoder.encode(CharBuffer.wrap(value.substring(start, end)));
-            if (encoded.remaining() > maximumBytes) {
-                throw new IllegalArgumentException("UTF-8 input exceeds " + maximumBytes + " bytes");
+        long bytes = 0L;
+        for (int index = start; index < end; index++) {
+            char current = value.charAt(index);
+            if (current <= 0x7f) {
+                bytes++;
+            } else if (current <= 0x7ff) {
+                bytes += 2L;
+            } else if (Character.isHighSurrogate(current)) {
+                if (index + 1 >= end || !Character.isLowSurrogate(value.charAt(index + 1))) {
+                    throw new IllegalArgumentException("Invalid UTF-8 text");
+                }
+                index++;
+                bytes += 4L;
+            } else if (Character.isLowSurrogate(current)) {
+                throw new IllegalArgumentException("Invalid UTF-8 text");
+            } else {
+                bytes += 3L;
             }
-            byte[] result = new byte[encoded.remaining()];
-            encoded.get(result);
-            return result;
-        } catch (CharacterCodingException exception) {
-            throw new IllegalArgumentException("Invalid UTF-8 text", exception);
         }
+        if (bytes > maximumBytes) {
+            throw new IllegalArgumentException("UTF-8 input exceeds " + maximumBytes + " bytes");
+        }
+        return (int) bytes;
     }
 
     private static String decodeUtf8(byte[] input, CanonicalLimits limits) {
@@ -779,19 +785,54 @@ public final class CanonicalJson {
         private long value;
     }
 
+    public static final class StringSharing {
+        private static final int MAX_STRINGS = 32_768;
+        private static final int MAX_CHARACTERS = 2_097_152;
+        private final Map<String, String> strings = new HashMap<>();
+        private int characters;
+
+        public String share(String value) {
+            if (value == null || value.length() > MAX_CHARACTERS) {
+                return value;
+            }
+            String previous = strings.get(value);
+            if (previous != null) {
+                return previous;
+            }
+            if (strings.size() < MAX_STRINGS && value.length() <= MAX_CHARACTERS - characters) {
+                strings.put(value, value);
+                characters += value.length();
+            }
+            return value;
+        }
+    }
+
     private static final class Parser {
         private final CanonicalLimits limits;
         private final String input;
         private final boolean enforceOpaque;
-        private final IdentityHashMap<JsonValue, SourceRange> ranges = new IdentityHashMap<>();
+        private final StringSharing strings = new StringSharing();
+        private final IdentityHashMap<JsonValue, SourceRange> ranges;
         private int position;
         private long tokens;
         private boolean exactCanonical = true;
 
-        private Parser(byte[] bytes, CanonicalLimits limits, boolean enforceOpaque) {
+        private Parser(byte[] bytes, CanonicalLimits limits, boolean enforceOpaque, boolean trackRanges) {
             this.limits = Objects.requireNonNull(limits, "Limits are required");
             this.input = decodeUtf8(bytes, limits);
             this.enforceOpaque = enforceOpaque;
+            this.ranges = trackRanges ? new IdentityHashMap<>() : null;
+        }
+
+        private Parser(String input, CanonicalLimits limits, boolean enforceOpaque, boolean trackRanges) {
+            this.limits = Objects.requireNonNull(limits, "Limits are required");
+            this.input = Objects.requireNonNull(input, "Input is required");
+            utf8Length(input, 0, input.length(), limits.inputBytes());
+            if (limits.rejectBom() && !input.isEmpty() && input.charAt(0) == '\ufeff') {
+                throw new IllegalArgumentException("UTF-8 BOM is not allowed");
+            }
+            this.enforceOpaque = enforceOpaque;
+            this.ranges = trackRanges ? new IdentityHashMap<>() : null;
         }
 
         private ParsedTree parse() {
@@ -824,7 +865,7 @@ public final class CanonicalJson {
                 case 'n' -> parseLiteral("null", new JsonValue.JsonNull());
                 default -> parseNumber();
             };
-            if (exactCanonical) {
+            if (exactCanonical && ranges != null) {
                 ranges.put(result.value(), new SourceRange(start, position));
             }
             return result;
@@ -834,13 +875,13 @@ public final class CanonicalJson {
             enter(parentDepth);
             countToken();
             position++;
-            LinkedHashMap<String, JsonValue> result = new LinkedHashMap<>();
+            JsonValue.JsonObject.Builder result = new JsonValue.JsonObject.Builder();
             int canonicalBytes = checkedBytes(2);
             String previousKey = null;
             skipWhitespace();
             if (consume('}')) {
                 countToken();
-                return new ParsedNode(new JsonValue.JsonObject(result), canonicalBytes);
+                return new ParsedNode(result.build(), canonicalBytes);
             }
             while (true) {
                 skipWhitespace();
@@ -871,7 +912,7 @@ public final class CanonicalJson {
                 }
                 if (consume('}')) {
                     countToken();
-                    return new ParsedNode(new JsonValue.JsonObject(result), canonicalBytes);
+                    return new ParsedNode(result.build(), canonicalBytes);
                 }
                 throw error("Object must end with a closing brace");
             }
@@ -881,12 +922,12 @@ public final class CanonicalJson {
             enter(parentDepth);
             countToken();
             position++;
-            ArrayList<JsonValue> result = new ArrayList<>();
+            JsonValue.JsonArray.Builder result = new JsonValue.JsonArray.Builder();
             int canonicalBytes = checkedBytes(2);
             skipWhitespace();
             if (consume(']')) {
                 countToken();
-                return new ParsedNode(new JsonValue.JsonArray(result), canonicalBytes);
+                return new ParsedNode(result.build(), canonicalBytes);
             }
             while (true) {
                 skipWhitespace();
@@ -902,7 +943,7 @@ public final class CanonicalJson {
                 }
                 if (consume(']')) {
                     countToken();
-                    return new ParsedNode(new JsonValue.JsonArray(result), canonicalBytes);
+                    return new ParsedNode(result.build(), canonicalBytes);
                 }
                 throw error("Array must end with a closing bracket");
             }
@@ -917,7 +958,7 @@ public final class CanonicalJson {
                 if (current == '"') {
                     String value = input.substring(start, position++);
                     validateUnicode(value, limits.stringCodePoints(), "String");
-                    return new ParsedString(value, canonicalStringBytes(value));
+                    return new ParsedString(strings.share(value), canonicalStringBytes(value));
                 }
                 if (current == '\\' || current < 0x20) {
                     break;
@@ -931,7 +972,7 @@ public final class CanonicalJson {
                 if (current == '"') {
                     String value = result.toString();
                     validateUnicode(value, limits.stringCodePoints(), "String");
-                    return new ParsedString(value, canonicalStringBytes(value));
+                    return new ParsedString(strings.share(value), canonicalStringBytes(value));
                 }
                 if (current == '\\') {
                     if (position == input.length()) {
@@ -1160,7 +1201,9 @@ public final class CanonicalJson {
         private void markNoncanonical() {
             if (exactCanonical) {
                 exactCanonical = false;
-                ranges.clear();
+                if (ranges != null) {
+                    ranges.clear();
+                }
             }
         }
 

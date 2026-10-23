@@ -3,17 +3,31 @@ package restudio.resync.contract.canonical;
 import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.canonical.CanonicalLimits;
 
+import java.io.Serializable;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.AbstractCollection;
+import java.util.AbstractList;
+import java.util.AbstractMap;
+import java.util.AbstractSet;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.RandomAccess;
 import java.util.Set;
+import java.util.Spliterator;
+import java.util.Spliterators;
+import java.util.TreeMap;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 
 public sealed interface JsonValue permits JsonValue.JsonNull, JsonValue.JsonBoolean, JsonValue.JsonNumber, JsonValue.JsonString, JsonValue.JsonArray, JsonValue.JsonObject {
     JsonNull NULL = new JsonNull();
@@ -39,11 +53,11 @@ public sealed interface JsonValue permits JsonValue.JsonNull, JsonValue.JsonBool
     }
 
     static JsonArray array(List<? extends JsonValue> values) {
-        return new JsonArray(new ArrayList<>(values));
+        return new JsonArray(JsonArray.copy(values));
     }
 
     static JsonObject object(Map<String, ? extends JsonValue> values) {
-        return new JsonObject(new LinkedHashMap<>(values));
+        return new JsonObject(JsonObject.copy(values));
     }
 
     static JsonValue parse(byte[] input) {
@@ -83,17 +97,14 @@ public sealed interface JsonValue permits JsonValue.JsonNull, JsonValue.JsonBool
         if (value instanceof Map<?, ?> map) {
             enter(value, active);
             try {
-                LinkedHashMap<String, JsonValue> converted = new LinkedHashMap<>();
+                JsonObject.Builder converted = new JsonObject.Builder();
                 for (Map.Entry<?, ?> entry : map.entrySet()) {
                     if (!(entry.getKey() instanceof String key)) {
                         throw new IllegalArgumentException("Canonical object keys must be strings");
                     }
-                    JsonValue previous = converted.put(key, fromJava(entry.getValue(), active));
-                    if (previous != null) {
-                        throw new IllegalArgumentException("Map contains duplicate canonical keys: " + key);
-                    }
+                    converted.put(key, fromJava(entry.getValue(), active));
                 }
-                return new JsonObject(converted);
+                return converted.build();
             } finally {
                 active.remove(value);
             }
@@ -335,9 +346,78 @@ public sealed interface JsonValue permits JsonValue.JsonNull, JsonValue.JsonBool
     record JsonArray(List<JsonValue> values) implements JsonValue {
         public JsonArray {
             Objects.requireNonNull(values, "Array values are required");
-            values = Collections.unmodifiableList(new ArrayList<>(values));
-            if (values.stream().anyMatch(Objects::isNull)) {
-                throw new IllegalArgumentException("Array values cannot be null");
+            values = Collections.unmodifiableList(values instanceof Elements ? values : copy(values));
+        }
+
+        private static Elements copy(List<? extends JsonValue> values) {
+            Builder builder = new Builder(values.size());
+            for (JsonValue value : values) {
+                builder.add(value);
+            }
+            return builder.finish();
+        }
+
+        public static final class Builder {
+            private JsonValue[] elements;
+            private int size;
+
+            public Builder() {
+                this(0);
+            }
+
+            private Builder(int capacity) {
+                elements = new JsonValue[capacity];
+            }
+
+            public void add(JsonValue value) {
+                requireOpen();
+                if (value == null) {
+                    throw new IllegalArgumentException("Array values cannot be null");
+                }
+                if (size == elements.length) {
+                    elements = Arrays.copyOf(elements, Math.max(4, Math.addExact(size, Math.max(1, size / 2))));
+                }
+                elements[size++] = value;
+            }
+
+            public boolean isEmpty() {
+                requireOpen();
+                return size == 0;
+            }
+
+            public JsonArray build() {
+                return new JsonArray(finish());
+            }
+
+            private Elements finish() {
+                requireOpen();
+                JsonValue[] owned = size == elements.length ? elements : Arrays.copyOf(elements, size);
+                elements = null;
+                return new Elements(owned);
+            }
+
+            private void requireOpen() {
+                if (elements == null) {
+                    throw new IllegalStateException("Array builder is closed");
+                }
+            }
+        }
+
+        private static final class Elements extends AbstractList<JsonValue> implements RandomAccess, Serializable {
+            private final JsonValue[] elements;
+
+            private Elements(JsonValue[] elements) {
+                this.elements = elements;
+            }
+
+            @Override
+            public JsonValue get(int index) {
+                return elements[Objects.checkIndex(index, elements.length)];
+            }
+
+            @Override
+            public int size() {
+                return elements.length;
             }
         }
 
@@ -355,16 +435,282 @@ public sealed interface JsonValue permits JsonValue.JsonNull, JsonValue.JsonBool
     record JsonObject(Map<String, JsonValue> values) implements JsonValue {
         public JsonObject {
             Objects.requireNonNull(values, "Object values are required");
-            LinkedHashMap<String, JsonValue> copy = new LinkedHashMap<>();
-            for (Map.Entry<String, JsonValue> entry : values.entrySet()) {
-                String key = Objects.requireNonNull(entry.getKey(), "Object key is required");
+            values = Collections.unmodifiableMap(values instanceof Members ? values : copy(values));
+        }
+
+        private static Members copy(Map<String, ? extends JsonValue> values) {
+            Builder builder = new Builder(values.size());
+            for (Map.Entry<String, ? extends JsonValue> entry : values.entrySet()) {
+                builder.put(entry.getKey(), entry.getValue());
+            }
+            return builder.finish();
+        }
+
+        public static final class Builder {
+            private Object[] entries;
+            private TreeMap<String, Integer> index;
+            private int size;
+
+            public Builder() {
+                this(0);
+            }
+
+            private Builder(int capacity) {
+                entries = new Object[Math.multiplyExact(capacity, 2)];
+            }
+
+            public boolean containsKey(String key) {
+                requireOpen();
+                Objects.requireNonNull(key, "Object key is required");
+                if (index != null) {
+                    return index.containsKey(key);
+                }
+                for (int offset = 0; offset < size * 2; offset += 2) {
+                    if (key.equals(entries[offset])) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            public int size() {
+                requireOpen();
+                return size;
+            }
+
+            public void put(String key, JsonValue value) {
+                requireOpen();
+                Objects.requireNonNull(key, "Object key is required");
                 JsonString.validateUnicode(key);
-                JsonValue value = Objects.requireNonNull(entry.getValue(), "Object value is required");
-                if (copy.put(key, value) != null) {
+                Objects.requireNonNull(value, "Object value is required");
+                if (containsKey(key)) {
                     throw new IllegalArgumentException("Object contains duplicate key: " + key);
                 }
+                if (size == 8) {
+                    index = new TreeMap<>();
+                    for (int entry = 0; entry < size; entry++) {
+                        index.put((String) entries[entry * 2], entry);
+                    }
+                }
+                if (size * 2 == entries.length) {
+                    int capacity = Math.max(4, Math.addExact(size, Math.max(1, size / 2)));
+                    entries = Arrays.copyOf(entries, Math.multiplyExact(capacity, 2));
+                }
+                if (index != null) {
+                    index.put(key, size);
+                }
+                entries[size * 2] = key;
+                entries[size * 2 + 1] = value;
+                size++;
             }
-            values = Collections.unmodifiableMap(copy);
+
+            public JsonObject build() {
+                return new JsonObject(finish());
+            }
+
+            private Members finish() {
+                requireOpen();
+                Object[] owned = size * 2 == entries.length ? entries : Arrays.copyOf(entries, size * 2);
+                int[] lookup = null;
+                if (index != null) {
+                    lookup = new int[size];
+                    int position = 0;
+                    for (int entry : index.values()) {
+                        lookup[position++] = entry;
+                    }
+                }
+                entries = null;
+                index = null;
+                return new Members(owned, lookup);
+            }
+
+            private void requireOpen() {
+                if (entries == null) {
+                    throw new IllegalStateException("Object builder is closed");
+                }
+            }
+        }
+
+        private static final class Members extends AbstractMap<String, JsonValue> implements Serializable {
+            private final Object[] entries;
+            private final int[] lookup;
+
+            private Members(Object[] entries, int[] lookup) {
+                this.entries = entries;
+                this.lookup = lookup;
+            }
+
+            @Override
+            public int size() {
+                return entries.length / 2;
+            }
+
+            @Override
+            public JsonValue get(Object key) {
+                if (!(key instanceof String string)) {
+                    return null;
+                }
+                if (lookup == null) {
+                    for (int offset = 0; offset < entries.length; offset += 2) {
+                        if (string.equals(entries[offset])) {
+                            return (JsonValue) entries[offset + 1];
+                        }
+                    }
+                    return null;
+                }
+                int low = 0;
+                int high = lookup.length - 1;
+                while (low <= high) {
+                    int middle = (low + high) >>> 1;
+                    int offset = lookup[middle] * 2;
+                    int order = string.compareTo((String) entries[offset]);
+                    if (order == 0) {
+                        return (JsonValue) entries[offset + 1];
+                    }
+                    if (order < 0) {
+                        high = middle - 1;
+                    } else {
+                        low = middle + 1;
+                    }
+                }
+                return null;
+            }
+
+            @Override
+            public boolean containsKey(Object key) {
+                return get(key) != null;
+            }
+
+            @Override
+            public void forEach(BiConsumer<? super String, ? super JsonValue> action) {
+                Objects.requireNonNull(action);
+                for (int offset = 0; offset < entries.length; offset += 2) {
+                    action.accept((String) entries[offset], (JsonValue) entries[offset + 1]);
+                }
+            }
+
+            @Override
+            public Set<String> keySet() {
+                return new AbstractSet<>() {
+                    @Override
+                    public int size() {
+                        return Members.this.size();
+                    }
+
+                    @Override
+                    public boolean contains(Object key) {
+                        return containsKey(key);
+                    }
+
+                    @Override
+                    public Iterator<String> iterator() {
+                        return new Iterator<>() {
+                            private int offset;
+
+                            @Override
+                            public boolean hasNext() {
+                                return offset < entries.length;
+                            }
+
+                            @Override
+                            public String next() {
+                                if (!hasNext()) {
+                                    throw new NoSuchElementException();
+                                }
+                                String key = (String) entries[offset];
+                                offset += 2;
+                                return key;
+                            }
+                        };
+                    }
+
+                    @Override
+                    public Spliterator<String> spliterator() {
+                        return Spliterators.spliterator(iterator(), size(), Spliterator.ORDERED | Spliterator.DISTINCT);
+                    }
+                };
+            }
+
+            @Override
+            public Collection<JsonValue> values() {
+                return new AbstractCollection<>() {
+                    @Override
+                    public int size() {
+                        return Members.this.size();
+                    }
+
+                    @Override
+                    public Iterator<JsonValue> iterator() {
+                        return new Iterator<>() {
+                            private int offset = 1;
+
+                            @Override
+                            public boolean hasNext() {
+                                return offset < entries.length;
+                            }
+
+                            @Override
+                            public JsonValue next() {
+                                if (!hasNext()) {
+                                    throw new NoSuchElementException();
+                                }
+                                JsonValue value = (JsonValue) entries[offset];
+                                offset += 2;
+                                return value;
+                            }
+                        };
+                    }
+
+                    @Override
+                    public Spliterator<JsonValue> spliterator() {
+                        return Spliterators.spliterator(iterator(), size(), Spliterator.ORDERED);
+                    }
+                };
+            }
+
+            @Override
+            public Set<Map.Entry<String, JsonValue>> entrySet() {
+                return new AbstractSet<>() {
+                    @Override
+                    public int size() {
+                        return Members.this.size();
+                    }
+
+                    @Override
+                    public boolean contains(Object value) {
+                        return value instanceof Map.Entry<?, ?> entry
+                            && Objects.equals(get(entry.getKey()), entry.getValue()) && containsKey(entry.getKey());
+                    }
+
+                    @Override
+                    public Spliterator<Map.Entry<String, JsonValue>> spliterator() {
+                        return Spliterators.spliterator(iterator(), size(), Spliterator.ORDERED | Spliterator.DISTINCT);
+                    }
+
+                    @Override
+                    public Iterator<Map.Entry<String, JsonValue>> iterator() {
+                        return new Iterator<>() {
+                            private int offset;
+
+                            @Override
+                            public boolean hasNext() {
+                                return offset < entries.length;
+                            }
+
+                            @Override
+                            public Map.Entry<String, JsonValue> next() {
+                                if (!hasNext()) {
+                                    throw new NoSuchElementException();
+                                }
+                                Map.Entry<String, JsonValue> entry = new SimpleImmutableEntry<>(
+                                    (String) entries[offset], (JsonValue) entries[offset + 1]);
+                                offset += 2;
+                                return entry;
+                            }
+                        };
+                    }
+                };
+            }
         }
 
         public Map<String, JsonValue> fields() {

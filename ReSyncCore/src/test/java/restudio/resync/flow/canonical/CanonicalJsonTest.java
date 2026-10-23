@@ -24,6 +24,14 @@ final class CanonicalJsonTest {
         String canonical = CanonicalJson.canonicalize(Map.of("a", "plain 😀", "b", text));
         assertEquals(Map.of("a", "plain 😀", "b", text),
             CanonicalJson.parse(canonical.getBytes(StandardCharsets.UTF_8)));
+        assertEquals(CanonicalJson.parse(canonical.getBytes(StandardCharsets.UTF_8)), CanonicalJson.parse(canonical));
+        assertEquals(CanonicalJson.parseTree(canonical.getBytes(StandardCharsets.UTF_8)), CanonicalJson.parseTree(canonical));
+        assertThrows(IllegalArgumentException.class, () -> CanonicalJson.parse("\"\ud800\""));
+        assertThrows(IllegalArgumentException.class, () -> CanonicalJson.parseTreeResult("\"\udc00\""));
+        assertThrows(IllegalArgumentException.class, () -> CanonicalJson.parse("\ufeff0"));
+        CanonicalLimits limits = new CanonicalLimits(4, 64, 2, 8, 8, 8, 8, 4, 8, 3, 2, true);
+        assertEquals("é", CanonicalJson.parse("\"é\"", limits));
+        assertThrows(IllegalArgumentException.class, () -> CanonicalJson.parse("\"😀\"", limits));
         assertThrows(IllegalArgumentException.class,
             () -> CanonicalJson.parse("\"bad\nvalue\"".getBytes(StandardCharsets.UTF_8)));
         assertThrows(IllegalArgumentException.class,

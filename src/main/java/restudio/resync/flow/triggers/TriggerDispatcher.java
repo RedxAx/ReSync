@@ -91,7 +91,9 @@ public class TriggerDispatcher implements Listener {
     public void setCompiledExecution(CompiledTriggerExecution compiledExecution) {
         this.compiledExecution = compiledExecution;
         if (compiledExecution != null) {
-            graphSnapshots.entrySet().removeIf(entry -> !prepare(entry.getKey(), entry.getValue(), compiledExecution));
+            for (Map.Entry<String, CoreGraphStorageBoundary.Decoded> entry : Map.copyOf(graphSnapshots).entrySet()) {
+                prepare(entry.getKey(), entry.getValue(), compiledExecution);
+            }
         }
     }
 
@@ -510,12 +512,7 @@ public class TriggerDispatcher implements Listener {
         if (entry != null) {
             if (storage != null && storage.hasCoreGraphAuthority()) {
                 CoreGraphStorageBoundary.Decoded graph = storage.getCoreGraph("flow", flowId).orElse(null);
-                if (graph == null) {
-                    graphSnapshots.remove(flowId);
-                    return;
-                }
-                CompiledTriggerExecution execution = compiledExecution;
-                if (execution != null && !prepare(flowId, graph, execution)) {
+                if (!prepare(flowId, graph, compiledExecution)) {
                     return;
                 }
                 graphSnapshots.put(flowId, graph);
@@ -529,29 +526,26 @@ public class TriggerDispatcher implements Listener {
             return;
         }
         CoreGraphStorageBoundary.Decoded graph = storage.getCoreGraph("flow", flowId).orElse(null);
-        if (graph == null) {
-            graphSnapshots.remove(flowId);
-            CompiledTriggerExecution execution = compiledExecution;
-            if (execution != null) {
-                execution.retire("flow", flowId);
-            }
-        } else {
-            CompiledTriggerExecution execution = compiledExecution;
-            if (execution != null && !prepare(flowId, graph, execution)) {
-                unregisterBinding(flowId);
-                return;
-            }
-            graphSnapshots.put(flowId, graph);
+        if (!prepare(flowId, graph, compiledExecution)) {
+            return;
         }
+        graphSnapshots.put(flowId, graph);
     }
 
     private boolean prepare(String flowId, CoreGraphStorageBoundary.Decoded graph, CompiledTriggerExecution execution) {
+        if (graph == null || graph.envelope().assetActivationState() != ResourceActivationState.ACTIVE) {
+            unregisterBinding(flowId);
+            return false;
+        }
+        if (execution == null) {
+            return true;
+        }
         try {
             execution.prepareSource(graph);
             return true;
         } catch (RuntimeException exception) {
             Log.warn("Rejected runtime flow " + flowId + ": " + exception.getMessage(), exception);
-            execution.retire("flow", flowId);
+            unregisterBinding(flowId);
             return false;
         }
     }

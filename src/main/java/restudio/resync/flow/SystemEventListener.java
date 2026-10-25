@@ -102,6 +102,10 @@ public class SystemEventListener implements Listener {
             return;
         }
         
+        if (!graph.enabled()) {
+            removeFlowBindings(flowId);
+            return;
+        }
         String startNode = findStartNodeForEvent(graph, eventType);
         if (startNode == null) {
             startNode = findStartNode(graph);
@@ -200,6 +204,10 @@ public class SystemEventListener implements Listener {
         this.compiledExecution = compiledExecution;
         if (compiledExecution != null) {
             for (Map.Entry<String, GraphSnapshot> entry : Map.copyOf(graphSnapshots).entrySet()) {
+                if (!entry.getValue().enabled()) {
+                    removeFlowBindings(entry.getKey());
+                    continue;
+                }
                 try {
                     prepare(entry.getValue(), compiledExecution);
                 } catch (RuntimeException failure) {
@@ -227,10 +235,6 @@ public class SystemEventListener implements Listener {
             warnRegistration(flowId, eventType, "TRIGGER.PLAN_UNAVAILABLE", reason);
         }
         removeFlowBindings(flowId);
-        CompiledTriggerExecution execution = compiledExecution;
-        if (execution != null) {
-            execution.retire("flow", flowId);
-        }
     }
 
     private void removeFlowBindings(String flowId) {
@@ -245,6 +249,10 @@ public class SystemEventListener implements Listener {
         chunkUnloadTriggers.remove(flowId);
         serverTickTriggers.remove(flowId);
         serverSaveTriggers.remove(flowId);
+        CompiledTriggerExecution execution = compiledExecution;
+        if (execution != null) {
+            execution.retire("flow", flowId);
+        }
     }
 
     CompletableFuture<Void> dispatch(FlowGraph graph, String startNodeId, Event event,
@@ -318,12 +326,8 @@ public class SystemEventListener implements Listener {
             rejectFlow(flowId, "system-event", failure);
             return;
         }
-        if (graph == null) {
+        if (graph == null || !graph.enabled()) {
             removeFlowBindings(flowId);
-            CompiledTriggerExecution execution = compiledExecution;
-            if (execution != null) {
-                execution.retire("flow", flowId);
-            }
         } else if (graphSnapshots.containsKey(flowId)) {
             CompiledTriggerExecution execution = compiledExecution;
             if (execution != null) {

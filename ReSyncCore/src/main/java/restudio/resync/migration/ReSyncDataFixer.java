@@ -1,5 +1,7 @@
 package restudio.resync.migration;
 
+import restudio.rescreen.repair.RepairChain;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
@@ -13,10 +15,8 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -34,7 +34,7 @@ public final class ReSyncDataFixer {
     private static final long MAX_VERSION_BYTES = 4096L;
     private static final long MAX_REPORT_BYTES = 64L * 1024L;
     private final int currentVersion;
-    private final Map<Integer, ReSyncDataFix> fixes;
+    private final RepairChain<Path> repairs;
     private final String registryHash;
 
     public ReSyncDataFixer(int currentVersion, Collection<? extends ReSyncDataFix> fixes) {
@@ -44,8 +44,7 @@ public final class ReSyncDataFixer {
         this.currentVersion = currentVersion;
         List<ReSyncDataFix> ordered = new ArrayList<>(fixes == null ? List.of() : fixes);
         ordered.sort(Comparator.comparingInt(ReSyncDataFix::sourceVersion));
-        Map<Integer, ReSyncDataFix> indexed = new HashMap<>();
-        HashSet<String> ids = new HashSet<>();
+        List<RepairChain.Step<Path>> steps = new ArrayList<>();
         StringBuilder registry = new StringBuilder("current=").append(currentVersion).append('\n');
         for (ReSyncDataFix fix : ordered) {
             ReSyncDataFix value = Objects.requireNonNull(fix, "fix");
@@ -53,24 +52,16 @@ public final class ReSyncDataFixer {
             if (!FIX_ID.matcher(id).matches()) {
                 throw new IllegalArgumentException("ReSync Data Fix Id Is Invalid: " + id);
             }
-            if (value.sourceVersion() < 1 || value.targetVersion() != value.sourceVersion() + 1
-                || value.targetVersion() > currentVersion) {
+            int source = value.sourceVersion();
+            int target = value.targetVersion();
+            if (source < 1 || target != source + 1 || target > currentVersion) {
                 throw new IllegalArgumentException("ReSync Data Fix Must Advance Exactly One Supported Version: " + id);
             }
-            if (indexed.putIfAbsent(value.sourceVersion(), value) != null) {
-                throw new IllegalArgumentException("Duplicate ReSync Data Fix Source Version: " + value.sourceVersion());
-            }
-            if (!ids.add(id)) {
-                throw new IllegalArgumentException("Duplicate ReSync Data Fix Id: " + id);
-            }
-            registry.append(value.sourceVersion()).append('>').append(value.targetVersion()).append(':').append(id).append('\n');
+            steps.add(new RepairChain.Step<>(id, source, target,
+                staging -> value.apply(new ReSyncDataFix.Context(staging, source, target))));
+            registry.append(source).append('>').append(target).append(':').append(id).append('\n');
         }
-        for (int version = 1; version < currentVersion; version++) {
-            if (!indexed.containsKey(version)) {
-                throw new IllegalArgumentException("ReSync Data Fix Registry Has No " + version + " To " + (version + 1) + " Step");
-            }
-        }
-        this.fixes = Map.copyOf(indexed);
+        this.repairs = new RepairChain<>(1, currentVersion, steps);
         this.registryHash = MigrationCanonical.sha256(registry.toString());
     }
 
@@ -104,17 +95,27 @@ public final class ReSyncDataFixer {
         if (sourceVersion == currentVersion) {
             return new Result(root, sourceVersion, currentVersion, List.of(), false);
         }
-        List<ReSyncDataFix> chain = chain(sourceVersion);
+        RepairChain.Plan<Path> plan = repairs.select(sourceVersion);
         Path staging = coordination.resolve("active-roots").resolve("data-fix-" + UUID.randomUUID())
             .toAbsolutePath().normalize();
         copy(root, staging);
-        List<String> applied = new ArrayList<>();
         boolean activationStarted = false;
         try {
-            for (ReSyncDataFix fix : chain) {
-                fix.apply(new ReSyncDataFix.Context(staging, fix.sourceVersion(), fix.targetVersion()));
-                applied.add(fix.id());
+            RepairChain.Outcome outcome = repairs.run(plan, staging, () -> RepairChain.State.CURRENT);
+            if (outcome.status() != RepairChain.Status.COMPLETED) {
+                Throwable failure = outcome.failure();
+                if (failure instanceof IOException exception) {
+                    throw exception;
+                }
+                if (failure instanceof RuntimeException exception) {
+                    throw exception;
+                }
+                if (failure instanceof Error error) {
+                    throw error;
+                }
+                throw new MigrationException("ReSync Data Fix Chain Did Not Complete: " + outcome.status(), failure);
             }
+            List<String> applied = outcome.applied();
             MigrationPaths.requireNoSymlinkTree(staging);
             writeReport(staging, sourceVersion, applied, root, staging);
             writeVersion(versionPath(staging), currentVersion);
@@ -187,20 +188,6 @@ public final class ReSyncDataFixer {
         } catch (RuntimeException exception) {
             throw new MigrationException("ReSync Data Fix Report Values Are Invalid: " + report, exception);
         }
-    }
-
-    private List<ReSyncDataFix> chain(int sourceVersion) throws MigrationException {
-        List<ReSyncDataFix> chain = new ArrayList<>();
-        int version = sourceVersion;
-        while (version < currentVersion) {
-            ReSyncDataFix fix = fixes.get(version);
-            if (fix == null) {
-                throw new MigrationException("ReSync Data Fix Chain Has No " + version + " To " + (version + 1) + " Step");
-            }
-            chain.add(fix);
-            version = fix.targetVersion();
-        }
-        return List.copyOf(chain);
     }
 
     private static void copy(Path source, Path target) throws IOException {

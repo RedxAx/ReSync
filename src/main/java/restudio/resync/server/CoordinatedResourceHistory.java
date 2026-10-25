@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import restudio.resync.flow.protocol.ResourcePresentationIntent;
 import restudio.resync.migration.MigrationPaths;
 import restudio.resync.storage.AssetProjectMetadata;
 import restudio.resync.storage.AssetTransactionCoordinator;
@@ -14,6 +15,7 @@ import restudio.resync.storage.AssetTransactionCoordinator.Live;
 import restudio.resync.storage.AssetTransactionCoordinator.Missing;
 import restudio.resync.storage.AssetTransactionCoordinator.MutationView;
 import restudio.resync.storage.AssetTransactionCoordinator.Snapshot;
+import restudio.resync.storage.AssetTransactionManager;
 import restudio.resync.storage.ProjectMetadataRecovery;
 import restudio.resync.storage.StorageSafety;
 
@@ -43,15 +45,21 @@ final class CoordinatedResourceHistory {
 
     static List<Entry> read(AssetTransactionCoordinator coordinator, MutationView baseline, Snapshot snapshot,
                             Predicate<String> allowedType) throws IOException {
+        return read(coordinator, baseline, snapshot, allowedType, null);
+    }
+
+    static List<Entry> read(AssetTransactionCoordinator coordinator, MutationView baseline, Snapshot snapshot,
+                            Predicate<String> allowedType, AggregateCreateProof aggregateProof) throws IOException {
         try {
-            return readChecked(coordinator, baseline, snapshot, allowedType);
+            return readChecked(coordinator, baseline, snapshot, allowedType, aggregateProof);
         } catch (IllegalArgumentException | IllegalStateException | ArithmeticException exception) {
             throw new IOException("Coordinated resource history is invalid", exception);
         }
     }
 
     private static List<Entry> readChecked(AssetTransactionCoordinator coordinator, MutationView baseline,
-                                           Snapshot snapshot, Predicate<String> allowedType) throws IOException {
+                                           Snapshot snapshot, Predicate<String> allowedType,
+                                           AggregateCreateProof aggregateProof) throws IOException {
         Path root = coordinator.canonicalRoot();
         Path bindings = root.resolve(".asset-coordinator/bindings");
         List<Path> files;
@@ -88,8 +96,9 @@ final class CoordinatedResourceHistory {
                 JsonObject expectedProject = object(intent, "expectedProject");
                 if (number(expectedProject, "revision") != project.revision()
                     || !text(expectedProject, "hash").equals(project.hash())) throw failure("Project baseline changed");
-                Map<String, byte[]> writes = coordinator.inspectMutation(mutation.mutationId())
-                    .orElseThrow(() -> failure("Mutation has no committed transaction evidence")).stagedWrites();
+                AssetTransactionManager.TransactionInspection inspection = coordinator.inspectMutation(mutation.mutationId())
+                    .orElseThrow(() -> failure("Mutation has no committed transaction evidence"));
+                Map<String, byte[]> writes = inspection.stagedWrites();
                 for (byte[] bytes : writes.values()) {
                     retained = Math.addExact(retained, bytes.length);
                     if (retained > MAX_BYTES) throw failure("Staged evidence exceeds its recovery bound");
@@ -119,11 +128,26 @@ final class CoordinatedResourceHistory {
                     String operation = text(asset, "operation");
                     if ("WRITE".equals(operation) && result instanceof Live live) {
                         byte[] bytes = writes.get(relative);
-                        if (bytes == null || bytes.length != number(asset, "payloadSize")
-                            || !live.hash().equals(text(asset, "payloadHash"))
-                            || !live.hash().equals(StorageSafety.sha256(bytes))) throw failure("Staged asset bytes differ from their result");
+                        if (!live.hash().equals(text(asset, "payloadHash"))) throw failure("Staged asset hash differs from its result");
+                        if (bytes == null) {
+                            if (!"blob".equals(key.type()) || inspection.journalEvidence() == null) {
+                                throw failure("Staged asset bytes were not admitted");
+                            }
+                            List<AssetTransactionManager.JournalEntryEvidence> witnesses = inspection.journalEvidence().entries().stream()
+                                .filter(entry -> relative.equals(entry.target())).toList();
+                            if (witnesses.size() != 1 || witnesses.getFirst().delete() || witnesses.getFirst().stagedIdentity() == null
+                                || witnesses.getFirst().size() != number(asset, "payloadSize")
+                                || witnesses.getFirst().stagedIdentity().size() != witnesses.getFirst().size()
+                                || !live.hash().equals(witnesses.getFirst().hash())
+                                || !live.hash().equals(witnesses.getFirst().stagedIdentity().hash())) {
+                                throw failure("Opaque staged witness differs from its result");
+                            }
+                        } else if (bytes.length != number(asset, "payloadSize") || !live.hash().equals(StorageSafety.sha256(bytes))) {
+                            throw failure("Staged asset bytes differ from their result");
+                        }
                         if (allowedType.test(key.type()) || key.equals(LINEAGE) || key.type().endsWith(".intent")
                             || key.type().endsWith(".tombstone") || key.type().startsWith("tombstone:")) {
+                            if (bytes == null) throw failure("Typed staged payload bytes were not admitted");
                             JsonElement parsed = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8));
                             if (!parsed.isJsonObject()) throw failure("Staged asset payload is not an object");
                             payloads.put(key, parsed.getAsJsonObject());
@@ -204,8 +228,15 @@ final class CoordinatedResourceHistory {
                 String relative = text(assets.get(primary), "path");
                 if (changed) {
                     if (semantic == null) {
-                        ProjectMetadataRecovery.requireStoredEffect(metadata.document(), afterMetadata.document(), primary.type(),
-                            primary.id(), relative, operation, deltaPaths);
+                        ResourcePresentationIntent presentation = aggregateProof != null && "CREATE".equals(operation)
+                            && Set.of("flow", "function", "command").contains(primary.type())
+                            ? aggregateProof.presentation(mutation, primary, relative) : null;
+                        if (presentation == null) {
+                            ProjectMetadataRecovery.requireStoredEffect(metadata.document(), afterMetadata.document(), primary.type(),
+                                primary.id(), relative, operation, deltaPaths);
+                        } else {
+                            requireAggregateEffect(metadata.document(), afterMetadata.document(), primary, relative, presentation, deltaPaths);
+                        }
                     } else {
                         ProjectMetadataRecovery.requireEffect(metadata.document(), afterMetadata.document(), primary.type(),
                             primary.id(), relative, operation, semantic, deltaPaths);
@@ -230,6 +261,30 @@ final class CoordinatedResourceHistory {
         coordinator.healthCheck();
         if (coordinator.read(Snapshot::rootSequence) != snapshot.rootSequence()) throw failure("Active root advanced during recovery validation");
         return List.copyOf(entries);
+    }
+
+    private static void requireAggregateEffect(JsonObject before, JsonObject after, AssetKey key, String path,
+                                               ResourcePresentationIntent presentation, Set<String> deltaPaths) throws IOException {
+        JsonArray previous = array(before, "resources");
+        if (!path.equals(presentation.path()) || previous.asList().stream().filter(JsonElement::isJsonObject)
+            .map(JsonElement::getAsJsonObject).anyMatch(value -> key.type().equals(value.has("type") ? value.get("type").getAsString() : "")
+                && key.id().equals(value.has("id") ? value.get("id").getAsString() : ""))) {
+            throw failure("Aggregate create presentation has no exact absent predecessor");
+        }
+        JsonObject projected = after.deepCopy();
+        List<JsonObject> matches = array(projected, "resources").asList().stream().filter(JsonElement::isJsonObject)
+            .map(JsonElement::getAsJsonObject).filter(value -> key.type().equals(value.has("type") ? value.get("type").getAsString() : "")
+                && key.id().equals(value.has("id") ? value.get("id").getAsString() : "")).toList();
+        if (matches.size() != 1 || !presentation.displayName().equals(text(matches.getFirst(), "displayName"))
+            || !path.equals(text(matches.getFirst(), "path")) || presentation.sortOrder() != number(matches.getFirst(), "sortOrder")) {
+            throw failure("Aggregate create presentation differs from its original receipt");
+        }
+        JsonObject resource = matches.getFirst();
+        resource.addProperty("displayName", key.id());
+        int separator = path.lastIndexOf('/');
+        resource.addProperty("path", separator < 0 ? "" : path.substring(0, separator));
+        resource.addProperty("sortOrder", previous.size());
+        ProjectMetadataRecovery.requireStoredEffect(before, projected, key.type(), key.id(), path, "CREATE", deltaPaths);
     }
 
     private static void requireTombstone(JsonObject payload, AssetKey key, long revision, UUID mutationId) throws IOException {
@@ -338,5 +393,10 @@ final class CoordinatedResourceHistory {
 
     record Entry(MutationView mutation, AssetKey key, String operation, ExpectedState expected, ExpectedState result,
                  JsonObject primaryPayload, JsonObject semanticIntent, String path, boolean metadataChanged) {
+    }
+
+    @FunctionalInterface
+    interface AggregateCreateProof {
+        ResourcePresentationIntent presentation(MutationView mutation, AssetKey key, String path) throws IOException;
     }
 }

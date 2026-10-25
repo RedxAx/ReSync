@@ -8,6 +8,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import restudio.resync.Log;
+import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.migration.MigrationPaths;
 import restudio.resync.server.TemporaryLifecycleDiagnostics;
 
@@ -113,6 +114,18 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
 
     public static AssetTransactionCoordinator open(Path canonicalRoot, Gson gson, Clock clock) throws IOException {
         return new AssetTransactionCoordinator(canonicalRoot, gson, clock);
+    }
+
+    public static AssetTransactionCoordinator openEvidence(Path canonicalRoot, Gson gson) throws IOException {
+        return openEvidence(canonicalRoot, gson, 128L * 1024L * 1024L);
+    }
+
+    public static AssetTransactionCoordinator openEvidence(Path canonicalRoot, Gson gson, long proofAllowance) throws IOException {
+        if (proofAllowance < 0L || proofAllowance > 128L * 1024L * 1024L) {
+            throw new IllegalArgumentException("Invalid asset evidence proof allowance");
+        }
+        return new AssetTransactionCoordinator(acquireRoot(canonicalRoot, gson, Clock.systemUTC(),
+            null, null, null, null, Access.EVIDENCE, proofAllowance));
     }
 
     static AssetTransactionCoordinator openObserved(Path canonicalRoot, Gson gson, Clock clock,
@@ -254,6 +267,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
     }
 
     public <T> T withTransactionIntentScope(JsonObject scope, Supplier<T> action) {
+        if (context.access == Access.EVIDENCE) throw new IllegalStateException("Asset evidence cannot own transaction intent");
         Objects.requireNonNull(action, "action");
         JsonObject previous = transactionIntentScope.get();
         if (scope == null) {
@@ -333,6 +347,12 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             context.lock.readLock().lock();
             try {
                 if (context.mutation(mutationId).isEmpty()) return Optional.empty();
+                if (context.access == Access.EVIDENCE) {
+                    AssetTransactionManager.TransactionInspection admitted = context.evidenceInspections.get(mutationId);
+                    if (admitted == null) throw new IOException("Asset evidence inspection was not admitted");
+                    context.manager.requireAdmittedInspection(admitted);
+                    return Optional.of(admitted);
+                }
                 AssetTransactionManager.TransactionVisibility committed = context.manager
                     .findCommittedTransaction(mutationId.toString())
                     .orElseThrow(() -> new IOException("Coordinator mutation has no committed asset transaction"));
@@ -345,8 +365,29 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         }
     }
 
+    public byte[] evidenceAsset(AssetKey key) throws IOException {
+        Objects.requireNonNull(key, "key");
+        lifecycle.readLock().lock();
+        try {
+            requireOpen();
+            context.lock.readLock().lock();
+            try {
+                if (context.access != Access.EVIDENCE) throw new IOException("Asset proof requires an evidence owner");
+                Path path = context.cachedSnapshot.path(key).orElseThrow(() -> new IOException("Asset proof has no current path"));
+                CapturedContent admitted = context.manager.evidenceAdmission.read(path, false);
+                if (admitted.retainedBytes() == null) throw new IOException("Asset proof bytes were not admitted");
+                return admitted.bytes();
+            } finally {
+                context.lock.readLock().unlock();
+            }
+        } finally {
+            lifecycle.readLock().unlock();
+        }
+    }
+
     public ListenerRegistration addListener(PostCommitListener listener) {
         Objects.requireNonNull(listener, "listener");
+        if (context.access == Access.EVIDENCE) throw new IllegalStateException("Asset evidence cannot publish listeners");
         lifecycle.readLock().lock();
         try {
             requireOpen();
@@ -418,6 +459,13 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         if (closed.get()) {
             throw new IllegalStateException("Asset transaction coordinator is closed");
         }
+        if (context.access == Access.EVIDENCE) {
+            try {
+                context.requireEvidenceTip();
+            } catch (IOException failure) {
+                throw new IllegalStateException("Asset evidence is no longer authoritative", failure);
+            }
+        }
     }
 
     private static RootContext acquireRoot(Path requestedRoot, Gson gson, Clock clock,
@@ -429,12 +477,28 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
     private static RootContext acquireRoot(Path requestedRoot, Gson gson, Clock clock,
                                            AdoptionInventory adoption, AdoptionBinding adoptionBinding,
                                            AdoptionPreparation preparation, EvidenceReadObserver observer) throws IOException {
+        return acquireRoot(requestedRoot, gson, clock, adoption, adoptionBinding, preparation, observer, Access.LIVE);
+    }
+
+    private static RootContext acquireRoot(Path requestedRoot, Gson gson, Clock clock,
+                                           AdoptionInventory adoption, AdoptionBinding adoptionBinding,
+                                           AdoptionPreparation preparation, EvidenceReadObserver observer, Access access) throws IOException {
+        return acquireRoot(requestedRoot, gson, clock, adoption, adoptionBinding, preparation, observer, access, 0L);
+    }
+
+    private static RootContext acquireRoot(Path requestedRoot, Gson gson, Clock clock,
+                                           AdoptionInventory adoption, AdoptionBinding adoptionBinding,
+                                           AdoptionPreparation preparation, EvidenceReadObserver observer, Access access,
+                                           long proofAllowance) throws IOException {
         Objects.requireNonNull(gson, "gson");
         Objects.requireNonNull(clock, "clock");
-        Path root = canonicalRoot(requestedRoot);
+        Path root = canonicalRoot(requestedRoot, access);
         synchronized (ROOT_MONITOR) {
             RootContext existing = ROOTS.get(root);
             if (existing != null) {
+                if (access == Access.EVIDENCE || existing.access == Access.EVIDENCE) {
+                    throw new RootBusyException("Asset evidence requires an exclusive root owner: " + root);
+                }
                 if (existing.references == 0) {
                     if (existing.closeFailure != null) {
                         throw new RootBusyException("Asset transaction root has a failed physical close: " + root, existing.closeFailure);
@@ -459,7 +523,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 existing.references++;
                 return existing;
             }
-            RootContext created = RootContext.open(root, gson, clock, adoption, adoptionBinding, preparation, observer);
+            RootContext created = RootContext.open(root, gson, clock, adoption, adoptionBinding, preparation, observer, access, proofAllowance);
             created.references = 1;
             ROOTS.put(root, created);
             return created;
@@ -477,8 +541,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 if (context.activeDeliveries > 0) {
                     context.releasePending = true;
                 } else {
-                    context.close();
-                    ROOTS.remove(context.root);
+                    retireRoot(context);
                 }
             }
         }
@@ -490,18 +553,30 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 || ROOTS.get(context.root) != context) {
                 return;
             }
-            context.close();
-            context.releasePending = false;
-            ROOTS.remove(context.root);
+            retireRoot(context);
         }
     }
 
-    private static Path canonicalRoot(Path requestedRoot) throws IOException {
+    private static void retireRoot(RootContext context) throws IOException {
+        boolean complete = false;
+        try {
+            context.close();
+            complete = true;
+        } finally {
+            if (complete || context.access == Access.EVIDENCE && context.retired) {
+                context.releasePending = false;
+                ROOTS.remove(context.root, context);
+            }
+        }
+    }
+
+    private static Path canonicalRoot(Path requestedRoot, Access access) throws IOException {
         if (requestedRoot == null) {
             throw new IOException("Asset transaction root is required");
         }
         Path normalized = requestedRoot.toAbsolutePath().normalize();
-        Files.createDirectories(normalized);
+        if (access == Access.LIVE) Files.createDirectories(normalized);
+        if (access == Access.EVIDENCE) MigrationPaths.requireNoSymlinkTraversal(normalized.getRoot(), normalized);
         if (Files.isSymbolicLink(normalized) || !Files.isDirectory(normalized, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Asset transaction root is not a safe directory: " + normalized);
         }
@@ -512,7 +587,13 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         return Math.max(0L, System.nanoTime() - started);
     }
 
+    private enum Access {
+        LIVE,
+        EVIDENCE
+    }
+
     private static final class RootContext implements AutoCloseable {
+        private final Access access;
         private final Path root;
         private final Path coordinatorRoot;
         private final Path stateFile;
@@ -533,6 +614,9 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         private volatile Snapshot cachedSnapshot;
         private AssetProjectMetadata metadata;
         private HistoryValidation historyValidation;
+        private EvidenceSnapshot admittedEvidence;
+        private final Map<UUID, AssetTransactionManager.TransactionInspection> evidenceInspections = new LinkedHashMap<>();
+        private final Map<UUID, MutationView> evidenceMutations = new LinkedHashMap<>();
         private StateEncoding stateEncoding;
         private long fullValidationPasses = 1L;
         private long incrementalValidationPasses;
@@ -541,12 +625,22 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         private int references;
         private volatile int activeDeliveries;
         private volatile boolean releasePending;
+        private volatile boolean retired;
         private volatile IOException closeFailure;
 
         private RootContext(Path root, Path coordinatorRoot, Gson gson, Clock clock, FileChannel lockChannel,
                             FileLock processLock, AssetTransactionManager manager, CoordinatorState state,
                             AssetProjectMetadata metadata, HistoryValidation historyValidation,
                             EvidenceWatcher evidenceWatcher, long historyEvidenceScans) {
+            this(root, coordinatorRoot, gson, clock, lockChannel, processLock, manager, state, metadata,
+                historyValidation, evidenceWatcher, historyEvidenceScans, Access.LIVE);
+        }
+
+        private RootContext(Path root, Path coordinatorRoot, Gson gson, Clock clock, FileChannel lockChannel,
+                            FileLock processLock, AssetTransactionManager manager, CoordinatorState state,
+                            AssetProjectMetadata metadata, HistoryValidation historyValidation,
+                            EvidenceWatcher evidenceWatcher, long historyEvidenceScans, Access access) {
+            this.access = access;
             this.root = root;
             this.coordinatorRoot = coordinatorRoot;
             this.stateFile = coordinatorRoot.resolve("state.json");
@@ -567,17 +661,39 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
 
         private static RootContext open(Path root, Gson gson, Clock clock, AdoptionInventory adoption,
                                         AdoptionBinding adoptionBinding, AdoptionPreparation preparation,
-                                        EvidenceReadObserver observer) throws IOException {
+                                        EvidenceReadObserver observer, Access access, long proofAllowance) throws IOException {
             Path coordinatorRoot = root.resolve(".asset-coordinator");
-            StorageSafety.createDirectoriesNoSymlinks(root, coordinatorRoot);
-            StorageSafety.createDirectoriesNoSymlinks(root, coordinatorRoot.resolve("bindings"));
+            if (access == Access.LIVE) {
+                StorageSafety.createDirectoriesNoSymlinks(root, coordinatorRoot);
+                StorageSafety.createDirectoriesNoSymlinks(root, coordinatorRoot.resolve("bindings"));
+            } else {
+                if (adoption != null || adoptionBinding != null || preparation != null || observer != null) {
+                    throw new IOException("Asset evidence cannot adopt or prepare a root");
+                }
+                for (Path directory : List.of(coordinatorRoot, coordinatorRoot.resolve("bindings"),
+                    root.resolve(".transactions"), root.resolve(".snapshots"))) {
+                    MigrationPaths.requireNoSymlinkTraversal(root, directory);
+                    MigrationPaths.requireDirectory(directory, "asset evidence directory");
+                }
+                for (Path file : List.of(coordinatorRoot.resolve("genesis.json"), coordinatorRoot.resolve("state.json"),
+                    root.resolve("project.json"), coordinatorRoot.resolve("root.lock"))) {
+                    MigrationPaths.requireNoSymlinkTraversal(root, file);
+                    if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+                        throw new IOException("Asset evidence requires existing control files: " + file);
+                    }
+                }
+            }
             Path lockPath = coordinatorRoot.resolve("root.lock");
             boolean authorityExisted = Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS);
             if (Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS)
                 && (Files.isSymbolicLink(lockPath) || !Files.isRegularFile(lockPath, LinkOption.NOFOLLOW_LINKS))) {
                 throw new IOException("Asset transaction root lock is unsafe: " + lockPath);
             }
-            FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+            EvidencePath evidenceLock = access == Access.EVIDENCE
+                ? EvidencePath.of(Files.readAttributes(lockPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS)) : null;
+            FileChannel channel = access == Access.EVIDENCE
+                ? FileChannel.open(lockPath, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+                : FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
             FileLock processLock = null;
             EvidenceWatcher evidenceWatcher = null;
             EvidenceWatcher startupWatcher = null;
@@ -590,10 +706,12 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 if (processLock == null) {
                     throw new RootBusyException("Asset transaction root is locked by another process: " + root);
                 }
-                prepareGenesis(root, coordinatorRoot, gson, adoption, adoptionBinding, authorityExisted);
+                if (access == Access.LIVE) prepareGenesis(root, coordinatorRoot, gson, adoption, adoptionBinding, authorityExisted);
                 AssetTransactionManager manager = new AssetTransactionManager(root, gson,
-                    AssetTransactionManager.RecoveryMode.DEFERRED, observer == null ? null : observer::contentRead);
-                if (observer == null && preparation == null) {
+                    access == Access.EVIDENCE ? AssetTransactionManager.RecoveryMode.EVIDENCE : AssetTransactionManager.RecoveryMode.DEFERRED,
+                    observer == null ? null : observer::contentRead,
+                    access == Access.EVIDENCE ? new EvidenceAdmission(root, proofAllowance) : null);
+                if (access == Access.LIVE && observer == null && preparation == null) {
                     long checkpointStarted = System.nanoTime();
                     CheckpointOpen checkpoint = tryCheckpointOpen(root, coordinatorRoot, manager, gson);
                     if (checkpoint != null) {
@@ -619,13 +737,23 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                         return context;
                     }
                 }
-                EvidenceSnapshot evidence = captureEvidenceSnapshot(root, manager, adoption, observer);
+                if (access == Access.EVIDENCE) startupWatcher = EvidenceWatcher.openEvidenceNamespace(root);
+                EvidenceSnapshot evidence = captureEvidenceSnapshot(root, manager, adoption, observer, access);
+                if (access == Access.EVIDENCE && (!evidenceLock.equals(evidence.path(lockPath))
+                    || !evidence.isRegularFile(coordinatorRoot.resolve("state.json"))
+                    || !evidence.isRegularFile(coordinatorRoot.resolve("genesis.json"))
+                    || !evidence.isRegularFile(root.resolve("project.json")))) {
+                    throw new IOException("Asset evidence control identity changed during admission");
+                }
                 boolean finalSnapshotFresh = true;
                 validateJournalsBeforeRecovery(evidence);
                 validateInternalEvidence(evidence);
                 HistoryEvidence historyBefore = evidence.history();
                 long historyEvidenceScans = 1L;
                 ValidatedJournals validated = validateInspections(root, manager, evidence.inspections(), evidence, gson);
+                if (access == Access.EVIDENCE && !validated.preparedFingerprints.isEmpty()) {
+                    throw new IOException("Asset evidence requires settled committed transactions");
+                }
                 Path stateFile = coordinatorRoot.resolve("state.json");
                 Path projectFile = root.resolve("project.json");
                 boolean stateExists = evidence.isRegularFile(stateFile);
@@ -708,7 +836,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                     }
                     validateRecoveryEvidence(root, state, validated, adoption, evidence);
                 }
-                startupWatcher = EvidenceWatcher.openNamespace(root, evidence);
+                if (startupWatcher == null) startupWatcher = EvidenceWatcher.openNamespace(root, evidence, access);
                 requireUnchangedStartupNamespace(startupWatcher, "registration");
                 validateAssets(root, state, evidence);
                 if (observer != null) {
@@ -717,6 +845,9 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 manager.validateFrozenControlEvidence(evidence.inspections());
                 validateFinalAssetEvidence(state, evidence);
                 validateFinalControlEvidence(evidence);
+                if (access == Access.EVIDENCE && evidence.exists(historyEvidenceIndexFile(root))) {
+                    evidence.revalidate(historyEvidenceIndexFile(root));
+                }
                 HistoryEvidence historyAfter = captureHistoryEvidence(root, evidence.limits());
                 historyEvidenceScans++;
                 if (!historyBefore.equals(historyAfter)) {
@@ -725,17 +856,25 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 }
                 validateFinalNamespaceEvidence(evidence);
                 requireUnchangedStartupNamespace(startupWatcher, "validation");
-                evidenceWatcher = EvidenceWatcher.open(root, evidence);
+                evidenceWatcher = EvidenceWatcher.open(root, evidence, access);
                 requireUnchangedStartupNamespace(startupWatcher, "watcher handoff");
                 startupWatcher.close();
                 startupWatcher = null;
                 HistoryValidation historyValidation = new HistoryValidation(compactValidatedJournals(validated, state,
                     stateIdentity(evidence.content(stateFile), stateFile)));
                 RootContext context = new RootContext(root, coordinatorRoot, gson, clock, channel, processLock, manager,
-                    state, metadata, historyValidation, evidenceWatcher, historyEvidenceScans);
-                context.persistHistoryCheckpoint();
+                    state, metadata, historyValidation, evidenceWatcher, historyEvidenceScans, access);
+                if (access == Access.EVIDENCE) {
+                    context.admittedEvidence = evidence;
+                    for (AssetTransactionManager.TransactionInspection inspection : evidence.inspections()) {
+                        context.evidenceInspections.put(UUID.fromString(inspection.visibility().mutationId()), inspection);
+                    }
+                    for (UUID mutationId : state.mutations.keySet()) context.mutation(mutationId);
+                    manager.evidenceAdmission.admissionClosed = true;
+                }
+                if (access == Access.LIVE) context.persistHistoryCheckpoint();
                 return context;
-            } catch (IOException | RuntimeException failure) {
+            } catch (IOException | RuntimeException | Error failure) {
                 if (startupWatcher != null) {
                     try {
                         startupWatcher.close();
@@ -883,6 +1022,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         }
 
         private void persistHistoryCheckpoint(String stateIdentity) throws IOException {
+            requireWritable();
             long started = System.nanoTime();
             Map<String, AssetTransactionManager.CommittedIndexEntry> committedIndex = manager.committedIndexSnapshot();
             Set<String> mutations = state.mutations.keySet().stream().map(UUID::toString)
@@ -907,6 +1047,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         }
 
         private void validateAdoption(AdoptionInventory adoption, AdoptionBinding binding) throws IOException {
+            requireWritable();
             if (evidenceWatcher.changed()) {
                 throw new IOException("Asset transaction evidence changed before adoption validation: "
                     + evidenceWatcher.changeReason());
@@ -945,6 +1086,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         }
 
         private TransactionResult transact(TransactionRequest request, JsonObject intentScope, Long expectedSequence) throws IOException {
+            requireWritable();
             long started = System.nanoTime();
             long accountedBefore = phaseTimings.accountedNanos() + manager.timedCommitNanos();
             try {
@@ -1162,6 +1304,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         }
 
         private void recoverPendingTransactions(boolean force) throws IOException {
+            requireWritable();
             long measurementStarted = System.nanoTime();
             long nestedBefore = phaseTimings.recoveryNestedNanos();
             try {
@@ -1553,12 +1696,33 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         }
 
         private void healthCheck() throws IOException {
+            if (access == Access.EVIDENCE) {
+                requireEvidenceTip();
+                validateAssets(root, state, admittedEvidence);
+                validateFinalAssetEvidence(state, admittedEvidence);
+                validateFinalControlEvidence(admittedEvidence);
+                validateFinalNamespaceEvidence(admittedEvidence);
+                return;
+            }
             recoverPendingTransactions(false);
             validateMetadataFile();
             validateAssets(root, state, phaseTimings);
         }
 
+        private synchronized void requireEvidenceTip() throws IOException {
+            if (!processLock.isValid() || !lockChannel.isOpen() || historyValidation == null
+                || !historyValidation.journals.preparedFingerprints.isEmpty()
+                || evidenceWatcher.changed()) {
+                throw new IOException("Asset evidence changed after admission: " + evidenceWatcher.changeReason());
+            }
+        }
+
+        private void requireWritable() throws IOException {
+            if (access == Access.EVIDENCE) throw new IOException("Asset evidence is read only");
+        }
+
         private void flush() throws IOException {
+            requireWritable();
             healthCheck();
             if (checkpointSequence != state.rootSequence) {
                 persistHistoryCheckpoint();
@@ -1576,10 +1740,19 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 return Optional.empty();
             }
             Path bindingFile = coordinatorRoot.resolve("bindings").resolve(mutationId + ".json");
+            if (access == Access.EVIDENCE) {
+                requireEvidenceTip();
+                MutationView admitted = evidenceMutations.get(mutationId);
+                if (admitted != null) {
+                    manager.evidenceAdmission.read(bindingFile, false);
+                    return Optional.of(admitted);
+                }
+            }
             if (Files.isSymbolicLink(bindingFile) || !Files.isRegularFile(bindingFile, LinkOption.NOFOLLOW_LINKS)) {
                 throw new IOException("Asset transaction binding is missing: " + mutationId);
             }
-            JsonObject binding = parseObject(Files.readAllBytes(bindingFile), "Asset transaction binding");
+            JsonObject binding = parseObject(access == Access.EVIDENCE
+                ? manager.evidenceAdmission.read(bindingFile, true).bytes() : Files.readAllBytes(bindingFile), "Asset transaction binding");
             JsonObject intent = binding.getAsJsonObject("intent");
             if (!mutationId.toString().equals(requiredString(binding, "mutationId"))
                 || !mutation.intentHash.equals(requiredHash(binding, "intentHash")) || intent == null
@@ -1595,7 +1768,9 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                     || !projectAfter.document().equals(binding.getAsJsonObject("projectBefore")))) {
                 throw new IOException("Asset transaction project snapshot no longer matches durable history: " + mutationId);
             }
-            return Optional.of(new MutationView(mutationId, mutation.intentHash, intent, mutation.result, projectAfter));
+            MutationView view = new MutationView(mutationId, mutation.intentHash, intent, mutation.result, projectAfter);
+            if (access == Access.EVIDENCE) evidenceMutations.put(mutationId, view);
+            return Optional.of(view);
         }
 
         private void notifyListeners(TransactionResult result) {
@@ -1613,23 +1788,28 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             if (closeFailure != null) {
                 throw closeFailure;
             }
-            IOException failure = null;
+            Throwable failure = null;
             try {
-                if (checkpointSequence != state.rootSequence && historyValidation != null && !evidenceWatcher.changed()) {
+                if (access == Access.EVIDENCE) {
+                    healthCheck();
+                } else if (checkpointSequence != state.rootSequence && historyValidation != null && !evidenceWatcher.changed()) {
                     persistHistoryCheckpoint();
                 }
-            } catch (IOException checkpointFailure) {
+            } catch (IOException | RuntimeException | Error checkpointFailure) {
                 failure = checkpointFailure;
             }
+            boolean released = true;
             try {
                 processLock.release();
-            } catch (IOException releaseFailure) {
+            } catch (IOException | RuntimeException | Error releaseFailure) {
+                released = false;
                 if (failure == null) failure = releaseFailure;
                 else failure.addSuppressed(releaseFailure);
             }
             try {
                 lockChannel.close();
-            } catch (IOException closeFailure) {
+            } catch (IOException | RuntimeException | Error closeFailure) {
+                released = false;
                 if (failure == null) {
                     failure = closeFailure;
                 } else {
@@ -1638,16 +1818,20 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             }
             try {
                 evidenceWatcher.close();
-            } catch (IOException closeFailure) {
+            } catch (IOException | RuntimeException | Error closeFailure) {
+                released = false;
                 if (failure == null) {
                     failure = closeFailure;
                 } else {
                     failure.addSuppressed(closeFailure);
                 }
             }
+            retired = released;
             if (failure != null) {
-                closeFailure = failure;
-                throw failure;
+                closeFailure = failure instanceof IOException io ? io : new IOException("Asset root close failed", failure);
+                if (failure instanceof IOException io) throw io;
+                if (failure instanceof RuntimeException runtime) throw runtime;
+                throw (Error) failure;
             }
         }
     }
@@ -1655,6 +1839,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
     private static final class EvidenceWatcher implements AutoCloseable {
         private final Path root;
         private final WatchService service;
+        private final Access access;
         private boolean normalizeDirectoryMetadata;
         private final Map<WatchKey, Path> directories = new LinkedHashMap<>();
         private final Set<Path> registeredPaths = new LinkedHashSet<>();
@@ -1668,19 +1853,34 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         private String poisonReason = "";
 
         private EvidenceWatcher(Path root, WatchService service, boolean normalizeDirectoryMetadata) {
+            this(root, service, normalizeDirectoryMetadata, Access.LIVE);
+        }
+
+        private EvidenceWatcher(Path root, WatchService service, boolean normalizeDirectoryMetadata, Access access) {
             this.root = root;
             this.service = service;
+            this.access = access;
             this.normalizeDirectoryMetadata = normalizeDirectoryMetadata;
         }
 
         private static EvidenceWatcher open(Path root, EvidenceSnapshot evidence) throws IOException {
-            EvidenceWatcher watcher = new EvidenceWatcher(root, root.getFileSystem().newWatchService(), false);
+            return open(root, evidence, Access.LIVE);
+        }
+
+        private static EvidenceWatcher open(Path root, EvidenceSnapshot evidence, Access access) throws IOException {
+            EvidenceWatcher watcher = new EvidenceWatcher(root, root.getFileSystem().newWatchService(), false, access);
             try {
                 watcher.fullRegistrationPasses++;
-                watcher.registerEvidenceDirectories();
+                if (access == Access.EVIDENCE) {
+                    for (Map.Entry<Path, EvidencePath> entry : evidence.paths().entrySet()) {
+                        if (entry.getValue().directory() && !entry.getValue().symbolicLink()) watcher.registerDirectory(entry.getKey(), false);
+                    }
+                } else {
+                    watcher.registerEvidenceDirectories();
+                }
                 watcher.acceptSnapshot(evidence);
                 return watcher;
-            } catch (IOException | RuntimeException failure) {
+            } catch (IOException | RuntimeException | Error failure) {
                 try {
                     watcher.close();
                 } catch (IOException closeFailure) {
@@ -1732,7 +1932,43 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         }
 
         private static EvidenceWatcher openNamespace(Path root, EvidenceSnapshot evidence) throws IOException {
-            EvidenceWatcher watcher = new EvidenceWatcher(root, root.getFileSystem().newWatchService(), true);
+            return openNamespace(root, evidence, Access.LIVE);
+        }
+
+        private static EvidenceWatcher openEvidenceNamespace(Path root) throws IOException {
+            EvidenceWatcher watcher = new EvidenceWatcher(root, root.getFileSystem().newWatchService(), true, Access.EVIDENCE);
+            EvidencePathBudget budget = new EvidencePathBudget(EVIDENCE_MAX_PATHS);
+            try {
+                Files.walkFileTree(root, Set.of(), EVIDENCE_MAX_DEPTH, new SimpleFileVisitor<>() {
+                    @Override
+                    public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes) throws IOException {
+                        budget.visit(root, directory);
+                        watcher.registerDirectory(directory, false);
+                        return FileVisitResult.CONTINUE;
+                    }
+
+                    @Override
+                    public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+                        budget.visit(root, file);
+                        if (!attributes.isRegularFile() || attributes.isSymbolicLink()) {
+                            throw new IOException("Asset evidence namespace is unsafe or exceeds its depth bound");
+                        }
+                        return FileVisitResult.CONTINUE;
+                    }
+                });
+                return watcher;
+            } catch (IOException | RuntimeException | Error failure) {
+                try {
+                    watcher.close();
+                } catch (IOException closeFailure) {
+                    failure.addSuppressed(closeFailure);
+                }
+                throw failure;
+            }
+        }
+
+        private static EvidenceWatcher openNamespace(Path root, EvidenceSnapshot evidence, Access access) throws IOException {
+            EvidenceWatcher watcher = new EvidenceWatcher(root, root.getFileSystem().newWatchService(), true, access);
             try {
                 for (Map.Entry<Path, EvidencePath> entry : evidence.paths().entrySet().stream()
                     .sorted(Map.Entry.comparingByKey()).toList()) {
@@ -1741,7 +1977,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                     }
                 }
                 return watcher;
-            } catch (IOException | RuntimeException failure) {
+            } catch (IOException | RuntimeException | Error failure) {
                 try {
                     watcher.close();
                 } catch (IOException closeFailure) {
@@ -1786,7 +2022,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                                 continue;
                             }
                             Path path = directory.resolve(relative).toAbsolutePath().normalize();
-                            if (isHistoryEvidenceIndexFile(root, path)) {
+                            if (access == Access.LIVE && isHistoryEvidenceIndexFile(root, path)) {
                                 continue;
                             }
                             EvidenceIdentity expected = accepted.get(path);
@@ -1949,13 +2185,15 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             Map<Path, EvidenceIdentity> captured = new LinkedHashMap<>();
             for (Map.Entry<Path, EvidencePath> entry : evidence.paths.entrySet()) {
                 Path path = entry.getKey().toAbsolutePath().normalize();
-                if (evidenceRoots.stream().noneMatch(path::startsWith) || isHistoryEvidenceIndexFile(root, path)) {
+                if (access == Access.LIVE && evidenceRoots.stream().noneMatch(path::startsWith)
+                    || access == Access.LIVE && isHistoryEvidenceIndexFile(root, path)) {
                     continue;
                 }
                 EvidencePath evidencePath = entry.getValue();
                 String hash = evidencePath.regularFile() ? hashes.get(path) : "";
                 if (evidencePath.regularFile() && hash == null) {
-                    if (path.equals(root.resolve(".asset-coordinator/root.lock"))) {
+                    if (path.equals(root.resolve(".asset-coordinator/root.lock"))
+                        || access == Access.EVIDENCE && evidenceRoots.stream().noneMatch(path::startsWith)) {
                         captured.put(path, evidenceIdentity(evidencePath, ""));
                     } else {
                         throw new IOException("Validated asset evidence has no captured content identity: " + path);
@@ -2049,7 +2287,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 throw new IOException("Symbolic link in asset transaction evidence: " + path);
             }
             Path normalized = path.toAbsolutePath().normalize();
-            if (isHistoryEvidenceIndexFile(root, normalized)) {
+            if (access == Access.LIVE && isHistoryEvidenceIndexFile(root, normalized)) {
                 return;
             }
             pathBudget.visit(root, normalized);
@@ -2175,10 +2413,17 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
     private static EvidenceSnapshot captureEvidenceSnapshot(Path root, AssetTransactionManager manager,
                                                              AdoptionInventory adoption,
                                                              EvidenceReadObserver observer) throws IOException {
+        return captureEvidenceSnapshot(root, manager, adoption, observer, Access.LIVE);
+    }
+
+    private static EvidenceSnapshot captureEvidenceSnapshot(Path root, AssetTransactionManager manager,
+                                                             AdoptionInventory adoption,
+                                                             EvidenceReadObserver observer, Access access) throws IOException {
         Path normalizedRoot = root.toAbsolutePath().normalize();
         EvidenceLimits limits = EvidenceLimits.from(observer);
         EvidencePathBudget pathBudget = new EvidencePathBudget(limits.maximumPaths());
-        EvidenceHashBudget hashBudget = new EvidenceHashBudget(limits.hashedFileLimit(), limits.hashedTotalLimit());
+        EvidenceHashBudget hashBudget = manager.evidenceAdmission == null
+            ? new EvidenceHashBudget(limits.hashedFileLimit(), limits.hashedTotalLimit()) : manager.evidenceAdmission.hashes;
         if (observer != null) {
             observer.walkStarted(normalizedRoot);
         }
@@ -2216,6 +2461,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 return FileVisitResult.CONTINUE;
             }
         });
+        if (manager.evidenceAdmission != null) manager.evidenceAdmission.classify(paths);
         List<AssetTransactionManager.TransactionInspection> inspections = manager.inspectTransactions();
         Path snapshots = normalizedRoot.resolve(".snapshots");
         Path coordinator = normalizedRoot.resolve(".asset-coordinator");
@@ -2228,7 +2474,8 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             }
             if (path.equals(project) || path.equals(coordinator.resolve("state.json"))
                 || path.equals(coordinator.resolve("genesis.json"))
-                || path.equals(coordinator.resolve(HISTORY_CHECKPOINT_FILE))) {
+                || path.equals(coordinator.resolve(HISTORY_CHECKPOINT_FILE))
+                || access == Access.EVIDENCE && path.equals(coordinator.resolve(HISTORY_EVIDENCE_INDEX_FILE))) {
                 contentPaths.add(path);
             }
         }
@@ -2238,12 +2485,16 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             observer == null ? RETAINED_EVIDENCE_FILE_LIMIT : observer.retainedFileLimit(),
             observer == null ? RETAINED_EVIDENCE_TOTAL_LIMIT : observer.retainedTotalLimit());
         readEvidenceContents(normalizedRoot, paths, contentPaths, retainedPaths, contents, retentionBudget, hashBudget,
-            observer);
+            observer, manager.evidenceAdmission);
         Path stateFile = coordinator.resolve("state.json");
         if (contents.containsKey(stateFile)) {
             CoordinatorState state = readState(contents.get(stateFile).bytes(), stateFile);
             state.resources.values().stream().filter(entry -> entry.state instanceof Live)
                 .map(entry -> normalizedRoot.resolve(entry.path).normalize()).forEach(contentPaths::add);
+            if (access == Access.EVIDENCE) {
+                state.resources.values().stream().filter(entry -> entry.state instanceof Live && !"blob".equals(entry.key.type()))
+                    .map(entry -> normalizedRoot.resolve(entry.path).normalize()).forEach(retainedPaths::add);
+            }
         }
         for (AssetTransactionManager.TransactionInspection inspection : inspections) {
             Map<String, byte[]> stagedWrites = inspection.stagedWritesView();
@@ -2284,8 +2535,17 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         if (adoption != null) {
             adoption.evidence().forEach(item -> contentPaths.add(normalizedRoot.resolve(item.originalPath()).normalize()));
         }
+        if (access == Access.EVIDENCE) {
+            for (Map.Entry<Path, EvidencePath> entry : paths.entrySet()) {
+                if (entry.getValue().regularFile() && entry.getKey().getFileName().toString().endsWith(".json")
+                    && !manager.evidenceAdmission.opaque.contains(entry.getKey())) {
+                    contentPaths.add(entry.getKey());
+                    retainedPaths.add(entry.getKey());
+                }
+            }
+        }
         readEvidenceContents(normalizedRoot, paths, contentPaths, retainedPaths, contents, retentionBudget, hashBudget,
-            observer);
+            observer, manager.evidenceAdmission);
         Genesis genesis = readGenesis(contents.get(coordinator.resolve("genesis.json")).bytes(),
             coordinator.resolve("genesis.json"));
         return new EvidenceSnapshot(normalizedRoot, paths, contents, inspections,
@@ -2864,12 +3124,23 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                                              EvidenceRetentionBudget retentionBudget,
                                              EvidenceHashBudget hashBudget,
                                              EvidenceReadObserver observer) throws IOException {
+        readEvidenceContents(root, paths, requested, retained, contents, retentionBudget, hashBudget, observer, null);
+    }
+
+    private static void readEvidenceContents(Path root, Map<Path, EvidencePath> paths, Set<Path> requested,
+                                             Set<Path> retained, Map<Path, CapturedContent> contents,
+                                             EvidenceRetentionBudget retentionBudget, EvidenceHashBudget hashBudget,
+                                             EvidenceReadObserver observer, EvidenceAdmission admission) throws IOException {
         for (Path path : requested.stream().filter(candidate -> !contents.containsKey(candidate)).sorted().toList()) {
             EvidencePath classified = paths.get(path);
             if (classified == null || !classified.regularFile()) {
                 continue;
             }
             boolean retain = retained.contains(path);
+            if (admission != null) {
+                contents.put(path, admission.read(path, retain));
+                continue;
+            }
             if (retain) {
                 retentionBudget.retain(classified.size());
             }
@@ -4165,7 +4436,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         return object;
     }
 
-    private static JsonObject parseObject(byte[] content, String field) throws IOException {
+    static JsonObject parseObject(byte[] content, String field) throws IOException {
         try {
             JsonElement parsed = JsonParser.parseString(new String(content, StandardCharsets.UTF_8));
             if (!parsed.isJsonObject()) {
@@ -5721,17 +5992,90 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         }
     }
 
-    private record CapturedContent(String hash, long size, EvidencePath path, byte[] retainedBytes) {
-        private CapturedContent {
+    record CapturedContent(String hash, long size, EvidencePath path, byte[] retainedBytes) {
+        CapturedContent {
             Objects.requireNonNull(hash, "hash");
             Objects.requireNonNull(path, "path");
         }
 
-        private byte[] bytes() {
+        byte[] bytes() {
             if (retainedBytes == null) {
                 throw new IllegalStateException("Asset evidence bytes were not retained");
             }
             return retainedBytes.clone();
+        }
+    }
+
+    static final class EvidenceAdmission {
+        private final Path root;
+        private final long allowance;
+        private final EvidenceRetentionBudget retention;
+        private final EvidenceHashBudget hashes = new EvidenceHashBudget(HASHED_EVIDENCE_FILE_LIMIT, HASHED_EVIDENCE_TOTAL_LIMIT);
+        private final Map<Path, CapturedContent> admitted = new LinkedHashMap<>();
+        private final Set<Path> opaque = new LinkedHashSet<>();
+        private Map<Path, EvidencePath> paths = Map.of();
+        private long used;
+        private boolean admissionClosed;
+
+        private EvidenceAdmission(Path root, long allowance) {
+            this.root = root;
+            this.allowance = allowance;
+            retention = new EvidenceRetentionBudget(RETAINED_EVIDENCE_FILE_LIMIT, allowance);
+        }
+
+        private void classify(Map<Path, EvidencePath> paths) {
+            this.paths = Map.copyOf(paths);
+        }
+
+        void opaque(Path path) {
+            opaque.add(path.toAbsolutePath().normalize());
+        }
+
+        CapturedContent read(Path requested, boolean retain) throws IOException {
+            Path path = requested.toAbsolutePath().normalize();
+            EvidencePath expected = paths.get(path);
+            MigrationPaths.requireNoSymlinkTraversal(root, path);
+            if (!path.startsWith(root) || expected == null || !expected.regularFile() || expected.symbolicLink()
+                || !expected.equals(EvidencePath.of(Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS)))) {
+                throw new IOException("Asset proof identity changed before admission");
+            }
+            CapturedContent previous = admitted.get(path);
+            if (previous != null && (!retain || previous.retainedBytes() != null)) return previous;
+            if (admissionClosed) throw new IOException("Asset proof admission is closed");
+            if (retain) {
+                if (expected.size() < 0L || expected.size() > allowance - used) {
+                    throw new EvidenceLimitException("Aggregate activation evidence exceeds its recovery byte bound [phase=proof, source=<entry>, usedBytes="
+                        + (128L * 1024L * 1024L - allowance + used) + ", nextBytes=" + expected.size()
+                        + ", limitBytes=" + 128L * 1024L * 1024L + "]");
+                }
+                retention.retain(expected.size());
+                used += expected.size();
+            }
+            byte[] bytes = retain ? readRetainedBytes(path, expected.size()) : null;
+            String hash = retain ? StorageSafety.sha256(bytes) : streamHash(path, expected.size(), hashes);
+            if (!expected.equals(EvidencePath.of(Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS)))
+                || previous != null && !previous.hash().equals(hash)) {
+                throw new IOException("Asset proof changed during admission");
+            }
+            CapturedContent captured = new CapturedContent(hash, expected.size(), expected, bytes);
+            admitted.put(path, captured);
+            return captured;
+        }
+
+        AssetTransactionManager.ContentIdentity identity(Path path, boolean retain) throws IOException {
+            CapturedContent captured = read(path, retain);
+            EvidencePath stamp = captured.path();
+            return new AssetTransactionManager.ContentIdentity(captured.size(), captured.hash(), stamp.modifiedAt(),
+                stamp.createdAt(), stamp.fileKey());
+        }
+
+        void revalidate(Path path, AssetTransactionManager.ContentIdentity expected) throws IOException {
+            CapturedContent captured = read(path, false);
+            if (!captured.path().matches(expected) || !captured.hash().equals(expected.hash())
+                || !expected.hash().equals(streamHash(path, expected.size(), hashes))
+                || !captured.path().equals(EvidencePath.of(Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS)))) {
+                throw new IOException("Asset proof changed after admission");
+            }
         }
     }
 
@@ -6742,6 +7086,12 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
     @FunctionalInterface
     interface HealthCheckAction {
         void run() throws IOException;
+    }
+
+    public static final class EvidenceLimitException extends IOException {
+        public EvidenceLimitException(String message) {
+            super(message);
+        }
     }
 
     public static class MutationConflictException extends IOException {

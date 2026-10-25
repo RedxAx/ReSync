@@ -41,7 +41,8 @@ public final class MigrationReportsPersistenceParticipant implements CloseablePe
     private static final List<String> REPORT_FILES = List.of(
         ReSyncDataFixer.VERSION_FILE,
         RECIPE_REPORT_FILE,
-        CATALOG_REBIND_REPORT_FILE);
+        CATALOG_REBIND_REPORT_FILE,
+        AggregateActivationV3.REPORT_FILE);
 
     private final Path scopeRoot;
     private final ReSyncJsonResourceStorage storage;
@@ -127,6 +128,7 @@ public final class MigrationReportsPersistenceParticipant implements CloseablePe
             .directChildPrefix("data-fix-")
             .directChildLiteral(RECIPE_REPORT_FILE)
             .directChildLiteral(CATALOG_REBIND_REPORT_FILE)
+            .directChildLiteral(AggregateActivationV3.REPORT_FILE)
             .directChildAtomicTemp()
             .directChildAtomicTemp(QUARANTINE_DIRECTORY);
         Path rewrite = activeRoot.resolve(RewriteGraphsV2.ID);
@@ -350,6 +352,8 @@ public final class MigrationReportsPersistenceParticipant implements CloseablePe
                     }
                 } else if (ReSyncDataFixer.isDataFixReportName(name)) {
                     ReSyncDataFixer.validateReport(child);
+                } else if (name.equals(AggregateActivationV3.REPORT_FILE)) {
+                    AggregateActivationV3.readReport(child);
                 } else if (name.equals(CATALOG_REBIND_REPORT_FILE)) {
                     if (Files.isSymbolicLink(child) || !Files.isRegularFile(child, LinkOption.NOFOLLOW_LINKS)) {
                         throw new IOException("Core catalog rebind report must be a regular non-symbolic-link file");

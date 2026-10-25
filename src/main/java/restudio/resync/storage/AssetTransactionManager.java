@@ -1,6 +1,8 @@
 package restudio.resync.storage;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import restudio.resync.migration.MigrationPaths;
 
 import java.io.IOException;
@@ -40,6 +42,7 @@ public final class AssetTransactionManager {
     private final Gson gson;
     private final RecoveryMode recoveryMode;
     private final ContentReadObserver contentReadObserver;
+    final AssetTransactionCoordinator.EvidenceAdmission evidenceAdmission;
     private final Map<String, IndexedCommit> committedTransactions = new LinkedHashMap<>();
     private boolean commitIndexTrusted;
     private int recoveredTransactions;
@@ -70,19 +73,28 @@ public final class AssetTransactionManager {
 
     AssetTransactionManager(Path assetsRoot, Gson gson, RecoveryMode recoveryMode,
                             ContentReadObserver contentReadObserver) throws IOException {
+        this(assetsRoot, gson, recoveryMode, contentReadObserver, null);
+    }
+
+    AssetTransactionManager(Path assetsRoot, Gson gson, RecoveryMode recoveryMode,
+                            ContentReadObserver contentReadObserver,
+                            AssetTransactionCoordinator.EvidenceAdmission evidenceAdmission) throws IOException {
         Path requestedAssetsRoot;
         try {
             requestedAssetsRoot = MigrationPaths.requirePath(assetsRoot, "assetsRoot");
         } catch (IllegalArgumentException failure) {
             throw new IOException("Unsafe asset root: " + assetsRoot, failure);
         }
-        Files.createDirectories(requestedAssetsRoot);
+        RecoveryMode mode = Objects.requireNonNull(recoveryMode, "recoveryMode");
+        if (mode != RecoveryMode.EVIDENCE) Files.createDirectories(requestedAssetsRoot);
+        else MigrationPaths.requireNoSymlinkTraversal(requestedAssetsRoot.getRoot(), requestedAssetsRoot);
         this.assetsRoot = MigrationPaths.requireDirectory(requestedAssetsRoot, "assetsRoot").toRealPath();
         this.transactionRoot = this.assetsRoot.resolve(".transactions");
         this.snapshotRoot = this.assetsRoot.resolve(".snapshots");
         this.gson = Objects.requireNonNull(gson, "gson");
-        this.recoveryMode = Objects.requireNonNull(recoveryMode, "recoveryMode");
+        this.recoveryMode = mode;
         this.contentReadObserver = contentReadObserver;
+        this.evidenceAdmission = evidenceAdmission;
         ensureInternalRoots();
         if (recoveryMode == RecoveryMode.AUTOMATIC) {
             recover();
@@ -120,6 +132,7 @@ public final class AssetTransactionManager {
 
     private CommitResult commitInspectedNow(Map<Path, String> writes, Map<Path, byte[]> binaryWrites,
                                              Set<Path> deletes, String mutationId) throws IOException {
+        requireWritable();
         beginPrepare();
         Map<Path, String> safeWrites = writes != null ? writes : Map.of();
         Map<Path, byte[]> safeBinaryWrites = binaryWrites != null ? binaryWrites : Map.of();
@@ -242,6 +255,7 @@ public final class AssetTransactionManager {
     }
 
     public synchronized int recoverValidated(Map<String, String> preparedFingerprints) throws IOException {
+        requireWritable();
         ensureInternalRoots();
         if (!Files.isDirectory(transactionRoot, LinkOption.NOFOLLOW_LINKS)) {
             return 0;
@@ -301,6 +315,7 @@ public final class AssetTransactionManager {
     synchronized int recoverValidatedInspections(List<TransactionInspection> inspections,
                                                  Map<String, String> preparedFingerprints,
                                                  RecoveryGuard recoveryGuard) throws IOException {
+        requireWritable();
         Objects.requireNonNull(inspections, "inspections");
         Objects.requireNonNull(preparedFingerprints, "preparedFingerprints");
         Objects.requireNonNull(recoveryGuard, "recoveryGuard");
@@ -444,6 +459,10 @@ public final class AssetTransactionManager {
     }
 
     private void validateContentIdentity(Path path, ContentIdentity expected) throws IOException {
+        if (evidenceAdmission != null) {
+            evidenceAdmission.revalidate(path, expected);
+            return;
+        }
         CapturedBytes captured = captureBytes(path, true);
         observeContentRead(path);
         if (!expected.equals(captured.identity())) {
@@ -533,6 +552,9 @@ public final class AssetTransactionManager {
             Map<String, byte[]> stagedWrites = new LinkedHashMap<>();
             JournalCapture capture = new JournalCapture();
             Journal journal = readJournal(journalFile, false, stagedWrites, capture, budget, true);
+            if (recoveryMode == RecoveryMode.EVIDENCE && !COMMITTED.equals(journal.state())) {
+                throw new IOException("Asset evidence contains a prepared transaction");
+            }
             inspections.add(new TransactionInspection(visibility(journal), stagedWrites,
                 journalEvidence(transactionDir, journal, capture)));
             if (COMMITTED.equals(journal.state())) {
@@ -580,6 +602,7 @@ public final class AssetTransactionManager {
     }
 
     public synchronized TransactionInspection inspectTransaction(String transactionId) throws IOException {
+        if (evidenceAdmission != null) throw new IOException("Asset evidence inspections require the admitted root owner");
         Journal journal = committedJournal(transactionId);
         Path transactionDir = requireTransactionRoot(transactionId);
         Map<String, byte[]> stagedWrites = new LinkedHashMap<>();
@@ -700,6 +723,7 @@ public final class AssetTransactionManager {
     }
 
     public synchronized String restore(String transactionId, String mutationId) throws IOException {
+        requireWritable();
         recoverIfAutomatic();
         Journal journal = committedJournal(transactionId);
         Path root = requireSnapshotRoot(transactionId);
@@ -971,7 +995,7 @@ public final class AssetTransactionManager {
         try {
             journalReads++;
             MigrationPaths.requireNoSymlinkTraversal(transactionRoot, journalFile);
-            CapturedBytes journalBytes = captureBytes(journalFile, true);
+            CapturedBytes journalBytes = evidenceAdmission == null ? captureBytes(journalFile, true) : evidenceBytes(journalFile, true);
             observeContentRead(journalFile);
             if (capture != null) {
                 capture.journal = journalBytes.identity();
@@ -1084,6 +1108,10 @@ public final class AssetTransactionManager {
         if (journal.entries().isEmpty()) {
             throw new IOException("Asset transaction journal has no entries: " + journal.id());
         }
+        if (evidenceAdmission != null) {
+            verifyEvidenceJournal(transactionDir, journal, stagedWrites, capture);
+            return;
+        }
         for (Entry entry : journal.entries()) {
             if (entry.delete()) {
                 if (!DELETE.equals(entry.operation()) || !entry.hash().isEmpty() || entry.size() != 0L) {
@@ -1114,6 +1142,81 @@ public final class AssetTransactionManager {
             if (stagedWrites != null && retain) {
                 stagedWrites.put(entry.target(), content);
             }
+        }
+    }
+
+    private CapturedBytes evidenceBytes(Path path, boolean retain) throws IOException {
+        AssetTransactionCoordinator.CapturedContent captured = evidenceAdmission.read(path, retain);
+        return new CapturedBytes(retain ? captured.bytes() : new byte[0], evidenceAdmission.identity(path, retain));
+    }
+
+    private void verifyEvidenceJournal(Path transactionDir, Journal journal, Map<String, byte[]> stagedWrites,
+                                        JournalCapture capture) throws IOException {
+        if (!COMMITTED.equals(journal.state()) || stagedWrites == null || capture == null) {
+            throw new IOException("Asset proof requires a settled bounded journal inspection");
+        }
+        String bindingTarget = ".asset-coordinator/bindings/" + journal.mutationId() + ".json";
+        Entry bindingEntry = journal.entries().stream().filter(entry -> bindingTarget.equals(entry.target()) && !entry.delete())
+            .findFirst().orElseThrow(() -> new IOException("Asset proof has no declared coordinator owner"));
+        CapturedBytes binding = evidenceBytes(transactionDir.resolve(bindingEntry.staged()), true);
+        if (binding.identity().size() != bindingEntry.size() || !binding.identity().hash().equals(bindingEntry.hash())) {
+            throw new IOException("Asset proof binding differs from its journal");
+        }
+        JsonObject document = AssetTransactionCoordinator.parseObject(binding.bytes(), "Asset proof binding");
+        if (!document.has("intent") || !document.get("intent").isJsonObject()
+            || !document.getAsJsonObject("intent").has("assets") || !document.getAsJsonObject("intent").get("assets").isJsonArray()) {
+            throw new IOException("Asset proof has no declared asset inventory");
+        }
+        Map<String, JsonObject> opaque = new LinkedHashMap<>();
+        Set<String> declared = new LinkedHashSet<>();
+        for (JsonElement element : document.getAsJsonObject("intent").getAsJsonArray("assets")) {
+            if (!element.isJsonObject()) throw new IOException("Asset proof owner is invalid");
+            JsonObject asset = element.getAsJsonObject();
+            String target = asset.get("path").getAsString();
+            if (!declared.add(target)) throw new IOException("Asset proof repeats target ownership");
+            if ("blob".equals(asset.get("type").getAsString()) && "WRITE".equals(asset.get("operation").getAsString())) {
+                opaque.put(target, asset);
+            }
+        }
+        for (Entry entry : journal.entries()) {
+            if (entry.delete()) {
+                if (!DELETE.equals(entry.operation()) || !entry.hash().isEmpty() || entry.size() != 0L) {
+                    throw new IOException("Asset proof delete operation is invalid");
+                }
+                continue;
+            }
+            JsonObject owner = opaque.get(entry.target());
+            boolean streamed = owner != null && !controlResource(entry.target());
+            if (streamed && (!entry.hash().equals(owner.get("payloadHash").getAsString())
+                || entry.size() != owner.get("payloadSize").getAsBigDecimal().longValueExact())) {
+                throw new IOException("Opaque asset proof differs from its declared owner");
+            }
+            Path staged = transactionDir.resolve(entry.staged()).normalize();
+            if (!staged.startsWith(transactionDir)) throw new IOException("Asset proof staged path escaped its transaction");
+            CapturedBytes captured = evidenceBytes(staged, !streamed);
+            if (entry.size() != captured.identity().size() || !entry.hash().equals(captured.identity().hash())) {
+                throw new IOException("Asset proof bytes differ from their journal");
+            }
+            capture.staged.put(entry.target(), captured.identity());
+            if (!streamed) stagedWrites.put(entry.target(), captured.bytes());
+            else {
+                evidenceAdmission.opaque(staged);
+                evidenceAdmission.opaque(assetsRoot.resolve(entry.target()));
+                if (Boolean.TRUE.equals(entry.existed())) {
+                    evidenceAdmission.opaque(snapshotRoot.resolve(journal.id()).resolve(entry.target()));
+                }
+            }
+            observeContentRead(staged);
+            stagedPayloadReads++;
+        }
+    }
+
+    synchronized void requireAdmittedInspection(TransactionInspection inspection) throws IOException {
+        if (evidenceAdmission == null) throw new IOException("Asset proof has no admission owner");
+        JournalEvidence evidence = inspection.journalEvidence();
+        evidenceAdmission.read(evidence.journalPath(), false);
+        for (JournalEntryEvidence entry : evidence.entries()) {
+            if (!entry.delete()) evidenceAdmission.read(evidence.transactionDirectory().resolve(entry.staged()), false);
         }
     }
 
@@ -1341,12 +1444,16 @@ public final class AssetTransactionManager {
 
     private void ensureInternalRoot(Path root, String field) throws IOException {
         try {
-            StorageSafety.createDirectoriesNoSymlinks(assetsRoot, root);
+            if (recoveryMode != RecoveryMode.EVIDENCE) StorageSafety.createDirectoriesNoSymlinks(assetsRoot, root);
             MigrationPaths.requireNoSymlinkTraversal(assetsRoot, root);
             MigrationPaths.requireDirectory(root, field);
         } catch (IllegalArgumentException failure) {
             throw new IOException(field + " is unsafe: " + root, failure);
         }
+    }
+
+    private void requireWritable() throws IOException {
+        if (recoveryMode == RecoveryMode.EVIDENCE) throw new IOException("Asset evidence is read only");
     }
 
     private void requireTransactionId(String transactionId) throws IOException {
@@ -1566,6 +1673,7 @@ public final class AssetTransactionManager {
 
     public enum RecoveryMode {
         AUTOMATIC,
-        DEFERRED
+        DEFERRED,
+        EVIDENCE
     }
 }

@@ -26,7 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
-@Plugin(id = "resyncvelocity", name = "ReSyncVelocity", version = "1.3.0", description = "ReSync Network Hub")
+@Plugin(id = "resyncvelocity", name = "ReSyncVelocity", version = ReSyncVersion.VALUE, description = "ReSync Network Hub")
 public class ReSyncVelocity {
     private final Logger logger;
     private final Path dataDirectory;

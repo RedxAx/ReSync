@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "restudio.resync"
-version = "1.3.0"
+version = providers.gradleProperty("releaseVersion").getOrElse("1.3.0")
 
 repositories {
     mavenCentral()
@@ -37,3 +37,18 @@ tasks {
         archiveClassifier.set("component")
     }
 }
+
+val generatedVersion = layout.buildDirectory.dir("generated/sources/resyncVersion/java")
+val generateReSyncVersion by tasks.registering {
+    inputs.property("releaseVersion", project.version.toString())
+    outputs.dir(generatedVersion)
+    doLast {
+        val value = project.version.toString()
+        require(value.matches(Regex("[A-Za-z0-9.+-]+")))
+        val output = generatedVersion.get().file("restudio/resync/velocity/ReSyncVersion.java").asFile
+        output.parentFile.mkdirs()
+        output.writeText("package restudio.resync.velocity; public final class ReSyncVersion { public static final String VALUE = \"$value\"; }")
+    }
+}
+sourceSets.main { java.srcDir(generatedVersion) }
+tasks.compileJava { dependsOn(generateReSyncVersion) }

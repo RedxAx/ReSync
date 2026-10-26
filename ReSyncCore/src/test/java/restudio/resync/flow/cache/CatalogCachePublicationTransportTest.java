@@ -88,6 +88,37 @@ class CatalogCachePublicationTransportTest {
     }
 
     @Test
+    void restartPublishesAboveTheRetainedReceiptRevision() {
+        RuntimeRegistrySnapshot runtime = RuntimeRegistrySnapshot.empty();
+        CatalogSnapshot catalog = reloadedAuthoringSnapshot(AUTHORING_EDITOR, runtime, 8);
+        CatalogCachePublicationTransport original = new CatalogCachePublicationTransport(SERVER,
+            new CatalogRuntimeActivation(catalog, runtime));
+        CatalogCachePublication first = original.publishFull().orElseThrow();
+        CatalogCachePublication retained = new CatalogCachePublication(CatalogCachePublication.Kind.FULL,
+            first.key(), 28, first.entries()).withAuthoringPublication(first.authoringPublication());
+        CatalogPublicationReceipt receipt = CatalogPublicationReceipt.pending("client", "old-owner", retained)
+            .dispatched().clientReceived(retained.key(), retained.revision()).receipt().orElseThrow()
+            .cacheApplied(retained.key(), retained.revision()).receipt().orElseThrow();
+        CatalogCachePublicationTransport restarted = CatalogCachePublicationTransport.recover(SERVER,
+            new CatalogRuntimeActivation(catalog, runtime), List.of(receipt));
+        restarted.prewarmAuthoring();
+        awaitAuthoring(restarted);
+
+        CatalogCachePublicationTransport.PreparationResult prepared = restarted.prepareFullAsync().join();
+
+        assertTrue(prepared.ready());
+        CatalogCachePublication publication = prepared.prepared().publication();
+        assertEquals(retained.key(), publication.key());
+        assertEquals(29, publication.revision());
+        assertTrue(restarted.commitAsyncPreparedPublication(prepared.prepared()));
+        assertSame(publication, restarted.publishFull().orElseThrow());
+        CatalogPublicationReceiptTracker tracker = CatalogPublicationReceiptTracker.snapshot(List.of(receipt));
+        tracker.recordDispatch("client", "old-owner", publication);
+        assertTrue(tracker.acknowledgeClientReceipt("client", "old-owner", publication.key(), publication.revision()).accepted());
+        assertTrue(tracker.acknowledgeCacheApplication("client", "old-owner", publication.key(), publication.revision()).accepted());
+    }
+
+    @Test
     void fullPublicationCacheIsInvalidatedByActivationReplacementAndNewerDelta() {
         RuntimeBindingRegistry registry = new RuntimeBindingRegistry();
         RuntimeRegistrySnapshot runtime = registry.snapshot();

@@ -741,7 +741,8 @@ public class FlowModule implements Module {
         this.nodeRegistryHandler.setCanonicalServerIdentity(serverId);
         this.nodeRegistryHandler.setActiveCatalogMetadataSupplier(this::activeFlowCatalogMetadata);
         this.nodeRegistryHandler.requireCanonicalCatalogAuthority();
-        this.catalogPublicationTransport = new CatalogCachePublicationTransport(serverId, catalogRuntimeActivation);
+        this.catalogPublicationTransport = CatalogCachePublicationTransport.recover(serverId, catalogRuntimeActivation,
+            receiptStore.baselines());
         Path expectedReceiptPath = storage.getAssetsPath().toAbsolutePath().normalize().getParent()
             .resolve(CatalogPublicationReceiptStore.FILE_NAME);
         if (!receiptStore.root().equals(expectedReceiptPath)

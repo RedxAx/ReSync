@@ -11,6 +11,7 @@ import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.ServerId;
 
+import java.util.Collection;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -45,6 +46,7 @@ public final class CatalogCachePublicationTransport {
     private final Set<ContractRef<CapabilityId>> supportedCapabilities;
     private final boolean deriveActiveCapabilities;
     private final CatalogProjectionVersion projectionVersion;
+    private final Map<CatalogCacheKey, Long> recoveredRevisions;
     private volatile CatalogCachePublication lastValidPublication;
     private volatile CatalogCacheSnapshot lastValidProjection;
     private volatile ContentHash lastValidBindingManifestHash;
@@ -79,9 +81,20 @@ public final class CatalogCachePublicationTransport {
         this.supportedCapabilities = supportedCapabilities == null ? Set.of() : Set.copyOf(supportedCapabilities);
         this.deriveActiveCapabilities = false;
         this.projectionVersion = Objects.requireNonNull(projectionVersion, "Catalog projection version is required");
+        this.recoveredRevisions = Map.of();
     }
 
     public CatalogCachePublicationTransport(ServerId serverId, CatalogRuntimeActivation activation) {
+        this(serverId, activation, List.of());
+    }
+
+    public static CatalogCachePublicationTransport recover(ServerId serverId, CatalogRuntimeActivation activation,
+                                                           Collection<CatalogPublicationReceipt> receipts) {
+        return new CatalogCachePublicationTransport(serverId, activation, receipts);
+    }
+
+    private CatalogCachePublicationTransport(ServerId serverId, CatalogRuntimeActivation activation,
+                                             Collection<CatalogPublicationReceipt> receipts) {
         this.serverId = Objects.requireNonNull(serverId, "Server ID is required");
         this.activeSnapshotSupplier = null;
         this.activation = Objects.requireNonNull(activation, "Catalog Runtime Activation Is Required");
@@ -89,6 +102,14 @@ public final class CatalogCachePublicationTransport {
         this.supportedCapabilities = Set.of();
         this.deriveActiveCapabilities = true;
         this.projectionVersion = CatalogProjectionVersion.current();
+        Map<CatalogCacheKey, Long> revisions = new LinkedHashMap<>();
+        for (CatalogPublicationReceipt receipt : Objects.requireNonNull(receipts, "Publication receipts are required")) {
+            CatalogCacheKey key = receipt.publicationKey();
+            if (serverId.equals(key.serverId()) && projectionVersion.equals(key.projectionVersion())) {
+                revisions.merge(key, receipt.revision(), Math::max);
+            }
+        }
+        this.recoveredRevisions = Map.copyOf(revisions);
     }
 
     public CatalogCachePublicationTransport(
@@ -103,6 +124,7 @@ public final class CatalogCachePublicationTransport {
         this.supportedCapabilities = supportedCapabilities == null ? Set.of() : Set.copyOf(supportedCapabilities);
         this.deriveActiveCapabilities = false;
         this.projectionVersion = CatalogProjectionVersion.current();
+        this.recoveredRevisions = Map.of();
     }
 
     public void prewarmAuthoring() {
@@ -766,10 +788,11 @@ public final class CatalogCachePublicationTransport {
     }
 
     private long nextRevision(CatalogCacheSnapshot baseline, CatalogCacheKey key, CatalogSnapshot active) {
-        if (baseline == null || !baseline.key().equals(key)) {
-            return active.generation();
+        long previous = recoveredRevisions.getOrDefault(key, -1L);
+        if (baseline != null && baseline.key().equals(key)) {
+            previous = Math.max(previous, baseline.revision());
         }
-        return Math.max(active.generation(), Math.addExact(baseline.revision(), 1L));
+        return previous < 0L ? active.generation() : Math.max(active.generation(), Math.addExact(previous, 1L));
     }
 
     private synchronized boolean matchesCaptureCurrent(PreparationCapture capture, boolean requireAuthoring) {
@@ -1160,11 +1183,7 @@ public final class CatalogCachePublicationTransport {
     }
 
     private long previousRevision(CatalogCacheKey key, CatalogSnapshot active) {
-        CatalogCacheSnapshot previous = lastValidProjection;
-        if (previous == null || !previous.key().equals(key)) {
-            return active.generation();
-        }
-        return Math.max(active.generation(), Math.addExact(previous.revision(), 1L));
+        return nextRevision(lastValidProjection, key, active);
     }
 
     private long committedBaselineRevision(CatalogCacheKey key) {

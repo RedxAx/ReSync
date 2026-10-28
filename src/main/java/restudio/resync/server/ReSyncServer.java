@@ -395,7 +395,6 @@ public class ReSyncServer {
                     null, null, null, null, authorityEpoch.current(), null), "outcome", "enabled",
                     "property", TemporaryLifecycleDiagnostics.PROPERTY, "environment", TemporaryLifecycleDiagnostics.ENVIRONMENT));
             this.authorityIssuer = new ProductionAuthorityIssuer(initialIdentity);
-            this.playerTrackingManager = new PlayerTrackingManager(dataRoot);
             this.structureLibrary = StructureLibrary.get(plugin, dataRoot);
             startupCleanup.add(this::closeStructures);
             this.connectionManager = new ConnectionManager(30, 60);
@@ -424,6 +423,7 @@ public class ReSyncServer {
             startupCleanup.add(protocolEnvelopeMailbox::close);
             this.scheduler = Executors.newScheduledThreadPool(2);
             startupCleanup.add(scheduler::shutdownNow);
+            this.playerTrackingManager = new PlayerTrackingManager(dataRoot, Path.of("").toAbsolutePath().resolve("Remotely/player-history/resync"), scheduler);
             this.handshakeExecutor = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(2), runnable -> {
                     Thread thread = new Thread(runnable, "ReSync-Handshake");

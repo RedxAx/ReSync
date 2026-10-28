@@ -150,8 +150,8 @@ public class ReSyncConfig {
     }
 
     public static class PlayerTrackingConfig {
-        private boolean captureChatText;
-        private boolean captureCommandArguments;
+        private boolean captureChatText = true;
+        private boolean captureCommandArguments = true;
 
         public boolean isCaptureChatText() {
             return captureChatText;

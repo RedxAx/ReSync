@@ -143,7 +143,8 @@ public final class PersistenceWriterCoverageBoundary {
             "resync.player-dossiers",
             "player-dossiers",
             List.of("player-dossiers"),
-            List.of("src/main/java/restudio/resync/player/PlayerTrackingManager.java"),
+            List.of("src/main/java/restudio/resync/player/PlayerTrackingManager.java",
+                "src/main/java/restudio/resync/player/PlayerHistoryArchive.java"),
             "restudio.resync.player.PlayerTrackingPersistenceParticipant",
             "wave54.player-dossier-participant-lifecycle"
         ),

@@ -45,7 +45,6 @@ import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryOpenEvent;
 import org.bukkit.event.inventory.InventoryType;
 import org.bukkit.event.inventory.InventoryDragEvent;
-import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerCommandPreprocessEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerExpChangeEvent;
@@ -573,6 +572,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     public void onVisualChat(AsyncChatEvent event) {
         if (!running || event.viewers().isEmpty()) return;
         Player player = event.getPlayer();
+        recordChat(player, visualText.serialize(event.message()), "");
         long acceptedNanos = System.nanoTime();
         long timestamp = System.currentTimeMillis();
         Component message = event.message();
@@ -582,7 +582,17 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onVisualChatDelivery(ReSyncChatDeliveryEvent event) {
+        if (!running) return;
+        String message = event.getMessage();
+        recordChat(event.getPlayer(), message == null ? visualText.serialize(event.getComponent()) : message, event.getChannel());
         forwardVisualChat(event.getPlayer(), event.getAcceptedNanos(), event.getTimestamp(), event::getComponent);
+    }
+
+    private void recordChat(Player player, String message, String channel) {
+        if (!running) return;
+        Map<String, Object> data = privacyPolicy.sanitizeChat(message, "", context.getConfig().getPlayerTracking().isCaptureChatText());
+        if (channel != null && !channel.isBlank()) data.put("channel", channel);
+        trackingService.recordEvent(player.getUniqueId(), player.getName(), getModuleId(), "chat", "message", data);
     }
 
     private void forwardVisualChat(Player player, long acceptedNanos, long timestamp, Supplier<Component> message) {
@@ -636,13 +646,6 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         visualComponents.serializer().toJson(component, Component.class, writer);
         String result = value.toString();
         return result.getBytes(StandardCharsets.UTF_8).length <= 65536 ? result : null;
-    }
-
-    @EventHandler
-    public void onAsyncPlayerChat(AsyncPlayerChatEvent event) {
-        Player player = event.getPlayer();
-        trackingService.recordEvent(player.getUniqueId(), player.getName(), getModuleId(), "chat", "message",
-            privacyPolicy.sanitizeChat(event.getMessage(), event.getFormat(), context.getConfig().getPlayerTracking().isCaptureChatText()));
     }
 
     @EventHandler

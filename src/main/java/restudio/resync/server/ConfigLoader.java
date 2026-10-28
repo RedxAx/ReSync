@@ -93,8 +93,8 @@ public class ConfigLoader {
         config.setMemory(memory);
 
         ReSyncConfig.PlayerTrackingConfig playerTracking = new ReSyncConfig.PlayerTrackingConfig();
-        playerTracking.setCaptureChatText(Boolean.parseBoolean(props.getProperty("playerTracking.captureChatText", "false")));
-        playerTracking.setCaptureCommandArguments(Boolean.parseBoolean(props.getProperty("playerTracking.captureCommandArguments", "false")));
+        playerTracking.setCaptureChatText(Boolean.parseBoolean(props.getProperty("playerTracking.captureChatText", "true")));
+        playerTracking.setCaptureCommandArguments(Boolean.parseBoolean(props.getProperty("playerTracking.captureCommandArguments", "true")));
         config.setPlayerTracking(playerTracking);
         validateProductionConfig(config, props);
 

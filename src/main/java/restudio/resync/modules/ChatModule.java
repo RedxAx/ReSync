@@ -180,6 +180,7 @@ public class ChatModule implements Module, Listener, ReSyncNetworkAgent.Listener
         }
         Component outgoing = render(format, channel, sender, sender.displayName(), event.message(), sender);
         String deliveredChannel = resourceId(channel);
+        String deliveredMessage = plainText.serialize(event.message());
         Bukkit.getScheduler().runTask(plugin, () -> {
             boolean delivered = false;
             try {
@@ -188,7 +189,7 @@ public class ChatModule implements Module, Listener, ReSyncNetworkAgent.Listener
                     delivered = true;
                 }
             } finally {
-                if (delivered) Bukkit.getPluginManager().callEvent(new ReSyncChatDeliveryEvent(sender, outgoing, deliveredChannel, acceptedNanos, timestamp));
+                if (delivered) Bukkit.getPluginManager().callEvent(new ReSyncChatDeliveryEvent(sender, outgoing, deliveredChannel, acceptedNanos, timestamp, deliveredMessage));
             }
         });
         publishNetworkChat(sender, channel, format, event.message());
@@ -345,7 +346,7 @@ public class ChatModule implements Module, Listener, ReSyncNetworkAgent.Listener
                 }
             }
         } finally {
-            if (delivered) Bukkit.getPluginManager().callEvent(new ReSyncChatDeliveryEvent(sender, outgoing, resourceId(channel), acceptedNanos, timestamp));
+            if (delivered) Bukkit.getPluginManager().callEvent(new ReSyncChatDeliveryEvent(sender, outgoing, resourceId(channel), acceptedNanos, timestamp, message));
         }
         publishNetworkChat(sender, channel, format, Component.text(message));
         dispatchFlow(channel, "sentFlow", sender, null, Map.of("event.message", message, "event.channel", resourceId(channel)));

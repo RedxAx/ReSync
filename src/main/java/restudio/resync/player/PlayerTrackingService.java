@@ -5,6 +5,8 @@ import org.bukkit.entity.Player;
 import java.util.Collection;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 
 public interface PlayerTrackingService {
     Collection<PlayerDossier> getDossiers();
@@ -26,4 +28,7 @@ public interface PlayerTrackingService {
     void addListener(PlayerTrackingListener listener);
 
     void removeListener(PlayerTrackingListener listener);
+    default CompletionStage<Void> historyReady() {
+        return CompletableFuture.failedFuture(new IllegalStateException("History Archive Is Unavailable"));
+    }
 }

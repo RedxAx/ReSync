@@ -91,6 +91,9 @@ import restudio.resync.core.Session;
 import restudio.resync.flow.FlowExecutor;
 import restudio.resync.flow.FlowExecutionListener;
 import restudio.resync.player.PlayerDossier;
+import restudio.resync.player.PlayerEventRecord;
+import restudio.resync.player.PlayerSessionRecord;
+import restudio.resync.player.PlayerHistoryFeed;
 import restudio.resync.player.PlayerFacetState;
 import restudio.resync.player.PlayerSessionLinkService;
 import restudio.resync.player.PlayerTrackingPrivacyPolicy;
@@ -111,6 +114,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -150,6 +154,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private final Map<UUID, Map<String, Object>> mapLocations = new ConcurrentHashMap<>();
     private long heartbeatAt;
     private final Map<Session, Set<UUID>> watchedPlayers = new ConcurrentHashMap<>();
+    private final Map<Session, Map<String, HistoryWatch>> historyWatches = new ConcurrentHashMap<>();
+    private final Map<UUID, HistoryCursor> historyCursors = new LinkedHashMap<>(16, 0.75f, true);
     private final Map<Session, Map<UUID, VisualLease>> visualWatches = new ConcurrentHashMap<>();
     private final Map<UUID, VisualState> visualStates = new ConcurrentHashMap<>();
     private int visualTaskId = -1;
@@ -235,6 +241,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         roster.clear();
         mapLocations.clear();
         watchedPlayers.clear();
+        historyWatches.clear();
+        historyCursors.clear();
         visualWatches.clear();
         visualStates.clear();
         if (visualTaskId >= 0) {
@@ -363,6 +371,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             live.oneShots.clear();
         }
         watchedPlayers.remove(session);
+        historyWatches.remove(session);
+        if (historyWatches.isEmpty()) historyCursors.clear();
         visualWatches.remove(session);
         releaseVisuals();
     }
@@ -444,6 +454,15 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                 case "unwatch" -> unwatchPlayer(session, request.playerId);
                 case "watchVisuals" -> watchVisuals(session, request.playerId);
                 case "unwatchVisuals" -> unwatchVisuals(session, request.playerId);
+                case "watchHistory" -> watchHistory(session, request);
+                case "unwatchHistory" -> {
+                    Map<String, HistoryWatch> watches = historyWatches.get(session);
+                    if (watches != null) {
+                        watches.remove(request.watchId);
+                        if (watches.isEmpty()) historyWatches.remove(session, watches);
+                        if (historyWatches.isEmpty()) historyCursors.clear();
+                    }
+                }
                 case "watchMap" -> { mapSessions.add(session); sendLocations(session); }
                 case "unwatchMap" -> {
                     mapSessions.remove(session);
@@ -468,8 +487,9 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         }
         onServer(() -> {
             UUID id = update == null ? null : parsePlayerId(update.getPlayerId());
+            if (id != null && update.getDossier() != null) broadcastHistory(id, update.getDossier(), update.getReason());
             PlayerDossier current = id == null ? null : trackingService.getDossier(id);
-            if (current != null) broadcast(PlayerTrackingUpdate.delta(update.getReason(), current));
+            if (current != null) broadcast(PlayerTrackingUpdate.delta(update.getReason(), current), false);
         });
     }
 
@@ -653,6 +673,14 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         Player player = event.getPlayer();
         trackingService.recordEvent(player.getUniqueId(), player.getName(), getModuleId(), "command", "execute",
             privacyPolicy.sanitizeCommand(event.getMessage(), context.getConfig().getPlayerTracking().isCaptureCommandArguments()));
+        String message = event.getMessage();
+        if (message == null || message.isBlank()) return;
+        if (!message.startsWith("/")) message = "/" + message;
+        if (message.length() > 4096) message = message.substring(0, 4096);
+        Map<String, Object> data = Map.of("message", message, "timestamp", System.currentTimeMillis());
+        for (Map.Entry<Session, Map<UUID, VisualLease>> watch : visualWatches.entrySet()) {
+            if (watch.getValue().containsKey(player.getUniqueId())) sendVisual(watch.getKey(), player, "command", "main", data);
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -900,6 +928,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         response.put("playerBatchVersion", 1);
         response.put("playerLiveVersion", 1);
         response.put("playerDiagnosticsVersion", 1);
+        response.put("playerHistoryVersion", 1);
+        response.put("playerHistoryScopes", List.of("Global", "Player"));
         sendRaw(session, response);
     }
 
@@ -1441,9 +1471,113 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         }
     }
 
+    private void watchHistory(Session session, TrackingRequest request) {
+        if (request.historyVersion != PlayerHistoryFeed.VERSION || request.watchId == null) return;
+        try {
+            if (!UUID.fromString(request.watchId).toString().equals(request.watchId)) return;
+            UUID player = request.playerId == null || request.playerId.isBlank() ? null : UUID.fromString(request.playerId);
+            if (!PlayerHistoryFeed.scope(player).equals(request.scope)) return;
+            Set<String> categories = PlayerHistoryFeed.categories(request.categories);
+            Map<String, HistoryWatch> watches = historyWatches.computeIfAbsent(session, ignored -> new LinkedHashMap<>());
+            if (watches.size() >= PlayerHistoryFeed.MAX_WATCHES && !watches.containsKey(request.watchId)) return;
+            HistoryWatch watch = new HistoryWatch(request.watchId, player, categories, System.currentTimeMillis());
+            watches.put(request.watchId, watch);
+            long ticket = lifecycle;
+            trackingService.historyReady().whenComplete((ignored, failure) -> onServer(() -> {
+                if (ticket != lifecycle || !currentSession(session) || historyWatches.getOrDefault(session, Map.of()).get(watch.id) != watch) return;
+                sendRaw(session, Map.of("type", "player_history_reset", "version", PlayerHistoryFeed.VERSION,
+                        "watchId", watch.id, "scope", PlayerHistoryFeed.scope(player), "ready", failure == null));
+                flushFrames(session);
+                if (failure != null) Log.warn("History Archive Is Pending: " + failure.getMessage());
+            }));
+        } catch (IllegalArgumentException ignored) {
+        }
+    }
+
+    private void broadcastHistory(UUID playerId, PlayerDossier dossier, String reason) {
+        if (historyWatches.isEmpty() || reason == null || reason.startsWith("facet:") || reason.startsWith("facetRemoved:")) return;
+        HistoryCursor cursor = historyCursors.get(playerId);
+        if (cursor == null) {
+            if (historyCursors.size() >= 10000) historyCursors.remove(historyCursors.keySet().iterator().next());
+            cursor = new HistoryCursor();
+            historyCursors.put(playerId, cursor);
+        }
+        List<PlayerEventRecord> admitted = new ArrayList<>();
+        for (PlayerEventRecord event : dossier.getRecentEvents()) {
+            if (!cursor.events.contains(event.getEventId())) admitted.add(event.copy());
+            cursor.events.add(event.getEventId());
+        }
+        while (cursor.events.size() > 500) cursor.events.remove(cursor.events.iterator().next());
+        PlayerSessionRecord active = dossier.getActiveSession();
+        PlayerSessionRecord completed = dossier.getSessions().isEmpty() ? null : dossier.getSessions().getFirst();
+        String stamp = (active == null ? "" : active.getSessionId() + ":" + active.getStartedAt()) + "|"
+                + (completed == null ? "" : completed.getSessionId() + ":" + completed.getEndedAt());
+        boolean sessionChanged = (active != null || completed != null) && !stamp.equals(cursor.session) && dossier.getLastSeenAt() >= cursor.observedAt;
+        if (sessionChanged) cursor.session = stamp;
+        cursor.observedAt = Math.max(cursor.observedAt, dossier.getLastSeenAt());
+        for (Map.Entry<Session, Map<String, HistoryWatch>> entry : historyWatches.entrySet()) {
+            Session session = entry.getKey();
+            if (!currentSession(session)) continue;
+            for (HistoryWatch watch : entry.getValue().values()) {
+                if (watch.player != null && !watch.player.equals(playerId)) continue;
+                List<PlayerEventRecord> events = admitted.stream().filter(event -> event.getTimestamp() >= watch.startedAt
+                        && PlayerHistoryFeed.includes(watch.categories, event.getCategory())).toList();
+                boolean sessions = sessionChanged && PlayerHistoryFeed.includes(watch.categories, "sessions");
+                if (events.isEmpty() && !sessions) continue;
+                LinkedHashMap<String, Object> history = new LinkedHashMap<>();
+                history.put("playerId", playerId.toString());
+                history.put("playerName", dossier.getPlayerName());
+                history.put("firstSeenAt", dossier.getFirstSeenAt());
+                history.put("lastSeenAt", dossier.getLastSeenAt());
+                history.put("totalPlayTimeMs", dossier.getTotalPlayTimeMs());
+                history.put("recentEvents", List.copyOf(events));
+                if (sessions) {
+                    history.put("activeSession", active == null ? null : active.copy());
+                    history.put("sessions", completed == null ? List.of() : List.of(completed.copy()));
+                }
+                LinkedHashMap<String, Object> payload = new LinkedHashMap<>();
+                payload.put("type", "player_history");
+                payload.put("version", PlayerHistoryFeed.VERSION);
+                payload.put("watchId", watch.id);
+                payload.put("scope", PlayerHistoryFeed.scope(watch.player));
+                payload.put("reason", reason);
+                payload.put("playerId", playerId.toString());
+                payload.put("sessionChanged", sessions);
+                payload.put("dossier", history);
+                sendRaw(session, payload);
+                flushFrames(session);
+            }
+        }
+    }
+
+    private static final class HistoryWatch {
+        private final String id;
+        private final UUID player;
+        private final Set<String> categories;
+        private final long startedAt;
+
+        private HistoryWatch(String id, UUID player, Set<String> categories, long startedAt) {
+            this.id = id;
+            this.player = player;
+            this.categories = categories;
+            this.startedAt = startedAt;
+        }
+    }
+
+    private static final class HistoryCursor {
+        private final Set<String> events = new LinkedHashSet<>();
+        private String session = "";
+        private long observedAt;
+    }
+
     private void broadcast(PlayerTrackingUpdate update) {
+        broadcast(update, true);
+    }
+
+    private void broadcast(PlayerTrackingUpdate update, boolean includeHistory) {
         UUID playerId = update != null ? parsePlayerId(update.getPlayerId()) : null;
         PlayerDossier dossier = update == null ? null : update.getDossier();
+        if (includeHistory && playerId != null && dossier != null) broadcastHistory(playerId, dossier, update.getReason());
         if (playerId != null && dossier != null) {
             PlayerDossier value = presence(dossier);
             PlayerDossier previous = roster.put(playerId, value);
@@ -2859,6 +2993,10 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         private String worldName;
         private String key;
         private String value;
+        private int historyVersion;
+        private String watchId;
+        private String scope;
+        private Set<String> categories;
     }
 
     private static class InventoryEditRequest {

@@ -21,6 +21,7 @@ import restudio.resync.flow.automation.TimerDefinition;
 import restudio.resync.flow.automation.VariableDefinition;
 import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
 import restudio.resync.modules.flow.FlowResourceAdapter;
+import restudio.resync.player.HistoryTypeDefinition;
 import restudio.resync.storage.StorageSafety;
 
 import java.util.Locale;
@@ -62,6 +63,7 @@ public final class JsonRuntimeResourceValidator implements ReSyncJsonResourceSto
             case ReSyncResourceCatalog.TRADE_PROFILE -> validateTradeProfile(value);
             case ReSyncResourceCatalog.LOOT_TABLE -> validateLootTable(value);
             case ReSyncResourceCatalog.NPC_DEFINITION -> validateNpcDefinition(value);
+            case ReSyncResourceCatalog.HISTORY_TYPE_DEFINITION -> HistoryTypeDefinition.from(value);
             case ReSyncResourceCatalog.RECIPE_DEFINITION -> validateRecipeDefinition(value);
             case ReSyncResourceCatalog.DIALOG -> validateDialogDefinition(value);
             case ReSyncResourceCatalog.ADVANCEMENT_TREE -> advancementTreeValidator.validate(Map.of(text(value, "id"), value));

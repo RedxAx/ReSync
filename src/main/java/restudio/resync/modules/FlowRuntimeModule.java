@@ -119,6 +119,8 @@ import restudio.resync.flow.handler.generic.ParticleHandler;
 import restudio.resync.flow.handler.generic.PermissionHandler;
 import restudio.resync.flow.handler.generic.PlaceholderHandler;
 import restudio.resync.flow.handler.generic.PlayerActionHandler;
+import restudio.resync.player.PlayerTrackingService;
+import restudio.resync.player.HistoryTypeRegistry;
 import restudio.resync.flow.handler.generic.RandomHandler;
 import restudio.resync.flow.handler.generic.ReSyncRuntimeResourceHandler;
 import restudio.resync.flow.handler.generic.RegionHandler;
@@ -298,6 +300,7 @@ public class FlowRuntimeModule implements Module {
     private FlowResourceRegistry resourceRegistry;
     private FlowValueCodecRegistry valueCodecs;
     private AutomationDefinitionRegistry automationDefinitions;
+    private HistoryTypeRegistry historyTypes;
     private final Map<String, AutomationCatalogProvider> automationCatalogProviders = new ConcurrentHashMap<>();
     private AutomationTaskService automationTasks;
     private PersistentVariableStore persistentVariables;
@@ -453,6 +456,7 @@ public class FlowRuntimeModule implements Module {
         resourceRegistry.setLiveRefreshExecutor(this::runLiveRefresh);
         valueCodecs = new FlowValueCodecRegistry(legacyRuntimeGate);
         automationDefinitions = new AutomationDefinitionRegistry(jsonResourceStorage);
+        historyTypes = new HistoryTypeRegistry(jsonResourceStorage);
         automationTasks = createAutomationTaskService(context, automationDefinitions);
         automationVariables = new VariableService(automationDefinitions, valueCodecs, persistentVariables, context.getPlugin());
         reportInitializationStage("foundation_storage", initializationStageStarted, initializationStageCpuStarted);
@@ -723,6 +727,20 @@ public class FlowRuntimeModule implements Module {
             context.getRequiredService(PlayerNpcRuntime.class), legacyRuntimeGate, dataRoot);
         context.registerService(NpcService.class, npcService);
         jsonResourceListener = (type, id, value, deleted) -> {
+            if (ReSyncResourceCatalog.HISTORY_TYPE_DEFINITION.equals(type)) {
+                HistoryTypeRegistry historyOwner = historyTypes;
+                context.getScheduler().execute(() -> {
+                    if (stopped || stopPending || historyOwner == null || historyOwner != historyTypes) return;
+                    try {
+                        historyOwner.capture();
+                        if (!stopped && !stopPending && historyOwner == historyTypes && delegate != null) {
+                            delegate.broadcastOptionCatalog("server:resync:" + ReSyncResourceCatalog.HISTORY_TYPE_DEFINITION);
+                        }
+                    } catch (RuntimeException failure) {
+                        Log.error("History Type catalog refresh failed", failure);
+                    }
+                });
+            }
             AutomationCatalogProvider automationCatalog = automationCatalogProviders.get(type);
             if (automationCatalog != null) {
                 context.getScheduler().execute(() -> refreshAutomationCatalog(automationCatalog));
@@ -2529,7 +2547,7 @@ public class FlowRuntimeModule implements Module {
         new VariableScopeHandler(automationVariables, persistentVariables).registerTo(handlerRegistry);
         new FunctionCatalogHandler(storage).registerTo(handlerRegistry);
         new FunctionHandler().registerTo(handlerRegistry);
-        new PlayerActionHandler().registerTo(handlerRegistry);
+        new PlayerActionHandler(moduleContext.getRequiredService(PlayerTrackingService.class), historyTypes).registerTo(handlerRegistry);
         new EntityActionHandler().registerTo(handlerRegistry);
         new WorldActionHandler().registerTo(handlerRegistry);
         new WorldGenFlowHandler(worldGenOperations).registerTo(handlerRegistry);
@@ -2782,6 +2800,11 @@ public class FlowRuntimeModule implements Module {
             if (jsonResourceStorage != null && resourceListener != null) jsonResourceStorage.removeListener(resourceListener);
         });
         automationCatalogProviders.clear();
+        HistoryTypeRegistry historyOwner = historyTypes;
+        historyTypes = null;
+        failure = cleanupFailure(failure, () -> {
+            if (historyOwner != null) historyOwner.close();
+        });
         JsonRuntimeResourceValidator resourceValidator = jsonResourceValidator;
         jsonResourceValidator = null;
         failure = cleanupFailure(failure, () -> {
@@ -2840,13 +2863,51 @@ public class FlowRuntimeModule implements Module {
             return;
         }
         for (String type : storage.resourceTypes()) {
-            if (Set.of(ReSyncResourceCatalog.VARIABLE_DEFINITION, ReSyncResourceCatalog.TIMER_DEFINITION,
+            if (ReSyncResourceCatalog.HISTORY_TYPE_DEFINITION.equals(type)) {
+                historyTypes.capture();
+                registry.register(new HistoryCatalogProvider(historyTypes));
+            } else if (Set.of(ReSyncResourceCatalog.VARIABLE_DEFINITION, ReSyncResourceCatalog.TIMER_DEFINITION,
                 ReSyncResourceCatalog.SCHEDULE_DEFINITION).contains(type)) {
                 registerAutomationCatalog(registry, storage, type);
             } else {
                 registerResourceCatalog(registry, type, OptionCatalogProvider.CaptureAffinity.IO, () -> storage.listIds(type));
             }
         }
+    }
+
+    private static final class HistoryCatalogProvider implements OptionCatalogRegistry.PreparedCaptureProvider {
+        private final HistoryTypeRegistry history;
+
+        private HistoryCatalogProvider(HistoryTypeRegistry history) {
+            this.history = history;
+        }
+
+        @Override
+        public String sourceId() { return "server:resync:" + ReSyncResourceCatalog.HISTORY_TYPE_DEFINITION; }
+
+        @Override
+        public CaptureAffinity captureAffinity() { return CaptureAffinity.IO; }
+
+        @Override
+        public OptionCatalogCapture capture(OptionCatalogQuery query) { return history.capture(); }
+
+        @Override
+        public OptionCatalogCapture preparedCapture(OptionCatalogQuery query) { return history.preparedCapture(); }
+
+        @Override
+        public String revision() { return history.preparedCapture().revision(); }
+
+        @Override
+        public List<String> values() { return history.preparedCapture().values(); }
+
+        @Override
+        public List<OptionCatalogItem> items() { return history.preparedCapture().items(); }
+
+        @Override
+        public String status(OptionCatalogQuery query) { return history.preparedCapture().status(); }
+
+        @Override
+        public String diagnostic(OptionCatalogQuery query) { return history.preparedCapture().diagnostic(); }
     }
 
     private void handleCoreGraphChange(FlowStorage.GraphChange change) {

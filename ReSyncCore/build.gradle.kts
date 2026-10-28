@@ -27,6 +27,7 @@ publishing {
 dependencies {
     implementation("dev.restudio:rescreen-core:1.0")
     api("org.xerial:sqlite-jdbc:3.53.2.0")
+    api("com.google.code.gson:gson:2.10.1")
     testImplementation("org.junit.jupiter:junit-jupiter:6.0.3")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:6.0.3")
 }

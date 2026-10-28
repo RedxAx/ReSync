@@ -18,6 +18,7 @@ import restudio.resync.migration.MigrationReportsPersistenceParticipant;
 import restudio.resync.migration.RecipeMigrationReportContract;
 import restudio.resync.modules.flow.FlowResourceMutationStamp;
 import restudio.resync.modules.flow.FlowResourceAdapter;
+import restudio.resync.player.HistoryTypeDefinition;
 import restudio.resync.resources.AssetFileFormat;
 import restudio.resync.resources.JsonAssetInventory;
 import restudio.resync.resources.JsonAssetStore;
@@ -446,6 +447,7 @@ public class ReSyncJsonResourceStorage {
                 "equipment.offHand", "equipment.helmet", "equipment.chestplate", "equipment.leggings", "equipment.boots", "hooks",
                 "hooks.spawnAction", "hooks.interactAction", "hooks.rightClickAction", "hooks.leftClickAction", "hooks.damageAction",
                 "hooks.deathAction", "hooks.despawnAction");
+            case ReSyncResourceCatalog.HISTORY_TYPE_DEFINITION -> Set.of("id", "folder", "displayName", "description", "enabled");
             case ReSyncResourceCatalog.LOOT_TABLE -> Set.of(
                 "id", "folder", "displayName", "enabled", "trigger", "trigger.event", "trigger.target", "trigger.entity", "trigger.tool",
                 "trigger.overrideDrops", "pools", "hooks", "hooks.beforeRollAction", "hooks.afterRollAction", "hooks.deniedRollAction");
@@ -1092,6 +1094,9 @@ public class ReSyncJsonResourceStorage {
     }
 
     private void validate(String type, JsonObject value) {
+        if (ReSyncResourceCatalog.HISTORY_TYPE_DEFINITION.equals(type)) {
+            HistoryTypeDefinition.from(value);
+        }
         if (ReSyncResourceCatalog.SCHEDULE_DEFINITION.equals(type)) {
             ScheduleDefinition.from(value, id(value));
         }

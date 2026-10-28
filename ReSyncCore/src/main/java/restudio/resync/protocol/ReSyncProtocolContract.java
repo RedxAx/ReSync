@@ -585,6 +585,13 @@ public final class ReSyncProtocolContract {
         )
         ),
         new ResourceContract(
+            "history_type_definition",
+            "History Type",
+            "Players/History Types",
+            true,
+            null
+        ),
+        new ResourceContract(
             "loot_table",
             "Loot Table",
             "Content/Loot Tables",

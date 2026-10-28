@@ -40,6 +40,9 @@ import restudio.resync.flow.handler.NodeHandler;
 import restudio.resync.flow.util.TextFormatter;
 import restudio.resync.network.paper.PaperPlayerDataMutationAdmission;
 import restudio.resync.modules.AdvancementModule;
+import restudio.resync.player.PlayerTrackingService;
+import restudio.resync.player.HistoryTypeRegistry;
+import restudio.resync.player.HistoryTypeDefinition;
 
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -54,6 +57,8 @@ import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
 public class PlayerActionHandler implements NodeHandler, Listener {
+    private final PlayerTrackingService history;
+    private final HistoryTypeRegistry historyTypes;
     private final Map<String, BiConsumer<FlowContext, FlowNode>> operations = new ConcurrentHashMap<>();
     private final ParticleHandler particleHandler = new ParticleHandler();
     private final ItemAttributeSchemaService itemComponents = new ItemAttributeSchemaService();
@@ -65,6 +70,12 @@ public class PlayerActionHandler implements NodeHandler, Listener {
     }
 
     public PlayerActionHandler() {
+        this(null, null);
+    }
+
+    public PlayerActionHandler(PlayerTrackingService history, HistoryTypeRegistry historyTypes) {
+        this.history = history;
+        this.historyTypes = historyTypes;
         ReSync plugin = ReSync.getInstance();
         if (plugin != null) Bukkit.getPluginManager().registerEvents(this, plugin);
         operations.put("get_player_info", (ctx, node) -> {
@@ -75,6 +86,25 @@ public class PlayerActionHandler implements NodeHandler, Listener {
             ctx.setOutput(node, "health", target.getHealth());
             ctx.setOutput(node, "location", target.getLocation());
             ctx.setOutput(node, "is_op", target.isOp());
+        });
+
+        operations.put("player_log_history", (ctx, node) -> {
+            if (this.history == null || this.historyTypes == null) throw new IllegalStateException("Player history is unavailable");
+            Player target = ctx.getInputValue(node, "target", Player.class, null);
+            if (target == null) throw new IllegalArgumentException("Player is required");
+            String historyType = ctx.getInputValue(node, "history_type", String.class, "");
+            String message = ctx.getInputValue(node, "message", String.class, "");
+            if (historyType == null || historyType.isBlank()) throw new IllegalArgumentException("Select a History Type");
+            if (message == null || message.isBlank() || message.length() > 512) {
+                throw new IllegalArgumentException("Message must contain 1 to 512 characters");
+            }
+            UUID playerId = target.getUniqueId();
+            String playerName = target.getName();
+            ctx.runAsyncBeforeContinuation(() -> {
+                HistoryTypeDefinition type = this.historyTypes.resolve(historyType);
+                Map<String, Object> data = Map.of("historyTypeId", type.id(), "historyTypeName", type.displayName(), "message", message);
+                this.history.recordEvent(playerId, playerName, "flow", "custom", "history", data);
+            });
         });
 
         operations.put("player_message", (ctx, node) -> {

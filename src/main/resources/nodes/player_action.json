@@ -1,5 +1,101 @@
 [
   {
+    "id": "player.log_history",
+    "displayName": "Log Player History",
+    "description": "Saves a message under a selected History Type in the player's recorded history. Continues after the record is saved.",
+    "domain": "player",
+    "family": "actions",
+    "lifecycle": "active",
+    "handlerCapability": "player.action",
+    "selectorIntent": "player-action",
+    "inspectorIntent": "player-action",
+    "owner": "restudio.resync",
+    "category": "PLAYER",
+    "schemaVersion": 2,
+    "kind": "ACTION",
+    "tags": [
+      "player",
+      "actions",
+      "history",
+      "log",
+      "custom",
+      "event"
+    ],
+    "examples": [
+      "Connect this node after granting a power. Select the Power Granted History Type and set Message to Received Fire Resistance, then continue from Flow."
+    ],
+    "handler": "PlayerActionHandler",
+    "handlerConfig": {
+      "operation": "player_log_history"
+    },
+    "migrationMapping": {
+      "sourceSchemaVersion": 1,
+      "targetSchemaVersion": 2,
+      "complete": true,
+      "pins": [
+        {"direction": "input", "source": "flow", "target": "flow"},
+        {"direction": "input", "source": "target", "target": "target"},
+        {"direction": "input", "source": "event_type", "target": "history_type"},
+        {"direction": "input", "source": "message", "target": "message"},
+        {"direction": "output", "source": "output_flow", "target": "output_flow"}
+      ]
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "pinType": "FLOW",
+        "dataType": "execution",
+        "description": "Records the history event when execution reaches this node.",
+        "direction": "input"
+      },
+      {
+        "id": "target",
+        "displayName": "Player",
+        "name": "target",
+        "pinType": "DATA",
+        "dataType": "player",
+        "description": "Player whose history receives the event.",
+        "direction": "input",
+        "optional": false
+      },
+      {
+        "id": "history_type",
+        "displayName": "History Type",
+        "name": "history_type",
+        "pinType": "DATA",
+        "dataType": "string",
+        "widget": "SEARCHABLE_LIST",
+        "optionsSource": "server:resync:history_type_definition",
+        "description": "Selects an existing History Type, such as Power Granted. Missing or deleted types fail and must be selected again.",
+        "direction": "input",
+        "optional": false
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "pinType": "DATA",
+        "dataType": "string",
+        "description": "Required recorded message, such as Received Fire Resistance. Use at most 512 characters. Line breaks are allowed.",
+        "direction": "input",
+        "optional": false
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "pinType": "FLOW",
+        "dataType": "execution",
+        "description": "Continues after the player's history record is saved.",
+        "direction": "output"
+      }
+    ]
+  },
+  {
     "id": "give_item",
     "displayName": "Give Item",
     "description": "Creates a stack of the selected material and adds the complete amount to a player's inventory. Amount must fit the material's stack limit and sufficient storage space must be available.",

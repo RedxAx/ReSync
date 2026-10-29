@@ -2162,15 +2162,15 @@ public class WorldManagementManager implements WorldManagementService, Listener,
         if (trackingService == null || player == null || player.getWorld() == null) {
             return;
         }
+        long now = System.currentTimeMillis();
+        if (!force && now - facetUpdates.getOrDefault(player.getUniqueId(), 0L) < FACET_UPDATE_INTERVAL_MS) {
+            return;
+        }
         EventMutationScope mutation = beginEventMutation("updatePlayerFacet", List.of(player.getWorld().getName()));
         if (mutation == null) {
             return;
         }
         try (mutation) {
-            long now = System.currentTimeMillis();
-            if (!force && now - facetUpdates.getOrDefault(player.getUniqueId(), 0L) < FACET_UPDATE_INTERVAL_MS) {
-                return;
-            }
             Location location = player.getLocation();
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("world", player.getWorld().getName());

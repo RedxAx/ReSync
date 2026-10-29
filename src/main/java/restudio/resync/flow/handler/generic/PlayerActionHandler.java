@@ -104,7 +104,7 @@ public class PlayerActionHandler implements NodeHandler, Listener {
             ctx.runAsyncBeforeContinuation(() -> {
                 HistoryTypeDefinition type = this.historyTypes.resolve(historyType);
                 Map<String, Object> data = Map.of("historyTypeId", type.id(), "historyTypeName", type.displayName(), "message", message);
-                this.history.recordEvent(playerId, playerName, "flow", "custom", "history", data);
+                this.history.recordEventAsync(playerId, playerName, "flow", "custom", "history", data).toCompletableFuture().join();
             });
         });
 

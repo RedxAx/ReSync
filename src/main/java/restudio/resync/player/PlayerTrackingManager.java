@@ -16,13 +16,18 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -38,13 +43,23 @@ import java.util.function.Consumer;
 public class PlayerTrackingManager implements PlayerTrackingService {
     private static final int MAX_RECENT_EVENTS = 250;
     private static final int MAX_SESSIONS = 100;
+    private static final int MAX_PENDING = 1024;
+    private static final int MAX_PENDING_FACETS = 64;
+    private final Object workLock = new Object();
+    private final Map<UUID, PendingFacets> pendingFacets = new LinkedHashMap<>();
+    private final Deque<PendingChange> pendingChanges = new ArrayDeque<>();
+    private final Map<UUID, Integer> queuedPlayers = new LinkedHashMap<>();
+    private final Set<CompletableFuture<Void>> historyAdmissions = new LinkedHashSet<>();
+    private final AtomicBoolean writesScheduled = new AtomicBoolean();
+    private long persistenceGeneration;
+    private boolean writesClosed;
     private volatile Path dossierDirectory;
     private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
-    private final Map<UUID, PlayerDossier> dossiers = new ConcurrentHashMap<>();
+    private final Map<UUID, Stored> dossiers = new ConcurrentHashMap<>();
     private final Map<UUID, PlayerHistoryArchive.Document> pendingHistory = new ConcurrentHashMap<>();
     private final PlayerHistoryArchive historyArchive;
-    private final Executor historyExecutor;
-    private final ScheduledExecutorService historyScheduler;
+    private final Executor persistenceExecutor;
+    private final ScheduledExecutorService persistenceScheduler;
     private final AtomicBoolean historyScheduled = new AtomicBoolean();
     private final AtomicLong historyVersion = new AtomicLong();
     private final Object historyBarrierLock = new Object();
@@ -71,12 +86,12 @@ public class PlayerTrackingManager implements PlayerTrackingService {
         this(dataRoot, historyDirectory, Runnable::run);
     }
 
-    public PlayerTrackingManager(Path dataRoot, Path historyDirectory, Executor historyExecutor) {
+    public PlayerTrackingManager(Path dataRoot, Path historyDirectory, Executor persistenceExecutor) {
         Path scope = MigrationPaths.requirePath(dataRoot, "dataRoot");
         this.dossierDirectory = scope.resolve("player-dossiers").toAbsolutePath().normalize();
         this.historyArchive = new PlayerHistoryArchive(historyDirectory);
-        this.historyExecutor = Objects.requireNonNull(historyExecutor);
-        this.historyScheduler = historyExecutor instanceof ScheduledExecutorService scheduler ? scheduler : null;
+        this.persistenceExecutor = Objects.requireNonNull(persistenceExecutor);
+        this.persistenceScheduler = persistenceExecutor instanceof ScheduledExecutorService scheduler ? scheduler : null;
         ensureDirectory();
         recoverPersistence();
         loadAll();
@@ -98,10 +113,13 @@ public class PlayerTrackingManager implements PlayerTrackingService {
     public synchronized void flushPersistence() throws IOException {
         persistenceFence.writeLock().lock();
         try {
+            closeWrites();
+            flushPending();
             requireDossierDirectory();
             flushHistory();
             StorageSafety.forceDirectory(dossierDirectory);
         } finally {
+            openWrites();
             persistenceFence.writeLock().unlock();
         }
     }
@@ -109,6 +127,8 @@ public class PlayerTrackingManager implements PlayerTrackingService {
     public void quiescePersistence() {
         persistenceFence.writeLock().lock();
         try {
+            closeWrites();
+            flushPending();
             flushHistory();
             persistenceState = PersistenceState.QUIESCED;
         } catch (IOException failure) {
@@ -122,8 +142,10 @@ public class PlayerTrackingManager implements PlayerTrackingService {
         persistenceFence.writeLock().lock();
         try {
             healthCheckPersistenceLocked();
+            flushPending();
             flushHistory();
             persistenceState = PersistenceState.OPEN;
+            openWrites();
         } finally {
             persistenceFence.writeLock().unlock();
         }
@@ -135,14 +157,18 @@ public class PlayerTrackingManager implements PlayerTrackingService {
             if (persistenceState != PersistenceState.QUIESCED) {
                 throw new IOException("Player dossier persistence must be quiesced before rebind");
             }
+            synchronized (workLock) {
+                if (!pendingFacets.isEmpty() || !pendingChanges.isEmpty()) throw new IOException("Player Writes Must Drain Before Rebind");
+            }
             flushHistory();
             Path candidate = requireDossierDirectory(candidateDossierRoot, "player dossier rebind root");
             Loaded loaded = readDossiers(candidate);
             dossierDirectory = candidate;
             dossiers.clear();
-            dossiers.putAll(loaded.dossiers());
+            loaded.dossiers().forEach((id, dossier) -> dossiers.put(id, new Stored(dossier, Map.of(), 0)));
             pendingHistory.clear();
             pendingHistory.putAll(loaded.pending());
+            persistenceGeneration++;
         } finally {
             persistenceFence.writeLock().unlock();
         }
@@ -162,10 +188,8 @@ public class PlayerTrackingManager implements PlayerTrackingService {
         persistenceFence.readLock().lock();
         try {
             List<PlayerDossier> copies = new ArrayList<>();
-            for (PlayerDossier dossier : dossiers.values()) {
-                synchronized (dossier) {
-                    copies.add(dossier.copy());
-                }
+            for (Stored stored : dossiers.values()) {
+                copies.add(stored.dossier().copy());
             }
             copies.sort(Comparator.comparing(PlayerDossier::getPlayerName, String.CASE_INSENSITIVE_ORDER));
             return copies;
@@ -178,13 +202,11 @@ public class PlayerTrackingManager implements PlayerTrackingService {
     public PlayerDossier getDossier(UUID playerId) {
         persistenceFence.readLock().lock();
         try {
-            PlayerDossier dossier = dossiers.get(playerId);
-            if (dossier == null) {
+            Stored stored = dossiers.get(playerId);
+            if (stored == null) {
                 return null;
             }
-            synchronized (dossier) {
-                return dossier.copy();
-            }
+            return stored.dossier().copy();
         } finally {
             persistenceFence.readLock().unlock();
         }
@@ -195,11 +217,20 @@ public class PlayerTrackingManager implements PlayerTrackingService {
         if (player == null) {
             return;
         }
-        update(player.getUniqueId(), player.getName(), dossier -> {
-            long now = System.currentTimeMillis();
+        update(player.getUniqueId(), player.getName(), online(source, System.currentTimeMillis()), "playerOnline", true);
+    }
+
+    @Override
+    public CompletionStage<Void> markOnlineAsync(Player player, String source) {
+        if (player == null) return CompletableFuture.completedFuture(null);
+        return enqueue(player.getUniqueId(), player.getName(), online(source, System.currentTimeMillis()), "playerOnline", true);
+    }
+
+    private Consumer<PlayerDossier> online(String source, long now) {
+        return dossier -> {
             dossier.setOnline(true);
             dossier.setLastSeenAt(now);
-            if (dossier.getFirstSeenAt() <= 0) {
+            if (dossier.getFirstSeenAt() <= 0 || dossier.getFirstSeenAt() > now) {
                 dossier.setFirstSeenAt(now);
             }
             PlayerSessionRecord current = dossier.getActiveSession();
@@ -210,7 +241,7 @@ public class PlayerTrackingManager implements PlayerTrackingService {
                 session.setStartedAt(now);
                 dossier.setActiveSession(session);
             }
-        }, "playerOnline", true);
+        };
     }
 
     @Override
@@ -218,8 +249,16 @@ public class PlayerTrackingManager implements PlayerTrackingService {
         if (playerId == null) {
             return;
         }
-        update(playerId, playerName, dossier -> {
-            long now = System.currentTimeMillis();
+        update(playerId, playerName, offline(source, System.currentTimeMillis()), "playerOffline", true);
+    }
+
+    @Override
+    public CompletionStage<Void> markOfflineAsync(UUID playerId, String playerName, String source) {
+        return enqueue(playerId, playerName, offline(source, System.currentTimeMillis()), "playerOffline", true);
+    }
+
+    private Consumer<PlayerDossier> offline(String source, long now) {
+        return dossier -> {
             dossier.setOnline(false);
             dossier.setLastSeenAt(now);
             PlayerSessionRecord session = dossier.getActiveSession();
@@ -234,7 +273,7 @@ public class PlayerTrackingManager implements PlayerTrackingService {
                 trimSessions(dossier);
             }
             dossier.setActiveSession(null);
-        }, "playerOffline", true);
+        };
     }
 
     @Override
@@ -242,29 +281,74 @@ public class PlayerTrackingManager implements PlayerTrackingService {
         if (playerId == null) {
             return;
         }
-        update(playerId, playerName, dossier -> {
-            long now = System.currentTimeMillis();
+        update(playerId, playerName, event(moduleId, category, type, data), category + ':' + type, true);
+    }
+
+    @Override
+    public CompletionStage<Void> recordEventAsync(UUID playerId, String playerName, String moduleId, String category,
+                                                 String type, Map<String, Object> data) {
+        if (playerId == null) return CompletableFuture.completedFuture(null);
+        return enqueue(playerId, playerName, event(moduleId, category, type, data), category + ':' + type, true);
+    }
+
+    private Consumer<PlayerDossier> event(String moduleId, String category, String type, Map<String, Object> data) {
+        long now = System.currentTimeMillis();
+        PlayerEventRecord event = new PlayerEventRecord();
+        event.setEventId(UUID.randomUUID().toString());
+        event.setTimestamp(now);
+        event.setModuleId(moduleId);
+        event.setCategory(category);
+        event.setType(type);
+        event.setData(data == null ? Map.of() : data);
+        return dossier -> {
             dossier.setLastSeenAt(now);
-            if (dossier.getFirstSeenAt() <= 0) {
+            if (dossier.getFirstSeenAt() <= 0 || dossier.getFirstSeenAt() > now) {
                 dossier.setFirstSeenAt(now);
             }
-            PlayerEventRecord event = new PlayerEventRecord();
-            event.setEventId(UUID.randomUUID().toString());
-            event.setTimestamp(now);
-            event.setModuleId(moduleId);
-            event.setCategory(category);
-            event.setType(type);
-            event.setData(data == null ? Map.of() : data);
             dossier.getRecentEvents().add(0, event);
             while (dossier.getRecentEvents().size() > MAX_RECENT_EVENTS) {
                 dossier.getRecentEvents().remove(dossier.getRecentEvents().size() - 1);
             }
-        }, category + ':' + type, true);
+        };
     }
 
     @Override
     public void upsertFacet(UUID playerId, String playerName, String facetId, String moduleId, Map<String, Object> data) {
         upsertFacet(playerId, playerName, facetId, moduleId, null, data);
+    }
+
+    @Override
+    public CompletionStage<Void> upsertFacetAsync(UUID playerId, String playerName, String facetId, String moduleId,
+                                                 Map<String, Object> data) {
+        if (playerId == null || facetId == null || facetId.isBlank()) return CompletableFuture.completedFuture(null);
+        PlayerFacetState facet = new PlayerFacetState();
+        facet.setFacetId(facetId);
+        facet.setModuleId(moduleId);
+        facet.setUpdatedAt(System.currentTimeMillis());
+        facet.setData(data == null ? Map.of() : data);
+        PendingFacets pending;
+        try {
+            synchronized (workLock) {
+                requirePersistenceOpen();
+                if (writesClosed) throw new IllegalStateException("Player Facet Persistence Is Draining");
+                pending = pendingFacets.get(playerId);
+                if (pending == null) {
+                    if (pendingFacets.size() >= MAX_PENDING) throw new IllegalStateException("Player Facet Queue Is Full");
+                    pending = new PendingFacets(dossierDirectory, persistenceGeneration);
+                    pendingFacets.put(playerId, pending);
+                }
+                if (!pending.facets.containsKey(facetId) && pending.facets.size() >= MAX_PENDING_FACETS) {
+                    throw new IllegalStateException("Player Facet Queue Is Full");
+                }
+                pending.playerName = playerName;
+                pending.reason = "facet:" + facetId;
+                pending.facets.put(facetId, facet);
+            }
+        } catch (RuntimeException failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+        scheduleWrites();
+        return pending.result.copy();
     }
 
     @Override
@@ -292,6 +376,41 @@ public class PlayerTrackingManager implements PlayerTrackingService {
     }
 
     @Override
+    public CompletionStage<Void> removeFacetAsync(UUID playerId, String facetId) {
+        if (facetId == null || facetId.isBlank()) return CompletableFuture.completedFuture(null);
+        return enqueue(playerId, null, dossier -> dossier.getFacets().remove(facetId), "facetRemoved:" + facetId, false);
+    }
+
+    private CompletionStage<Void> enqueue(UUID playerId, String playerName, Consumer<PlayerDossier> mutator,
+                                          String reason, boolean historical) {
+        if (playerId == null) return CompletableFuture.completedFuture(null);
+        PendingChange change;
+        try {
+            synchronized (workLock) {
+                requirePersistenceOpen();
+                if (writesClosed) throw new IllegalStateException("Player Persistence Is Draining");
+                if (pendingChanges.size() >= MAX_PENDING) throw new IllegalStateException("Player Write Queue Is Full");
+                change = new PendingChange(playerId, playerName, mutator, reason, historical, dossierDirectory,
+                    persistenceGeneration, pendingFacets.remove(playerId), new CompletableFuture<>());
+                pendingChanges.addLast(change);
+                queuedPlayers.merge(playerId, 1, Integer::sum);
+                if (historical) {
+                    historyAdmissions.add(change.result());
+                    change.result().whenComplete((ignored, failure) -> {
+                        synchronized (workLock) {
+                            historyAdmissions.remove(change.result());
+                        }
+                    });
+                }
+            }
+        } catch (RuntimeException failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+        scheduleWrites();
+        return change.result().copy();
+    }
+
+    @Override
     public void addListener(PlayerTrackingListener listener) {
         if (listener != null) {
             listeners.add(listener);
@@ -304,29 +423,196 @@ public class PlayerTrackingManager implements PlayerTrackingService {
     }
 
     private void update(UUID playerId, String playerName, Consumer<PlayerDossier> mutator, String reason, boolean historical) {
+        update(playerId, playerName, mutator, reason, historical, false);
+    }
+
+    private void update(UUID playerId, String playerName, Consumer<PlayerDossier> mutator, String reason,
+                        boolean historical, boolean facetsOnly) {
+        update(playerId, playerName, mutator, reason, historical, facetsOnly, null);
+    }
+
+    private void update(UUID playerId, String playerName, Consumer<PlayerDossier> mutator, String reason,
+                        boolean historical, boolean facetsOnly, PendingChange change) {
         PlayerDossier snapshot;
+        PendingFacets[] admitted = new PendingFacets[1];
         persistenceFence.readLock().lock();
+        boolean locked = true;
         try {
-            requirePersistenceOpen();
-            snapshot = dossiers.compute(playerId, (id, current) -> {
-                PlayerDossier candidate = current == null ? createDossier(id) : current.copy();
+            if (!persistenceFence.isWriteLockedByCurrentThread() || !facetsOnly && change == null) requirePersistenceOpen();
+            if (change != null) {
+                synchronized (workLock) {
+                    if (pendingChanges.peekFirst() != change) return;
+                    pendingChanges.removeFirst();
+                    queuedPlayers.computeIfPresent(playerId, (id, count) -> count == 1 ? null : count - 1);
+                }
+                if (change.generation() != persistenceGeneration || !change.root().equals(dossierDirectory)) {
+                    throw new IllegalStateException("Player Persistence Root Changed");
+                }
+            }
+            Stored committed = dossiers.compute(playerId, (id, current) -> {
+                PendingFacets facets;
+                synchronized (workLock) {
+                    if (facetsOnly && queuedPlayers.containsKey(id)) return current;
+                    facets = change == null ? pendingFacets.remove(id) : change.facets();
+                }
+                admitted[0] = facets;
+                if (facetsOnly && facets == null) return current;
+                if (facets != null && (facets.generation != persistenceGeneration || !facets.root.equals(dossierDirectory))) {
+                    throw new IllegalStateException("Player Facet Persistence Root Changed");
+                }
+                PlayerDossier candidate = current == null ? createDossier(id)
+                    : historical ? current.dossier().copy() : current.dossier().copyForFacets();
+                if (facets != null) {
+                    candidate.getFacets().putAll(facets.facets);
+                    if (facets.playerName != null && !facets.playerName.isBlank()) candidate.setPlayerName(facets.playerName);
+                }
                 if (playerName != null && !playerName.isBlank()) {
                     candidate.setPlayerName(playerName);
                 }
                 mutator.accept(candidate);
                 PlayerHistoryArchive.Document pending = historical ? PlayerHistoryArchive.pending(candidate, pendingHistory.get(id)) : pendingHistory.get(id);
-                save(candidate, pending);
+                long revision = current == null ? 1 : Math.incrementExact(current.revision());
+                Map<String, String> encoded = save(candidate, pending, historical ? null : current);
                 if (pending != null) {
                     pendingHistory.put(id, pending);
                     if (historical) historyVersion.incrementAndGet();
                 }
-                return candidate;
-            }).copy();
-        } finally {
+                return new Stored(candidate, encoded, revision);
+            });
+            snapshot = committed == null || facetsOnly && admitted[0] == null || listeners.isEmpty() ? null : committed.dossier().copy();
+        } catch (RuntimeException | Error failure) {
             persistenceFence.readLock().unlock();
+            locked = false;
+            if (admitted[0] != null) admitted[0].result.completeExceptionally(failure);
+            else if (change != null && change.facets() != null) change.facets().result.completeExceptionally(failure);
+            if (change != null) change.result().completeExceptionally(failure);
+            throw failure;
+        } finally {
+            if (locked) persistenceFence.readLock().unlock();
         }
+        if (admitted[0] != null) admitted[0].result.complete(null);
+        if (change != null) change.result().complete(null);
         if (historical) scheduleHistory();
-        notifyListeners(PlayerTrackingUpdate.delta(reason, snapshot));
+        if (snapshot != null) notifyListeners(PlayerTrackingUpdate.delta(facetsOnly ? admitted[0].reason : reason, snapshot));
+    }
+
+    private void scheduleWrites() {
+        synchronized (workLock) {
+            if (writesClosed || pendingFacets.isEmpty() && pendingChanges.isEmpty() || !writesScheduled.compareAndSet(false, true)) return;
+        }
+        try {
+            persistenceExecutor.execute(() -> writePending(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
+        } catch (RuntimeException failure) {
+            writesScheduled.set(false);
+            failWrites(failure);
+        }
+    }
+
+    private void writePending(long deadline) {
+        if (!persistenceFence.readLock().tryLock()) {
+            try {
+                if (persistenceScheduler == null || System.nanoTime() >= deadline) throw new IllegalStateException("Player Persistence Is Busy");
+                persistenceScheduler.schedule(() -> writePending(deadline), 10, TimeUnit.MILLISECONDS);
+            } catch (RuntimeException failure) {
+                writesScheduled.set(false);
+                failWrites(failure);
+            }
+            return;
+        }
+        persistenceFence.readLock().unlock();
+        try {
+            if (persistenceState != PersistenceState.OPEN) return;
+            for (int count = 0; count < 64; count++) {
+                PendingChange change = nextChange();
+                if (change != null && (count % 8 != 7 || nextFacetPlayer() == null)) {
+                    try {
+                        update(change.playerId(), change.playerName(), change.mutator(), change.reason(), change.historical(), false, change);
+                    } catch (RuntimeException failure) {
+                        Log.warn("Player Save Failed For " + change.playerId() + ": " + failure.getMessage());
+                    }
+                    continue;
+                }
+                UUID playerId = nextFacetPlayer();
+                if (playerId == null) return;
+                try {
+                    update(playerId, null, dossier -> {}, "facets", false, true);
+                } catch (RuntimeException failure) {
+                    Log.warn("Player Facet Save Failed For " + playerId + ": " + failure.getMessage());
+                }
+            }
+        } finally {
+            writesScheduled.set(false);
+            scheduleWrites();
+        }
+    }
+
+    private UUID nextFacetPlayer() {
+        synchronized (workLock) {
+            return pendingFacets.keySet().stream().filter(id -> !queuedPlayers.containsKey(id)).findFirst().orElse(null);
+        }
+    }
+
+    private void flushPending() {
+        PendingChange change;
+        while ((change = nextChange()) != null) {
+            update(change.playerId(), change.playerName(), change.mutator(), change.reason(), change.historical(), false, change);
+        }
+        UUID playerId;
+        while ((playerId = nextFacetPlayer()) != null) update(playerId, null, dossier -> {}, "facets", false, true);
+    }
+
+    private PendingChange nextChange() {
+        synchronized (workLock) {
+            return pendingChanges.peekFirst();
+        }
+    }
+
+    private void closeWrites() {
+        synchronized (workLock) {
+            writesClosed = true;
+        }
+    }
+
+    private void openWrites() {
+        synchronized (workLock) {
+            writesClosed = persistenceState != PersistenceState.OPEN;
+        }
+        scheduleWrites();
+    }
+
+    private void failWrites(Throwable failure) {
+        List<PendingFacets> failed;
+        List<PendingChange> changes;
+        synchronized (workLock) {
+            failed = List.copyOf(pendingFacets.values());
+            pendingFacets.clear();
+            changes = List.copyOf(pendingChanges);
+            pendingChanges.clear();
+            queuedPlayers.clear();
+        }
+        failed.forEach(pending -> pending.result.completeExceptionally(failure));
+        changes.forEach(change -> {
+            if (change.facets() != null) change.facets().result.completeExceptionally(failure);
+            change.result().completeExceptionally(failure);
+        });
+    }
+
+    private record PendingChange(UUID playerId, String playerName, Consumer<PlayerDossier> mutator, String reason,
+                                  boolean historical, Path root, long generation, PendingFacets facets, CompletableFuture<Void> result) {
+    }
+
+    private static final class PendingFacets {
+        private final Path root;
+        private final long generation;
+        private final Map<String, PlayerFacetState> facets = new LinkedHashMap<>();
+        private final CompletableFuture<Void> result = new CompletableFuture<>();
+        private String playerName;
+        private String reason;
+
+        private PendingFacets(Path root, long generation) {
+            this.root = root;
+            this.generation = generation;
+        }
     }
 
     private PlayerDossier createDossier(UUID playerId) {
@@ -386,16 +672,17 @@ public class PlayerTrackingManager implements PlayerTrackingService {
                 throw new IOException("Player dossier file id does not match its player id: " + fileName);
             }
             PlayerHistoryArchive.Document pending = PlayerHistoryArchive.readPending(encoded.get("_historyPending"), fileId);
-            normalizeLoadedDossier(dossier);
+            boolean changed = normalizeLoadedDossier(dossier);
             if (dossier.isOnline()) {
                 dossier.setOnline(false);
+                changed = true;
             }
-            closeStaleSession(dossier);
+            changed |= closeStaleSession(dossier);
             UUID playerId = UUID.fromString(dossier.getPlayerId());
             pending = PlayerHistoryArchive.pending(dossier, pending);
-            save(dossier, pending);
+            Map<String, String> fields = changed ? save(dossier, pending, null) : Map.of();
             pendingHistory.put(playerId, pending);
-            dossiers.put(playerId, dossier);
+            dossiers.put(playerId, new Stored(dossier, fields, 0));
         } catch (Exception e) {
             Log.warn("Failed to load dossier " + path.getFileName() + ": " + e.getMessage());
         }
@@ -453,15 +740,45 @@ public class PlayerTrackingManager implements PlayerTrackingService {
         return true;
     }
 
-    private void save(PlayerDossier dossier, PlayerHistoryArchive.Document pending) {
+    private Map<String, String> save(PlayerDossier dossier, PlayerHistoryArchive.Document pending, Stored previous) {
         try {
             Path path = StorageSafety.jsonFile(dossierDirectory, dossier.getPlayerId());
-            JsonObject encoded = gson.toJsonTree(dossier).getAsJsonObject();
-            if (pending != null) encoded.add("_historyPending", gson.toJsonTree(pending));
-            StorageSafety.writeUtf8AtomicStrict(path, gson.toJson(encoded));
+            Map<String, String> fields;
+            if (previous == null || previous.fields().isEmpty()) {
+                fields = encode(dossier, pending);
+            } else {
+                Map<String, String> changed = new LinkedHashMap<>(previous.fields());
+                changed.put("playerName", gson.toJson(dossier.getPlayerName()));
+                changed.put("facets", gson.toJson(dossier.getFacets()).replace("\n", "\n  "));
+                if (pending == null) changed.remove("_historyPending");
+                else if (!changed.containsKey("_historyPending")) changed.put("_historyPending", gson.toJson(pending).replace("\n", "\n  "));
+                fields = Collections.unmodifiableMap(changed);
+            }
+            StringBuilder json = new StringBuilder("{\n");
+            boolean first = true;
+            for (Map.Entry<String, String> field : fields.entrySet()) {
+                if (!first) json.append(",\n");
+                json.append("  ").append(gson.toJson(field.getKey())).append(": ")
+                    .append(field.getValue());
+                first = false;
+            }
+            json.append("\n}");
+            StorageSafety.writeUtf8AtomicStrict(path, json.toString());
+            return fields;
         } catch (IOException | IllegalArgumentException exception) {
             throw new IllegalStateException("Failed to save player history: " + dossier.getPlayerId(), exception);
         }
+    }
+
+    private Map<String, String> encode(PlayerDossier dossier, PlayerHistoryArchive.Document pending) {
+        JsonObject encoded = gson.toJsonTree(dossier).getAsJsonObject();
+        if (pending != null) encoded.add("_historyPending", gson.toJsonTree(pending));
+        Map<String, String> fields = new LinkedHashMap<>();
+        encoded.entrySet().forEach(field -> fields.put(field.getKey(), gson.toJson(field.getValue()).replace("\n", "\n  ")));
+        return Collections.unmodifiableMap(fields);
+    }
+
+    private record Stored(PlayerDossier dossier, Map<String, String> fields, long revision) {
     }
 
     private void publishHistory(UUID playerId, PlayerHistoryArchive.Document pending) {
@@ -477,7 +794,7 @@ public class PlayerTrackingManager implements PlayerTrackingService {
     private void scheduleHistory() {
         if (pendingHistory.isEmpty() || !historyScheduled.compareAndSet(false, true)) return;
         try {
-            historyExecutor.execute(this::writeHistory);
+            persistenceExecutor.execute(this::writeHistory);
         } catch (RuntimeException failure) {
             historyScheduled.set(false);
             Log.warn("Player history archive is pending: " + failure.getMessage());
@@ -486,6 +803,15 @@ public class PlayerTrackingManager implements PlayerTrackingService {
 
     @Override
     public CompletionStage<Void> historyReady() {
+        CompletableFuture<?>[] admitted;
+        synchronized (workLock) {
+            admitted = historyAdmissions.toArray(CompletableFuture[]::new);
+        }
+        if (admitted.length == 0) return historyReadyCommitted();
+        return CompletableFuture.allOf(admitted).thenCompose(ignored -> historyReadyCommitted());
+    }
+
+    private CompletionStage<Void> historyReadyCommitted() {
         HistoryBarrier selected;
         boolean schedule = false;
         long version = historyVersion.get();
@@ -508,7 +834,7 @@ public class PlayerTrackingManager implements PlayerTrackingService {
     }
 
     private void scheduleHistoryBarrier(HistoryBarrier barrier) {
-        try { historyExecutor.execute(() -> writeHistoryBarrier(barrier)); }
+        try { persistenceExecutor.execute(() -> writeHistoryBarrier(barrier)); }
         catch (RuntimeException failure) { finishHistoryBarrier(barrier, failure); }
     }
 
@@ -523,8 +849,8 @@ public class PlayerTrackingManager implements PlayerTrackingService {
         try {
             writeLocked = persistenceFence.writeLock().tryLock();
             if (!writeLocked) {
-                if (historyScheduler != null && System.nanoTime() < barrier.deadline) {
-                    historyScheduler.schedule(() -> writeHistoryBarrier(barrier), 10, TimeUnit.MILLISECONDS);
+                if (persistenceScheduler != null && System.nanoTime() < barrier.deadline) {
+                    persistenceScheduler.schedule(() -> writeHistoryBarrier(barrier), 10, TimeUnit.MILLISECONDS);
                     return;
                 }
                 throw new IOException("History Archive Is Busy");

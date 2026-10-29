@@ -50,6 +50,21 @@ public class PlayerDossier {
         return copy;
     }
 
+    PlayerDossier copyForFacets() {
+        PlayerDossier copy = new PlayerDossier();
+        copy.playerId = playerId;
+        copy.playerName = playerName;
+        copy.online = online;
+        copy.firstSeenAt = firstSeenAt;
+        copy.lastSeenAt = lastSeenAt;
+        copy.totalPlayTimeMs = totalPlayTimeMs;
+        copy.activeSession = activeSession;
+        copy.sessions = sessions;
+        copy.recentEvents = recentEvents;
+        copy.facets = new LinkedHashMap<>(facets);
+        return copy;
+    }
+
     static Map<String, Object> copyData(Map<String, Object> data) {
         Map<String, Object> copy = new LinkedHashMap<>();
         if (data != null) {

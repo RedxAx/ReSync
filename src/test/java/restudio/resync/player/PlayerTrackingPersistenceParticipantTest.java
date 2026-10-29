@@ -1,5 +1,6 @@
 package restudio.resync.player;
 
+import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import restudio.resync.migration.PersistenceOwnershipContext;
@@ -12,6 +13,10 @@ import java.util.UUID;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.ArrayDeque;
+import java.util.Queue;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -129,11 +134,64 @@ class PlayerTrackingPersistenceParticipantTest {
 
         assertThrows(IllegalStateException.class,
             () -> manager.recordEvent(playerId, "Unpublished", "test", "state", "after", null));
+        assertThrows(CompletionException.class,
+            () -> manager.upsertFacetAsync(playerId, "Unpublished", "location", "test", Map.of("x", 1))
+                .toCompletableFuture().join());
+        assertThrows(CompletionException.class,
+            () -> manager.recordEventAsync(playerId, "Unpublished", "test", "state", "after", null)
+                .toCompletableFuture().join());
 
         assertEquals("Committed", manager.getDossier(playerId).getPlayerName());
         assertEquals(1, manager.getDossier(playerId).getRecentEvents().size());
         assertEquals(0, updates.get());
         assertTrue(Files.readString(committed).contains("before"));
+    }
+
+    @Test
+    void queuedFacetsCommitTheLatestCopyAndDrainBeforeRebind() throws Exception {
+        Path source = Files.createDirectory(temporary.resolve("queued-source"));
+        Queue<Runnable> work = new ArrayDeque<>();
+        PlayerTrackingManager manager = new PlayerTrackingManager(source, temporary.resolve("history"), work::add);
+        UUID playerId = UUID.randomUUID();
+        manager.recordEvent(playerId, "Player", "test", "state", "before", null);
+        Path dossier = manager.getDossierDirectory().resolve(playerId + ".json");
+        String committed = Files.readString(dossier);
+        Map<String, Object> location = new LinkedHashMap<>(Map.of("x", 1));
+        CompletionStage<Void> first = manager.upsertFacetAsync(playerId, "Player", "location", "test", location);
+        location.put("x", 2);
+        CompletionStage<Void> latest = manager.upsertFacetAsync(playerId, "Player", "location", "test", location);
+        location.put("x", 99);
+        assertFalse(manager.getDossier(playerId).getFacets().containsKey("location"));
+        assertEquals(committed, Files.readString(dossier));
+        assertFalse(first.toCompletableFuture().isDone());
+        manager.quiescePersistence();
+        first.toCompletableFuture().join();
+        latest.toCompletableFuture().join();
+        assertEquals(2, manager.getDossier(playerId).getFacets().get("location").getData().get("x"));
+        assertTrue(Files.readString(manager.getDossierDirectory().resolve(playerId + ".json")).contains("\"x\": 2"));
+        assertEquals(1, JsonParser.parseString(Files.readString(dossier)).getAsJsonObject().getAsJsonArray("recentEvents").size());
+        Path replacement = Files.createDirectory(temporary.resolve("queued-replacement"));
+        PlayerTrackingManager other = new PlayerTrackingManager(replacement);
+        manager.rebindPersistence(other.getDossierDirectory());
+        manager.resumePersistence();
+        while (!work.isEmpty()) work.remove().run();
+        assertNull(manager.getDossier(playerId));
+        assertFalse(Files.exists(manager.getDossierDirectory().resolve(playerId + ".json")));
+        CompletionStage<Void> changed = manager.upsertFacetAsync(playerId, "Player", "location", "test", Map.of("x", 3));
+        manager.removeFacet(playerId, "location");
+        changed.toCompletableFuture().join();
+        while (!work.isEmpty()) work.remove().run();
+        assertFalse(manager.getDossier(playerId).getFacets().containsKey("location"));
+        CompletionStage<Void> removed = manager.removeFacetAsync(playerId, "location");
+        CompletionStage<Void> joined = manager.upsertFacetAsync(playerId, "Player", "location", "test", Map.of("x", 4));
+        CompletionStage<Void> event = manager.recordEventAsync(playerId, "Player", "test", "state", "first", null);
+        CompletionStage<Void> last = manager.recordEventAsync(playerId, "Player", "test", "state", "last", null);
+        CompletionStage<Void> history = manager.historyReady();
+        assertFalse(history.toCompletableFuture().isDone());
+        while (!work.isEmpty()) work.remove().run();
+        for (CompletionStage<Void> result : List.of(removed, joined, event, last, history)) result.toCompletableFuture().join();
+        assertEquals(4, manager.getDossier(playerId).getFacets().get("location").getData().get("x"));
+        assertEquals(List.of("last", "first"), manager.getDossier(playerId).getRecentEvents().stream().map(PlayerEventRecord::getType).toList());
     }
 
     @Test

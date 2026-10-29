@@ -124,6 +124,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletionStage;
 
 public class PlayerTrackingModule implements Module, Listener, PlayerTrackingListener, FlowExecutionListener {
     private static final ModuleMetadata METADATA = ModuleMetadata.of("playerTracking", "PlayerTracking", "player_tracking");
@@ -207,7 +208,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         Bukkit.getPluginManager().registerEvents(this, context.getPlugin());
         attachFlowExecutor(context.getService(FlowExecutor.class));
         for (Player player : Bukkit.getOnlinePlayers()) {
-            trackingService.markOnline(player, "bootstrap");
+            track(trackingService.markOnlineAsync(player, "bootstrap"));
         }
         for (PlayerDossier dossier : trackingService.getDossiers()) {
             UUID id = parsePlayerId(dossier.getPlayerId());
@@ -221,7 +222,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         running = false;
         lifecycle++;
         for (Player player : Bukkit.getOnlinePlayers()) {
-            trackingService.markOffline(player.getUniqueId(), player.getName(), "shutdown");
+            track(trackingService.markOfflineAsync(player.getUniqueId(), player.getName(), "shutdown"));
             sessionLinkService.unlinkPlayer(player.getUniqueId());
         }
         trackingService.removeListener(this);
@@ -493,6 +494,12 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         });
     }
 
+    private static void track(CompletionStage<Void> result) {
+        result.whenComplete((ignored, failure) -> {
+            if (failure != null) Log.warn("Player History Could Not Be Saved: " + failure.getMessage());
+        });
+    }
+
     private void onServer(Runnable action) {
         long ticket = lifecycle;
         if (!running) return;
@@ -515,22 +522,22 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         data.put("flowId", graph.getId());
         data.put("startNodeId", startNodeId);
         data.put("eventType", event != null ? event.getEventName() : null);
-        trackingService.recordEvent(player.getUniqueId(), player.getName(), getModuleId(), "flow", "execute", data);
+        track(trackingService.recordEventAsync(player.getUniqueId(), player.getName(), getModuleId(), "flow", "execute", data));
     }
 
     @EventHandler
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
-        trackingService.markOnline(player, "bukkit");
-        trackingService.recordEvent(player.getUniqueId(), player.getName(), getModuleId(), "state", "join", Map.of());
+        track(trackingService.markOnlineAsync(player, "bukkit"));
+        track(trackingService.recordEventAsync(player.getUniqueId(), player.getName(), getModuleId(), "state", "join", Map.of()));
         if (hasVisualWatch(player.getUniqueId())) visualStates.put(player.getUniqueId(), new VisualState());
     }
 
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
-        trackingService.recordEvent(player.getUniqueId(), player.getName(), getModuleId(), "state", "quit", Map.of());
-        trackingService.markOffline(player.getUniqueId(), player.getName(), "bukkit");
+        track(trackingService.recordEventAsync(player.getUniqueId(), player.getName(), getModuleId(), "state", "quit", Map.of()));
+        track(trackingService.markOfflineAsync(player.getUniqueId(), player.getName(), "bukkit"));
         sessionLinkService.unlinkPlayer(player.getUniqueId());
         visualStates.remove(player.getUniqueId());
     }
@@ -612,7 +619,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         if (!running) return;
         Map<String, Object> data = privacyPolicy.sanitizeChat(message, "", context.getConfig().getPlayerTracking().isCaptureChatText());
         if (channel != null && !channel.isBlank()) data.put("channel", channel);
-        trackingService.recordEvent(player.getUniqueId(), player.getName(), getModuleId(), "chat", "message", data);
+        track(trackingService.recordEventAsync(player.getUniqueId(), player.getName(), getModuleId(), "chat", "message", data));
     }
 
     private void forwardVisualChat(Player player, long acceptedNanos, long timestamp, Supplier<Component> message) {
@@ -671,8 +678,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     @EventHandler
     public void onPlayerCommand(PlayerCommandPreprocessEvent event) {
         Player player = event.getPlayer();
-        trackingService.recordEvent(player.getUniqueId(), player.getName(), getModuleId(), "command", "execute",
-            privacyPolicy.sanitizeCommand(event.getMessage(), context.getConfig().getPlayerTracking().isCaptureCommandArguments()));
+        track(trackingService.recordEventAsync(player.getUniqueId(), player.getName(), getModuleId(), "command", "execute",
+            privacyPolicy.sanitizeCommand(event.getMessage(), context.getConfig().getPlayerTracking().isCaptureCommandArguments())));
         String message = event.getMessage();
         if (message == null || message.isBlank()) return;
         if (!message.startsWith("/")) message = "/" + message;

@@ -1,5 +1,6 @@
 package restudio.resync.flow.handler.generic;
 
+import restudio.resync.flow.util.MinecraftValues;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.NamespacedKey;
@@ -2056,7 +2057,7 @@ public class AbilityEffectHandler implements NodeHandler, Listener {
             throw new IllegalArgumentException("Sound is required");
         }
         try {
-            return Sound.valueOf(name.toUpperCase(Locale.ROOT).replace('.', '_'));
+            return MinecraftValues.sound(name);
         } catch (IllegalArgumentException exception) {
             throw new IllegalArgumentException("Unknown sound: " + name, exception);
         }

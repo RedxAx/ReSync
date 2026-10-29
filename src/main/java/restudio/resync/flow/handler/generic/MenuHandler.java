@@ -1,5 +1,6 @@
 package restudio.resync.flow.handler.generic;
 
+import restudio.resync.flow.util.MinecraftValues;
 import org.bukkit.Material;
 import org.bukkit.Sound;
 import org.bukkit.entity.Player;
@@ -81,7 +82,7 @@ public class MenuHandler implements NodeHandler {
         operations.put("menu_set_click_sound", (context, node) -> mutate(context, node, definition -> {
             String sound = requireText(context.getInputValue(node, "sound", String.class, "UI_BUTTON_CLICK"), "Menu click sound");
             try {
-                Sound.valueOf(sound.toUpperCase(Locale.ROOT).replace('.', '_'));
+                MinecraftValues.sound(sound);
             } catch (IllegalArgumentException exception) {
                 throw new IllegalArgumentException("Unknown menu click sound: " + sound, exception);
             }

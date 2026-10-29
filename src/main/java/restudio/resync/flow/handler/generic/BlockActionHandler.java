@@ -1,5 +1,6 @@
 package restudio.resync.flow.handler.generic;
 
+import restudio.resync.flow.util.MinecraftValues;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -378,7 +379,7 @@ public class BlockActionHandler implements NodeHandler {
             if (world == null) throw new IllegalArgumentException("Block world is required");
             Sound sound;
             try {
-                sound = Sound.valueOf(soundName.toUpperCase(Locale.ROOT).replace('.', '_'));
+                sound = MinecraftValues.sound(soundName);
             } catch (IllegalArgumentException exception) {
                 throw new IllegalArgumentException("Unknown sound: " + soundName, exception);
             }

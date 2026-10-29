@@ -1,5 +1,6 @@
 package restudio.resync.flow.handler.generic;
 
+import restudio.resync.flow.util.MinecraftValues;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer;
 import net.kyori.adventure.title.Title;
@@ -714,7 +715,7 @@ public class PlayerActionHandler implements NodeHandler, Listener {
             requireFiniteRange(pitch, 0, 2, "Sound pitch");
             Sound sound;
             try {
-                sound = Sound.valueOf(soundName.toUpperCase(Locale.ROOT).replace('.', '_'));
+                sound = MinecraftValues.sound(soundName);
             } catch (IllegalArgumentException exception) {
                 throw new IllegalArgumentException("Unknown sound: " + soundName, exception);
             }

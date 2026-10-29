@@ -1,5 +1,6 @@
 package restudio.resync.flow.handler.generic;
 
+import restudio.resync.flow.util.MinecraftValues;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Sound;
@@ -226,7 +227,7 @@ public class SoundHandler implements NodeHandler {
             throw new IllegalArgumentException("Sound is required");
         }
         try {
-            return Sound.valueOf(value.toUpperCase(Locale.ROOT).replace('.', '_'));
+            return MinecraftValues.sound(value);
         } catch (IllegalArgumentException exception) {
             throw new IllegalArgumentException("Unknown sound: " + value, exception);
         }

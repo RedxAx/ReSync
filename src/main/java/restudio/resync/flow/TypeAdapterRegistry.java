@@ -32,6 +32,7 @@ import restudio.flow.data.FlowPermission;
 import restudio.flow.data.FlowResourceReference;
 import restudio.flow.data.FlowWorldRef;
 import restudio.resync.flow.util.TextFormatter;
+import restudio.resync.flow.util.MinecraftValues;
 import restudio.resync.api.ExtensionRegistryActivation;
 
 import java.util.HashMap;
@@ -106,7 +107,7 @@ public class TypeAdapterRegistry {
         register(String.class, EntityType.class, value -> Registry.ENTITY_TYPE.get(namespacedKey(value)));
         register(String.class, GameMode.class, value -> GameMode.valueOf(enumName(value)));
         register(String.class, PotionEffectType.class, value -> Registry.MOB_EFFECT.get(namespacedKey(value)));
-        register(String.class, Sound.class, value -> Registry.SOUNDS.get(namespacedKey(value)));
+        register(String.class, Sound.class, MinecraftValues::sound);
         register(String.class, FlowResourceReference.class, value -> new FlowResourceReference("unresolved", value, "legacy", false,
             Map.of("migrationRequired", true)));
         register(FlowResourceReference.class, String.class, FlowResourceReference::id);

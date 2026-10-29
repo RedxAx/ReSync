@@ -1,5 +1,6 @@
 package restudio.resync.flow;
 
+import restudio.resync.flow.util.MinecraftValues;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
@@ -618,7 +619,7 @@ public class GuiManager implements Listener {
             return;
         }
         try {
-            player.playSound(player.getLocation(), Sound.valueOf(soundId.toUpperCase()), 1.0f, 1.0f);
+            player.playSound(player.getLocation(), MinecraftValues.sound(soundId), 1.0f, 1.0f);
         } catch (IllegalArgumentException exception) {
             throw new IllegalArgumentException("Unknown GUI sound: " + soundId, exception);
         }

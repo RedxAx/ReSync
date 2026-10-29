@@ -31,6 +31,7 @@ import restudio.resync.flow.identity.RepeatableElementId;
 import restudio.resync.flow.inspector.InspectorCondition;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypedValue;
+import restudio.resync.flow.util.MinecraftValues;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -193,10 +194,17 @@ public final class CoreGraphOptionValidator {
         if (dynamic) {
             return;
         }
+        TypedValue selected;
+        try { selected = canonicalSelection(value, binding.providerSourceId()); }
+        catch (IllegalArgumentException failure) {
+            diagnostics.add(diagnostic("CATALOG.REFERENCE_UNRESOLVED", graph, node, pin, scope,
+                    Map.of("sourceId", binding.providerSourceId(), "value", value.canonicalJson(), "reason", safeMessage(failure))));
+            return;
+        }
         boolean matched;
         try {
             matched = capture.items().stream().map(item -> materialize(pin.type(), graph, item))
-                .anyMatch(value::equals);
+                .anyMatch(selected::equals);
         } catch (RuntimeException failure) {
             diagnostics.add(diagnostic("CATALOG.SELECTOR_UNRESOLVED", graph, node, pin, scope,
                 Map.of("sourceId", binding.providerSourceId(), "reason", safeMessage(failure))));
@@ -211,6 +219,17 @@ public final class CoreGraphOptionValidator {
 
     private TypedValue materialize(TypeExpr type, GraphDocument graph, OptionCatalogItem item) {
         return CoreOptionCatalogSupport.value(type, graph.resource().serverId(), item);
+    }
+
+    private TypedValue canonicalSelection(TypedValue value, String source) {
+        if (value.state() != TypedValue.State.VALUE || !(value.value() instanceof String text)
+            || value.variantId() != null || value.locator() != null) return value;
+        String key = switch (source) {
+            case "server:minecraft:sound" -> MinecraftValues.sound(text).getKey().toString();
+            case "server:minecraft:particle" -> MinecraftValues.particle(text).getKey().toString();
+            default -> text;
+        };
+        return key.equals(text) ? value : TypedValue.value(value.type(), key, value.unknown());
     }
 
     private Map<String, Object> context(GraphDocument graph, GraphNode node, CatalogNodeDescriptor definition,

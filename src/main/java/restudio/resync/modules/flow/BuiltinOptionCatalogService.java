@@ -25,6 +25,7 @@ import org.bukkit.scoreboard.ScoreboardManager;
 import restudio.resync.api.OptionCatalogItem;
 import restudio.resync.api.OptionCatalogCapture;
 import restudio.resync.api.OptionCatalogProvider;
+import restudio.resync.flow.util.MinecraftValues;
 import restudio.resync.api.OptionCatalogQuery;
 import restudio.resync.api.OptionCatalogRegistry;
 import restudio.resync.customcontent.CustomContentService;
@@ -754,7 +755,8 @@ public final class BuiltinOptionCatalogService {
             case "entity_type" -> namespacedKey != null ? Registry.ENTITY_TYPE.get(namespacedKey) : null;
             case "gamemode" -> enumValue(GameMode.class, value);
             case "potion_effect" -> namespacedKey != null ? Registry.MOB_EFFECT.get(namespacedKey) : null;
-            case "sound" -> namespacedKey != null ? Registry.SOUNDS.get(namespacedKey) : null;
+            case "sound" -> MinecraftValues.sound(value);
+            case "particle" -> MinecraftValues.particle(value);
             case "text_decoration" -> enumValue(TextDecoration.class, value);
             default -> value;
         };

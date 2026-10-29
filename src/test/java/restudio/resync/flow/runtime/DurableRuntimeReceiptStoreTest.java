@@ -22,7 +22,10 @@ import java.nio.file.StandardOpenOption;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -54,6 +57,9 @@ class DurableRuntimeReceiptStoreTest {
         assertTrue(reservedDocument.contains("\"state\":\"reserved\""));
         assertFalse(reservedDocument.contains("\"outcome\":"));
         assertTrue(reservedDocument.contains("\"auditState\":\"pending\""));
+        AtomicInteger attempts = new AtomicInteger();
+        assertEquals(0, first.retryPendingAudits(recordingBoundary(attempts)));
+        assertEquals(0, attempts.get());
         first.complete(key, RuntimeResult.success(), provenance, event);
 
         DurableRuntimeReceiptStore restarted = new DurableRuntimeReceiptStore(temporary);
@@ -88,6 +94,44 @@ class DurableRuntimeReceiptStoreTest {
         assertEquals(1, restarted.pendingAuditCount());
         String recovered = replay.outcome().join().canonicalJson();
         assertEquals(recovered, new DurableRuntimeReceiptStore(temporary).claim(key, INPUT).outcome().join().canonicalJson());
+    }
+
+    @Test
+    void failedAuditIsAttemptedOncePerPassAndRetainedForRecovery(@TempDir Path temporary) throws Exception {
+        DurableRuntimeReceiptStore store = new DurableRuntimeReceiptStore(temporary);
+        RuntimeReceiptStore.Key key = key("failed-audit");
+        RuntimeLeaseInput.AuditEvent event = event("failed-audit");
+        store.reserve(key, INPUT, provenance("failed-audit"), event);
+        store.complete(key, RuntimeResult.success(), provenance("failed-audit"), event);
+        AtomicBoolean failing = new AtomicBoolean(true);
+        AtomicInteger attempts = new AtomicInteger();
+        RuntimeAuditBoundary boundary = new RuntimeAuditBoundary() {
+            @Override
+            public boolean available(RuntimeSemantics.Audit audit) {
+                return true;
+            }
+
+            @Override
+            public void record(RuntimeLeaseInput.AuditEvent ignored) {
+                attempts.incrementAndGet();
+                if (failing.get()) {
+                    throw new IllegalStateException("Audit Destination Is Unavailable");
+                }
+            }
+        };
+        CompletableFuture<Integer> delivery = CompletableFuture.supplyAsync(() -> store.retryPendingAudits(boundary));
+        try {
+            assertEquals(0, delivery.get(2, TimeUnit.SECONDS));
+            assertEquals(1, attempts.get());
+            assertEquals(1, store.pendingAuditCount());
+            String committed = Files.readString(store.root());
+            assertEquals(0, store.retryPendingAudits(boundary));
+            assertEquals(committed, Files.readString(store.root()));
+        } finally {
+            failing.set(false);
+        }
+        assertEquals(1, store.retryPendingAudits(boundary));
+        assertEquals(0, new DurableRuntimeReceiptStore(temporary).pendingAuditCount());
     }
 
     @Test
@@ -318,6 +362,65 @@ class DurableRuntimeReceiptStoreTest {
         invocation.close();
         quiesce.join();
         assertTrue(store.quiesced());
+    }
+
+    @Test
+    void stalledCompletionKeepsAdmissionsResponsiveAndDrainsQueuedWrites(@TempDir Path temporary) throws Exception {
+        DurableRuntimeReceiptStore store = new DurableRuntimeReceiptStore(temporary);
+        RuntimeReceiptStore.Key key = key("stalled-completion");
+        RuntimeLeaseInput.AuditEvent event = event("stalled-completion");
+        CountDownLatch completing = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        store.claim(key, INPUT).outcome().thenRun(() -> {
+            completing.countDown();
+            try {
+                assertTrue(release.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(exception);
+            }
+        });
+        CompletableFuture<Void> write = store.submit(() -> {
+            store.reserve(key, INPUT, provenance("stalled-completion"), event);
+            store.complete(key, RuntimeResult.success(), provenance("stalled-completion"), event);
+            return null;
+        });
+        CompletableFuture<Void> drain;
+        CompletableFuture<Void> audit;
+        try {
+            assertTrue(completing.await(5, TimeUnit.SECONDS));
+            assertTrue(CompletableFuture.supplyAsync(() -> {
+                try (RuntimeReceiptStore.InvocationLease ignored = store.acquireInvocationLease()) {
+                    return store.available() && !store.quiesced();
+                }
+            }).get(1, TimeUnit.SECONDS));
+            audit = store.submit(() -> {
+                store.markAuditRecorded(key, event);
+                return null;
+            });
+            drain = CompletableFuture.runAsync(() -> {
+                try {
+                    store.quiesce();
+                } catch (IOException exception) {
+                    throw new IllegalStateException(exception);
+                }
+            });
+            Thread.sleep(50);
+            assertFalse(write.isDone());
+            assertFalse(audit.isDone());
+            assertFalse(drain.isDone());
+            assertFalse(store.available());
+        } finally {
+            release.countDown();
+        }
+        write.get(5, TimeUnit.SECONDS);
+        audit.get(5, TimeUnit.SECONDS);
+        drain.get(5, TimeUnit.SECONDS);
+        DurableRuntimeReceiptStore restarted = new DurableRuntimeReceiptStore(temporary);
+        RuntimeReceiptStore.Claim replay = restarted.claim(key, INPUT);
+        assertFalse(replay.owner());
+        assertTrue(replay.outcome().join().successful());
+        assertEquals(0, restarted.pendingAuditCount());
     }
 
     @Test

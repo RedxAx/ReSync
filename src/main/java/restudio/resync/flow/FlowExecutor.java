@@ -1412,6 +1412,14 @@ public class FlowExecutor {
             RuntimeExecutionProvenance provenance = functionProvenance(request, authority, principal, key, inputHash);
             RuntimeLeaseInput.AuditEvent auditAttempt = functionAuditEvent(key, authority, provenance,
                 RuntimeResult.Status.FAILURE, "attempt");
+        return store.submit(() -> executeReservedFunction(request, bridge, authority, principal, parentCancellation,
+            store, invocationLease)).thenCompose(stage -> stage).whenComplete((result, failure) -> invocationLease.close());
+    }
+
+    private CompletableFuture<FunctionResult> executeReservedFunction(CompiledFunctionExecutionRequest request,
+            CompiledFunctionExecutionBridge bridge, RuntimeAuthority authority, RuntimePrincipal principal,
+            RuntimeCancellationToken parentCancellation, RuntimeReceiptStore store,
+            RuntimeReceiptStore.InvocationLease invocationLease) {
             RuntimeReceiptStore.Claim claim;
             try {
                 claim = store.claim(key, inputHash);
@@ -1477,36 +1485,42 @@ public class FlowExecutor {
             }
             retained = true;
             execution.whenComplete((result, failure) -> {
-                try {
-                    if (failure != null) {
-                        throw new CompletionException(failure);
-                    }
-                    RuntimeResult persisted = functionReceiptResult(result);
-                    RuntimeLeaseInput.AuditEvent auditEvent = functionAuditEvent(key, authority, provenance,
-                        persisted.status(), "outcome");
-                    store.complete(key, persisted, provenance, auditEvent);
-                    deliverFunctionAudit(store, key, provenance, auditEvent);
-                    compiledFunctionReplayResults.put(replayKey, result);
-                    running.complete(result);
-                } catch (Throwable executionFailure) {
-                    FunctionDiagnostic diagnostic = FunctionDiagnostic.error("FUNCTION.EXECUTION_FAILURE", "execution",
-                        "Compiled Function execution failed", null);
-                    FunctionResult failed = FunctionResult.failure(request.execution().signature(), List.of(diagnostic), 0);
+                store.submit(() -> {
                     try {
-                        RuntimeResult persisted = functionReceiptResult(failed);
+                        if (failure != null) {
+                            throw new CompletionException(failure);
+                        }
+                        RuntimeResult persisted = functionReceiptResult(result);
                         RuntimeLeaseInput.AuditEvent auditEvent = functionAuditEvent(key, authority, provenance,
                             persisted.status(), "outcome");
                         store.complete(key, persisted, provenance, auditEvent);
                         deliverFunctionAudit(store, key, provenance, auditEvent);
-                    } catch (RuntimeException | Error ignored) {
+                        compiledFunctionReplayResults.put(replayKey, result);
+                        running.complete(result);
+                    } catch (Throwable executionFailure) {
+                        FunctionDiagnostic diagnostic = FunctionDiagnostic.error("FUNCTION.EXECUTION_FAILURE", "execution",
+                            "Compiled Function execution failed", null);
+                        FunctionResult failed = FunctionResult.failure(request.execution().signature(), List.of(diagnostic), 0);
+                        try {
+                            RuntimeResult persisted = functionReceiptResult(failed);
+                            RuntimeLeaseInput.AuditEvent auditEvent = functionAuditEvent(key, authority, provenance,
+                                persisted.status(), "outcome");
+                            store.complete(key, persisted, provenance, auditEvent);
+                            deliverFunctionAudit(store, key, provenance, auditEvent);
+                        } catch (RuntimeException | Error ignored) {
+                        }
+                        running.completeExceptionally(new FlowExecutionException(
+                            "FUNCTION_COMPILED_EXECUTION_FAILED", "Compiled Function execution failed", executionFailure,
+                            null, "Inspect the typed Function source and capability binding"));
                     }
-                    running.completeExceptionally(new FlowExecutionException(
-                        "FUNCTION_COMPILED_EXECUTION_FAILED", "Compiled Function execution failed", executionFailure,
-                        null, "Inspect the typed Function source and capability binding"));
-                } finally {
+                    return null;
+                }).whenComplete((ignored, persistenceFailure) -> {
+                    if (persistenceFailure != null) {
+                        running.completeExceptionally(persistenceFailure);
+                    }
                     compiledFunctionInFlight.remove(replayKey, running);
                     invocationLease.close();
-                }
+                });
             });
             return running;
         } finally {

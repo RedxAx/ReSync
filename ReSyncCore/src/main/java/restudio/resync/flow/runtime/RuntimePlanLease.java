@@ -221,6 +221,17 @@ public final class RuntimePlanLease implements AutoCloseable {
         }
 
         try {
+            if (!binding.descriptor().semantics().ephemeral()
+                || effectiveDeadline(binding, suppliedToken, providerToken, bindingToken) != RuntimeExecutionContext.NO_DEADLINE) {
+                return receiptStore.submit(() -> executeAdmitted(binding, invocationInputs, normalizedKey, suppliedToken,
+                    runtimeContext, rootInvocationId, providerToken, bindingToken, admission, routedInputs))
+                    .thenCompose(stage -> stage)
+                    .whenComplete((result, failure) -> {
+                        if (failure != null) {
+                            admission.close();
+                        }
+                    });
+            }
             return executeAdmitted(binding, invocationInputs, normalizedKey, suppliedToken, runtimeContext,
                 rootInvocationId, providerToken, bindingToken, admission, routedInputs);
         } catch (RuntimeException | Error failure) {
@@ -266,7 +277,7 @@ public final class RuntimePlanLease implements AutoCloseable {
                 rootInvocationId, admission, routedInputs);
         }
 
-        CompletableFuture<RuntimeResult> outcome = null;
+        CompletableFuture<RuntimeResult> outcome = new CompletableFuture<>();
         RuntimeResult receiptFailure = null;
         CompletionStage<RuntimeResult> existingOutcome = null;
         RuntimeReceiptStore.Key receiptKey = receiptKey(binding, normalizedKey);
@@ -279,10 +290,14 @@ public final class RuntimePlanLease implements AutoCloseable {
             admission.close();
             throw failure;
         }
-        if (claim == null) {
-            outcome = new CompletableFuture<>();
-        } else {
-            outcome = claim.outcome();
+        if (claim != null && claim.owner()) {
+            outcome.whenComplete((result, failure) -> {
+                if (failure != null) {
+                    claim.outcome().completeExceptionally(failure);
+                } else {
+                    claim.outcome().complete(result);
+                }
+            });
         }
         RuntimeExecutionProvenance invocationProvenance = provenance(binding, normalizedKey, invocationInputHash,
             runtimeContext, deadlineMillis, rootInvocationId);
@@ -820,6 +835,21 @@ public final class RuntimePlanLease implements AutoCloseable {
         long deadlineMillis,
         CorrelationId invocationId
     ) {
+        receiptStore.submit(() -> {
+            persistOutcome(binding, idempotencyKey, outcome, result, invocationInputHash, runtimeContext,
+                deadlineMillis, invocationId);
+            return null;
+        }).whenComplete((ignored, failure) -> {
+            if (failure != null) {
+                outcome.complete(runtimeFailureResult(binding, "RUNTIME.INVALID_INVOCATION",
+                    "Runtime Outcome Could Not Be Durably Recorded"));
+            }
+        });
+    }
+
+    private void persistOutcome(RuntimeBinding binding, String idempotencyKey, CompletableFuture<RuntimeResult> outcome,
+                                RuntimeResult result, ContentHash invocationInputHash, CompiledRuntimeContext runtimeContext,
+                                long deadlineMillis, CorrelationId invocationId) {
         RuntimeReceiptStore.Key receiptKey = receiptKey(binding, idempotencyKey);
         RuntimeReceiptStore.Key auditKey = receiptKey == null ? auditKey(binding, idempotencyKey) : receiptKey;
         RuntimeExecutionProvenance provenance = provenance(binding, idempotencyKey, invocationInputHash,

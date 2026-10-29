@@ -6,11 +6,13 @@ import restudio.resync.flow.identity.CorrelationId;
 import restudio.resync.flow.identity.ProviderId;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.OptionalLong;
+import java.util.function.Supplier;
 
 public interface RuntimeReceiptStore {
     enum IdempotencyKind {
@@ -19,6 +21,10 @@ public interface RuntimeReceiptStore {
     }
 
     Claim claim(Key key, ContentHash inputHash);
+
+    default <T> CompletableFuture<T> submit(Supplier<T> action) {
+        return CompletableFuture.completedFuture(action.get());
+    }
 
     default boolean available() {
         return true;
@@ -68,7 +74,7 @@ public interface RuntimeReceiptStore {
     default void resume() throws IOException {
     }
 
-    default void rebind(java.nio.file.Path activeRoot) throws IOException {
+    default void rebind(Path activeRoot) throws IOException {
     }
 
     default void healthCheck() throws IOException {

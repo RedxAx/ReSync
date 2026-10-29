@@ -23,12 +23,13 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -138,14 +139,16 @@ class RuntimeProductionBoundaryTest {
     }
 
     @Test
-    void concurrentSameActorMutationSharesTheDurableInFlightOutcome(@TempDir Path temporary) {
+    void concurrentSameActorMutationSharesTheDurableInFlightOutcome(@TempDir Path temporary) throws Exception {
         RuntimePrincipalAuthority principals = new RuntimePrincipalAuthority(AUTHORITY);
         RuntimePrincipal actor = principals.issuePlayer("player-concurrent");
         RuntimeOperationDescriptor operation = mutatingOperation("concurrent");
         AtomicInteger calls = new AtomicInteger();
+        CountDownLatch started = new CountDownLatch(1);
         CompletableFuture<RuntimeResult> handlerOutcome = new CompletableFuture<>();
         RuntimeBinding binding = RuntimeBinding.available(operation, PROVIDER, "1.0.0", invocation -> {
             calls.incrementAndGet();
+            started.countDown();
             return handlerOutcome;
         });
         DurableRuntimeReceiptStore receipts = new DurableRuntimeReceiptStore(temporary);
@@ -161,10 +164,13 @@ class RuntimeProductionBoundaryTest {
         CompletionStage<RuntimeResult> first = lease.execute(operation.key(), Map.of(), "concurrent");
         CompletionStage<RuntimeResult> second = lease.execute(operation.key(), Map.of(), "concurrent");
 
-        assertSame(first, second);
+        assertTrue(started.await(5, TimeUnit.SECONDS));
         assertEquals(1, calls.get());
         handlerOutcome.complete(RuntimeResult.success());
         assertTrue(first.toCompletableFuture().join().successful());
+        assertTrue(second.toCompletableFuture().join().successful());
+        assertEquals(1, calls.get());
+        receipts.submit(() -> null).get(5, TimeUnit.SECONDS);
         lease.close();
         assertEquals(0, receipts.pendingAuditCount());
     }

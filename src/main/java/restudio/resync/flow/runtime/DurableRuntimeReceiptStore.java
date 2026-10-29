@@ -17,6 +17,7 @@ import restudio.resync.migration.RebindablePersistenceParticipant;
 import restudio.resync.storage.StorageSafety;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -32,6 +33,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -40,11 +42,18 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.stream.Collectors;
 
 public final class DurableRuntimeReceiptStore
     implements RuntimeReceiptStore, RebindablePersistenceParticipant, PersistenceOwnershipProvider {
@@ -57,6 +66,8 @@ public final class DurableRuntimeReceiptStore
     private static final String ATOMIC_TEMP_SUFFIX = ".tmp";
     private static final String LOCK_SUFFIX = ".lock";
     private static final long MAX_DOCUMENT_BYTES = 33_554_432L;
+    private static final long DRAIN_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(30);
+    private static final int AUDIT_BATCH_SIZE = 64;
     private static final long VERSION = 2;
     private static final Set<String> DOCUMENT_FIELDS = Set.of("kind", "version", "generation", "entries");
     private static final Set<String> ENTRY_FIELDS = Set.of("key", "inputHash", "state", "outcome", "auditState", "audit", "provenance", "failure");
@@ -65,21 +76,30 @@ public final class DurableRuntimeReceiptStore
     private static final Map<Path, ReentrantLock> PROCESS_LOCKS = new ConcurrentHashMap<>();
     private final Path scopeRoot;
     private final Object monitor = new Object();
+    private final Object admissions = new Object();
+    private final ThreadPoolExecutor writer;
+    private final ThreadLocal<Boolean> admittedWrite = new ThreadLocal<>();
     private Path activeScopeRoot;
     private Path activeFile;
     private Map<RuntimeReceiptStore.Key, Entry> entries;
     private long generation;
     private long baselineGeneration;
     private Map<Key, String> baselineEntrySignatures = Map.of();
-    private String baselineContentHash = "";
     private String baselineDocumentHash = "";
+    private final Map<OperationKey, Key> operations = new HashMap<>();
+    private final TreeMap<OrderKey, Key> orderedEntries = new TreeMap<>();
+    private final TreeMap<OrderKey, Key> pendingAudits = new TreeMap<>();
+    private volatile Map<DeadlineKey, Long> deadlines = new ConcurrentHashMap<>();
+    private volatile int pendingCount;
     private int activeInvocations;
+    private int activeWrites;
     private int activeAuditDeliveries;
     private final Set<Key> auditDeliveries = new HashSet<>();
-    private boolean quiescing;
-    private boolean quiesced;
-    private boolean faulted;
-    private String faultReason = "";
+    private volatile boolean quiescing;
+    private volatile boolean quiesced;
+    private volatile boolean faulted;
+    private volatile String faultReason = "";
+    private boolean writesClosed;
     private volatile Observation observation = new Observation(0, true);
     private int observationChanges;
 
@@ -95,16 +115,20 @@ public final class DurableRuntimeReceiptStore
     }
 
     private ObservationChange observeChange() {
-        observationChanges++;
-        observation = new Observation(observation.revision() + 1, false);
+        synchronized (admissions) {
+            observationChanges++;
+            observation = new Observation(observation.revision() + 1, false);
+        }
         return new ObservationChange();
     }
 
     private final class ObservationChange implements AutoCloseable {
         @Override
         public void close() {
-            observationChanges--;
-            observation = new Observation(observation.revision() + 1, observationChanges == 0);
+            synchronized (admissions) {
+                observationChanges--;
+                observation = new Observation(observation.revision() + 1, observationChanges == 0);
+            }
         }
     }
 
@@ -130,6 +154,50 @@ public final class DurableRuntimeReceiptStore
                 faultReason = reason(exception);
                 throw new IllegalStateException("Runtime Receipt Store Could Not Be Recovered", exception);
             }
+        }
+        writer = new ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(1024), task -> {
+            Thread thread = new Thread(task, "resync-runtime-receipts");
+            thread.setDaemon(true);
+            return thread;
+        }, new ThreadPoolExecutor.AbortPolicy());
+        writer.allowCoreThreadTimeOut(true);
+    }
+
+    @Override
+    public <T> CompletableFuture<T> submit(Supplier<T> action) {
+        Objects.requireNonNull(action, "Receipt Action Is Required");
+        boolean admitted;
+        synchronized (admissions) {
+            if (faulted || writesClosed || quiesced) {
+                return CompletableFuture.failedFuture(new IllegalStateException("Runtime Receipt Store Is Unavailable"));
+            }
+            admitted = !quiescing || Boolean.TRUE.equals(admittedWrite.get());
+            activeWrites++;
+        }
+        CompletableFuture<T> result = new CompletableFuture<>();
+        try {
+            writer.execute(() -> {
+                admittedWrite.set(admitted);
+                try {
+                    result.complete(action.get());
+                } catch (Throwable failure) {
+                    result.completeExceptionally(failure);
+                } finally {
+                    admittedWrite.remove();
+                    releaseWrite();
+                }
+            });
+        } catch (RuntimeException failure) {
+            releaseWrite();
+            result.completeExceptionally(failure);
+        }
+        return result;
+    }
+
+    private void releaseWrite() {
+        synchronized (admissions) {
+            activeWrites--;
+            admissions.notifyAll();
         }
     }
 
@@ -198,28 +266,28 @@ public final class DurableRuntimeReceiptStore
                     selected.inputHash.equals(inputHash), principalMatches);
             }
             entry = new Entry(inputHash);
-            entries.put(key, entry);
+            remember(key, entry);
             return new Claim(entry.outcome, true, true, true);
         }
     }
 
     @Override
     public boolean available() {
-        synchronized (monitor) {
+        synchronized (admissions) {
             return !faulted && !quiescing && !quiesced;
         }
     }
 
     @Override
     public boolean quiesced() {
-        synchronized (monitor) {
+        synchronized (admissions) {
             return quiesced;
         }
     }
 
     @Override
     public RuntimeReceiptStore.InvocationLease acquireInvocationLease() {
-        synchronized (monitor) {
+        synchronized (admissions) {
             requireOperational();
             activeInvocations++;
             return new InvocationPermit();
@@ -235,7 +303,7 @@ public final class DurableRuntimeReceiptStore
         Objects.requireNonNull(event, "Runtime Audit Event Is Required");
         RuntimeExecutionProvenance provenance = Objects.requireNonNull(event.provenance(), "Runtime Audit Provenance Is Required");
         synchronized (monitor) {
-            requireOperational();
+            requireWritable();
             for (IdempotencyKind kind : IdempotencyKind.values()) {
                 Key key = new Key(provenance.provider(), provenance.planFingerprint(), provenance.binding(),
                     provenance.executionFingerprint(), provenance.authorityIdentity(), provenance.idempotencyKey(),
@@ -274,7 +342,7 @@ public final class DurableRuntimeReceiptStore
                         return;
                     }
                     entry = new Entry(inputHash);
-                    entries.put(key, entry);
+                    remember(key, entry);
                 }
                 if (!entry.inputHash.equals(inputHash)) {
                     throw new IllegalStateException("Runtime Idempotency Key Was Reused With Different Inputs");
@@ -292,7 +360,7 @@ public final class DurableRuntimeReceiptStore
                 entry.audit = auditAttempt;
                 entry.auditState = auditAttempt == null ? AuditState.NONE : AuditState.PENDING;
                 entry.failure = "";
-                persistLocked();
+                persistLocked(key, entry);
             }
         }
     }
@@ -304,6 +372,7 @@ public final class DurableRuntimeReceiptStore
         Objects.requireNonNull(result, "Runtime Result Is Required");
         Objects.requireNonNull(provenance, "Runtime Provenance Is Required");
         requireAuditProvenance(auditEvent, provenance);
+        CompletableFuture<RuntimeResult> outcome;
         synchronized (monitor) {
             try (ObservationChange change = observeChange()) {
                 requireWritable();
@@ -332,10 +401,11 @@ public final class DurableRuntimeReceiptStore
                 } else {
                     entry.auditState = AuditState.NONE;
                 }
-                persistLocked();
-                entry.outcome.complete(result);
+                persistLocked(key, entry);
+                outcome = entry.outcome;
             }
         }
+        outcome.complete(result);
     }
 
     @Override
@@ -361,7 +431,7 @@ public final class DurableRuntimeReceiptStore
                 entry.audit = auditEvent;
                 entry.auditState = AuditState.PENDING;
                 entry.failure = failure == null ? "" : reason(failure);
-                persistLocked();
+                persistLocked(key, entry);
             }
         }
     }
@@ -387,18 +457,16 @@ public final class DurableRuntimeReceiptStore
                 entry.audit = auditEvent;
                 entry.auditState = AuditState.RECORDED;
                 entry.failure = "";
-                persistLocked();
+                persistLocked(key, entry);
             }
         }
     }
 
-    private Delivery nextDeliveryLocked() {
-        return entries.entrySet().stream()
-            .sorted(Map.Entry.comparingByKey(Comparator.comparing(DurableRuntimeReceiptStore::keyText)))
-            .filter(entry -> entry.getValue().auditState == AuditState.PENDING
-                && entry.getValue().audit != null
-                && !auditDeliveries.contains(entry.getKey()))
-            .map(entry -> new Delivery(entry.getKey(), entry.getValue().audit))
+    private Delivery nextDeliveryLocked(Set<Key> attempted) {
+        return pendingAudits.values().stream()
+            .filter(key -> !auditDeliveries.contains(key) && !attempted.contains(key))
+            .filter(key -> entries.get(key).state == State.COMPLETED && entries.get(key).outcomeValue != null)
+            .map(key -> new Delivery(key, entries.get(key).audit))
             .findFirst()
             .orElse(null);
     }
@@ -407,15 +475,17 @@ public final class DurableRuntimeReceiptStore
     public int retryPendingAudits(RuntimeAuditBoundary boundary) {
         Objects.requireNonNull(boundary, "Runtime Audit Boundary Is Required");
         int recorded = 0;
-        while (true) {
+        Set<Key> attempted = new HashSet<>();
+        while (attempted.size() < AUDIT_BATCH_SIZE) {
             Delivery delivery;
             synchronized (monitor) {
                 try (ObservationChange change = observeChange()) {
                     requireOperational();
-                    delivery = nextDeliveryLocked();
+                    delivery = nextDeliveryLocked(attempted);
                     if (delivery == null) {
                         return recorded;
                     }
+                    attempted.add(delivery.key());
                     auditDeliveries.add(delivery.key());
                     activeAuditDeliveries++;
                 }
@@ -434,6 +504,7 @@ public final class DurableRuntimeReceiptStore
                     Entry entry = entries.get(delivery.key());
                     if (entry != null && entry.auditState == AuditState.PENDING && entry.audit != null
                         && entry.audit.equals(delivery.event())) {
+                        String previousFailure = entry.failure;
                         if (failure == null) {
                             entry.auditState = AuditState.RECORDED;
                             entry.failure = "";
@@ -441,10 +512,12 @@ public final class DurableRuntimeReceiptStore
                         } else {
                             entry.failure = reason(failure);
                         }
-                        try {
-                            persistLocked();
-                        } catch (RuntimeException exception) {
-                            persistenceFailure = exception;
+                        if (failure == null || !Objects.equals(previousFailure, entry.failure)) {
+                            try {
+                                persistLocked(delivery.key(), entry);
+                            } catch (RuntimeException exception) {
+                                persistenceFailure = exception;
+                            }
                         }
                     }
                     monitor.notifyAll();
@@ -454,13 +527,12 @@ public final class DurableRuntimeReceiptStore
                 throw persistenceFailure;
             }
         }
+        return recorded;
     }
 
     @Override
     public int retryPendingAudits() {
-        synchronized (monitor) {
-            return (int) entries.values().stream().filter(entry -> entry.auditState == AuditState.PENDING).count();
-        }
+        return pendingCount;
     }
 
     @Override
@@ -475,8 +547,8 @@ public final class DurableRuntimeReceiptStore
 
     @Override
     public void quiesce() throws IOException {
-        synchronized (monitor) {
-            try (ObservationChange change = observeChange()) {
+        try (ObservationChange change = observeChange()) {
+            synchronized (admissions) {
                 if (faulted) {
                     throw new IOException("Runtime Receipt Store Is Faulted: " + faultReason);
                 }
@@ -488,33 +560,56 @@ public final class DurableRuntimeReceiptStore
                     if (faulted) {
                         throw new IOException("Runtime Receipt Store Is Faulted: " + faultReason);
                     }
+                    if (!quiesced) {
+                        throw new IOException("Runtime Receipt Store Did Not Finish Quiescing");
+                    }
                     return;
                 }
-                persistLocked();
                 quiescing = true;
+                long deadline = System.nanoTime() + DRAIN_TIMEOUT_NANOS;
                 try {
-                    while (activeInvocations > 0 || activeAuditDeliveries > 0) {
-                        monitor.wait();
+                    while (activeInvocations > 0 || activeWrites > 0) {
+                        awaitDrain(admissions, deadline);
                     }
-                } catch (InterruptedException exception) {
-                    Thread.currentThread().interrupt();
+                } catch (InterruptedException | IOException exception) {
+                    if (exception instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
                     quiescing = false;
-                    monitor.notifyAll();
+                    admissions.notifyAll();
                     throw new IOException("Runtime Receipt Store Quiesce Was Interrupted", exception);
                 }
                 if (faulted) {
                     quiescing = false;
+                    admissions.notifyAll();
                     throw new IOException("Runtime Receipt Store Is Faulted: " + faultReason);
                 }
-                try {
+                writesClosed = true;
+            }
+            try {
+                synchronized (monitor) {
+                    long deadline = System.nanoTime() + DRAIN_TIMEOUT_NANOS;
+                    while (activeAuditDeliveries > 0) {
+                        awaitDrain(monitor, deadline);
+                    }
+                    requireWritable();
                     persistLocked();
-                } catch (RuntimeException exception) {
-                    quiescing = false;
-                    throw new IOException("Runtime Receipt Store Quiesce Could Not Persist Final State", exception);
                 }
+            } catch (InterruptedException | IOException | RuntimeException exception) {
+                if (exception instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                synchronized (admissions) {
+                    quiescing = false;
+                    writesClosed = false;
+                    admissions.notifyAll();
+                }
+                throw new IOException("Runtime Receipt Store Quiesce Could Not Persist Final State", exception);
+            }
+            synchronized (admissions) {
                 quiesced = true;
                 quiescing = false;
-                monitor.notifyAll();
+                admissions.notifyAll();
             }
         }
     }
@@ -526,8 +621,12 @@ public final class DurableRuntimeReceiptStore
                 if (faulted) {
                     throw new IOException("Runtime Receipt Store Is Faulted: " + faultReason);
                 }
-                if (activeInvocations > 0) {
-                    throw new IOException("Runtime Receipt Store Cannot Resume With Active Invocations");
+                synchronized (admissions) {
+                    if (activeInvocations > 0 || activeWrites > 0 || quiescing) {
+                        throw new IOException("Runtime Receipt Store Cannot Resume With Active Invocations");
+                    }
+                    quiescing = true;
+                    writesClosed = true;
                 }
                 try {
                     MigrationPaths.requireNoSymlinkTraversal(activeScopeRoot, activeFile.getParent());
@@ -537,13 +636,20 @@ public final class DurableRuntimeReceiptStore
                         adoptLoadedDocument(readDocument(activeFile));
                     }
                 } catch (IOException | RuntimeException exception) {
-                    faulted = true;
                     faultReason = reason(exception);
+                    faulted = true;
+                    synchronized (admissions) {
+                        quiescing = false;
+                        admissions.notifyAll();
+                    }
                     throw new IOException("Runtime Receipt Store Could Not Resume", exception);
                 }
-                quiescing = false;
-                quiesced = false;
-                monitor.notifyAll();
+                synchronized (admissions) {
+                    quiescing = false;
+                    quiesced = false;
+                    writesClosed = false;
+                    admissions.notifyAll();
+                }
             }
         }
     }
@@ -605,9 +711,7 @@ public final class DurableRuntimeReceiptStore
     }
 
     public int pendingAuditCount() {
-        synchronized (monitor) {
-            return (int) entries.values().stream().filter(entry -> entry.auditState == AuditState.PENDING).count();
-        }
+        return pendingCount;
     }
 
     @Override
@@ -615,31 +719,19 @@ public final class DurableRuntimeReceiptStore
         Objects.requireNonNull(authorityIdentity, "Receipt Authority Is Required");
         Objects.requireNonNull(principalReference, "Receipt Principal Is Required");
         Objects.requireNonNull(invocationId, "Receipt Invocation ID Is Required");
-        synchronized (monitor) {
-            return entries.entrySet().stream()
-                .filter(entry -> entry.getKey().authorityIdentity().equals(authorityIdentity)
-                    && entry.getKey().principalReference().equals(principalReference)
-                    && entry.getValue().provenance != null
-                    && invocationId.equals(entry.getValue().provenance.invocationId()))
-                .map(Map.Entry::getValue)
-                .map(entry -> entry.provenance.deadlineMillis())
-                .findFirst()
-                .map(OptionalLong::of)
-                .orElseGet(OptionalLong::empty);
-        }
+        Long deadline = deadlines.get(new DeadlineKey(authorityIdentity, principalReference, invocationId));
+        return deadline == null ? OptionalLong.empty() : OptionalLong.of(deadline);
     }
 
     public String faultReason() {
-        synchronized (monitor) {
-            return faultReason;
-        }
+        return faultReason;
     }
 
     private void requireOperational() {
         if (faulted) {
             throw new IllegalStateException("Runtime Receipt Store Is Faulted: " + faultReason);
         }
-        if (quiescing) {
+        if (quiescing && !Boolean.TRUE.equals(admittedWrite.get())) {
             throw new IllegalStateException("Runtime Receipt Store Is Quiescing");
         }
         if (quiesced) {
@@ -658,8 +750,9 @@ public final class DurableRuntimeReceiptStore
 
     private void awaitQuiescing() throws IOException {
         try {
+            long deadline = System.nanoTime() + DRAIN_TIMEOUT_NANOS;
             while (quiescing && !quiesced) {
-                monitor.wait();
+                awaitDrain(admissions, deadline);
             }
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
@@ -667,14 +760,22 @@ public final class DurableRuntimeReceiptStore
         }
     }
 
+    private static void awaitDrain(Object lock, long deadline) throws InterruptedException, IOException {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) {
+            throw new IOException("Runtime Receipt Store Could Not Drain Before Timeout");
+        }
+        TimeUnit.NANOSECONDS.timedWait(lock, remaining);
+    }
+
     private void releaseInvocationLease() {
-        synchronized (monitor) {
+        synchronized (admissions) {
             if (activeInvocations <= 0) {
                 throw new IllegalStateException("Runtime Receipt Store Invocation Lease Was Already Released");
             }
             activeInvocations--;
             if (activeInvocations == 0) {
-                monitor.notifyAll();
+                admissions.notifyAll();
             }
         }
     }
@@ -686,18 +787,99 @@ public final class DurableRuntimeReceiptStore
                 ensureParent(activeFile);
                 recoverAtomicTemps(activeFile.getParent(), activeFile.getFileName().toString());
                 requireExisting(activeFile);
-                reconcileActiveDocument(readDocument(activeFile));
+                requireRegularFile(activeFile, "Runtime Receipt File");
+                byte[] activeBytes = readBytesCapped(activeFile, "Runtime Receipt File");
+                boolean externalChange = !baselineDocumentHash.equals(hex(sha256(activeBytes)));
+                if (externalChange) {
+                    reconcileActiveDocument(readDocument(activeFile));
+                }
                 long nextGeneration = nextGeneration(generation);
-                byte[] bytes = CanonicalJson.canonicalize(documentValue(entries, nextGeneration))
-                    .getBytes(StandardCharsets.UTF_8);
+                StringBuilder document = new StringBuilder("{\"entries\":[");
+                boolean first = true;
+                for (Key key : orderedEntries.values()) {
+                    if (!first) {
+                        document.append(',');
+                    }
+                    document.append(entries.get(key).canonical(key));
+                    first = false;
+                }
+                document.append("],\"generation\":").append(nextGeneration)
+                    .append(",\"kind\":\"").append(KIND).append("\",\"version\":").append(VERSION).append('}');
+                byte[] bytes = document.toString().getBytes(StandardCharsets.UTF_8);
                 writeAtomic(activeFile, bytes, true);
                 generation = nextGeneration;
-                recordBaseline(readDocument(activeFile));
+                baselineGeneration = generation;
+                baselineDocumentHash = hex(sha256(bytes));
+                Map<Key, String> signatures = new HashMap<>();
+                entries.forEach((key, entry) -> signatures.put(key, entry.recoveredCanonical(key)));
+                baselineEntrySignatures = signatures;
+                if (externalChange) {
+                    rebuildIndexes(true);
+                }
             }
         } catch (IOException | RuntimeException exception) {
             faulted = true;
             faultReason = reason(exception);
             throw new IllegalStateException("Runtime Receipt Store Could Not Be Persisted", exception);
+        }
+    }
+
+    private void persistLocked(Key key, Entry entry) {
+        entry.canonical = null;
+        entry.recoveredCanonical = null;
+        persistLocked();
+        indexCommitted(key, entries.get(key));
+    }
+
+    private void remember(Key key, Entry entry) {
+        Key existing = operations.putIfAbsent(OperationKey.of(key), key);
+        if (existing != null && !existing.equals(key)) {
+            throw new IllegalStateException("Duplicate Runtime Receipt Operation");
+        }
+        entries.put(key, entry);
+        orderedEntries.put(entry.order(key), key);
+    }
+
+    private void indexCommitted(Key key, Entry entry) {
+        OrderKey order = entry.order(key);
+        if (entry.auditState == AuditState.PENDING) {
+            pendingAudits.put(order, key);
+        } else {
+            pendingAudits.remove(order);
+        }
+        pendingCount = pendingAudits.size();
+        RuntimeExecutionProvenance provenance = entry.provenance;
+        if (provenance != null) {
+            deadlines.putIfAbsent(new DeadlineKey(key.authorityIdentity(), key.principalReference(), provenance.invocationId()),
+                provenance.deadlineMillis());
+        }
+    }
+
+    private void rebuildIndexes(boolean committed) {
+        operations.clear();
+        orderedEntries.clear();
+        pendingAudits.clear();
+        Map<DeadlineKey, Long> rebuiltDeadlines = new ConcurrentHashMap<>();
+        for (Map.Entry<Key, Entry> stored : entries.entrySet()) {
+            Key key = stored.getKey();
+            Entry entry = stored.getValue();
+            Key existing = operations.putIfAbsent(OperationKey.of(key), key);
+            if (existing != null) {
+                throw new IllegalStateException("Duplicate Runtime Receipt Operation");
+            }
+            OrderKey order = entry.order(key);
+            orderedEntries.put(order, key);
+            if (entry.auditState == AuditState.PENDING) {
+                pendingAudits.put(order, key);
+            }
+            if (entry.provenance != null) {
+                rebuiltDeadlines.putIfAbsent(new DeadlineKey(key.authorityIdentity(), key.principalReference(),
+                    entry.provenance.invocationId()), entry.provenance.deadlineMillis());
+            }
+        }
+        if (committed) {
+            deadlines = rebuiltDeadlines;
+            pendingCount = pendingAudits.size();
         }
     }
 
@@ -748,18 +930,17 @@ public final class DurableRuntimeReceiptStore
         entries = loaded.entries();
         generation = loaded.generation();
         recordBaseline(loaded);
+        rebuildIndexes(true);
     }
 
     private void recordBaseline(LoadedDocument loaded) {
         baselineGeneration = loaded.generation();
-        baselineContentHash = loaded.contentHash();
         baselineDocumentHash = loaded.documentHash();
         baselineEntrySignatures = entrySignatures(loaded.entries());
     }
 
     private boolean sameBaselineDocument(LoadedDocument loaded) {
         return baselineGeneration == loaded.generation()
-            && Objects.equals(baselineContentHash, loaded.contentHash())
             && Objects.equals(baselineDocumentHash, loaded.documentHash());
     }
 
@@ -796,6 +977,7 @@ public final class DurableRuntimeReceiptStore
         entries = merged;
         generation = Math.max(generation, active.generation());
         recordBaseline(active);
+        rebuildIndexes(false);
     }
 
     private static String semanticHash(Map<Key, Entry> values) {
@@ -805,8 +987,7 @@ public final class DurableRuntimeReceiptStore
 
     private static Map<Key, String> entrySignatures(Map<Key, Entry> values) {
         Map<Key, String> result = new LinkedHashMap<>();
-        values.forEach((key, value) -> result.put(key,
-            CanonicalJson.canonicalize(encodeEntry(key, value))));
+        values.forEach((key, value) -> result.put(key, value.canonical(key)));
         return Map.copyOf(result);
     }
 
@@ -879,6 +1060,7 @@ public final class DurableRuntimeReceiptStore
             throw new IllegalArgumentException("Runtime receipt entries must be an array");
         }
         Map<Key, Entry> result = new LinkedHashMap<>();
+        Set<OperationKey> operations = new HashSet<>();
         for (Object rawEntry : values) {
             Map<String, Object> entryValue = object(rawEntry, "runtime receipt entry");
             requireFields(entryValue, ENTRY_FIELDS, "runtime receipt entry");
@@ -925,7 +1107,7 @@ public final class DurableRuntimeReceiptStore
                 throw new IllegalArgumentException("Runtime receipt audit state has no provenance");
             }
             entry.failure = entryValue.containsKey("failure") ? text(entryValue.get("failure"), "receipt failure") : "";
-            if (result.keySet().stream().anyMatch(existing -> existing.sameOperation(key))) {
+            if (!operations.add(OperationKey.of(key))) {
                 throw new IllegalArgumentException("Duplicate runtime receipt operation");
             }
             if (result.putIfAbsent(key, entry) != null) {
@@ -1019,10 +1201,8 @@ public final class DurableRuntimeReceiptStore
     }
 
     private Map.Entry<Key, Entry> findEquivalent(Key key) {
-        return entries.entrySet().stream()
-            .filter(entry -> entry.getKey().sameOperation(key))
-            .findFirst()
-            .orElse(null);
+        Key existing = operations.get(OperationKey.of(key));
+        return existing == null ? null : Map.entry(existing, entries.get(existing));
     }
 
     private static RuntimeExecutionProvenance decodeProvenance(Object raw) {
@@ -1205,12 +1385,31 @@ public final class DurableRuntimeReceiptStore
             throw new IOException("Runtime Receipt Lock File Could Not Be Inspected: " + lockPath);
         }
         ReentrantLock processLock = PROCESS_LOCKS.computeIfAbsent(lockPath, ignored -> new ReentrantLock());
-        processLock.lock();
+        long deadline = System.nanoTime() + DRAIN_TIMEOUT_NANOS;
+        try {
+            if (!processLock.tryLock(DRAIN_TIMEOUT_NANOS, TimeUnit.NANOSECONDS)) {
+                throw new IOException("Runtime Receipt Lock Timed Out");
+            }
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Runtime Receipt Lock Was Interrupted", exception);
+        }
         FileChannel channel = null;
         try {
             channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
                 LinkOption.NOFOLLOW_LINKS);
-            FileLock lock = channel.lock();
+            FileLock lock;
+            while ((lock = channel.tryLock()) == null) {
+                if (System.nanoTime() >= deadline) {
+                    throw new IOException("Runtime Receipt File Lock Timed Out");
+                }
+                try {
+                    Thread.sleep(10);
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Runtime Receipt File Lock Was Interrupted", exception);
+                }
+            }
             return new FileLockHandle(processLock, channel, lock);
         } catch (IOException | RuntimeException exception) {
             if (channel != null) {
@@ -1301,7 +1500,7 @@ public final class DurableRuntimeReceiptStore
 
     private static void promoteAbsentTarget(Path root, Path target, String targetName,
                                              List<Candidate> candidates) throws IOException {
-        Set<String> contentHashes = candidates.stream().map(Candidate::contentHash).collect(java.util.stream.Collectors.toSet());
+        Set<String> contentHashes = candidates.stream().map(Candidate::contentHash).collect(Collectors.toSet());
         if (contentHashes.size() != 1) {
             throw new IOException("Runtime Receipt Atomic Temps Contain Conflicting Crash Candidates");
         }
@@ -1318,7 +1517,7 @@ public final class DurableRuntimeReceiptStore
     }
 
     private static Candidate selectUnambiguousNewer(List<Candidate> candidates) throws IOException {
-        Set<String> contentHashes = candidates.stream().map(Candidate::contentHash).collect(java.util.stream.Collectors.toSet());
+        Set<String> contentHashes = candidates.stream().map(Candidate::contentHash).collect(Collectors.toSet());
         if (contentHashes.size() != 1) {
             throw new IOException("Runtime Receipt Atomic Temps Contain Multiple Newer Candidates");
         }
@@ -1575,7 +1774,7 @@ public final class DurableRuntimeReceiptStore
     private static long integer(Object raw, String label) {
         if (raw instanceof Number number) {
             try {
-                return new java.math.BigDecimal(number.toString()).longValueExact();
+                return new BigDecimal(number.toString()).longValueExact();
             } catch (ArithmeticException exception) {
                 throw new IllegalArgumentException(label + " must be an integer", exception);
             }
@@ -1660,6 +1859,31 @@ public final class DurableRuntimeReceiptStore
     private record Delivery(Key key, RuntimeLeaseInput.AuditEvent event) {
     }
 
+    private record DeadlineKey(String authority, String principal, CorrelationId invocation) {
+    }
+
+    private record OrderKey(String text, Key key) implements Comparable<OrderKey> {
+        @Override
+        public int compareTo(OrderKey other) {
+            int order = text.compareTo(other.text);
+            if (order != 0 || key.equals(other.key)) {
+                return order;
+            }
+            return CanonicalJson.canonicalize(encodeKey(key)).compareTo(CanonicalJson.canonicalize(encodeKey(other.key)));
+        }
+    }
+
+    private record OperationKey(IdempotencyKind kind, String authority, String idempotency,
+                                ContractRef<ProviderId> provider, ContentHash plan, RuntimeBindingKey binding,
+                                ContentHash execution) {
+        private static OperationKey of(Key key) {
+            boolean mutation = key.idempotencyKind() == IdempotencyKind.MUTATION_ID;
+            return new OperationKey(key.idempotencyKind(), key.authorityIdentity(), key.idempotencyKey(),
+                mutation ? null : key.provider(), mutation ? null : key.planFingerprint(),
+                mutation ? null : key.binding(), mutation ? null : key.executionFingerprint());
+        }
+    }
+
     private static final class Entry {
         private final ContentHash inputHash;
         private final CompletableFuture<RuntimeResult> outcome = new CompletableFuture<>();
@@ -1669,6 +1893,9 @@ public final class DurableRuntimeReceiptStore
         private RuntimeLeaseInput.AuditEvent audit;
         private RuntimeExecutionProvenance provenance;
         private String failure = "";
+        private String canonical;
+        private String recoveredCanonical;
+        private OrderKey order;
 
         private Entry(ContentHash inputHash) {
             this.inputHash = Objects.requireNonNull(inputHash, "Input Hash Is Required");
@@ -1677,18 +1904,43 @@ public final class DurableRuntimeReceiptStore
         private RuntimeResult outcome() {
             return outcomeValue;
         }
+
+        private OrderKey order(Key key) {
+            if (order == null) {
+                order = new OrderKey(keyText(key), key);
+            }
+            return order;
+        }
+
+        private String canonical(Key key) {
+            if (canonical == null) {
+                canonical = CanonicalJson.canonicalize(encodeEntry(key, this));
+            }
+            return canonical;
+        }
+
+        private String recoveredCanonical(Key key) {
+            if (recoveredCanonical == null) {
+                if (state == State.RESERVED) {
+                    Map<String, Object> value = encodeEntry(key, this);
+                    value.put("state", "completed");
+                    value.put("outcome", RuntimeResult.recoveredReservation(keyText(key)).canonicalValue());
+                    recoveredCanonical = CanonicalJson.canonicalize(value);
+                } else {
+                    recoveredCanonical = canonical(key);
+                }
+            }
+            return recoveredCanonical;
+        }
     }
 
     private final class InvocationPermit implements RuntimeReceiptStore.InvocationLease {
-        private boolean closed;
+        private final AtomicBoolean closed = new AtomicBoolean();
 
         @Override
         public void close() {
-            synchronized (monitor) {
-                if (closed) {
-                    return;
-                }
-                closed = true;
+            if (!closed.compareAndSet(false, true)) {
+                return;
             }
             releaseInvocationLease();
         }

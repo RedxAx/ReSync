@@ -434,6 +434,10 @@ public final class CompiledGraphMetadataProvider {
         if (!result.materialized()) {
             throw new IllegalArgumentException("Custom content Core projection was rejected: " + result.diagnostics());
         }
+        Result admitted = provide(result.document(), null);
+        if (!admitted.accepted()) {
+            throw admitted.failure();
+        }
         return result.document();
     }
 

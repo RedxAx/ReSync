@@ -4,6 +4,9 @@ import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import org.bukkit.entity.Player;
+import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.block.BlockState;
 import org.bukkit.event.player.PlayerItemConsumeEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
@@ -13,6 +16,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import restudio.resync.contract.canonical.CanonicalCodec;
 import org.mockbukkit.mockbukkit.MockBukkit;
+import org.mockbukkit.mockbukkit.world.WorldMock;
 import restudio.flow.data.CustomAbilityBinding;
 import restudio.flow.data.CustomContentDefinition;
 import restudio.flow.data.CustomContentGraphAdapter;
@@ -27,8 +31,11 @@ import restudio.resync.modules.flow.FlowResourceAdapter;
 import restudio.resync.modules.flow.FlowResourcePacketRouter;
 import restudio.resync.modules.flow.FlowResourceRegistry;
 import restudio.resync.flow.CompiledRuntimeContextAdapter;
+import restudio.resync.flow.CompiledRuntimeValueCodec;
 import restudio.resync.flow.CompiledTriggerExecution;
 import restudio.resync.flow.FlowExecutor;
+import restudio.resync.flow.FlowContext;
+import restudio.resync.flow.FlowRuntime;
 import restudio.resync.flow.FlowStorage;
 import restudio.resync.flow.FlowValueCodecRegistry;
 import restudio.resync.flow.ServerCompiledPlanRepository;
@@ -47,18 +54,24 @@ import restudio.resync.flow.catalog.CatalogSnapshot;
 import restudio.resync.flow.catalog.CatalogSourceIngestor;
 import restudio.resync.flow.catalog.CatalogVersion;
 import restudio.resync.flow.graph.GraphDocument;
+import restudio.resync.flow.graph.GraphConnection;
+import restudio.resync.flow.graph.GraphEndpoint;
 import restudio.resync.flow.graph.GraphDocumentCodec;
 import restudio.resync.flow.graph.GraphNode;
 import restudio.resync.flow.graph.PinValue;
 import restudio.resync.flow.graph.GraphCompiler;
 import restudio.resync.flow.handler.HandlerRegistry;
+import restudio.resync.flow.handler.FlowHandlerException;
+import restudio.resync.flow.handler.generic.CustomContentHandler;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.ContractRef;
+import restudio.resync.flow.identity.ConnectionId;
 import restudio.resync.flow.identity.OperationId;
 import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.PinId;
 import restudio.resync.flow.identity.ProviderId;
+import restudio.resync.flow.identity.ResourceTypeId;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.inspector.InspectorFallback;
@@ -87,6 +100,7 @@ import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
 import restudio.resync.flow.type.TypedValue;
 import restudio.resync.modules.flow.FlowResourceMutationStamp;
+import restudio.resync.network.paper.PaperPlayerDataMutationAdmission;
 import restudio.resync.protocol.ReSyncProtocolContract;
 import restudio.resync.server.CoreGraphMutationValidator;
 import restudio.resync.server.FlowStorageCoreGraphResourceAuthority;
@@ -95,6 +109,8 @@ import restudio.resync.storage.AssetTransactionCoordinator;
 import restudio.resync.storage.CanonicalProjectMetadataFixture;
 
 import java.io.IOException;
+import java.io.File;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -124,6 +140,7 @@ class CustomContentDispatchRuntimeTest {
     private static final TypeExpr STRING = TypeExpr.named(TypeReference.of("builtin", "string"));
     private final List<String> observedTriggers = new ArrayList<>();
     private final AtomicReference<CompiledRuntimeContext> observedContext = new AtomicReference<>();
+    private final AtomicReference<TypedValue> observedBlock = new AtomicReference<>();
     private final AtomicInteger compilations = new AtomicInteger();
     private final AtomicReference<CatalogRuntimeActivation.ActivationRecord> activation = new AtomicReference<>();
     private CustomContentStorage contentStorage;
@@ -276,6 +293,48 @@ class CustomContentDispatchRuntimeTest {
     }
 
     @Test
+    void typedContentGrantReachesTheInventoryAndRejectsAnotherServer() throws IOException {
+        saveContentGraph("resin", "item");
+        Path worldRoot = Files.createDirectories(contentStorage.getAssetsPath().getParent().resolve("grant-world/playerdata")).getParent();
+        WorldMock world = new WorldMock() {
+            @Override
+            public File getWorldFolder() {
+                return worldRoot.toFile();
+            }
+        };
+        MockBukkit.getMock().addWorld(world);
+        Player player = MockBukkit.getMock().addPlayer();
+        player.teleport(world.getSpawnLocation());
+        PaperPlayerDataMutationAdmission admission = new PaperPlayerDataMutationAdmission(List.of(worldRoot), worldRoot.getParent());
+        var installation = PaperPlayerDataMutationAdmission.installShared(admission);
+        CustomContentAccess.configure(contentStorage, service);
+        try {
+            ServerId server = CanonicalProjectMetadataFixture.serverId();
+            var type = ContractRef.of(OWNER, ResourceTypeId.of("custom_content"));
+            FlowNode node = new FlowNode("custom_content_give", 0, 0,
+                Map.of("content_id", new ServerResourceLocator(server, type, "resin"), "amount", 1));
+            node.setHandlerConfig(Map.of("operation", "give_content"));
+            FlowGraph graph = new FlowGraph();
+            graph.getNodes().put("grant", node);
+            FlowContext context = new FlowContext(new FlowRuntime(graph, new TypeAdapterRegistry(), Map.of()), player, null);
+            CustomContentHandler handler = new CustomContentHandler(server);
+
+            handler.execute(context, node);
+
+            assertEquals(true, context.getOutput(node, "success"));
+            assertNotNull(player.getInventory().getItem(0));
+            assertEquals("resin", service.identifyItem(player.getInventory().getItem(0)));
+            node.getInputValues().put("content_id", new ServerResourceLocator(ServerId.deterministic("another-server"), type, "resin"));
+            assertEquals("RESOURCE_SERVER_MISMATCH", assertThrows(FlowHandlerException.class, () -> handler.execute(context, node)).getCode());
+            assertEquals(1, player.getInventory().getItem(0).getAmount());
+        } finally {
+            CustomContentAccess.clear();
+            PaperPlayerDataMutationAdmission.clearSharedInstallation(installation);
+            admission.close();
+        }
+    }
+
+    @Test
     void consumeListenerPreservesTypedPlayerAndItemContext() {
         saveContentGraph("resin", "item");
         Player player = MockBukkit.getMock().addPlayer();
@@ -355,7 +414,7 @@ class CustomContentDispatchRuntimeTest {
 
     @Test
     void embeddedCoreDocumentOwnsExecutionAndInvalidEmbeddedStateNeverFallsBack() {
-        saveContentGraph("resin", "item");
+        saveContentGraph("resin", "block");
         GraphDocument source = contentExecution.list("custom_content").getFirst().envelope().graphDocument();
         List<GraphNode> nodes = source.nodes().stream().map(node -> {
             if (!"capture".equals(node.definition().id().value())) return node;
@@ -365,19 +424,35 @@ class CustomContentDispatchRuntimeTest {
             return new GraphNode(node.instanceId(), node.definition(), node.definitionVersion(), node.modeId(), values,
                 node.inspectorFields(), node.branches(), node.repeatables(), node.inspectorState(), node.x(), node.y(), node.unknown());
         }).toList();
+        GraphConnection tick = source.connections().stream().filter(connection -> connection.source().pinId().value().equals("tick"))
+            .findFirst().orElseThrow();
+        List<GraphConnection> connections = new ArrayList<>(source.connections());
+        connections.add(new GraphConnection(ConnectionId.random(), new GraphEndpoint(tick.source().nodeId(), PinId.of("block")),
+            new GraphEndpoint(tick.target().nodeId(), PinId.of("block"))));
         GraphDocument edited = new GraphDocument(source.schemaVersion(), source.resource(), source.revision(), source.catalogBinding(),
-            source.requiredCapabilities(), nodes, source.connections(), source.variables(), source.functions(), source.unknown());
+            source.requiredCapabilities(), nodes, connections, source.variables(), source.functions(), source.unknown());
         CustomContentDefinition content = contentStorage.get("resin");
+        assertFalse(service.activationNeeds("resin").block());
+        CustomContentGraphAdapter.findStartNode(content.getGraph()).setType("restudio.resync:custom_content.block");
         content.getGraph().getOpaqueProperties().put("contentCoreGraph", JsonParser.parseString(GraphDocumentCodec.INSTANCE.encodeText(edited)));
         contentStorage.save(content);
         assertTrue(contentStorage.get("resin").getGraph().getOpaqueProperties().containsKey("contentCoreGraph"));
-        service.dispatch("resin", "item.use", null, null, Map.of());
-        assertEquals(List.of("resin:item.use:typed"), observedTriggers);
+        var world = MockBukkit.getMock().addSimpleWorld("tick-world");
+        world.getChunkAt(0, 0);
+        Location origin = new Location(world, 2, 64, 3);
+        origin.getBlock().setType(Material.STONE);
+        service.markPlacedBlock(origin, content);
+        CustomContentListener listener = new CustomContentListener(contentStorage, service);
+        listener.tick();
+        assertEquals(List.of("resin:block.tick:typed"), observedTriggers);
+        assertNotNull(observedBlock.get());
+        BlockState delivered = (BlockState) CompiledRuntimeValueCodec.decode(CanonicalProjectMetadataFixture.serverId(), observedBlock.get());
+        assertEquals(origin, delivered.getLocation());
         assertTrue(contentExecution.graph("resin").getResourceRevision() > source.revision());
         content.getGraph().getOpaqueProperties().put("contentCoreGraph", new JsonObject());
         contentStorage.save(content);
         assertNull(contentExecution.graph("resin"));
-        service.dispatch("resin", "item.use", null, null, Map.of());
+        listener.tick();
         assertEquals(1, observedTriggers.size());
     }
 
@@ -552,6 +627,9 @@ class CustomContentDispatchRuntimeTest {
             if (capture) {
                 pins.add(pin("flow", CatalogNodeDescriptor.Direction.INPUT, FLOW));
                 pins.add(pin("label", CatalogNodeDescriptor.Direction.INPUT, STRING));
+                pins.add(new CatalogNodeDescriptor.Pin("block", CatalogNodeDescriptor.Direction.INPUT,
+                    TypeExpr.named(TypeReference.of("builtin", "block")), "Block", "Captures the placed block.",
+                    CatalogNodeDescriptor.Requirement.OPTIONAL, CAPABILITY));
             } else {
                 pins.add(pin("flow", CatalogNodeDescriptor.Direction.OUTPUT, FLOW));
             }
@@ -564,6 +642,7 @@ class CustomContentDispatchRuntimeTest {
             runtime.add(RuntimeBinding.available(operation, provider, "1.0.0", invocation -> {
                 if (capture) {
                     observedContext.set(invocation.runtimeContext());
+                    observedBlock.set(invocation.inputs().get(PinId.of("block")));
                     Map<String, TypedValue> vars = invocation.runtimeContext().variables();
                     observedTriggers.add(vars.get("event.content_id").value() + ":" + vars.get("event.trigger").value()
                         + ":" + invocation.inputs().get(PinId.of("label")).value());
@@ -612,7 +691,12 @@ class CustomContentDispatchRuntimeTest {
                     Map<PinId, TypedValue> outputs = new LinkedHashMap<>();
                     request.pins().stream().filter(pin -> pin.direction() == RuntimeOperationDescriptor.Direction.OUTPUT)
                         .forEach(pin -> outputs.put(pin.id(), pin.id().value().equals(trigger)
-                            ? TypedValue.value(pin.type(), true) : TypedValue.absent(pin.type())));
+                            ? TypedValue.value(pin.type(), true) : invocation.runtimeContext().variables()
+                                .containsKey("event." + pin.id().value())
+                                ? CompiledRuntimeValueCodec.encode(CanonicalProjectMetadataFixture.serverId(), pin.type(),
+                                    CompiledRuntimeValueCodec.decode(CanonicalProjectMetadataFixture.serverId(),
+                                        invocation.runtimeContext().variables().get("event." + pin.id().value())))
+                                : TypedValue.absent(pin.type())));
                     return CompletableFuture.completedFuture(RuntimeResult.success(outputs, null));
                 }));
                 return Optional.of(operation);

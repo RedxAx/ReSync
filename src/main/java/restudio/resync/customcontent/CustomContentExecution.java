@@ -172,6 +172,8 @@ public final class CustomContentExecution implements CoreGraphResourceAuthority,
         if (identity != null) {
             graph.setResourceRevision(identity.revision());
             graph.setResourceHash(identity.payloadHash());
+        } else {
+            graph.setResourceRevision(1L);
         }
         try {
             metadata.projectCustomContent(graph);
@@ -203,11 +205,6 @@ public final class CustomContentExecution implements CoreGraphResourceAuthority,
     public FlowGraph graph(String id) {
         Projection projection = projection(id);
         return projection == null ? null : projection.graph();
-    }
-
-    FlowResourceMutationStamp projectionStamp(String id) {
-        Projection projection = projection(id);
-        return projection == null ? null : projection.stamp();
     }
 
     private static FlowGraph executionProjection(GraphDocument document, FlowResourceMutationStamp stamp) {
@@ -312,7 +309,7 @@ public final class CustomContentExecution implements CoreGraphResourceAuthority,
             && resource.owner().equals(OwnerId.of("restudio.resync"));
     }
 
-    private Projection projection(String id) {
+    Projection projection(String id) {
         if (closed || id == null || id.isBlank()) {
             return null;
         }
@@ -329,6 +326,6 @@ public final class CustomContentExecution implements CoreGraphResourceAuthority,
         }
     }
 
-    private record Projection(FlowResourceMutationStamp stamp, FlowGraph graph, CoreGraphResourceState state) {
+    record Projection(FlowResourceMutationStamp stamp, FlowGraph graph, CoreGraphResourceState state) {
     }
 }

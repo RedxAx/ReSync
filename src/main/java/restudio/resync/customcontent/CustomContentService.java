@@ -49,6 +49,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -778,7 +779,9 @@ public class CustomContentService implements Listener {
         }
         for (int attempt = 0; attempt < 3; attempt++) {
             CustomContentExecution runtime = compiledExecution;
-            FlowResourceMutationStamp stamp = runtime != null ? runtime.projectionStamp(contentId) : null;
+            CustomContentExecution.Projection projection = runtime != null ? runtime.projection(contentId) : null;
+            FlowResourceMutationStamp stamp = projection != null ? projection.stamp() : null;
+            String projectionHash = projectionHash(projection);
             if (stamp == null) {
                 stamp = contentStorage.readMutationStamp(contentId);
             }
@@ -787,7 +790,7 @@ public class CustomContentService implements Listener {
                 return null;
             }
             CompiledContentDefinition cached = compiledDefinitions.get(contentId);
-            if (cached != null && stamp.equals(cached.stamp) && current(cached.flows)) {
+            if (cached != null && stamp.equals(cached.stamp) && Objects.equals(projectionHash, cached.projectionHash) && current(cached.flows)) {
                 return cached;
             }
             CustomContentDefinition stored = contentStorage.get(contentId);
@@ -796,8 +799,9 @@ public class CustomContentService implements Listener {
                 return null;
             }
             FlowStorage.RuntimeObservation flows = flowStorage != null ? flowStorage.observeRuntime().orElse(null) : null;
-            CompiledContentDefinition prepared = compiledDefinition(contentId, stored, stamp, flows);
-            if (!stamp.equals(contentStorage.readMutationStamp(contentId)) || !current(prepared.flows)) {
+            CompiledContentDefinition prepared = compiledDefinition(contentId, stored, stamp, flows, projection);
+            if (!stamp.equals(contentStorage.readMutationStamp(contentId)) || !current(prepared.flows)
+                || runtime != compiledExecution || !Objects.equals(projectionHash, projectionHash(runtime != null ? runtime.projection(contentId) : null))) {
                 continue;
             }
             compiledDefinitions.put(contentId, prepared);
@@ -811,8 +815,13 @@ public class CustomContentService implements Listener {
         return observation == null || flowStorage != null && flowStorage.isRuntimeObservationCurrent(observation);
     }
 
+    private static String projectionHash(CustomContentExecution.Projection projection) {
+        return projection != null ? projection.state().envelope().envelope().assetHash().canonicalText() : null;
+    }
+
     private CompiledContentDefinition compiledDefinition(String contentId, CustomContentDefinition storedDefinition,
-                                                         FlowResourceMutationStamp stamp, FlowStorage.RuntimeObservation flows) {
+                                                         FlowResourceMutationStamp stamp, FlowStorage.RuntimeObservation flows,
+                                                         CustomContentExecution.Projection projection) {
         String flowId = storedDefinition.getFlowId();
         FlowGraph sourceGraph = storedDefinition.getGraph();
         boolean external = sourceGraph == null && flowId != null && !flowId.isBlank();
@@ -847,11 +856,13 @@ public class CustomContentService implements Listener {
                 targets.put(targetId, target);
             }
         }
-        return indexDefinition(definition, stamp, external ? flows : null, targets);
+        return indexDefinition(definition, stamp, external ? flows : null, targets,
+            projection != null ? projection.graph() : definition.getGraph(), projectionHash(projection));
     }
 
     private static CompiledContentDefinition indexDefinition(CustomContentDefinition definition, FlowResourceMutationStamp stamp,
-                                                             FlowStorage.RuntimeObservation flows, Map<String, FlowGraph> targets) {
+                                                             FlowStorage.RuntimeObservation flows, Map<String, FlowGraph> targets,
+                                                             FlowGraph graph, String projectionHash) {
         Map<String, List<CustomAbilityBinding>> grouped = new HashMap<>();
         for (CustomAbilityBinding binding : definition.getAbilities()) {
             if (binding == null || !binding.isEnabled() || binding.getTrigger() == null || binding.getTrigger().isBlank()) {
@@ -867,7 +878,6 @@ public class CustomContentService implements Listener {
             }
             bindingsByTrigger.put(entry.getKey(), List.copyOf(bindings));
         }
-        FlowGraph graph = definition.getGraph();
         String startNodeId = findCustomContentStartNode(graph);
         Set<String> needs = new LinkedHashSet<>(consumedStartPins(graph, startNodeId));
         grouped.values().stream().flatMap(List::stream).map(CustomAbilityBinding::getRule).filter(rule -> rule != null).forEach(rule -> {
@@ -880,7 +890,7 @@ public class CustomContentService implements Listener {
                 needs.add("target");
             }
         });
-        return new CompiledContentDefinition(definition, stamp, flows, Map.copyOf(targets), Map.copyOf(bindingsByTrigger),
+        return new CompiledContentDefinition(definition, stamp, projectionHash, flows, Map.copyOf(targets), Map.copyOf(bindingsByTrigger),
             startNodeId, Set.copyOf(needs));
     }
 
@@ -1115,6 +1125,7 @@ public class CustomContentService implements Listener {
     private record CompiledContentDefinition(
         CustomContentDefinition definition,
         FlowResourceMutationStamp stamp,
+        String projectionHash,
         FlowStorage.RuntimeObservation flows,
         Map<String, FlowGraph> targets,
         Map<String, List<CustomAbilityBinding>> bindingsByTrigger,

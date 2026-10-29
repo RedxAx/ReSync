@@ -1,6 +1,7 @@
 package restudio.resync.flow.util;
 
 import org.bukkit.NamespacedKey;
+import org.bukkit.Particle;
 import org.bukkit.Registry;
 import org.bukkit.Sound;
 
@@ -19,6 +20,18 @@ public final class MinecraftValues {
         }
         try { return Sound.valueOf(value.toUpperCase(Locale.ROOT).replace('.', '_')); }
         catch (IllegalArgumentException failure) { throw new IllegalArgumentException("Unknown sound: " + text, failure); }
+    }
+
+    public static Particle particle(String text) {
+        String value = required(text, "Particle");
+        if (value.contains(":")) {
+            NamespacedKey key = NamespacedKey.fromString(value.toLowerCase(Locale.ROOT));
+            Particle particle = key == null ? null : Registry.PARTICLE_TYPE.get(key);
+            if (particle == null) throw new IllegalArgumentException("Unknown particle: " + text);
+            return particle;
+        }
+        try { return Particle.valueOf(value.toUpperCase(Locale.ROOT).replace('.', '_').replace('-', '_')); }
+        catch (IllegalArgumentException failure) { throw new IllegalArgumentException("Unknown particle: " + text, failure); }
     }
 
     private static String required(String value, String name) {

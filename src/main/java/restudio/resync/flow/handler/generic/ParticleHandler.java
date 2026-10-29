@@ -2,9 +2,7 @@ package restudio.resync.flow.handler.generic;
 
 import org.bukkit.Location;
 import org.bukkit.Material;
-import org.bukkit.NamespacedKey;
 import org.bukkit.Particle;
-import org.bukkit.Registry;
 import org.bukkit.World;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.entity.Player;
@@ -12,6 +10,7 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.util.Vector;
 import restudio.flow.data.FlowNode;
 import restudio.resync.flow.FlowContext;
+import restudio.resync.flow.util.MinecraftValues;
 import restudio.resync.flow.handler.HandlerRegistry;
 import restudio.resync.flow.handler.NodeHandler;
 
@@ -535,22 +534,7 @@ public class ParticleHandler implements NodeHandler {
     }
 
     Particle parseParticle(String name) {
-        if (name == null || name.isBlank()) {
-            throw new IllegalArgumentException("Particle is required");
-        }
-        String value = name.trim();
-        if (value.contains(":")) {
-            NamespacedKey key = NamespacedKey.fromString(value.toLowerCase(Locale.ROOT));
-            Particle particle = key != null ? Registry.PARTICLE_TYPE.get(key) : null;
-            if (particle == null) throw new IllegalArgumentException("Unknown particle: " + name);
-            return particle;
-        }
-        value = value.replace('.', '_').replace('-', '_');
-        try {
-            return Particle.valueOf(value.toUpperCase(Locale.ROOT));
-        } catch (IllegalArgumentException exception) {
-            throw new IllegalArgumentException("Unknown particle: " + name, exception);
-        }
+        return MinecraftValues.particle(name);
     }
 
     private void run(Location location, Runnable task) {

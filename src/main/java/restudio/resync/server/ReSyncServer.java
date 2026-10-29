@@ -3341,7 +3341,8 @@ public class ReSyncServer {
         Session session = sessionManager.createSession(info, identity);
         try {
             protocolEnvelopeMailbox.activate(info, session);
-            session.setCollaborationIdentity(collaborationIdentity);
+            session.setCollaborationIdentity("minecraft".equals(collaborationIdentity.source()) ? collaborationIdentity
+                : new CollaborationIdentity(session.getSessionId(), collaborationIdentity.displayName(), collaborationIdentity.avatar(), "client"));
             codec.sendMessage(info.getFrameSender(), response, 0, false);
             publishChannelSnapshot(info);
         } catch (RuntimeException exception) {
@@ -3384,12 +3385,12 @@ public class ReSyncServer {
             if (profile == null || profile.displayName().isBlank()) {
                 return CollaborationIdentity.client(clientId);
             }
-            String subjectId = safeIdentityId(profile.subjectId().isBlank() ? clientId : profile.subjectId());
+            String subjectId = safeIdentityId(clientId);
             String avatar = safeIdentityText(profile.avatar(), 2048);
             if (!avatar.isBlank() && !avatar.startsWith("https://") && !avatar.startsWith("http://")) {
                 avatar = "";
             }
-            return new CollaborationIdentity(subjectId, safeIdentityText(profile.displayName(), 64), avatar, "restudio");
+            return new CollaborationIdentity(subjectId, safeIdentityText(profile.displayName(), 64), avatar, "client");
         } catch (RuntimeException exception) {
             return CollaborationIdentity.client(clientId);
         }

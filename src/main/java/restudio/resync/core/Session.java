@@ -27,7 +27,7 @@ public class Session {
         this.clientId = clientId;
         this.connection = connection;
         this.identity = identity;
-        this.collaborationIdentity = CollaborationIdentity.client(clientId);
+        this.collaborationIdentity = CollaborationIdentity.client(sessionId);
         this.subscribedChannels = ConcurrentHashMap.newKeySet();
         this.activeModules = new ConcurrentHashMap<>();
         this.creationTime = System.currentTimeMillis();
@@ -56,7 +56,7 @@ public class Session {
     }
 
     public void setCollaborationIdentity(CollaborationIdentity collaborationIdentity) {
-        this.collaborationIdentity = collaborationIdentity != null ? collaborationIdentity : CollaborationIdentity.client(clientId);
+        this.collaborationIdentity = collaborationIdentity != null ? collaborationIdentity : CollaborationIdentity.client(sessionId);
     }
 
     public Set<String> getSubscribedChannels() {

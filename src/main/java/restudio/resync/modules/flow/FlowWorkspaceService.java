@@ -21,9 +21,16 @@ import restudio.resync.flow.protocol.ProtocolEditability;
 import restudio.resync.flow.workspace.GraphWorkspacePatchEngine;
 import restudio.resync.flow.workspace.WorkspacePatch;
 import restudio.resync.flow.workspace.WorkspaceRevision;
+import restudio.resync.flow.workspace.WorkspaceSnapshotProtocol;
+import restudio.resync.flow.workspace.WorkspaceSnapshotProtocol.Request;
+import restudio.resync.flow.workspace.WorkspaceSnapshotProtocol.Response;
 import restudio.resync.resources.ReSyncResourceCatalog;
 
 import java.nio.ByteBuffer;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -39,6 +46,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.function.BiPredicate;
+import java.util.stream.Collectors;
 import restudio.resync.flow.workspace.CoreWorkspaceDocument;
 
 public final class FlowWorkspaceService {
@@ -59,6 +67,9 @@ public final class FlowWorkspaceService {
     private final Map<String, Workspace> workspaces = new ConcurrentHashMap<>();
     private final Map<String, ReentrantLock> authorityLocks = new ConcurrentHashMap<>();
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
+    private final WorkspaceSnapshotStore snapshots = new WorkspaceSnapshotStore();
+    private final Map<LegacyKey, LegacyWork> legacyFrames = new ConcurrentHashMap<>();
+    private final Map<LegacyKey, Object> legacyJoins = new ConcurrentHashMap<>();
     private BiPredicate<Session, WorkspaceAuthority> authorityAdmission;
     private final Map<String, WorkspaceAuthority> workspaceAuthorities = new ConcurrentHashMap<>();
     private final Map<String, ProtocolEditability> editability = new ConcurrentHashMap<>();
@@ -93,7 +104,7 @@ public final class FlowWorkspaceService {
         String type = normalizeType(request.type());
         String resourceId = safe(request.resourceId());
         String key = key(type, resourceId);
-        if (isCoreGraphWorkspace(type) && authorityAdmission != null) {
+        if ((isCoreGraphWorkspace(type) || snapshotSupported(session)) && authorityAdmission != null) {
             WorkspaceAuthority claim = new WorkspaceAuthority(request.catalogKey(), request.authorityEpoch(), request.documentVersion());
             if (!authorityAdmission.test(session, claim)) {
                 sender.sendWorkspaceResync(session, gson.toJson(new ResyncEvent(type, resourceId, "Workspace Authority Changed")));
@@ -113,6 +124,7 @@ public final class FlowWorkspaceService {
                 }
                 sessions.put(session.getSessionId(), session);
                 SnapshotEvent snapshot;
+                List<Session> cleared = List.of();
                 workspace.commitLock.lock();
                 try {
                     synchronized (workspace) {
@@ -120,13 +132,23 @@ public final class FlowWorkspaceService {
                             continue;
                         }
                         workspace.members.add(session.getSessionId());
+                        Response retained = null;
+                        if (snapshotSupported(session)) {
+                            if (snapshots.join(workspace, session, workspaceAuthorities.get(editabilityKey(session, type, resourceId)))
+                                && workspace.awareness.remove(session.getSessionId()) != null) {
+                                cleared = members(workspace, session.getSessionId());
+                            }
+                            retained = snapshots.list(workspace, session, snapshotMembers(workspace));
+                        }
                         snapshot = new SnapshotEvent(type, resourceId, workspace.revision.sequence(), workspace.document.deepCopy(),
-                            List.copyOf(workspace.awareness.values()), editability(session, type, resourceId));
+                            List.copyOf(workspace.awareness.values()), editability(session, type, resourceId), retained);
                     }
                 } finally {
                     workspace.commitLock.unlock();
                 }
-                sender.sendWorkspaceSnapshot(session, gson.toJson(snapshot));
+                sendSnapshot(session, workspace, snapshot);
+                if (!cleared.isEmpty()) sendAwareness(cleared, new AwarenessEvent(type, resourceId, session.getSessionId(), identity(session),
+                    new JsonObject(), System.currentTimeMillis()));
                 return;
             }
         } finally {
@@ -234,6 +256,10 @@ public final class FlowWorkspaceService {
 
     public void handleAwareness(Session session, ByteBuffer buffer) {
         AwarenessRequest request = read(buffer, AwarenessRequest.class);
+        if (request != null && request.snapshot() != null) {
+            handleSnapshot(session, request);
+            return;
+        }
         if (!valid(request)) {
             return;
         }
@@ -251,10 +277,103 @@ public final class FlowWorkspaceService {
             if (!isWorkspaceMember(workspace, session)) {
                 return;
             }
+            if (session.getConnection() != null && session.getConnection().hasNegotiatedFlowCapability(WorkspaceSnapshotProtocol.CAPABILITY)) {
+                if (!snapshotAdmitted(workspace, session) || state.has("snapshotRefs") || state.has("presentationRef")) return;
+                snapshots.unpin(workspace, session);
+            }
             workspace.awareness.put(session.getSessionId(), event);
             targets = members(workspace, event.authorSessionId());
         }
         sendAwareness(targets, event);
+    }
+
+    private void handleSnapshot(Session session, AwarenessRequest request) {
+        Request transfer = request.snapshot();
+        Workspace workspace = valid(request) ? workspaces.get(key(request.type(), request.resourceId())) : null;
+        List<SnapshotDelivery> deliveries = new ArrayList<>();
+        AwarenessEvent accepted = null;
+        List<Session> awarenessTargets = List.of();
+        if (workspace != null) {
+            synchronized (workspace) {
+                if (snapshotAdmitted(workspace, session)) {
+                    if (!"hello".equals(transfer.op()) && !"list".equals(transfer.op())
+                        && (!workspace.type.equals(transfer.targetType()) || !workspace.resourceId.equals(transfer.targetId()))) {
+                        deliveries.add(new SnapshotDelivery(session, snapshotEvent(workspace, session, snapshotFailure(transfer, "Snapshot Target Does Not Match Its Workspace"))));
+                    } else {
+                        Set<Session> admitted = snapshotMembers(workspace);
+                        WorkspaceSnapshotStore.Result result = snapshots.exchange(workspace, session, admitted, transfer);
+                        deliveries.add(new SnapshotDelivery(session, snapshotEvent(workspace, session, result.response())));
+                        if (result.frame() != null) {
+                            accepted = new AwarenessEvent(workspace.type, workspace.resourceId, session.getSessionId(), identity(session),
+                                result.frame(), System.currentTimeMillis());
+                            workspace.awareness.put(session.getSessionId(), accepted);
+                            awarenessTargets = members(workspace, session.getSessionId());
+                        }
+                        if (result.changed()) {
+                            for (Session target : admitted) {
+                                deliveries.add(new SnapshotDelivery(target, snapshotEvent(workspace, session, snapshots.list(workspace, target, admitted))));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (deliveries.isEmpty()) {
+            Response response = snapshotFailure(transfer, "Workspace Snapshot Access Has Ended");
+            AwarenessEvent event = new AwarenessEvent(safe(request.type()), safe(request.resourceId()), session.getSessionId(), identity(session),
+                new JsonObject(), System.currentTimeMillis(), response);
+            sender.sendWorkspaceAwareness(session, gson.toJson(event));
+            return;
+        }
+        sendSnapshots(deliveries);
+        if (accepted != null) sendAwareness(awarenessTargets, accepted);
+    }
+
+    private boolean snapshotSupported(Session session) {
+        return session != null && session.getConnection() != null && session.getConnection().isOpen()
+            && session.getConnection().hasProtocolResourceAccess()
+            && snapshotNegotiated(session);
+    }
+
+    private boolean snapshotNegotiated(Session session) {
+        return session != null && session.getConnection() != null
+            && session.getConnection().hasNegotiatedFlowCapability(WorkspaceSnapshotProtocol.CAPABILITY);
+    }
+
+    private boolean snapshotAdmitted(Workspace workspace, Session session) {
+        if (shutdown.get() || !snapshotSupported(session) || sessions.get(session.getSessionId()) != session
+            || !isWorkspaceMember(workspace, session) || authorityAdmission == null) return false;
+        WorkspaceAuthority claim = workspaceAuthorities.get(editabilityKey(session, workspace.type, workspace.resourceId));
+        return claim != null && authorityAdmission.test(session, claim) && snapshots.matches(workspace, session, claim)
+            && editability(session, workspace.type, workspace.resourceId) != ProtocolEditability.REJECTED;
+    }
+
+    private Set<Session> snapshotMembers(Workspace workspace) {
+        Set<Session> admitted = members(workspace, null).stream().filter(session -> snapshotAdmitted(workspace, session)).collect(Collectors.toUnmodifiableSet());
+        for (Session source : snapshots.owners(workspace)) {
+            if (!admitted.contains(source)) workspace.awareness.remove(source.getSessionId());
+        }
+        return admitted;
+    }
+
+    private AwarenessEvent snapshotEvent(Workspace workspace, Session session, Response response) {
+        return new AwarenessEvent(workspace.type, workspace.resourceId, session.getSessionId(), identity(session), new JsonObject(),
+            System.currentTimeMillis(), response);
+    }
+
+    private Response snapshotFailure(Request request, String error) {
+        String requestId = request.requestId() != null && request.requestId().length() <= 128 ? request.requestId() : "";
+        String op = request.op() != null && request.op().length() <= 16 ? request.op() : "";
+        return new Response(WorkspaceSnapshotProtocol.VERSION, op, requestId, "", false, error, List.of(), null, request.index(), "");
+    }
+
+    private void sendSnapshots(List<SnapshotDelivery> deliveries) {
+        for (SnapshotDelivery delivery : deliveries) {
+            Workspace workspace = workspaces.get(key(delivery.event.type(), delivery.event.resourceId()));
+            if (workspace != null && snapshotAdmitted(workspace, delivery.session)) {
+                sender.sendWorkspaceAwareness(delivery.session, gson.toJson(delivery.event));
+            }
+        }
     }
 
     public void cleanup(Session session) {
@@ -281,6 +400,9 @@ public final class FlowWorkspaceService {
             resources.closeAllSessionSaves();
         }
         workspaces.clear();
+        snapshots.clear();
+        legacyFrames.clear();
+        legacyJoins.clear();
         sessions.clear();
         editability.clear();
     }
@@ -348,6 +470,8 @@ public final class FlowWorkspaceService {
             synchronized (workspace) {
                 if (workspaces.remove(key(workspace.type, workspace.resourceId), workspace)) {
                     workspace.deleted = true;
+                    snapshots.retire(workspace);
+                    retireLegacy(workspace);
                     targets = members(workspace, null);
                     pendingSessions = workspace.members.stream().map(sessions::get).filter(session -> session != null).toList();
                     workspace.members.clear();
@@ -570,6 +694,8 @@ public final class FlowWorkspaceService {
                 throw new IllegalStateException("Core workspace changed during deletion");
             }
             workspace.deleted = true;
+            snapshots.retire(workspace);
+            retireLegacy(workspace);
             targets = members(workspace, null);
             workspace.members.clear();
             workspace.awareness.clear();
@@ -695,6 +821,9 @@ public final class FlowWorkspaceService {
                 return;
             }
             workspace.awareness.remove(session.getSessionId());
+            snapshots.leave(workspace, session);
+            legacyFrames.remove(new LegacyKey(workspace, session));
+            legacyJoins.remove(new LegacyKey(workspace, session));
             event = new AwarenessEvent(workspace.type, workspace.resourceId, session.getSessionId(), identity(session), new JsonObject(),
                 System.currentTimeMillis());
             targets = members(workspace, event.authorSessionId());
@@ -725,10 +854,188 @@ public final class FlowWorkspaceService {
     }
 
     private void sendAwareness(List<Session> targets, AwarenessEvent event) {
+        if (event.state().has("presentationRef") || event.state().has("snapshotRefs")) {
+            Workspace workspace = workspaces.get(key(event.type(), event.resourceId()));
+            Session source = sessions.get(event.authorSessionId());
+            if (workspace == null || source == null) return;
+            List<Session> legacy = new ArrayList<>();
+            String compact = gson.toJson(event);
+            for (Session target : targets) {
+                if (snapshotNegotiated(target)) {
+                    if (snapshotAdmitted(workspace, target)) sender.sendWorkspaceAwareness(target, compact);
+                } else legacy.add(target);
+            }
+            if (!legacy.isEmpty()) queueLegacy(workspace, source, new LegacyDelivery(event, List.copyOf(legacy)));
+            return;
+        }
         String json = gson.toJson(event);
         for (Session target : targets) {
             sender.sendWorkspaceAwareness(target, json);
         }
+    }
+
+    private void queueLegacy(Workspace workspace, Session source, LegacyDelivery delivery) {
+        LegacyKey key = new LegacyKey(workspace, source);
+        if (!legacyFrames.containsKey(key) && legacyFrames.size() >= WorkspaceSnapshotProtocol.MAX_REFERENCES) {
+            sendResync(delivery.targets(), workspace.type, workspace.resourceId, "Workspace Is Busy");
+            return;
+        }
+        LegacyWork work = legacyFrames.computeIfAbsent(key, ignored -> new LegacyWork());
+        synchronized (work) { work.latest = delivery; }
+        scheduleLegacy(key, work);
+    }
+
+    private void scheduleLegacy(LegacyKey key, LegacyWork work) {
+        synchronized (work) {
+            if (shutdown.get() || legacyFrames.get(key) != work || work.queued || work.latest == null) return;
+            work.queued = true;
+        }
+        if (!sender.enqueueWorkspace(() -> deliverLegacy(key, work))) {
+            LegacyDelivery pending;
+            synchronized (work) { work.queued = false; pending = work.latest; }
+            if (pending != null) sendResync(pending.targets(), key.workspace.type, key.workspace.resourceId, "Workspace Is Busy");
+        }
+    }
+
+    private void deliverLegacy(LegacyKey key, LegacyWork work) {
+        LegacyDelivery delivery;
+        synchronized (work) { delivery = work.latest; work.latest = null; }
+        try {
+            if (delivery == null) return;
+            WorkspaceSnapshotStore.LegacyPlan plan = legacyPlan(key.workspace, delivery.event());
+            if (plan == null) return;
+            JsonObject expanded = plan.project(true);
+            if (!legacyCurrent(key.workspace, delivery.event(), plan)) return;
+            AwarenessEvent event = delivery.event();
+            String json = legacyJson(new AwarenessEvent(event.type(), event.resourceId(), event.authorSessionId(), event.author(), expanded, event.updatedAt()));
+            if (!legacyCurrent(key.workspace, event, plan)) return;
+            for (Session target : delivery.targets()) {
+                if (legacyMember(key.workspace, target)) {
+                    sender.sendWorkspaceAwareness(target, json);
+                }
+            }
+        } catch (RuntimeException failure) {
+            if (delivery != null) sendResync(delivery.targets(), key.workspace.type, key.workspace.resourceId, "Shared View Is Unavailable");
+        } finally {
+            synchronized (work) { work.queued = false; }
+            scheduleLegacy(key, work);
+        }
+    }
+
+    private WorkspaceSnapshotStore.LegacyPlan legacyPlan(Workspace workspace, AwarenessEvent event) {
+        synchronized (workspace) {
+            Session source = sessions.get(event.authorSessionId());
+            if (source == null || !snapshotAdmitted(workspace, source) || workspace.awareness.get(event.authorSessionId()) != event) return null;
+            return snapshots.legacy(workspace, source, event.state());
+        }
+    }
+
+    private boolean legacyCurrent(Workspace workspace, AwarenessEvent event, WorkspaceSnapshotStore.LegacyPlan plan) {
+        synchronized (workspace) {
+            Session source = sessions.get(event.authorSessionId());
+            return source != null && snapshotAdmitted(workspace, source) && workspace.awareness.containsKey(event.authorSessionId()) && snapshots.compatible(plan);
+        }
+    }
+
+    private void sendSnapshot(Session target, Workspace workspace, SnapshotEvent snapshot) {
+        if (snapshotNegotiated(target)) {
+            if (snapshotAdmitted(workspace, target)) sender.sendWorkspaceSnapshot(target, gson.toJson(snapshot));
+            return;
+        }
+        if (snapshot.awareness().stream().noneMatch(event -> event.state().has("presentationRef") || event.state().has("snapshotRefs"))) {
+            sender.sendWorkspaceSnapshot(target, gson.toJson(snapshot));
+            return;
+        }
+        LegacyKey key = new LegacyKey(workspace, target);
+        Object token = new Object();
+        legacyJoins.put(key, token);
+        scheduleLegacyJoin(key, token);
+    }
+
+    private void scheduleLegacyJoin(LegacyKey key, Object token) {
+        if (!sender.enqueueWorkspace(() -> deliverLegacyJoin(key, token))) {
+            if (legacyJoins.remove(key, token)) sendResync(List.of(key.session), key.workspace.type, key.workspace.resourceId, "Workspace Is Busy");
+        }
+    }
+
+    private void deliverLegacyJoin(LegacyKey key, Object token) {
+        Workspace workspace = key.workspace;
+        try {
+            List<AwarenessEvent> initial;
+            synchronized (workspace) {
+                if (!legacyJoinCurrent(key, token)) return;
+                snapshotMembers(workspace);
+                initial = List.copyOf(workspace.awareness.values());
+            }
+            for (AwarenessEvent event : initial) {
+                if (event.state().has("presentationRef") || event.state().has("snapshotRefs")) {
+                    WorkspaceSnapshotStore.LegacyPlan plan = legacyPlan(workspace, event);
+                    if (plan != null) plan.project(true);
+                }
+            }
+            SnapshotEvent prepared;
+            List<AwarenessEvent> captured = new ArrayList<>();
+            List<WorkspaceSnapshotStore.LegacyPlan> plans = new ArrayList<>();
+            workspace.commitLock.lock();
+            try {
+                synchronized (workspace) {
+                    if (!legacyJoinCurrent(key, token)) return;
+                    snapshotMembers(workspace);
+                    List<AwarenessEvent> awareness = new ArrayList<>();
+                    for (AwarenessEvent event : workspace.awareness.values()) {
+                        if (!event.state().has("presentationRef") && !event.state().has("snapshotRefs")) { awareness.add(event); continue; }
+                        WorkspaceSnapshotStore.LegacyPlan plan = legacyPlan(workspace, event);
+                        if (plan == null) continue;
+                        JsonObject expanded = plan.project(false);
+                        if (expanded == null) { scheduleLegacyJoin(key, token); return; }
+                        captured.add(event);
+                        plans.add(plan);
+                        awareness.add(new AwarenessEvent(event.type(), event.resourceId(), event.authorSessionId(), event.author(), expanded, event.updatedAt()));
+                    }
+                    prepared = new SnapshotEvent(workspace.type, workspace.resourceId, workspace.revision.sequence(), workspace.document.deepCopy(),
+                        List.copyOf(awareness), editability(key.session, workspace.type, workspace.resourceId), null);
+                }
+            } finally { workspace.commitLock.unlock(); }
+            String json = legacyJson(prepared);
+            workspace.commitLock.lock();
+            try {
+                synchronized (workspace) {
+                    if (!legacyJoinCurrent(key, token)) return;
+                    boolean current = workspace.revision.sequence() == prepared.sequence();
+                    for (int index = 0; current && index < plans.size(); index++) current = legacyCurrent(workspace, captured.get(index), plans.get(index));
+                    if (!current) { scheduleLegacyJoin(key, token); return; }
+                    sender.sendWorkspaceSnapshot(key.session, json);
+                    legacyJoins.remove(key, token);
+                }
+            } finally { workspace.commitLock.unlock(); }
+        } catch (RuntimeException failure) {
+            if (legacyJoins.remove(key, token)) sendResync(List.of(key.session), workspace.type, workspace.resourceId, "Shared View Is Unavailable");
+        } finally {
+            if (!legacyJoinCurrent(key, token)) legacyJoins.remove(key, token);
+        }
+    }
+
+    private boolean legacyJoinCurrent(LegacyKey key, Object token) {
+        return legacyJoins.get(key) == token && legacyMember(key.workspace, key.session);
+    }
+
+    private boolean legacyMember(Workspace workspace, Session session) {
+        return !shutdown.get() && sessions.get(session.getSessionId()) == session && isWorkspaceMember(workspace, session)
+            && session.getConnection() != null && session.getConnection().isOpen() && session.getConnection().hasProtocolResourceAccess()
+            && !snapshotNegotiated(session) && editability(session, workspace.type, workspace.resourceId) != ProtocolEditability.REJECTED;
+    }
+
+    private void retireLegacy(Workspace workspace) {
+        legacyFrames.keySet().removeIf(key -> key.workspace == workspace);
+        legacyJoins.keySet().removeIf(key -> key.workspace == workspace);
+    }
+
+    private String legacyJson(Object value) {
+        LegacyBuffer output = new LegacyBuffer();
+        try (Writer writer = new OutputStreamWriter(output, StandardCharsets.UTF_8)) {
+            gson.toJson(value, writer);
+        } catch (IOException failure) { throw new IllegalStateException("Shared View Could Not Be Encoded", failure); }
+        return output.toString(StandardCharsets.UTF_8);
     }
 
     JsonObject rebase(JsonObject latest, List<WorkspacePatch<JsonElement>> patches) {
@@ -1048,7 +1355,7 @@ public final class FlowWorkspaceService {
     }
 
     private CollaborationIdentity identity(Session session) {
-        return session.getCollaborationIdentity() != null ? session.getCollaborationIdentity() : CollaborationIdentity.client(session.getClientId());
+        return session.getCollaborationIdentity() != null ? session.getCollaborationIdentity() : CollaborationIdentity.client(session.getSessionId());
     }
 
     private boolean valid(JoinRequest request) {
@@ -1199,18 +1506,48 @@ public final class FlowWorkspaceService {
                                     List<WorkspacePatch<JsonElement>> patches) {
     }
 
-    private record AwarenessRequest(String type, String resourceId, JsonObject state) {
+    private record AwarenessRequest(String type, String resourceId, JsonObject state, Request snapshot) {
     }
 
     private record SnapshotEvent(String type, String resourceId, long sequence, JsonObject document, List<AwarenessEvent> awareness,
-                                 ProtocolEditability editability) {
+                                 ProtocolEditability editability, Response snapshot) {
     }
 
     private record OperationEvent(String type, String resourceId, long sequence, String operationId, String authorSessionId,
                                   CollaborationIdentity author, String payloadHash, List<WorkspacePatch<JsonElement>> patches) {
     }
 
-    private record AwarenessEvent(String type, String resourceId, String authorSessionId, CollaborationIdentity author, JsonObject state, long updatedAt) {
+    private record AwarenessEvent(String type, String resourceId, String authorSessionId, CollaborationIdentity author, JsonObject state, long updatedAt, Response snapshot) {
+        private AwarenessEvent(String type, String resourceId, String authorSessionId, CollaborationIdentity author, JsonObject state, long updatedAt) {
+            this(type, resourceId, authorSessionId, author, state, updatedAt, null);
+        }
+    }
+
+    private record SnapshotDelivery(Session session, AwarenessEvent event) {}
+
+    private record LegacyKey(Workspace workspace, Session session) {}
+
+    private record LegacyDelivery(AwarenessEvent event, List<Session> targets) {}
+
+    private static final class LegacyWork {
+        private LegacyDelivery latest;
+        private boolean queued;
+    }
+
+    private static final class LegacyBuffer extends ByteArrayOutputStream {
+        @Override public synchronized void write(int value) {
+            require(1);
+            super.write(value);
+        }
+
+        @Override public synchronized void write(byte[] value, int offset, int length) {
+            require(length);
+            super.write(value, offset, length);
+        }
+
+        private void require(int length) {
+            if (length > FlowPacketSender.MAX_PACKET_SIZE - 64 - count) throw new IllegalArgumentException("Shared View Exceeds Legacy Packet Size");
+        }
     }
 
     private record ResyncEvent(String type, String resourceId, String reason) {

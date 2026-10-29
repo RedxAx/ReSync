@@ -935,6 +935,11 @@ public class FlowPacketSender {
         sendJsonPacket(session, ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_SNAPSHOT, json, "WORKSPACE_TOO_LARGE", "Workspace snapshot exceeds maximum size");
     }
 
+    boolean enqueueWorkspace(Runnable work) {
+        try { CATALOG_ENCODING_EXECUTOR.execute(work); return true; }
+        catch (RejectedExecutionException failure) { return false; }
+    }
+
     public void sendWorkspaceOperation(Session session, String json) {
         sendJsonPacket(session, ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_OPERATION, json, "WORKSPACE_TOO_LARGE", "Workspace operation exceeds maximum size");
     }

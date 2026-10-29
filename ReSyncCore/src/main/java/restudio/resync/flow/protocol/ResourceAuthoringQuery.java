@@ -12,6 +12,7 @@ import restudio.resync.flow.identity.ResourceTypeId;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
 
+import java.math.BigDecimal;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -20,18 +21,24 @@ import java.util.Set;
 import java.util.UUID;
 
 public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, long expectedRevision,
-                                     UUID mutationId, CanonicalPayload<Map<String, Object>> payload, Resolution resolution) {
+                                     UUID mutationId, CanonicalPayload<Map<String, Object>> payload, Resolution resolution,
+                                     ResourcePresentationIntent presentation) {
     private static final OwnerId OWNER = OwnerId.of("restudio.resync");
     public static final ContractRef<CapabilityId> CAPABILITY = ContractRef.of(OWNER, CapabilityId.of("resource_authoring"));
+    public static final ContractRef<CapabilityId> SCHEMA_CAPABILITY = ContractRef.of(OWNER, CapabilityId.of("resource_schemas"));
     public static final ContractRef<OperationId> OPERATION = ContractRef.of(OWNER, OperationId.of("resource.authoring"));
     public static final ContractRef<ResourceTypeId> TYPE = ContractRef.of(OWNER, ResourceTypeId.of("resource.authoring"));
     public static final int MAX_PAYLOAD_BYTES = 131072;
     public static final String NO_ADMISSION = "RESOURCE_MUTATION_NOT_ADMITTED";
-    private static final Set<String> GRAPH_TYPES = Set.of("flow", "function", "command");
 
     public ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, long expectedRevision,
                                   UUID mutationId, CanonicalPayload<Map<String, Object>> payload) {
-        this(kind, resource, expectedRevision, mutationId, payload, null);
+        this(kind, resource, expectedRevision, mutationId, payload, null, null);
+    }
+
+    public ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, long expectedRevision,
+                                  UUID mutationId, CanonicalPayload<Map<String, Object>> payload, Resolution resolution) {
+        this(kind, resource, expectedRevision, mutationId, payload, resolution, null);
     }
 
     public ResourceAuthoringQuery {
@@ -39,15 +46,17 @@ public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, 
         Objects.requireNonNull(resource, "resource");
         Objects.requireNonNull(mutationId, "mutationId");
         boolean validation = kind == Kind.CREATE || kind == Kind.SAVE;
-        if (!OWNER.equals(resource.owner()) || validation && !GRAPH_TYPES.contains(resource.resourceType().value())
-            || expectedRevision < 0 || expectedRevision == Long.MAX_VALUE) {
-            throw new IllegalArgumentException("Invalid graph identity");
+        if (!OWNER.equals(resource.owner()) || expectedRevision < 0 || expectedRevision == Long.MAX_VALUE) {
+            throw new IllegalArgumentException("Invalid resource identity");
         }
         if (validation != (payload != null) || (kind == Kind.RESOLVE) != (resolution != null)) {
             throw new IllegalArgumentException("Validation requires a payload and status requires none");
         }
+        if (presentation != null && kind != Kind.CREATE) {
+            throw new IllegalArgumentException("Presentation requires a create validation");
+        }
         if (payload != null && CanonicalJson.canonicalBytes(payload.value()).length > MAX_PAYLOAD_BYTES) {
-            throw new IllegalArgumentException("Graph payload is too large");
+            throw new IllegalArgumentException("Resource payload is too large");
         }
         if (resolution != null && (resource.canonicalText().length() > 2048 || !resource.serverId().equals(resolution.catalogKey().serverId())
             || resolution.source() != null && (!resource.serverId().equals(resolution.source().serverId())
@@ -64,6 +73,10 @@ public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, 
         if (payload != null) {
             values.put("payload", payload.value());
             values.put("payloadHash", payload.checksum().canonicalText());
+        }
+        if (presentation != null) {
+            values.put("presentation", Map.of("displayName", presentation.displayName(), "path", presentation.path(),
+                "sortOrder", presentation.sortOrder()));
         }
         if (resolution != null) {
             values.put("originalClientId", resolution.clientId());
@@ -87,10 +100,13 @@ public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, 
         }
         Map<String, Object> values = body.values();
         Set<String> allowed = switch (kind) {
-            case STATUS -> Set.of("resource", "expectedRevision", "mutationId");
+            case STATUS, SCHEMA -> Set.of("resource", "expectedRevision", "mutationId");
             case RESOLVE -> Set.of("resource", "expectedRevision", "mutationId", "originalClientId", "originalRequestId",
                 "originalEpoch", "originalContract", "originalCatalog", "originalOperation", "originalSource", "originalActivation", "originalFingerprint");
-            case CREATE, SAVE -> Set.of("resource", "expectedRevision", "mutationId", "payload", "payloadHash");
+            case CREATE -> values.containsKey("presentation")
+                ? Set.of("resource", "expectedRevision", "mutationId", "payload", "payloadHash", "presentation")
+                : Set.of("resource", "expectedRevision", "mutationId", "payload", "payloadHash");
+            case SAVE -> Set.of("resource", "expectedRevision", "mutationId", "payload", "payloadHash");
         };
         if (!allowed.equals(values.keySet())) {
             throw new IllegalArgumentException("Unexpected authoring query fields");
@@ -114,7 +130,17 @@ public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, 
                 CatalogCacheKey.parseCanonicalText((String) values.get("originalCatalog")), ResourceOperationKind.valueOf((String) values.get("originalOperation")),
                 "".equals(values.get("originalSource")) ? null : ServerResourceLocator.parseCanonicalText((String) values.get("originalSource")),
                 "".equals(values.get("originalActivation")) ? null : ResourceActivationState.fromWireName((String) values.get("originalActivation")),
-                new ContentHash((String) values.get("originalFingerprint"))) : null);
+                new ContentHash((String) values.get("originalFingerprint"))) : null,
+            values.containsKey("presentation") ? presentation(values.get("presentation")) : null);
+    }
+
+    private static ResourcePresentationIntent presentation(Object value) {
+        if (!(value instanceof Map<?, ?> fields) || !fields.keySet().equals(Set.of("displayName", "path", "sortOrder"))
+            || !(fields.get("displayName") instanceof String name) || !(fields.get("path") instanceof String path)
+            || !(fields.get("sortOrder") instanceof Number order)) {
+            throw new IllegalArgumentException("Resource presentation is invalid");
+        }
+        return new ResourcePresentationIntent(name, path, new BigDecimal(order.toString()).intValueExact());
     }
 
     private static CatalogVersion version(String text) {
@@ -163,5 +189,5 @@ public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, 
         }
     }
 
-    public enum Kind { CREATE, SAVE, STATUS, RESOLVE }
+    public enum Kind { CREATE, SAVE, STATUS, RESOLVE, SCHEMA }
 }

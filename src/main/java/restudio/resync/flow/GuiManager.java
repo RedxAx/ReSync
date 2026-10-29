@@ -26,6 +26,8 @@ import restudio.flow.data.Visual;
 import restudio.resync.Log;
 import restudio.resync.core.Session;
 import restudio.resync.modules.FlowModule;
+import restudio.resync.modules.flow.FlowResourceAdapter;
+import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.player.PlayerSessionLinkService;
 import restudio.resync.server.ReSyncServer;
 import restudio.resync.flow.util.TextFormatter;
@@ -46,6 +48,47 @@ import java.util.concurrent.ExecutionException;
 
 public class GuiManager implements Listener {
     private static final int PLAYER_INVENTORY_SLOTS = 36;
+    private static final FlowResourceAdapter.AuthoringSchema AUTHORING_SCHEMA = new FlowResourceAdapter.AuthoringSchema(1L,
+        CanonicalJson.canonicalize(Map.of(
+            "type", "object",
+            "required", List.of("id"),
+            "additionalProperties", true,
+            "properties", Map.of(
+                "id", Map.of("type", "string"), "enabled", Map.of("type", "boolean"),
+                "title", Map.of("type", "string"), "rows", Map.of("type", "integer", "description", "Displayed rows are clamped from 1 to 6"),
+                "extendToPlayerInventory", Map.of("type", "boolean"),
+                "elements", Map.of("type", "array", "items", Map.of("type", "object", "additionalProperties", true,
+                    "properties", Map.of(
+                        "slots", Map.of("type", "array", "items", Map.of("type", "integer"), "description", "Inventory raw slots handled by this element"),
+                        "visual", Map.of("type", "object", "additionalProperties", true),
+                        "flowId", Map.of("type", List.of("string", "null")),
+                        "openGuiId", Map.of("type", List.of("string", "null")),
+                        "command", Map.of("type", List.of("string", "null")),
+                        "action", Map.of("type", List.of("object", "null"), "additionalProperties", true,
+                            "properties", Map.of(
+                                "functionId", Map.of("type", "string", "description", "ID of a saved active Function, copied from its typed resource key"),
+                                "inputs", Map.of("type", "object", "additionalProperties", true,
+                                    "description", "Arguments keyed by Function parameter UUID or declared name. Context tokens such as $player resolve for the click"))))))),
+            "clickBinding", Map.of(
+                "path", "elements[].action",
+                "priority", List.of("openGuiId", "command", "action", "flowId"),
+                "clearWhenSelectingFunction", List.of("openGuiId", "command", "flowId"),
+                "example", Map.of("functionId", "selected_function_id", "inputs", Map.of("player", "$player")),
+                "scope", "Runs only when a raw slot belonging to this element is clicked in this GUI. The action does not register a global inventory-click Flow",
+                "defaults", "Unconfigured Function inputs without defaults resolve from click context. Player inputs receive the clicking player"),
+            "context", Map.ofEntries(
+                Map.entry("player", "Clicking Player, available explicitly as $player"),
+                Map.entry("event.player", "Clicking Player"),
+                Map.entry("slot", "Slot index within the clicked inventory"),
+                Map.entry("event.slot", "Slot index within the clicked inventory"),
+                Map.entry("event.raw_slot", "Raw slot index across this GUI and player inventory"),
+                Map.entry("event.button", "Hotbar button index"),
+                Map.entry("event.action", "Inventory action name"),
+                Map.entry("event.item", "Clicked Item"),
+                Map.entry("event.cursor_item", "Cursor Item"),
+                Map.entry("clickedItem", "Clicked Item"),
+                Map.entry("item", "Clicked Item")),
+            "editing", "Edit the complete resource.read payload, preserve unknown fields and other elements, then use graph.plan, graph.validate and graph.apply")));
     private static final Set<GuiManager> INSTANCES = new CopyOnWriteArraySet<>();
     private final ReSyncServer server;
     private final FlowStorage storage;
@@ -59,6 +102,10 @@ public class GuiManager implements Listener {
     private final Set<UUID> activeUpdates = ConcurrentHashMap.newKeySet();
     private final Set<UUID> refreshingPlayers = ConcurrentHashMap.newKeySet();
     private final PaperPlayerDataMutationAdmission playerDataAdmission = PaperPlayerDataMutationAdmission.shared();
+
+    public static FlowResourceAdapter.AuthoringSchema authoringSchema() {
+        return AUTHORING_SCHEMA;
+    }
 
     public GuiManager(ReSyncServer server, FlowStorage storage, FlowExecutor executor, FlowModule flowModule) {
         this.server = server;

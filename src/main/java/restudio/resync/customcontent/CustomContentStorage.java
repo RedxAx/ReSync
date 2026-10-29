@@ -477,6 +477,10 @@ public class CustomContentStorage implements AutoCloseable {
         }
     }
 
+    public void validateGraph(CustomContentDefinition definition) {
+        admitGraph(definition, null);
+    }
+
     private void admitGraph(CustomContentDefinition definition, FlowResourceMutationStamp intended) {
         GraphAdmission admission = graphAdmission;
         if (admission == null || definition == null || definition.getGraph() == null) {

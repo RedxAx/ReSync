@@ -72,7 +72,7 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
     private static final Set<String> SUPPORTED_CAPABILITIES = Set.of(
         "resources", "resource_revisions", "resource_events", "opaque_resources", "authorization", "asset_integrity",
         "transaction_recovery", "deltas", "diagnostics", "resource_activation", "resource_create_presentation",
-        "option_queries", "resource_authoring"
+        "option_queries", "resource_authoring", "resource_schemas"
     );
     private static final ContractRef<CapabilityId> AUTHORING_CAPABILITY = ContractRef.of(PROTOCOL_OWNER,
         new CapabilityId("catalog_authoring"));
@@ -284,7 +284,7 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
                 return ProtocolEnvelopeDispatchResult.handled(new ProtocolEnvelope<>(ProtocolEnvelope.Kind.RESPONSE,
                     envelope.contractVersion(), UUID.randomUUID(), envelope.requestId(), envelope.correlationId(), envelope.traceId(),
                     serverId, null, 0L, authorityEpoch.current(), null, ResourceAuthoringQuery.OPERATION,
-                    Set.of(ResourceAuthoringQuery.CAPABILITY), ResourceAuthoringQuery.TYPE, null, null, false,
+                    envelope.capabilities(), ResourceAuthoringQuery.TYPE, null, null, false,
                     null, null, null, null, null, 0L, ProtocolEnvelope.Status.OK, List.of(), Map.of(),
                     new ProtocolBody.ControlResponse(query.kind().name().toLowerCase(Locale.ROOT), values)));
             } catch (SecurityException failure) {

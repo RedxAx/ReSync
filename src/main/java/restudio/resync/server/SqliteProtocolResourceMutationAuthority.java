@@ -13,6 +13,7 @@ import restudio.resync.core.ConnectionInfo;
 import restudio.resync.core.Session;
 import restudio.resync.contract.identity.IdentityCodec;
 import restudio.resync.flow.CoreGraphStorageBoundary;
+import restudio.resync.flow.diagnostic.Diagnostic;
 import restudio.resync.flow.CoreGraphTransfer;
 import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.canonical.CanonicalLimits;
@@ -1408,6 +1409,9 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         String actor = ProtocolRequestAuthority.trustedClientId(connectionInfo, session);
         if (actor == null || !connectionInfo.hasProtocolResourceAccess()
             || !connectionInfo.hasNegotiatedFlowCapability(ResourceAuthoringQuery.CAPABILITY.id().value())
+            || query.kind() == ResourceAuthoringQuery.Kind.SCHEMA
+                && (!connectionInfo.hasNegotiatedFlowCapability(ResourceAuthoringQuery.SCHEMA_CAPABILITY.id().value())
+                    || !envelope.capabilities().contains(ResourceAuthoringQuery.SCHEMA_CAPABILITY))
             || envelope.kind() != ProtocolEnvelope.Kind.REQUEST
             || !ReSyncProtocolContract.supportsGenericResourceContract(envelope.contractVersion())
             || !ResourceAuthoringQuery.OPERATION.equals(envelope.operation()) || !ResourceAuthoringQuery.TYPE.equals(envelope.payloadType())
@@ -1417,7 +1421,6 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             || !query.equals(ResourceAuthoringQuery.decode(body))
             || !serverId.equals(envelope.serverId()) || !authorityEpoch.acceptsTyped(envelope.authorityEpoch())
             || query.kind() != ResourceAuthoringQuery.Kind.RESOLVE && !ownsType(query.resource().type())
-            || (query.kind() == ResourceAuthoringQuery.Kind.CREATE || query.kind() == ResourceAuthoringQuery.Kind.SAVE) && !isCoreResource(query.resource())
             || persistenceState != PersistenceState.OPEN || connection == null
             || !authorizer.authorize(connectionInfo, session, envelope, new ResourceLoadRequest(query.resource()))) {
             throw new SecurityException("Resource authoring authority is unavailable");
@@ -1460,12 +1463,26 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             }
             return Map.copyOf(result);
         }
-        if (!authoritativeCoreReads()) {
+        if (isCoreResource(query.resource()) && !authoritativeCoreReads()) {
             throw new IllegalStateException("Resource validation is awaiting durable recovery");
         }
         ResourceDocument<Map<String, Object>> current = load(query.resource());
         long revision = current == null ? 0L : current.revision();
         result.put("revision", Long.toString(revision));
+        if (query.kind() == ResourceAuthoringQuery.Kind.SCHEMA) {
+            FlowResourceAdapter<Object> adapter = adapter(query.resource());
+            FlowResourceAdapter.AuthoringSchema schema = adapter == null ? null : adapter.authoringSchema();
+            boolean found = current != null && !current.deleted();
+            boolean conflict = revision != query.expectedRevision();
+            result.put("status", conflict ? "conflict" : schema == null ? "unsupported" : "available");
+            result.put("exists", found);
+            result.put("definition", query.resource().type().canonicalText());
+            result.put("definitionRevision", schema == null ? "0" : Long.toString(schema.revision()));
+            result.put("descriptor", schema == null ? "" : schema.document());
+            result.put("reason", conflict ? "The resource revision changed before schema inspection"
+                : schema == null ? "This resource type has no registered authoring schema" : "");
+            return Map.copyOf(result);
+        }
         result.put("payloadHash", query.payload().checksum().canonicalText());
         List<Map<String, Object>> diagnostics = new ArrayList<>();
         boolean conflict = revision != query.expectedRevision()
@@ -1476,12 +1493,50 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         } else {
             try {
                 ResourceOperation operation = query.kind() == ResourceAuthoringQuery.Kind.CREATE
-                    ? new ResourceCreateRequest<>(query.resource(), query.payload(), query.mutationId())
+                    ? new ResourceCreateRequest<>(query.resource(), query.payload(), query.mutationId(), query.presentation())
                     : new ResourceSaveRequest<>(query.resource(), query.expectedRevision(), query.payload(), query.mutationId());
-                decodeCorePayload(command(envelope, operation), revision);
+                Command proposed = command(envelope, operation);
+                if (!supports(operation)) {
+                    throw new IllegalArgumentException(unsupportedOperationReason(operation));
+                }
+                if (query.presentation() != null) {
+                    if (!query.presentation().equals(proposed.presentation())) {
+                        throw new IllegalArgumentException("Creation path must be beneath the resource's default folder and end with its exact ID and .json");
+                    }
+                    if (!aggregateCreateStorage.available(query.resource())) {
+                        throw new IllegalArgumentException("Aggregate resource create storage is unavailable");
+                    }
+                } else if (!isCoreResource(query.resource()) && !supportsExactMutation(proposed)) {
+                    throw new IllegalArgumentException("Resource adapter does not expose an authoritative durable " + proposed.operationName() + " boundary");
+                }
+                if (isCoreResource(query.resource())) {
+                    decodeCorePayload(proposed, revision);
+                } else {
+                    FlowResourceAdapter<Object> adapter = adapter(query.resource());
+                    if (adapter == null) throw new IllegalArgumentException("The resource type has no registered adapter");
+                    Object value;
+                    try {
+                        value = adapter.deserializeNetwork(gson.toJson(query.payload().value()));
+                    } catch (RuntimeException failure) {
+                        throw new IllegalArgumentException("Resource document could not be decoded: " + boundedAuthoringText(failure.getMessage()), failure);
+                    }
+                    if (value == null || !query.resource().id().equals(adapter.id(value))) {
+                        throw new IllegalArgumentException("Resource payload ID does not match its typed locator");
+                    }
+                    if (query.kind() == ResourceAuthoringQuery.Kind.CREATE) {
+                        CanonicalPayload<Map<String, Object>> stored = canonical(adapter.serialize(value));
+                        if (!stored.checksum().equals(query.payload().checksum())) {
+                            String field = changedAuthoringField(query.payload().value(), stored.value());
+                            throw new IllegalArgumentException("Create document field " + field + " is not preserved by this resource's serializer. Use the resource schema template and keep folder placement in the plan path");
+                        }
+                    }
+                    FlowOperationResult<?> validation = registry.validate(query.resource().resourceType().value(), value);
+                    if (!validation.success()) diagnostics.add(Map.of("code",
+                        validation.errorCode().isBlank() ? "RESOURCE.INVALID_PAYLOAD" : validation.errorCode(),
+                        "message", boundedAuthoringText(validation.message())));
+                }
             } catch (CoreGraphMutationValidationException failure) {
-                failure.diagnostics().stream().limit(50).forEach(diagnostic -> diagnostics.add(Map.of(
-                    "code", diagnostic.code(), "message", boundedAuthoringText(diagnostic.message()))));
+                failure.diagnostics().stream().limit(50).map(this::authoringDiagnostic).forEach(diagnostics::add);
             } catch (IllegalArgumentException failure) {
                 diagnostics.add(Map.of("code", "RESOURCE.INVALID_PAYLOAD", "message", boundedAuthoringText(failure.getMessage())));
             }
@@ -1490,6 +1545,29 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         result.put("valid", diagnostics.isEmpty());
         result.put("diagnostics", List.copyOf(diagnostics));
         return Map.copyOf(result);
+    }
+
+    private Map<String, Object> authoringDiagnostic(Diagnostic diagnostic) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("code", diagnostic.code());
+        result.put("message", boundedAuthoringText(diagnostic.message()));
+        result.put("remediation", boundedAuthoringText(diagnostic.remediation()));
+        for (String field : List.of("nodeId", "pinId", "sourceId", "value", "reason", "branchId", "elementId")) {
+            Object value = diagnostic.evidence().get(field);
+            if (value instanceof String text) result.put(field, boundedAuthoringText(text));
+        }
+        if (!result.containsKey("nodeId") && diagnostic.context().nodeId() != null) result.put("nodeId", diagnostic.context().nodeId().canonicalText());
+        if (!result.containsKey("pinId") && diagnostic.context().pinId() != null) result.put("pinId", diagnostic.context().pinId().canonicalText());
+        return Map.copyOf(result);
+    }
+
+    private String changedAuthoringField(Map<String, Object> requested, Map<String, Object> stored) {
+        for (String key : requested.keySet()) if (!stored.containsKey(key)) return "$." + key;
+        for (String key : stored.keySet()) if (!requested.containsKey(key)) return "$." + key;
+        for (String key : requested.keySet()) {
+            if (!CanonicalJson.canonicalize(requested.get(key)).equals(CanonicalJson.canonicalize(stored.get(key)))) return "$." + key;
+        }
+        return "$";
     }
 
     private MutationRow resolveUnadmitted(ConnectionInfo connectionInfo, Session session,
@@ -1559,7 +1637,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
 
     private static String boundedAuthoringText(String value) {
         if (value == null) {
-            return "The graph payload is invalid";
+            return "The resource payload is invalid";
         }
         return value.substring(0, Math.min(512, value.length()));
     }

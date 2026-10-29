@@ -2288,7 +2288,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
         }
         FlowResourceAdapter<Object> adapter = adapter(rawAdapter);
         try {
-            adapter.validate(value);
+            adapter.validateAuthoring(value);
             String id = adapter.id(value);
             if (id == null || id.isBlank()) {
                 return FlowOperationResult.failure("RESOURCE_ID_REQUIRED", "Resource ID is required", Map.of("resourceType", typeId));

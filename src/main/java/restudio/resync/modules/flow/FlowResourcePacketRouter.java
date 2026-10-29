@@ -36,6 +36,7 @@ import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
 import restudio.resync.flow.protocol.ResourcePresentationIntent;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import restudio.resync.messages.MessageLogService;
+import restudio.resync.nametag.NametagDefinition;
 import restudio.resync.protocol.ReSyncProtocolContract;
 import restudio.resync.resources.AssetFileFormat;
 import restudio.resync.resources.JsonAssetStore;
@@ -849,6 +850,11 @@ public class FlowResourcePacketRouter {
 
     private FlowResourceAdapter<GuiDefinition> guiAdapter(FlowStorage storage, FlowPacketSender sender) {
         return new FlowResourceAdapter<>() {
+            @Override
+            public AuthoringSchema authoringSchema() {
+                return ResourceAuthoringSchemas.schema(ReSyncResourceCatalog.GUI);
+            }
+
             @Override
             public ReSyncManagedResource descriptor() {
                 return ReSyncResourceCatalog.byType(ReSyncResourceCatalog.GUI);

@@ -54,6 +54,18 @@ public interface FlowResourceAdapter<T> {
 
     ReSyncManagedResource descriptor();
 
+    record AuthoringSchema(long revision, String document) {
+        public AuthoringSchema {
+            if (revision < 1L || document == null || document.isBlank() || document.length() > 32768) {
+                throw new IllegalArgumentException("Resource authoring schema is invalid");
+            }
+        }
+    }
+
+    default AuthoringSchema authoringSchema() {
+        return ResourceAuthoringSchemas.schema(descriptor().typeId());
+    }
+
     T get(String id);
 
     default T getNetwork(String id) {

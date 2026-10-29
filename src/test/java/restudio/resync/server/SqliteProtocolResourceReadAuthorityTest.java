@@ -19,22 +19,27 @@ import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.protocol.CanonicalPayload;
 import restudio.resync.flow.protocol.ProtocolBody;
 import restudio.resync.flow.protocol.ProtocolEnvelope;
+import restudio.resync.flow.protocol.ProtocolEnvelopeCodec;
+import restudio.resync.flow.protocol.ResourceAuthoringQuery;
 import restudio.resync.flow.protocol.ResourceCreateRequest;
 import restudio.resync.flow.protocol.ResourceDeleteRequest;
 import restudio.resync.flow.protocol.ResourceListRequest;
 import restudio.resync.flow.protocol.ResourceLoadRequest;
 import restudio.resync.flow.protocol.ResourceOperation;
+import restudio.resync.flow.protocol.ResourcePresentationIntent;
 import restudio.resync.flow.protocol.ResourceSaveRequest;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import restudio.resync.modules.flow.FlowResourceAdapter;
 import restudio.resync.modules.flow.FlowResourceMutationStamp;
 import restudio.resync.modules.flow.FlowResourceRegistry;
 import restudio.resync.protocol.FrameSender;
+import restudio.resync.protocol.ReSyncProtocolContract;
 import restudio.resync.resources.ReSyncManagedResource;
 import restudio.resync.resources.ReSyncResourceCatalog;
 import restudio.resync.security.ClientIdentity;
 
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -67,6 +72,32 @@ class SqliteProtocolResourceReadAuthorityTest {
             ProtocolBody.ResourceDocumentResponse loaded = documentResponse(dispatch(handler, load(resource)));
             assertEquals(2, loaded.document().revision());
             assertEquals("Updated", ((Map<?, ?>) loaded.document().payload()).get("name"));
+
+            Map<String, Object> unchanged = new LinkedHashMap<>();
+            ((Map<?, ?>) loaded.document().payload()).forEach((key, value) -> unchanged.put((String) key, value));
+            ResourceAuthoringQuery query = new ResourceAuthoringQuery(ResourceAuthoringQuery.Kind.SAVE, resource, 2L,
+                UUID.randomUUID(), ResourcePayloadCodecs.json().canonicalize(unchanged));
+            Map<String, Object> validation = authoring(handler, query);
+            assertEquals(true, validation.get("valid"));
+            assertEquals("2", validation.get("revision"));
+            Map<String, Object> schema = authoring(handler, new ResourceAuthoringQuery(ResourceAuthoringQuery.Kind.SCHEMA,
+                resource, 2L, UUID.randomUUID(), null));
+            assertEquals("available", schema.get("status"));
+            assertEquals("2", schema.get("revision"));
+            assertEquals(TYPE.canonicalText(), schema.get("definition"));
+            assertEquals("{\"type\":\"object\"}", schema.get("descriptor"));
+            Map<String, Object> absentSchema = authoring(handler, new ResourceAuthoringQuery(ResourceAuthoringQuery.Kind.SCHEMA,
+                resource("not-created"), 0L, UUID.randomUUID(), null));
+            assertEquals("available", absentSchema.get("status"));
+            assertEquals(false, absentSchema.get("exists"));
+            assertEquals("unknown", authoring(handler, new ResourceAuthoringQuery(ResourceAuthoringQuery.Kind.STATUS,
+                resource, 0L, query.mutationId(), null)).get("status"));
+            ServerResourceLocator candidate = resource("unavailable-create");
+            Map<String, Object> rejectedCreate = authoring(handler, new ResourceAuthoringQuery(ResourceAuthoringQuery.Kind.CREATE,
+                candidate, 0L, UUID.randomUUID(), ResourcePayloadCodecs.json().canonicalize(Map.of("id", candidate.id(), "name", "Draft")),
+                null, new ResourcePresentationIntent("Draft", "GUIs/unavailable-create.json", 0)));
+            assertEquals(false, rejectedCreate.get("valid"));
+            assertEquals("Aggregate resource create storage is unavailable", ((Map<?, ?>) ((List<?>) rejectedCreate.get("diagnostics")).getFirst()).get("message"));
 
             ProtocolBody.ResourcePageResponse page = pageResponse(dispatch(handler, list()));
             assertEquals(1, page.page().items().size());
@@ -203,7 +234,24 @@ class SqliteProtocolResourceReadAuthorityTest {
         return handler.handle(connection, session(connection), request);
     }
 
+    private static Map<String, Object> authoring(FlowResourceProtocolEnvelopeHandler handler, ResourceAuthoringQuery query) {
+        ConnectionInfo connection = connection();
+        connection.setNegotiatedFlowCapabilities(Set.of(ResourceAuthoringQuery.CAPABILITY.id().value(), ResourceAuthoringQuery.SCHEMA_CAPABILITY.id().value()));
+        ProtocolEnvelope<Map<String, Object>> request = new ProtocolEnvelope<>(ProtocolEnvelope.Kind.REQUEST,
+            ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+            SERVER, null, 0L, 1L, null, ResourceAuthoringQuery.OPERATION,
+            query.kind() == ResourceAuthoringQuery.Kind.SCHEMA ? Set.of(ResourceAuthoringQuery.CAPABILITY, ResourceAuthoringQuery.SCHEMA_CAPABILITY)
+                : Set.of(ResourceAuthoringQuery.CAPABILITY), ResourceAuthoringQuery.TYPE,
+            null, null, false, null, null, null, null, null, 0L, ProtocolEnvelope.Status.ACCEPTED, List.of(), Map.of(), query.body());
+        ProtocolEnvelopeCodec<Map<String, Object>> codec = new ProtocolEnvelopeCodec<>(ResourcePayloadCodecs.json());
+        ProtocolEnvelopeDispatchResult result = new ProtocolEnvelopeDispatchBoundary(AuthorityEpoch.fixed(1L), handler)
+            .dispatch(connection, session(connection), codec.encodeBytes(request));
+        assertTrue(result.handled(), result.code() + ": " + result.message());
+        return assertInstanceOf(ProtocolBody.ControlResponse.class, result.response().body()).values();
+    }
+
     private static final class FixtureAdapter implements FlowResourceAdapter<JsonObject> {
+        private static final AuthoringSchema SCHEMA = new AuthoringSchema(1L, "{\"type\":\"object\"}");
         private final Map<String, JsonObject> values;
         private final Map<String, FlowResourceMutationStamp> stamps = new ConcurrentHashMap<>();
 
@@ -225,6 +273,11 @@ class SqliteProtocolResourceReadAuthorityTest {
         @Override
         public List<String> listIds() {
             return List.copyOf(values.keySet());
+        }
+
+        @Override
+        public AuthoringSchema authoringSchema() {
+            return SCHEMA;
         }
 
         @Override

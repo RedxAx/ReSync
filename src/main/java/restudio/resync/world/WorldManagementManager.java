@@ -743,7 +743,10 @@ public class WorldManagementManager implements WorldManagementService, Listener,
             portalCooldowns.remove(player.getUniqueId());
             facetUpdates.remove(player.getUniqueId());
             if (trackingService != null) {
-                trackingService.removeFacet(player.getUniqueId(), WORLD_LOCATION_FACET);
+                trackingService.removeFacetAsync(player.getUniqueId(), WORLD_LOCATION_FACET)
+                    .whenComplete((ignored, failure) -> {
+                        if (failure != null) Log.warn("World Player Location Could Not Be Removed: " + failure.getMessage());
+                    });
             }
         }
     }
@@ -2180,7 +2183,10 @@ public class WorldManagementManager implements WorldManagementService, Listener,
             data.put("health", player.getHealth());
             data.put("food", player.getFoodLevel());
             data.put("online", true);
-            trackingService.upsertFacet(player.getUniqueId(), player.getName(), WORLD_LOCATION_FACET, MODULE_ID, data);
+            trackingService.upsertFacetAsync(player.getUniqueId(), player.getName(), WORLD_LOCATION_FACET, MODULE_ID, data)
+                .whenComplete((ignored, failure) -> {
+                    if (failure != null) Log.warn("World Player Location Could Not Be Saved: " + failure.getMessage());
+                });
             facetUpdates.put(player.getUniqueId(), now);
         }
     }

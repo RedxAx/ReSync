@@ -16,7 +16,7 @@ import restudio.resync.flow.function.FunctionSourceDocument;
 import restudio.resync.flow.function.FunctionSourceMaterializer;
 import restudio.resync.flow.graph.FunctionBoundaryPins;
 import restudio.resync.flow.graph.GraphDocument;
-import restudio.resync.flow.graph.GraphValidator;
+import restudio.resync.flow.graph.GraphCompiler;
 import restudio.resync.flow.graph.ValidationResult;
 import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.ContentHash;
@@ -532,7 +532,7 @@ public final class CoreGraphMutationValidator {
     private void appendGraphValidation(GraphDocument graph, CatalogSnapshot catalog,
                                        RuntimeBindingManifest runtimeManifest, List<Diagnostic> diagnostics) {
         try {
-            ValidationResult result = new GraphValidator().validate(graph, catalog, runtimeManifest);
+            ValidationResult result = new GraphCompiler(runtimeManifest).compileResult(graph, catalog).validation();
             diagnostics.addAll(result.diagnostics());
         } catch (RuntimeException failure) {
             diagnostics.add(graphDiagnostic("GRAPH.OPAQUE_UNAVAILABLE", graph.resource(), catalog.generation(),
@@ -544,7 +544,7 @@ public final class CoreGraphMutationValidator {
     private void appendFunctionGraphValidation(FunctionSourceDocument source, CatalogSnapshot catalog,
                                                RuntimeBindingManifest runtimeManifest, List<Diagnostic> diagnostics) {
         try {
-            ValidationResult result = new GraphValidator().validate(source, catalog, runtimeManifest);
+            ValidationResult result = new GraphCompiler(runtimeManifest).compileResult(source, catalog).validation();
             diagnostics.addAll(result.diagnostics());
         } catch (RuntimeException failure) {
             diagnostics.add(graphDiagnostic("GRAPH.OPAQUE_UNAVAILABLE", source.graph().resource(), catalog.generation(),

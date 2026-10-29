@@ -25,7 +25,7 @@ import restudio.resync.flow.graph.GraphDocumentCodec;
 import restudio.resync.flow.graph.GraphEndpoint;
 import restudio.resync.flow.graph.FunctionBoundaryPins;
 import restudio.resync.flow.graph.GraphNode;
-import restudio.resync.flow.graph.GraphValidator;
+import restudio.resync.flow.graph.GraphCompiler;
 import restudio.resync.flow.graph.PinValue;
 import restudio.resync.flow.graph.ValidationResult;
 import restudio.resync.flow.identity.CatalogBinding;
@@ -227,8 +227,8 @@ public final class CompiledGraphMetadataProvider {
         ValidationResult validation;
         try {
             validation = functionSource == null
-                ? new GraphValidator().validate(graph, catalog, manifest)
-                : new GraphValidator().validate(functionSource, catalog, manifest);
+                ? new GraphCompiler(manifest).compileResult(graph, catalog).validation()
+                : new GraphCompiler(manifest).compileResult(functionSource, catalog).validation();
         } catch (RuntimeException failure) {
             diagnostics.add(coreDiagnostic("GRAPH.OPAQUE_UNAVAILABLE", graph, null, null,
                 "The Core graph could not be validated against the active catalog and runtime", Map.of(

@@ -5,6 +5,7 @@ import restudio.resync.flow.catalog.CatalogOwned;
 import restudio.resync.flow.function.FunctionParameterContract;
 import restudio.resync.flow.function.FunctionSignature;
 import restudio.resync.flow.identity.PinId;
+import restudio.resync.flow.identity.FunctionParameterId;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypedValue;
 
@@ -12,6 +13,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 
 public final class FunctionBoundaryPins {
     private static final String INPUT_PREFIX = "function-output-";
@@ -41,10 +43,10 @@ public final class FunctionBoundaryPins {
         if (signature != null) {
             BoundaryRole role = role(owned);
             if (role == BoundaryRole.INPUTS) {
-                signature.inputs().forEach(parameter -> add(pins, parameter, INPUT_PREFIX,
+                signature.inputs().forEach(parameter -> add(pins, parameter,
                     CatalogNodeDescriptor.Direction.OUTPUT));
             } else if (role == BoundaryRole.OUTPUTS) {
-                signature.outputs().forEach(parameter -> add(pins, parameter, OUTPUT_PREFIX,
+                signature.outputs().forEach(parameter -> add(pins, parameter,
                     CatalogNodeDescriptor.Direction.INPUT));
             }
         }
@@ -62,9 +64,13 @@ public final class FunctionBoundaryPins {
         return Collections.unmodifiableMap(new LinkedHashMap<>(pins));
     }
 
-    private static void add(Map<PinId, EffectivePin> pins, FunctionParameterContract parameter, String prefix,
+    public static PinId parameterPin(FunctionParameterId parameter, CatalogNodeDescriptor.Direction direction) {
+        return PinId.of((Objects.requireNonNull(direction) == CatalogNodeDescriptor.Direction.INPUT ? OUTPUT_PREFIX : INPUT_PREFIX) + parameter.canonicalText());
+    }
+
+    private static void add(Map<PinId, EffectivePin> pins, FunctionParameterContract parameter,
                             CatalogNodeDescriptor.Direction direction) {
-        PinId id = PinId.of(prefix + parameter.id().canonicalText());
+        PinId id = parameterPin(parameter.id(), direction);
         EffectivePin previous = pins.putIfAbsent(id, new EffectivePin(id, direction, parameter.type(), null,
             CatalogNodeDescriptor.RepeatableIntent.disabled()));
         if (previous != null && (previous.direction() != direction || !previous.type().equals(parameter.type()))) {

@@ -11,7 +11,6 @@ import java.io.IOException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
-import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Duration;
@@ -420,7 +419,7 @@ public final class PaperPlayerDataMutationAdmission {
     public Lease acquire(String operation) {
         String label = requireText(operation, "operation");
         synchronized (monitor) {
-            requireHealthyOpen(label);
+            requireHealthyOpen(label, new Validation());
             return admit(label, null);
         }
     }
@@ -438,9 +437,10 @@ public final class PaperPlayerDataMutationAdmission {
 
     public Lease acquire(String operation, Path target) {
         String label = requireText(operation, "operation");
-        Path normalized = normalizeTarget(target);
         synchronized (monitor) {
-            requireHealthyOpen(label);
+            Validation validation = new Validation();
+            Path normalized = normalizeTarget(target, validation);
+            requireHealthyOpen(label, validation);
             return admit(label, normalized);
         }
     }
@@ -448,9 +448,10 @@ public final class PaperPlayerDataMutationAdmission {
     public Optional<Lease> tryAcquire(String operation, Path target, Duration timeout) throws InterruptedException {
         String label = requireText(operation, "operation");
         requireTimeout(timeout, "timeout");
-        Path normalized = normalizeTarget(target);
         synchronized (monitor) {
-            if (state != State.OPEN || !rootFailures().isEmpty()) {
+            Validation validation = new Validation();
+            Path normalized = normalizeTarget(target, validation);
+            if (state != State.OPEN || !rootFailures(validation).isEmpty()) {
                 return Optional.empty();
             }
             return Optional.of(admit(label, normalized));
@@ -459,13 +460,13 @@ public final class PaperPlayerDataMutationAdmission {
 
     public Lease acquirePlayerData(String operation, UUID playerId, Path worldRoot) {
         Objects.requireNonNull(playerId, "playerId");
-        Path root = MigrationPaths.requirePath(worldRoot, "worldRoot");
+        Path root = normalizeAbsolutePath(worldRoot, "worldRoot");
         synchronized (monitor) {
             if (!worldRoots.contains(root)) {
                 throw new IllegalStateException("World Root Is Not Registered After Bukkit World Rediscovery: " + root);
             }
+            return acquire(operation, root.resolve("playerdata").resolve(playerId + ".dat"));
         }
-        return acquire(operation, root.resolve("playerdata").resolve(playerId + ".dat"));
     }
 
     public Lease acquirePdc(String operation, UUID playerId, Path worldRoot) {
@@ -784,15 +785,19 @@ public final class PaperPlayerDataMutationAdmission {
     }
 
     private Path normalizeTarget(Path target) {
+        return normalizeTarget(target, new Validation());
+    }
+
+    private Path normalizeTarget(Path target, Validation validation) {
         try {
-            return requireTargetPath(target);
+            return requireTargetPath(target, validation);
         } catch (IOException exception) {
             throw new IllegalArgumentException(exception.getMessage(), exception);
         }
     }
 
-    private Path requireTargetPath(Path target) throws IOException {
-        Path normalized = MigrationPaths.requirePath(target, "playerDataTarget");
+    private Path requireTargetPath(Path target, Validation validation) throws IOException {
+        Path normalized = normalizeAbsolutePath(target, "playerDataTarget");
         Path root = null;
         synchronized (monitor) {
             for (Path candidate : playerDataRoots) {
@@ -805,7 +810,7 @@ public final class PaperPlayerDataMutationAdmission {
         if (root == null) {
             throw new IOException("Player Data Target Is Outside Registered playerdata Roots: " + normalized);
         }
-        validateRoot(root, "playerDataRoot");
+        validateRoot(root, "playerDataRoot", validation);
         Path parent = normalized.getParent();
         if (parent == null || !parent.equals(root)) {
             throw new IOException("Player Data Target Must Be An Immediate File In Its playerdata Root: " + normalized);
@@ -813,36 +818,26 @@ public final class PaperPlayerDataMutationAdmission {
         if (!isPlayerDataFile(normalized.getFileName().toString())) {
             throw new IOException("Player Data Target Must Be A UUID .dat File Or Its Reconciliation Temp File: " + normalized);
         }
-        requireSafeTraversal(root, parent);
-        if (!Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("Player Data Target Parent Is Not A Directory: " + parent);
-        }
+        if (!Files.exists(normalized, LinkOption.NOFOLLOW_LINKS)) return normalized;
+        PathObservation observation;
         try {
-            if (!parent.toRealPath(LinkOption.NOFOLLOW_LINKS).equals(root.toRealPath(LinkOption.NOFOLLOW_LINKS))) {
-                throw new IOException("Player Data Target Parent Does Not Match Its Registered Root: " + normalized);
-            }
-        } catch (IOException exception) {
-            throw new IOException("Player Data Target Parent Could Not Be Resolved: " + normalized, exception);
+            observation = validation.observe(normalized);
+        } catch (IOException missing) {
+            if (Files.notExists(normalized, LinkOption.NOFOLLOW_LINKS)) return normalized;
+            throw missing;
         }
-        boolean targetExists = Files.exists(normalized, LinkOption.NOFOLLOW_LINKS);
-        if (targetExists) {
-            PathObservation observation = observePath(normalized);
-            requireSafeObservation(normalized, observation);
-            if (!observation.regularFile()) {
-                throw new IOException("Player Data Target Is Not A Regular File: " + normalized);
-            }
-            if (observation.fileKey() == null) {
-                throw new IOException("Player Data Target Identity Proof Is Unsupported: " + normalized);
-            }
-            try {
-                if (!normalized.toRealPath(LinkOption.NOFOLLOW_LINKS).getParent().equals(root.toRealPath(LinkOption.NOFOLLOW_LINKS))) {
-                    throw new IOException("Player Data Target Resolved Outside Its Registered Root: " + normalized);
-                }
-            } catch (IOException exception) {
-                throw new IOException("Player Data Target Could Not Be Resolved: " + normalized, exception);
-            }
+        requireSafeObservation(normalized, observation);
+        if (!observation.regularFile()) {
+            throw new IOException("Player Data Target Is Not A Regular File: " + normalized);
+        }
+        if (observation.fileKey() == null) {
+            throw new IOException("Player Data Target Identity Proof Is Unsupported: " + normalized);
         }
         return normalized;
+    }
+
+    private Path requireTargetPath(Path target) throws IOException {
+        return requireTargetPath(target, new Validation());
     }
 
     private static boolean isPlayerDataFile(String name) {
@@ -858,17 +853,21 @@ public final class PaperPlayerDataMutationAdmission {
         }
     }
 
-    private void requireHealthyOpen(String operation) {
+    private void requireHealthyOpen(String operation, Validation validation) {
         if (state != State.OPEN) {
             throw new IllegalStateException("Paper Player Data Admission Is " + state.name() + ": " + operation);
         }
-        Map<String, String> failures = rootFailures();
+        Map<String, String> failures = rootFailures(validation);
         if (!failures.isEmpty()) {
             throw new IllegalStateException("Paper Player Data Admission Is Unavailable: " + failures);
         }
     }
 
     private Map<String, String> rootFailures() {
+        return rootFailures(new Validation());
+    }
+
+    private Map<String, String> rootFailures(Validation validation) {
         List<Path> worlds;
         List<Path> playerData;
         Path container;
@@ -891,14 +890,14 @@ public final class PaperPlayerDataMutationAdmission {
             failures.put("worldContainer", "Bukkit World Container Is Unavailable");
         } else {
             try {
-                validateRoot(container, "worldContainer");
+                validateRoot(container, "worldContainer", validation);
             } catch (IOException exception) {
                 failures.put("worldContainer", reason(exception));
             }
         }
         for (Path world : worlds) {
             try {
-                validateRoot(world, "worldRoot");
+                validateRoot(world, "worldRoot", validation);
                 if (container == null || world.equals(container) || !world.startsWith(container)) {
                     failures.put("worldRoot:" + world, "World Root Is Outside The Registered Bukkit World Container");
                 }
@@ -912,7 +911,7 @@ public final class PaperPlayerDataMutationAdmission {
         }
         for (Path root : playerData) {
             try {
-                validateRoot(root, "playerDataRoot");
+                validateRoot(root, "playerDataRoot", validation);
                 if (root.getParent() == null || !worlds.contains(root.getParent())) {
                     failures.put("playerDataRoot:" + root, "playerdata Root Is Not Owned By A Registered World Root");
                 }
@@ -923,7 +922,7 @@ public final class PaperPlayerDataMutationAdmission {
         return failures;
     }
 
-    private void validateRoot(Path root, String name) throws IOException {
+    private void validateRoot(Path root, String name, Validation validation) throws IOException {
         Path normalized;
         try {
             normalized = normalizeAbsolutePath(root, name);
@@ -932,7 +931,7 @@ public final class PaperPlayerDataMutationAdmission {
         }
         PathObservation observation;
         try {
-            observation = observePath(normalized);
+            observation = validation.observe(normalized);
             requireSafeObservation(normalized, observation);
         } catch (IOException exception) {
             invalidatePinnedProofs(normalized);
@@ -941,34 +940,30 @@ public final class PaperPlayerDataMutationAdmission {
         if (!observation.directory()) {
             throw new IOException(name + " Is Not An Existing Non-Symbolic-Link Directory: " + normalized);
         }
-        requireSafeTraversal(normalized, normalized);
+        requireSafeTraversal(normalized, normalized, validation);
     }
 
-    private void requireSafeTraversal(Path root, Path path) throws IOException {
+    private void requireSafeTraversal(Path root, Path path, Validation validation) throws IOException {
         Path normalizedRoot = normalizeAbsolutePath(root, "root");
         Path normalizedPath = normalizeAbsolutePath(path, "path");
         Path current = normalizedRoot.getRoot();
-        if (current != null && pathExistsWithoutFollowing(current)) {
-            requirePinnedSafePath(current);
+        if (current != null) {
+            requirePinnedSafePath(current, validation);
         }
         for (Path part : normalizedRoot) {
             current = current == null ? part : current.resolve(part).normalize();
-            if (pathExistsWithoutFollowing(current)) {
-                requirePinnedSafePath(current);
-            }
+            requirePinnedSafePath(current, validation);
         }
         current = normalizedRoot;
         for (Path part : normalizedRoot.relativize(normalizedPath)) {
             current = current.resolve(part).normalize();
-            if (!pathExistsWithoutFollowing(current)) {
-                break;
-            }
-            requirePinnedSafePath(current);
+            requirePinnedSafePath(current, validation);
         }
     }
 
-    private void requirePinnedSafePath(Path path) throws IOException {
+    private void requirePinnedSafePath(Path path, Validation validation) throws IOException {
         Path normalized = normalizeAbsolutePath(path, "path");
+        if (validation.checked.contains(normalized)) return;
         PathProof proof;
         synchronized (monitor) {
             proof = pinnedProofs.get(normalized);
@@ -977,12 +972,13 @@ public final class PaperPlayerDataMutationAdmission {
             throw new IOException("Path Safety Proof Is Not Pinned For This Root Topology: " + normalized);
         }
         try {
-            PathObservation observation = observePath(normalized);
+            PathObservation observation = validation.observe(normalized);
             requireSafeObservation(normalized, observation);
             if (!proof.matches(observation)) {
                 invalidatePinnedProofs(normalized);
                 throw new IOException("Path Safety Proof Topology Changed: " + normalized);
             }
+            validation.checked.add(normalized);
         } catch (IOException exception) {
             invalidatePinnedProofs(normalized);
             throw exception;
@@ -1019,6 +1015,20 @@ public final class PaperPlayerDataMutationAdmission {
         return observation;
     }
 
+    private final class Validation {
+        private final Map<Path, PathObservation> observed = new LinkedHashMap<>();
+        private final Set<Path> checked = new LinkedHashSet<>();
+
+        private PathObservation observe(Path path) throws IOException {
+            PathObservation observation = observed.get(path);
+            if (observation == null) {
+                observation = observePath(path);
+                observed.put(path, observation);
+            }
+            return observation;
+        }
+    }
+
     private static Path normalizeAbsolutePath(Path path, String name) {
         if (path == null) {
             throw new IllegalArgumentException(name + " Is Required");
@@ -1026,17 +1036,8 @@ public final class PaperPlayerDataMutationAdmission {
         return path.toAbsolutePath().normalize();
     }
 
-    private static boolean pathExistsWithoutFollowing(Path path) throws IOException {
-        try {
-            Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            return true;
-        } catch (NoSuchFileException exception) {
-            return false;
-        }
-    }
-
     private static PathObservation observeWithNio(Path path) throws IOException {
-        Path normalized = MigrationPaths.requirePath(path, "path");
+        Path normalized = normalizeAbsolutePath(path, "path");
         if (isWindows()) {
             WindowsFileIdentity.Observation observation = WindowsFileIdentity.system().observe(normalized);
             return PathObservation.fromWindows(observation);

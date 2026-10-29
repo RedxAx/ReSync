@@ -294,7 +294,13 @@ public final class FlowStorageCoreGraphResourceAuthority implements CoreGraphRes
 
     @Override
     public void validateSave(ServerResourceLocator resource, CoreGraphStorageBoundary.Decoded canonicalEnvelope) {
-        mutationValidator.requireValid(resource, canonicalEnvelope);
+        CoreGraphMutationValidator.AdmissionProof proof = mutationValidator.admit(resource, canonicalEnvelope);
+        validateOptionReferences(canonicalEnvelope, proof);
+    }
+
+    @Override
+    public void validateCatalogBinding(ServerResourceLocator resource, CoreGraphStorageBoundary.Decoded canonicalEnvelope) {
+        mutationValidator.admit(resource, canonicalEnvelope);
     }
 
     @Override
@@ -458,17 +464,19 @@ public final class FlowStorageCoreGraphResourceAuthority implements CoreGraphRes
             .filter(asset -> asset.state() instanceof AssetTransactionCoordinator.Live)
             .map(asset -> mutationId.toString().equals(asset.mutationId().value())).orElse(false);
         if (!replay && projection == null && optionCatalogs != null && !trustedCatalogProjection(resource, requested, mutationId)) {
-            Objects.requireNonNull(proof, "Core graph option validation requires catalog admission");
-            OptionCatalogRegistry catalogs = Objects.requireNonNull(optionCatalogs.get(),
-                "Core graph option catalogs are unavailable");
-            GraphDocument graph = requested.graphDocument() != null
-                ? requested.graphDocument() : requested.functionSourceDocument().graph();
-            List<Diagnostic> diagnostics = new CoreGraphOptionValidator(catalogs).validate(graph, proof.activation().catalog());
-            if (!diagnostics.isEmpty()) {
-                throw new CoreGraphMutationValidationException(diagnostics);
-            }
+            validateOptionReferences(requested, proof);
         }
         return observation;
+    }
+
+    private void validateOptionReferences(CoreGraphStorageBoundary.Decoded requested,
+                                          CoreGraphMutationValidator.AdmissionProof proof) {
+        if (optionCatalogs == null) return;
+        Objects.requireNonNull(proof, "Core graph option validation requires catalog admission");
+        OptionCatalogRegistry catalogs = Objects.requireNonNull(optionCatalogs.get(), "Core graph option catalogs are unavailable");
+        GraphDocument graph = requested.graphDocument() != null ? requested.graphDocument() : requested.functionSourceDocument().graph();
+        List<Diagnostic> diagnostics = new CoreGraphOptionValidator(catalogs).validate(graph, proof.activation().catalog());
+        if (!diagnostics.isEmpty()) throw new CoreGraphMutationValidationException(diagnostics);
     }
 
     private boolean trustedCatalogProjection(ServerResourceLocator resource,

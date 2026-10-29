@@ -8,9 +8,13 @@ import restudio.flow.data.FlowNode;
 import restudio.resync.customcontent.CustomContentAccess;
 import restudio.resync.customcontent.CustomContentService;
 import restudio.resync.flow.FlowContext;
+import restudio.resync.flow.handler.FlowHandlerException;
 import restudio.resync.flow.handler.HandlerRegistry;
 import restudio.resync.flow.handler.NodeHandler;
+import restudio.resync.flow.identity.ServerId;
+import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.network.paper.PaperPlayerDataMutationAdmission;
+import restudio.resync.resources.ReSyncResourceCatalog;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -19,12 +23,18 @@ import java.util.function.BiConsumer;
 public class CustomContentHandler implements NodeHandler {
     private final Map<String, BiConsumer<FlowContext, FlowNode>> operations = new ConcurrentHashMap<>();
     private final PaperPlayerDataMutationAdmission playerDataAdmission = PaperPlayerDataMutationAdmission.shared();
+    private final ServerId serverId;
 
     public CustomContentHandler() {
+        this(null);
+    }
+
+    public CustomContentHandler(ServerId serverId) {
+        this.serverId = serverId;
         operations.put("give_content", (ctx, node) -> {
             ctx.setOutput(node, "item", null);
             Player player = ctx.getInputValue(node, "player", Player.class, ctx.getPlayer());
-            String contentId = ctx.getInputValue(node, "content_id", String.class, "");
+            String contentId = contentId(ctx, node, "");
             Integer amount = ctx.getInputValue(node, "amount", Integer.class, 1);
             CustomContentService service = CustomContentAccess.getService();
             if (player != null && service != null && contentId != null && !contentId.isBlank()) {
@@ -101,7 +111,7 @@ public class CustomContentHandler implements NodeHandler {
                 return;
             }
             Player player = ctx.getInputValue(node, "player", Player.class, ctx.getPlayer());
-            String contentId = ctx.getInputValue(node, "content_id", String.class, String.valueOf(ctx.getRuntime().getEventVariables().getOrDefault("event.content_id", "")));
+            String contentId = contentId(ctx, node, String.valueOf(ctx.getRuntime().getEventVariables().getOrDefault("event.content_id", "")));
             String trigger = ctx.getInputValue(node, "trigger", String.class, String.valueOf(ctx.getRuntime().getEventVariables().getOrDefault("event.trigger", "")));
             String instanceId = ctx.getInputValue(node, "instance_id", String.class, String.valueOf(ctx.getRuntime().getEventVariables().getOrDefault("event.instance_id", "")));
             CustomContentService.CooldownState state = service.cooldownState(contentId, trigger, player, instanceId);
@@ -121,6 +131,23 @@ public class CustomContentHandler implements NodeHandler {
             ctx.setOutput(node, "trigger", state.trigger());
             ctx.triggerOutput(state.ready() ? "ready" : "cooldown");
         });
+    }
+
+    private String contentId(FlowContext ctx, FlowNode node, String fallback) {
+        Object value = ctx.getInputValue(node, "content_id");
+        if (value instanceof ServerResourceLocator locator) {
+            if (serverId == null || !serverId.equals(locator.serverId())) {
+                throw new FlowHandlerException("RESOURCE_SERVER_MISMATCH", "Custom content reference belongs to another server", "Select custom content from this server");
+            }
+            if (!"restudio.resync".equals(locator.owner().value())) {
+                throw new FlowHandlerException("RESOURCE_OWNER_MISMATCH", "Custom content reference has a different owner", "Select registered ReSync custom content");
+            }
+            if (!ReSyncResourceCatalog.CUSTOM_CONTENT.equals(locator.resourceType().value())) {
+                throw new FlowHandlerException("RESOURCE_TYPE_MISMATCH", "Custom content reference has a different resource type", "Select a custom content reference");
+            }
+            return locator.id();
+        }
+        return ctx.getInputValue(node, "content_id", String.class, fallback);
     }
 
     private static boolean hasSpace(Inventory inventory, ItemStack item) {

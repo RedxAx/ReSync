@@ -4389,7 +4389,7 @@ public class FlowModule implements Module {
         if (source == null || source.isBlank()) {
             return;
         }
-        TypeExpr type = typeExpression(pin.getTypeRef());
+        TypeExpr type = typeExpression(pin.getTypeRef(), owner);
         InspectorOptionSource option = catalogOptionSource(owner, source, type,
             optionQuerySchema(source, definition, optionCatalogs));
         InspectorFieldId id = option.id();
@@ -4441,7 +4441,7 @@ public class FlowModule implements Module {
         if (definition != null) {
             for (NodeDefinition.PinDefinition pin : definition.getInputs()) {
                 if (pin != null && pin.getId() != null && pin.getId().canonicalText().equals(key)) {
-                    return typeExpression(pin.getTypeRef());
+                    return typeExpression(pin.getTypeRef(), catalogOwner(definition));
                 }
             }
         }
@@ -4703,7 +4703,7 @@ public class FlowModule implements Module {
     private static TypeExpr functionPinType(NodeDefinition definition, NodeDefinition.PinDefinition source) {
         Map<String, Object> config = definition.getHandlerConfig();
         if (config == null || !config.containsKey(CustomFunctionNodeDefinitions.FUNCTION_TYPES)) {
-            return typeExpression(source.getTypeRef());
+            return typeExpression(source.getTypeRef(), catalogOwner(definition));
         }
         if (!CustomFunctionCallHandler.HANDLER_ID.equals(definition.getHandler())
             || !CustomFunctionCallHandler.OPERATION.equals(config.get("operation"))
@@ -4722,7 +4722,7 @@ public class FlowModule implements Module {
             throw new IllegalArgumentException("Typed Function pin types must identify every declared parameter exactly once");
         }
         if (source.getType() != NodeDefinition.PinType.DATA) {
-            return typeExpression(source.getTypeRef());
+            return typeExpression(source.getTypeRef(), catalogOwner(definition));
         }
         return TypeValueCodec.INSTANCE.decodeType(JsonValue.fromJava(types.get(source.getId().value())));
     }
@@ -4944,7 +4944,7 @@ public class FlowModule implements Module {
         }
     }
 
-    private static TypeExpr typeExpression(FlowTypeRef source) {
+    private static TypeExpr typeExpression(FlowTypeRef source, OwnerId owner) {
         if (source == null) {
             return TypeExpr.named(TypeReference.of("builtin", "any"));
         }
@@ -4956,9 +4956,9 @@ public class FlowModule implements Module {
             }
             String resourceId = "resource_reference".equals(id) && source.getArguments() != null && !source.getArguments().isEmpty()
                 ? source.getArguments().getFirst().getTypeId() : id;
-            return TypeExpr.resource(resourceTypeReference(resourceId));
+            return TypeExpr.resource(resourceTypeReference(resourceId, owner));
         }
-        List<TypeExpr> arguments = source.getArguments() == null ? List.of() : source.getArguments().stream().map(FlowModule::typeExpression).toList();
+        List<TypeExpr> arguments = source.getArguments() == null ? List.of() : source.getArguments().stream().map(argument -> typeExpression(argument, owner)).toList();
         return switch (id) {
             case "optional" -> TypeExpr.optional(arguments.isEmpty() ? TypeExpr.named(TypeReference.of("builtin", "any")) : arguments.getFirst());
             case "list", "set", "queue", "stack" -> TypeExpr.list(arguments.isEmpty() ? TypeExpr.named(TypeReference.of("builtin", "any")) : arguments.getFirst());
@@ -4981,28 +4981,34 @@ public class FlowModule implements Module {
         return false;
     }
 
-    private static TypeReference resourceTypeReference(String value) {
+    private static TypeReference resourceTypeReference(String value, OwnerId sourceOwner) {
         String normalized = value != null ? value.toLowerCase(Locale.ROOT).strip() : "";
         if (normalized.isBlank() || "resource_reference".equals(normalized)) {
             throw new IllegalArgumentException("Resource reference type must declare a resource type");
         }
         TypeReference reference = typeReference(normalized, "resource");
-        return TypeReference.of(reference.ownerId(), declaredResourceType(reference.localId()));
+        ContractRef<ResourceTypeId> resource = canonicalAuthoredResourceType(
+            ContractRef.of(normalized.indexOf(':') < 0 ? sourceOwner : OwnerId.of(reference.ownerId()), ResourceTypeId.of(reference.localId())),
+            sourceOwner);
+        return new TypeReference(resource.owner().value(), resource.id().value(), resource.unknown());
     }
 
     static ContractRef<ResourceTypeId> canonicalAuthoredResourceType(ContractRef<ResourceTypeId> resource,
                                                                        OwnerId sourceOwner) {
-        if (!resource.owner().equals(sourceOwner)) {
+        if (!resource.owner().equals(sourceOwner) && !"builtin".equals(resource.owner().value())
+            && !"restudio.resync".equals(resource.owner().value())) {
             return resource;
         }
         String requested = resource.id().value();
         String declared = declaredResourceType(requested);
-        if (ReSyncResourceCatalog.STRUCTURE.equals(declared)
-            && ReSyncResourceCatalog.STRUCTURE_OWNER.equals(resource.owner().value())) {
+        if (ReSyncResourceCatalog.byType(declared) == null) {
+            FlowDataType type = FlowDataType.fromString(requested);
+            if ("builtin".equals(type.getOwner()) && type.getParent() == FlowDataType.RESOURCE_REFERENCE) {
+                return ContractRef.of(OwnerId.of("builtin"), ResourceTypeId.of(declared), resource.unknown());
+            }
             return resource;
         }
-        String canonical = ReSyncResourceCatalog.byType(declared) != null ? declared : requested;
-        return ContractRef.of(OwnerId.of("builtin"), ResourceTypeId.of(canonical));
+        return ContractRef.of(OwnerId.of("restudio.resync"), ResourceTypeId.of(declared), resource.unknown());
     }
 
     private static TypeReference typeReference(String value, String fallback) {
@@ -5029,6 +5035,9 @@ public class FlowModule implements Module {
         }
         if (candidate.isBlank()) {
             throw new IllegalArgumentException("Resource reference type must declare a resource type");
+        }
+        if ("worldgen_project".equals(candidate)) {
+            return ReSyncResourceCatalog.WORLDGEN;
         }
         if (candidate != null && ReSyncResourceCatalog.byType(candidate) != null) {
             return exactLocalId(candidate, "resource");

@@ -138,6 +138,16 @@ public final class IdentityCodec {
         return objectValue(locator.canonicalValue(), "Server resource locator");
     }
 
+    public static boolean sameLocator(ServerResourceLocator first, ServerResourceLocator second) {
+        if (first == null || second == null) return false;
+        return first == second || first.equals(second) && locatorIdentity(first).equals(locatorIdentity(second));
+    }
+
+    public static String locatorIdentity(ServerResourceLocator locator) {
+        Objects.requireNonNull(locator, "Server resource locator is required");
+        return encodeLocator(new ServerResourceLocator(locator.serverId(), locator.key(), locator.unknown())).canonicalText();
+    }
+
     public static JsonValue.JsonObject encode(ServerResourceLocator locator) {
         return encodeLocator(locator);
     }

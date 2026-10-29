@@ -77,6 +77,10 @@ public interface CoreGraphResourceAuthority {
     default void validateSave(ServerResourceLocator resource, CoreGraphStorageBoundary.Decoded canonicalEnvelope) {
     }
 
+    default void validateCatalogBinding(ServerResourceLocator resource, CoreGraphStorageBoundary.Decoded canonicalEnvelope) {
+        validateSave(resource, canonicalEnvelope);
+    }
+
     CoreGraphStorageBoundary.Decoded save(ServerResourceLocator resource, byte[] canonicalEnvelope,
                                           UUID mutationId, long expectedRevision, ContentHash payloadChecksum);
 

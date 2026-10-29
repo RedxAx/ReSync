@@ -9,15 +9,23 @@ import restudio.resync.flow.function.FunctionRevision;
 import restudio.resync.flow.function.FunctionSignature;
 import restudio.resync.flow.function.FunctionSourceDocument;
 import restudio.resync.flow.graph.GraphDocument;
+import restudio.resync.flow.graph.GraphNode;
 import restudio.resync.flow.graph.OpaqueData;
+import restudio.resync.flow.graph.PinValue;
 import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
+import restudio.resync.flow.identity.NodeId;
+import restudio.resync.flow.identity.NodeInstanceId;
 import restudio.resync.flow.identity.OwnerId;
+import restudio.resync.flow.identity.PinId;
 import restudio.resync.flow.identity.ResourceTypeId;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.protocol.ResourceActivationState;
+import restudio.resync.flow.type.TypeExpr;
+import restudio.resync.flow.type.TypeReference;
+import restudio.resync.flow.type.TypedValue;
 import restudio.resync.modules.flow.FlowResourceRegistry;
 
 import java.nio.file.Path;
@@ -119,6 +127,46 @@ class SqliteCompatibleCoreCatalogRebindTest {
             assertTrue(authority.durable());
             assertEquals(7L, authority.load(resource).revision());
             assertEquals(rebindMutation, authority.load(resource).mutationId());
+        }
+    }
+
+    @Test
+    void settlesLegacyResourceOwnersOnceAndPreservesTheReceiptOnReopen(@TempDir Path root) throws Exception {
+        Path database = root.resolve("runtime/resource-mutations.db");
+        ServerResourceLocator resource = resource("command");
+        ServerResourceLocator gui = new ServerResourceLocator(SERVER,
+            ContractRef.of(OwnerId.of("builtin"), ResourceTypeId.of("gui")), "observatory", Map.of("future", true));
+        PinId pin = PinId.of("gui");
+        GraphNode node = new GraphNode(NodeInstanceId.of(UUID.randomUUID()),
+            ContractRef.of(OwnerId.of("restudio.resync"), NodeId.of("gui_open")), 2,
+            Map.of(pin, new PinValue(pin, TypedValue.locator(TypeExpr.resource(TypeReference.of("builtin", "gui")), gui))));
+        GraphDocument graph = new GraphDocument(new CatalogVersion(1, 0), resource, 6L, SOURCE, Set.of(), List.of(node),
+            List.of(), List.of(), List.of(), OpaqueData.of(Map.of("preserve", true)));
+        CoreGraphStorageBoundary boundary = new CoreGraphStorageBoundary();
+        CoreGraphStorageBoundary.Decoded source = boundary.decode(boundary.encode(graph,
+            new CoreGraphStorageBoundary.AssetMetadata("command", 6L, SOURCE_MUTATION, ResourceActivationState.ACTIVE)), resource);
+        TestCoreAuthority core = new TestCoreAuthority(source, SOURCE, true);
+        try (SqliteProtocolResourceMutationAuthority authority = open(database, core)) {
+            assertEquals(6L, authority.load(resource).revision());
+        }
+        core.active = TARGET;
+        UUID mutation;
+        try (SqliteProtocolResourceMutationAuthority authority = openDeferred(database, core)) {
+            authority.settleCatalogBinding(TARGET);
+            assertTrue(authority.durable());
+            assertEquals(7L, authority.load(resource).revision());
+            mutation = authority.load(resource).mutationId();
+            TypedValue value = core.current.graphDocument().nodes().getFirst().values().get(pin).value();
+            assertEquals(TypeExpr.resource(TypeReference.of("restudio.resync", "gui")), value.type());
+            assertEquals("restudio.resync", value.locator().owner().value());
+            assertEquals(gui.id(), value.locator().id());
+            assertEquals(gui.unknown(), value.locator().unknown());
+        }
+        try (SqliteProtocolResourceMutationAuthority authority = openDeferred(database, core)) {
+            authority.settleCatalogBinding(TARGET);
+            assertTrue(authority.durable());
+            assertEquals(7L, authority.load(resource).revision());
+            assertEquals(mutation, authority.load(resource).mutationId());
         }
     }
 
@@ -261,6 +309,11 @@ class SqliteCompatibleCoreCatalogRebindTest {
         public void validateSave(ServerResourceLocator resource, CoreGraphStorageBoundary.Decoded canonicalEnvelope) {
             if (!accept || !active.equals(CoreCatalogCompatibilityRebind.graph(canonicalEnvelope).catalogBinding())) {
                 throw new IllegalArgumentException("The candidate is not resolvable under the active publication");
+            }
+            if (TARGET.equals(active) && CoreCatalogCompatibilityRebind.graph(canonicalEnvelope).nodes().stream()
+                .flatMap(node -> node.values().values().stream()).map(PinValue::value)
+                .anyMatch(value -> value.locator() != null && value.locator().owner().equals(OwnerId.of("builtin")))) {
+                throw new IllegalArgumentException("The resource owner does not match the active catalog");
             }
         }
 

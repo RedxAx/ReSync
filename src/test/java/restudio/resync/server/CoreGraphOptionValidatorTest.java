@@ -145,6 +145,9 @@ class CoreGraphOptionValidatorTest {
         assertSame(binding, graph.functions().getFirst());
         assertTrue(fixture.catalog().definitions().getFirst().descriptor().metadata().containsKey("authoredSource"));
         assertTrue(!fixture.catalog().definitions().getFirst().descriptor().metadata().containsKey("inputs"));
+        TypeExpr optional = TypeExpr.optional(RESOURCE);
+        TypedValue option = CoreOptionCatalogSupport.value(optional, SERVER, new OptionCatalogItem("reference"));
+        assertEquals(TypedValue.locator(optional, resource("flow", "reference")), option);
     }
 
     @Test
@@ -360,6 +363,7 @@ class CoreGraphOptionValidatorTest {
                     }
                 }
                 try (var authority = projectionAuthority(database, core, published)) {
+                    authority.settleCatalogBinding(targetBinding);
                     assertTrue(authority.durable());
                     assertEquals(6L, authority.load(child).revision());
                     assertEquals(2L, authority.load(parent).revision());
@@ -389,6 +393,7 @@ class CoreGraphOptionValidatorTest {
                 }
                 assertEquals(List.of(child, parent), published);
                 try (var authority = projectionAuthority(database, core, published)) {
+                    authority.settleCatalogBinding(targetBinding);
                     assertTrue(authority.durable());
                     assertEquals(6L, authority.load(child).revision());
                     assertEquals(2L, authority.load(parent).revision());

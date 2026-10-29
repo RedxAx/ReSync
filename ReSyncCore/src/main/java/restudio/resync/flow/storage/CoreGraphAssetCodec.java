@@ -647,7 +647,7 @@ public final class CoreGraphAssetCodec {
     }
 
     private static boolean sameFullLocator(ServerResourceLocator first, ServerResourceLocator second) {
-        return IdentityCodec.encodeLocator(first).canonicalText().equals(IdentityCodec.encodeLocator(second).canonicalText());
+        return IdentityCodec.sameLocator(first, second);
     }
 
     private static String text(JsonValue.JsonObject object, String field) {

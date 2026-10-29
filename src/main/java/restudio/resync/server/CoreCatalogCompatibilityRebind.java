@@ -22,11 +22,17 @@ import java.util.stream.Collectors;
 
 final class CoreCatalogCompatibilityRebind {
     static final String ID = "core-catalog-compatibility-rebind-v1";
+    private static final String RESOURCE_ID = "core-resource-reference-rebind-v1";
     static final String ACTOR = "core-catalog-compatibility-rebind-v1";
     static final String PROOF_ACTOR = "core-catalog-compatibility-proof-v1";
     static final String REGISTRATION = StorageSafety.sha256(PROOF_ACTOR + "|source-envelope|child-before-parent|exact-catalog-only-receipt-chain-v1");
+    static final String RESOURCE_REGISTRATION = StorageSafety.sha256(PROOF_ACTOR + "|source-envelope|child-before-parent|resource-references-v1|" + CoreResourceReferences.REGISTRATION);
 
     private CoreCatalogCompatibilityRebind() {
+    }
+
+    static boolean registered(String registration) {
+        return REGISTRATION.equals(registration) || RESOURCE_REGISTRATION.equals(registration);
     }
 
     static boolean eligible(CoreGraphStorageBoundary.Decoded source, CatalogBinding target) {
@@ -46,6 +52,12 @@ final class CoreCatalogCompatibilityRebind {
 
     static CoreGraphStorageBoundary.Decoded project(CoreGraphStorageBoundary.Decoded source, CatalogBinding target,
                                                      UUID mutationId, Map<ServerResourceLocator, Long> revisions) {
+        return project(source, target, mutationId, revisions, false);
+    }
+
+    static CoreGraphStorageBoundary.Decoded project(CoreGraphStorageBoundary.Decoded source, CatalogBinding target,
+                                                     UUID mutationId, Map<ServerResourceLocator, Long> revisions,
+                                                     boolean resourceReferences) {
         Objects.requireNonNull(source, "Core catalog compatibility source is required");
         Objects.requireNonNull(target, "Core catalog compatibility target is required");
         Objects.requireNonNull(mutationId, "Core catalog compatibility mutation ID is required");
@@ -54,6 +66,10 @@ final class CoreCatalogCompatibilityRebind {
         }
         long revision = Math.addExact(source.envelope().assetRevision(), 1L);
         GraphDocument graph = graph(source);
+        var nodes = resourceReferences ? CoreResourceReferences.nodes(graph) : graph.nodes();
+        if (resourceReferences && nodes.equals(graph.nodes())) {
+            throw new IllegalArgumentException("The graph has no supported legacy resource references");
+        }
         Set<ServerResourceLocator> declared = graph.functions().stream().map(FunctionBinding::function).collect(Collectors.toSet());
         if (!declared.containsAll(revisions.keySet())) {
             throw new IllegalArgumentException("Compatibility Projection Cannot Add A Function Dependency");
@@ -77,7 +93,7 @@ final class CoreCatalogCompatibilityRebind {
             return new FunctionBinding(binding.function(), current, binding.inputs(), binding.outputs(), unknown);
         }).toList();
         GraphDocument rebound = new GraphDocument(graph.schemaVersion(), graph.resource(), revision, target,
-            graph.requiredCapabilities(), graph.nodes(), graph.connections(), graph.passthroughs(), graph.variables(), functions,
+            graph.requiredCapabilities(), nodes, graph.connections(), graph.passthroughs(), graph.variables(), functions,
             graph.unknown());
         CoreGraphStorageBoundary.AssetMetadata metadata = new CoreGraphStorageBoundary.AssetMetadata(
             source.envelope().resourceType(), revision, mutationId, source.envelope().assetActivationState());
@@ -100,6 +116,11 @@ final class CoreCatalogCompatibilityRebind {
 
     static UUID mutationId(ServerResourceLocator resource, CoreGraphStorageBoundary.Decoded source,
                            CatalogBinding target, Map<ServerResourceLocator, Long> revisions) {
+        return mutationId(resource, source, target, revisions, false);
+    }
+
+    static UUID mutationId(ServerResourceLocator resource, CoreGraphStorageBoundary.Decoded source,
+                           CatalogBinding target, Map<ServerResourceLocator, Long> revisions, boolean resourceReferences) {
         Objects.requireNonNull(resource, "Core catalog compatibility resource is required");
         Objects.requireNonNull(source, "Core catalog compatibility source is required");
         Objects.requireNonNull(target, "Core catalog compatibility target is required");
@@ -113,7 +134,10 @@ final class CoreCatalogCompatibilityRebind {
             seed += "\n" + revisions.entrySet().stream().sorted(Map.Entry.comparingByKey())
                 .map(entry -> entry.getKey().canonicalText() + "@" + entry.getValue()).collect(Collectors.joining("\n"));
         }
-        return IdentityCodec.deterministicUuid(ID, seed);
+        if (resourceReferences) {
+            seed = RESOURCE_REGISTRATION + "\n" + seed;
+        }
+        return IdentityCodec.deterministicUuid(resourceReferences ? RESOURCE_ID : ID, seed);
     }
 
     static boolean exactProjection(ServerResourceLocator resource, CoreGraphStorageBoundary.Decoded source,

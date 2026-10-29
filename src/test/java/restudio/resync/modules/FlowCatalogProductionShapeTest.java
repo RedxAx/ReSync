@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import com.google.gson.JsonParser;
 import restudio.resync.flow.CoreGraphStorageBoundary;
 import restudio.resync.flow.catalog.CatalogSnapshot;
+import restudio.resync.flow.catalog.CatalogSourceIngestor;
 import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.graph.GraphNode;
 import restudio.resync.flow.graph.GraphValidator;
@@ -39,6 +40,8 @@ import restudio.resync.flow.diagnostic.Diagnostic;
 import restudio.resync.flow.handler.HandlerRegistry;
 import restudio.resync.flow.handler.generic.CustomFunctionCallHandler;
 import restudio.resync.flow.handler.generic.GenericMathHandler;
+import restudio.resync.flow.handler.generic.ReSyncRuntimeResourceHandler;
+import restudio.resync.flow.handler.generic.ResourceValueHandler;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.NodeId;
@@ -48,6 +51,7 @@ import restudio.resync.flow.identity.ProviderId;
 import restudio.resync.flow.inspector.InspectorCondition;
 import restudio.resync.flow.inspector.InspectorFallback;
 import restudio.resync.flow.registry.NodeDefinition;
+import restudio.resync.flow.registry.NodeDefinitionLoader;
 import restudio.resync.flow.registry.NodeDefinitionRegistry;
 import restudio.resync.flow.runtime.RuntimeBinding;
 import restudio.resync.flow.runtime.RuntimeBindingRegistry;
@@ -59,6 +63,9 @@ import restudio.resync.flow.runtime.RuntimeSemantics;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
 
+import java.io.ByteArrayInputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -84,7 +91,7 @@ class FlowCatalogProductionShapeTest {
 
         assertEquals("add", requirement.operation().id().value());
         TypeExpr.ResourceType resource = assertInstanceOf(TypeExpr.ResourceType.class, requirement.inputs().getFirst());
-        assertEquals("builtin", resource.resourceType().ownerId());
+        assertEquals("restudio.resync", resource.resourceType().ownerId());
         assertEquals("gui", resource.resourceType().localId());
         assertTrue(handlers.hasOperation("GenericMathHandler", "add"));
         assertEquals(Set.of("RUNTIME.HANDLER_FAILURE"), requirement.semantics().failureContract().diagnosticCodes());
@@ -93,6 +100,29 @@ class FlowCatalogProductionShapeTest {
         TypeExpr.ResourceType namespacedResource = assertInstanceOf(TypeExpr.ResourceType.class, namespaced.inputs().getFirst());
         assertEquals("fixture", namespacedResource.resourceType().ownerId());
         assertEquals("quest", namespacedResource.resourceType().localId());
+    }
+
+    @Test
+    void shippedResourceSelectorsPassAuthoredCatalogIngestion() throws Exception {
+        byte[] bytes = Files.readAllBytes(Path.of("src/main/resources/nodes/domain_resources.json"));
+        NodeDefinitionRegistry definitions = new NodeDefinitionRegistry(false);
+        definitions.registerAll("builtin", new NodeDefinitionLoader().parseReplacement(
+            new ByteArrayInputStream(bytes), "nodes/domain_resources.json"));
+        HandlerRegistry handlers = new HandlerRegistry();
+        new ReSyncRuntimeResourceHandler().registerTo(handlers);
+        new ResourceValueHandler().registerTo(handlers);
+        OwnerId owner = OwnerId.of("restudio.resync");
+        CatalogSourceIngestor.CatalogSource source = new CatalogSourceIngestor.CatalogSource(owner,
+            CatalogProvenance.SourceKind.BUNDLED, "classpath://nodes/domain_resources.json", "1.0.0", "resource-test", bytes);
+
+        List<CatalogContribution> contributions = FlowModule.buildCatalogContributions(definitions, handlers, null,
+            List.of(source), FlowModule.CATALOG_CONTRACT_VERSION);
+
+        CatalogNodeDescriptor worldgen = contributions.stream().flatMap(contribution -> contribution.definitions().stream())
+            .filter(node -> node.id().value().equals("worldgen_get")).findFirst().orElseThrow();
+        TypeExpr.ResourceType project = assertInstanceOf(TypeExpr.ResourceType.class, worldgen.pins().stream()
+            .filter(pin -> pin.id().value().equals("project")).findFirst().orElseThrow().type());
+        assertEquals(TypeReference.of("restudio.resync", "worldgen"), project.resourceType());
     }
 
     @Test

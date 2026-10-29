@@ -2172,7 +2172,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                         throw new IllegalStateException("A live Core resource does not prove the final catalog binding: "
                             + listed.resource().canonicalText());
                     }
-                    coreAuthority.validateSave(listed.resource(), current.decoded());
+                    coreAuthority.validateCatalogBinding(listed.resource(), current.decoded());
                     storedResources.remove(listed.resource());
                 }
             }
@@ -2704,7 +2704,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             CoreState before = synchronizeCore(item.resource());
             requireCoreCatalogRebindSource(item, source, before, migration);
             CoreGraphStorageBoundary.Decoded candidate = migration.project(source, item.mutationId());
-            coreAuthority.validateSave(item.resource(), candidate);
+            coreAuthority.validateCatalogBinding(item.resource(), candidate);
             Map<String, Object> payload = corePayload(candidate);
             ContentHash payloadHash = payloadCodec.canonicalize(payload).checksum();
             Command command = new Command("SAVE", item.resource(), null, item.resource(), item.mutationId(),
@@ -2768,16 +2768,33 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             Map<ServerResourceLocator, Long> dependencies;
             CoreGraphStorageBoundary.Decoded candidate;
             UUID mutationId;
+            String registration = CoreCatalogCompatibilityRebind.REGISTRATION;
             try {
                 dependencies = compatibleCatalogDependencies(source, target, 0L, true, new LinkedHashSet<>());
                 mutationId = CoreCatalogCompatibilityRebind.mutationId(resource, source, target, dependencies);
                 candidate = CoreCatalogCompatibilityRebind.project(source, target, mutationId, dependencies);
-                coreAuthority.validateSave(resource, candidate);
+                try {
+                    coreAuthority.validateCatalogBinding(resource, candidate);
+                } catch (RuntimeException incompatible) {
+                    try {
+                        mutationId = CoreCatalogCompatibilityRebind.mutationId(resource, source, target, dependencies, true);
+                        candidate = CoreCatalogCompatibilityRebind.project(source, target, mutationId, dependencies, true);
+                    } catch (RuntimeException unsupported) {
+                        IllegalStateException failure = new IllegalStateException("Legacy resource reference upgrade failed: "
+                            + unsupported.getMessage(), unsupported);
+                        failure.addSuppressed(incompatible);
+                        throw failure;
+                    }
+                    coreAuthority.validateCatalogBinding(resource, candidate);
+                    registration = CoreCatalogCompatibilityRebind.RESOURCE_REGISTRATION;
+                }
             } catch (RuntimeException incompatible) {
                 CatalogBinding currentTarget = coreAuthority.activeCatalogBinding().orElse(null);
                 if (!target.equals(currentTarget)) {
                     throw new IllegalStateException("Active Core catalog binding changed during compatibility rebind", incompatible);
                 }
+                String reason = incompatible.getMessage() == null ? incompatible.getClass().getSimpleName() : incompatible.getMessage();
+                Log.warn("Core catalog compatibility rejected " + resource.canonicalText() + ": " + reason.substring(0, Math.min(reason.length(), 1024)));
                 rejected++;
                 continue;
             }
@@ -2792,7 +2809,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 source.envelope().assetActivationState(), null);
             CoreOutcome outcome = corePending(command, before, coreState(candidate));
             MutationRow pending = insertCatalogPending(command, CoreCatalogCompatibilityRebind.PROOF_ACTOR,
-                compatibleCoreCatalogFingerprint(source, target, mutationId), CoreCatalogCompatibilityRebind.REGISTRATION,
+                compatibleCoreCatalogFingerprint(source, target, mutationId), registration,
                 source, target, candidate, outcome);
             CoreGraphStorageBoundary.Decoded saved = saveCatalogProjection(pending, candidate);
             CoreState after = coreState(saved);
@@ -2969,7 +2986,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                         + resource.canonicalText());
                 }
                 CoreGraphStorageBoundary.Decoded candidate = proof.project(source, mutationId);
-                coreAuthority.validateSave(resource, candidate);
+                coreAuthority.validateCatalogBinding(resource, candidate);
                 if (coreAuthority.activeCatalogEvolution().orElse(null) != proof
                     || !proof.target().equals(coreAuthority.activeCatalogBinding().orElse(null))) {
                     throw new IllegalStateException("Active Core catalog changed before evolution admission");
@@ -3066,7 +3083,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             }
             return null;
         }
-        if (CoreCatalogCompatibilityRebind.REGISTRATION.equals(evidence.registrationHash())) {
+        if (CoreCatalogCompatibilityRebind.registered(evidence.registrationHash())) {
             verifyCompatibleCatalogProjection(row, evidence, requireActive, new LinkedHashSet<>());
             return evidence;
         }
@@ -3119,7 +3136,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 || !active.eligible(source)) {
                 throw new IllegalStateException("Core catalog evolution target authority changed while pending");
             }
-            coreAuthority.validateSave(resource, projected);
+            coreAuthority.validateCatalogBinding(resource, projected);
         }
         return evidence;
     }
@@ -3135,11 +3152,12 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             CatalogBinding target = CatalogBinding.parseCanonicalText(evidence.targetBinding());
             CoreState before = coreState(source);
             Map<ServerResourceLocator, Long> dependencies = compatibleCatalogDependencies(source, target, row.sequence(), requireActive, path);
-            UUID expectedId = CoreCatalogCompatibilityRebind.mutationId(resource, source, target, dependencies);
-            CoreGraphStorageBoundary.Decoded projected = CoreCatalogCompatibilityRebind.project(source, target, expectedId, dependencies);
+            boolean resourceReferences = CoreCatalogCompatibilityRebind.RESOURCE_REGISTRATION.equals(evidence.registrationHash());
+            UUID expectedId = CoreCatalogCompatibilityRebind.mutationId(resource, source, target, dependencies, resourceReferences);
+            CoreGraphStorageBoundary.Decoded projected = CoreCatalogCompatibilityRebind.project(source, target, expectedId, dependencies, resourceReferences);
             CoreState expected = coreState(projected);
             MutationRow sourceReceipt = mutation(before.mutationId());
-            if (!CoreCatalogCompatibilityRebind.REGISTRATION.equals(evidence.registrationHash())
+            if (!CoreCatalogCompatibilityRebind.registered(evidence.registrationHash())
                 || !CoreCatalogCompatibilityRebind.PROOF_ACTOR.equals(row.actorId()) || !"SAVE".equals(row.operation())
                 || row.status() != Status.PENDING && row.status() != Status.APPLIED
                 || !expectedId.equals(row.mutationId())
@@ -3171,7 +3189,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 if (!target.equals(coreAuthority.activeCatalogBinding().orElse(null))) {
                     throw new IllegalStateException("Compatible Catalog Target Changed While Pending");
                 }
-                coreAuthority.validateSave(resource, projected);
+                coreAuthority.validateCatalogBinding(resource, projected);
             }
             return projected;
         } finally {
@@ -3208,7 +3226,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             CoreGraphStorageBoundary.Decoded previous = null;
             for (MutationRow child : compatibleCatalogChain(resource, binding.revision(), revision, sequence)) {
                 EvolutionReceipt proof = evolutionReceipt(child.mutationId());
-                if (proof == null || !CoreCatalogCompatibilityRebind.REGISTRATION.equals(proof.registrationHash())
+                if (proof == null || !CoreCatalogCompatibilityRebind.registered(proof.registrationHash())
                     || !publishedCoreReceipt(child)) {
                     throw new IllegalStateException("Function Pin Advancement Requires Durable Catalog Only Source Evidence");
                 }
@@ -3313,7 +3331,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
 
     private String evolutionEvidenceHash(UUID mutationId, String registrationHash, String sourceEnvelope,
                                          String targetBinding, String resultAssetHash) {
-        String actor = CoreCatalogCompatibilityRebind.REGISTRATION.equals(registrationHash)
+        String actor = CoreCatalogCompatibilityRebind.registered(registrationHash)
             ? CoreCatalogCompatibilityRebind.PROOF_ACTOR : CoreCatalogEvolution.registered(registrationHash).id();
         return StorageSafety.sha256(String.join("\n", actor, mutationId.toString(),
             registrationHash, sourceEnvelope, targetBinding, resultAssetHash));
@@ -3772,7 +3790,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             String status = "PLANNED";
             String diagnostic = "";
             try {
-                coreAuthority.validateSave(resource, migration.project(source, mutationId));
+                coreAuthority.validateCatalogBinding(resource, migration.project(source, mutationId));
             } catch (RuntimeException rejection) {
                 status = "REJECTED";
                 diagnostic = safeMessage(rejection);

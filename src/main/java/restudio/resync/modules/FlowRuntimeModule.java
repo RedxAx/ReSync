@@ -2542,7 +2542,7 @@ public class FlowRuntimeModule implements Module {
         new UuidHandler().registerTo(handlerRegistry);
         new ColorHandler().registerTo(handlerRegistry);
         new CustomEventHandler().registerTo(handlerRegistry);
-        new CustomContentHandler().registerTo(handlerRegistry);
+        new CustomContentHandler(serverId).registerTo(handlerRegistry);
         new CustomFunctionCallHandler().registerTo(handlerRegistry);
         new VariableScopeHandler(automationVariables, persistentVariables).registerTo(handlerRegistry);
         new FunctionCatalogHandler(storage).registerTo(handlerRegistry);

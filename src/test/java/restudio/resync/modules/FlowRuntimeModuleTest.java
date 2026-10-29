@@ -165,17 +165,23 @@ class FlowRuntimeModuleTest {
     }
 
     @Test
-    void authoredResourceAliasesUseCanonicalBuiltInTypesWithoutRewritingExternalTypes() {
-        OwnerId builtin = OwnerId.of("builtin");
+    void authoredResourceAliasesUseRegisteredOwnersWithoutRewritingExternalTypes() {
+        OwnerId owner = OwnerId.of("restudio.resync");
         OwnerId extension = OwnerId.of("extension");
         ContractRef<ResourceTypeId> variableAlias = ContractRef.of(extension, ResourceTypeId.of("variable_reference"));
         ContractRef<ResourceTypeId> structure = ContractRef.of(OwnerId.of("restudio.resync"), ResourceTypeId.of("structure"));
         ContractRef<ResourceTypeId> external = ContractRef.of(OwnerId.of("other"), ResourceTypeId.of("variable_reference"));
+        ContractRef<ResourceTypeId> gui = ContractRef.of(owner, ResourceTypeId.of("gui_id"), Map.of("futureIdentity", true));
 
-        assertEquals(ContractRef.of(builtin, ResourceTypeId.of("variable_definition")),
+        assertEquals(ContractRef.of(owner, ResourceTypeId.of("variable_definition")),
             FlowModule.canonicalAuthoredResourceType(variableAlias, extension));
         assertEquals(structure, FlowModule.canonicalAuthoredResourceType(structure, OwnerId.of("restudio.resync")));
         assertEquals(external, FlowModule.canonicalAuthoredResourceType(external, extension));
+        ContractRef<ResourceTypeId> canonicalGui = FlowModule.canonicalAuthoredResourceType(gui, owner);
+        assertEquals(ContractRef.of(owner, ResourceTypeId.of("gui")), canonicalGui);
+        assertEquals(gui.unknown(), canonicalGui.unknown());
+        assertEquals(canonicalGui, FlowModule.canonicalAuthoredResourceType(
+            ContractRef.of(OwnerId.of("builtin"), ResourceTypeId.of("gui_id")), owner));
     }
 
     @Test

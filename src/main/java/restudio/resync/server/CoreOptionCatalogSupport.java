@@ -22,13 +22,18 @@ import restudio.resync.flow.type.TypedValue;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
 final class CoreOptionCatalogSupport {
+    private static volatile List<ProviderBindings> bindingCache = List.of();
+
     static Binding binding(CatalogSnapshot catalog, ContractRef<InspectorFieldId> sourceRef,
                            ContractRef<CapabilityId> query) {
         Objects.requireNonNull(catalog, "Catalog snapshot is required");
@@ -42,27 +47,47 @@ final class CoreOptionCatalogSupport {
             throw rejected(ProtocolRejectionCode.RESOURCE_TYPE_UNAVAILABLE,
                 "Option source does not own the requested query capability");
         }
-        List<String> sources = new ArrayList<>();
-        for (CatalogOwned<CatalogNodeDescriptor> node : catalog.definitions()) {
-            collect(node.descriptor(), CatalogNodeDescriptor.Direction.INPUT, "inputs", sourceRef, sources);
-            collect(node.descriptor(), CatalogNodeDescriptor.Direction.OUTPUT, "outputs", sourceRef, sources);
-        }
-        List<String> distinct = new ArrayList<>();
-        for (String source : sources) {
-            if (source == null || source.isBlank()) {
-                continue;
-            }
-            String value = source.strip();
-            if (distinct.stream().noneMatch(existing -> existing.equalsIgnoreCase(value))) {
-                distinct.add(value);
-            }
-        }
-        if (distinct.size() != 1) {
-            throw rejected(ProtocolRejectionCode.RESOURCE_TYPE_UNAVAILABLE,
-                "Option source provider binding is missing or ambiguous in the active catalog");
-        }
-        return new Binding(descriptor, distinct.getFirst());
+        ProviderBinding binding = bindings(catalog).values().get(sourceRef);
+        if (binding == null || binding.value() == null) throw rejected(ProtocolRejectionCode.RESOURCE_TYPE_UNAVAILABLE,
+            binding == null ? "Option source provider binding is missing or ambiguous in the active catalog" : binding.reason());
+        return binding.value();
     }
+
+    private static ProviderBindings bindings(CatalogSnapshot catalog) {
+        for (ProviderBindings cached : bindingCache) if (cached.catalog() == catalog) return cached;
+        return prepareBindings(catalog);
+    }
+
+    private static synchronized ProviderBindings prepareBindings(CatalogSnapshot catalog) {
+        for (ProviderBindings cached : bindingCache) if (cached.catalog() == catalog) return cached;
+        Map<ContractRef<InspectorFieldId>, Map<String, String>> sources = new LinkedHashMap<>();
+        Set<ContractRef<InspectorFieldId>> invalid = new LinkedHashSet<>();
+        for (CatalogOwned<CatalogNodeDescriptor> node : catalog.definitions()) {
+            collect(node.descriptor(), CatalogNodeDescriptor.Direction.INPUT, "inputs", sources, invalid);
+            collect(node.descriptor(), CatalogNodeDescriptor.Direction.OUTPUT, "outputs", sources, invalid);
+        }
+        Map<ContractRef<InspectorFieldId>, ProviderBinding> values = new LinkedHashMap<>();
+        for (CatalogOwned<InspectorOptionSource> option : catalog.optionSources()) {
+            ContractRef<InspectorFieldId> key = ContractRef.of(option.key().owner(), option.descriptor().id(), option.key().unknown());
+            Map<String, String> providers = sources.get(key);
+            if (invalid.contains(key)) {
+                values.put(key, new ProviderBinding(null, "Option source provider metadata is unavailable in the active catalog"));
+            } else if (providers == null || providers.size() != 1) {
+                values.put(key, new ProviderBinding(null, "Option source provider binding is missing or ambiguous in the active catalog"));
+            } else {
+                values.put(key, new ProviderBinding(new Binding(option.descriptor(), providers.values().iterator().next()), ""));
+            }
+        }
+        ProviderBindings prepared = new ProviderBindings(catalog, Map.copyOf(values));
+        List<ProviderBindings> next = new ArrayList<>();
+        next.add(prepared);
+        bindingCache.stream().limit(3).forEach(next::add);
+        bindingCache = List.copyOf(next);
+        return prepared;
+    }
+
+    private record ProviderBindings(CatalogSnapshot catalog, Map<ContractRef<InspectorFieldId>, ProviderBinding> values) { }
+    private record ProviderBinding(Binding value, String reason) { }
 
     static TypedValue value(TypeExpr type, ServerId serverId, OptionCatalogItem item) {
         Objects.requireNonNull(type, "Option type is required");
@@ -75,7 +100,12 @@ final class CoreOptionCatalogSupport {
             try {
                 TypedValue typed = item.typedValue();
                 if (!type.equals(typed.type())) {
-                    throw new IllegalArgumentException("Typed option does not match its published type");
+                    if (type instanceof TypeExpr.OptionalType optional && optional.element().equals(typed.type())
+                        && typed.type() instanceof TypeExpr.ResourceType) {
+                        typed = new TypedValue(type, typed.state(), typed.variantId(), typed.value(), typed.locator(), typed.unknown());
+                    } else {
+                        throw new IllegalArgumentException("Typed option does not match its published type");
+                    }
                 }
                 validateServer(typed.locator(), serverId);
                 validateServer(typed.value(), serverId);
@@ -87,7 +117,9 @@ final class CoreOptionCatalogSupport {
             }
         }
         String value = item.value();
-        if (type instanceof TypeExpr.ResourceType resource) {
+        TypeExpr element = type;
+        while (element instanceof TypeExpr.OptionalType optional) element = optional.element();
+        if (element instanceof TypeExpr.ResourceType resource) {
             TypeReference reference = resource.resourceType();
             ContractRef<ResourceTypeId> resourceType = ContractRef.of(OwnerId.of(reference.ownerId()),
                 ResourceTypeId.of(reference.localId()));
@@ -159,31 +191,31 @@ final class CoreOptionCatalogSupport {
     }
 
     private static void collect(CatalogNodeDescriptor node, CatalogNodeDescriptor.Direction direction,
-                                String field, ContractRef<InspectorFieldId> sourceRef, List<String> sources) {
+                                String field, Map<ContractRef<InspectorFieldId>, Map<String, String>> sources,
+                                Set<ContractRef<InspectorFieldId>> invalid) {
         List<CatalogNodeDescriptor.Pin> pins = node.pins().stream()
             .filter(pin -> pin.direction() == direction).toList();
-        if (pins.stream().noneMatch(pin -> sourceRef.equals(pin.optionSource()))) return;
+        Set<ContractRef<InspectorFieldId>> references = new LinkedHashSet<>();
+        pins.stream().map(CatalogNodeDescriptor.Pin::optionSource).filter(Objects::nonNull).forEach(references::add);
+        if (references.isEmpty()) return;
         List<?> authoredPins = authoredPins(node, field);
         if (authoredPins == null || authoredPins.size() != pins.size()) {
-            if (pins.stream().anyMatch(pin -> sourceRef.equals(pin.optionSource()))) {
-                throw rejected(ProtocolRejectionCode.RESOURCE_TYPE_UNAVAILABLE,
-                    "Option source provider metadata is unavailable in the active catalog");
-            }
+            invalid.addAll(references);
             return;
         }
         for (int index = 0; index < pins.size(); index++) {
             CatalogNodeDescriptor.Pin pin = pins.get(index);
-            if (!sourceRef.equals(pin.optionSource())) {
-                continue;
-            }
+            if (pin.optionSource() == null) continue;
             Object raw = authoredPins.get(index);
             if (!(raw instanceof Map<?, ?> values) || !validPinId(values, pin.id().value())
                 || !validDirection(values.get("direction"), direction)
                 || !(values.get("optionsSource") instanceof String source) || source.isBlank()) {
-                throw rejected(ProtocolRejectionCode.RESOURCE_TYPE_UNAVAILABLE,
-                    "Option source provider metadata is unavailable in the active catalog");
+                invalid.add(pin.optionSource());
+                continue;
             }
-            sources.add(source);
+            String provider = source.strip();
+            sources.computeIfAbsent(pin.optionSource(), ignored -> new LinkedHashMap<>())
+                .putIfAbsent(provider.toLowerCase(Locale.ROOT), provider);
         }
     }
 

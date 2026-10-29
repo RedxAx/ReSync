@@ -1131,7 +1131,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             && registration.adapter().descriptor().enabled()
             && owner != null
             && !owner.isBlank()
-            && owner.equals(registration.owner())
+            && owner.equals(protocolOwner(registration))
             && typeId != null
             && typeId.equalsIgnoreCase(registration.adapter().descriptor().typeId());
     }
@@ -1169,7 +1169,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             return CORE_GRAPH_OWNER.canonicalText();
         }
         ResourceRegistration registration = registration(typeId);
-        return registration != null ? registration.owner() : "";
+        return registration != null ? protocolOwner(registration) : "";
     }
 
     public boolean protocolSupports(String typeId, String operation) {
@@ -2824,7 +2824,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
         metadata.setDisplayName(resource.displayName());
         metadata.setReferenceType("resource_reference<" + resource.typeId() + ">");
         metadata.setDefaultFolder(resource.defaultFolder());
-        metadata.setOwner(registration != null ? registration.owner() : "builtin");
+        metadata.setOwner(registration != null ? protocolOwner(registration) : "builtin");
         metadata.setAuthorizationPolicy("trusted_server_flow");
         metadata.setAudited(true);
         metadata.setDurable(adapter != null ? adapter.durable() : resource.jsonStorageSupported());
@@ -2867,13 +2867,18 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
 
     private FlowResourceReference reference(ResourceRegistration registration, String id, boolean available) {
         FlowResourceAdapter<?> adapter = registration.adapter();
-        return new FlowResourceReference(adapter.descriptor().typeId(), id, registration.owner(), available,
+        return new FlowResourceReference(adapter.descriptor().typeId(), id, protocolOwner(registration), available,
             Map.of("catalogSource", adapter.catalogSource(), "authoritativeService", adapter.authoritativeService()));
     }
 
     private <T> FlowOperationResult<T> unavailable(String typeId, String operation) {
         return FlowOperationResult.failure("RESOURCE_AUTHORITY_UNAVAILABLE", "Resource authority is unavailable: " + typeId,
             Map.of("resourceType", typeId != null ? typeId : "", "operation", operation));
+    }
+
+    private String protocolOwner(ResourceRegistration registration) {
+        return "builtin".equals(registration.owner()) && ReSyncResourceCatalog.byType(registration.adapter().descriptor().typeId()) != null
+            ? CORE_GRAPH_OWNER.canonicalText() : registration.owner();
     }
 
     private <T> FlowOperationResult<T> unsupported(String typeId, String operation) {

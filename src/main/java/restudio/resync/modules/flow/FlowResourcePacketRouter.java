@@ -1359,6 +1359,12 @@ public class FlowResourcePacketRouter {
             }
 
             @Override
+            public void validateAuthoring(CustomContentDefinition value) {
+                validate(value);
+                storage.validateGraph(value);
+            }
+
+            @Override
             public void save(CustomContentDefinition value) {
                 storage.save(value);
             }

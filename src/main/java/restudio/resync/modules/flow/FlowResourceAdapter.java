@@ -1,6 +1,7 @@
 package restudio.resync.modules.flow;
 
 import com.google.gson.Gson;
+import restudio.flow.data.FlowOperationResult;
 import restudio.resync.core.Session;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.protocol.ResourcePresentationIntent;
@@ -175,6 +176,10 @@ public interface FlowResourceAdapter<T> {
     }
 
     default void validate(T value) {
+    }
+
+    default void validateAuthoring(T value) {
+        validate(value);
     }
 
     default Set<String> supportedOperations() {

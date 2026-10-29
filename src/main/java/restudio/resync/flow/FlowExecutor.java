@@ -1412,13 +1412,6 @@ public class FlowExecutor {
                 "FUNCTION_DURABILITY_UNAVAILABLE", "The compiled Function receipt store rejected the invocation lease",
                 failure, null, "Restore the runtime receipt authority before retrying"));
         }
-        boolean retained = false;
-        try {
-            RuntimeReceiptStore.Key key = functionReceiptKey(request, authority, principal);
-            ContentHash inputHash = functionInputHash(request, principal);
-            RuntimeExecutionProvenance provenance = functionProvenance(request, authority, principal, key, inputHash);
-            RuntimeLeaseInput.AuditEvent auditAttempt = functionAuditEvent(key, authority, provenance,
-                RuntimeResult.Status.FAILURE, "attempt");
         return store.submit(() -> executeReservedFunction(request, bridge, authority, principal, parentCancellation,
             store, invocationLease)).thenCompose(stage -> stage).whenComplete((result, failure) -> invocationLease.close());
     }
@@ -1427,6 +1420,13 @@ public class FlowExecutor {
             CompiledFunctionExecutionBridge bridge, RuntimeAuthority authority, RuntimePrincipal principal,
             RuntimeCancellationToken parentCancellation, RuntimeReceiptStore store,
             RuntimeReceiptStore.InvocationLease invocationLease) {
+        boolean retained = false;
+        try {
+            RuntimeReceiptStore.Key key = functionReceiptKey(request, authority, principal);
+            ContentHash inputHash = functionInputHash(request, principal);
+            RuntimeExecutionProvenance provenance = functionProvenance(request, authority, principal, key, inputHash);
+            RuntimeLeaseInput.AuditEvent auditAttempt = functionAuditEvent(key, authority, provenance,
+                RuntimeResult.Status.FAILURE, "attempt");
             RuntimeReceiptStore.Claim claim;
             try {
                 claim = store.claim(key, inputHash);

@@ -36,6 +36,7 @@ import com.google.gson.JsonParser;
 import io.github.retrooper.packetevents.util.SpigotConversionUtil;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -51,6 +52,7 @@ import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 import restudio.resync.Log;
+import restudio.resync.api.Nametag;
 import restudio.resync.diagnostics.BoundedDiagnosticDeduplicator;
 import restudio.resync.customcontent.CustomContentAccess;
 import restudio.resync.customcontent.CustomContentService;
@@ -64,6 +66,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -91,6 +94,7 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
     private final HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private final PacketListenerCommon packetListener;
     private final int followTaskId;
+    private Nametag nametags;
 
     public PlayerNpcPacketRuntime(JavaPlugin plugin, PacketEventsAPI<Plugin> packetEvents, InteractionDispatcher dispatcher) {
         this.plugin = plugin;
@@ -130,6 +134,7 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
             idsByEntity.remove(npc.entityId());
             return false;
         }
+        bindNametag(npc);
         resolveAndApplySkin(id, definition, profile);
         return true;
     }
@@ -139,6 +144,9 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
         PacketNpc npc = npcs.remove(id);
         if (npc == null) {
             return false;
+        }
+        if (nametags != null) {
+            nametags.detach(npc.profile().getUUID());
         }
         idsByEntity.remove(npc.entityId());
         clearInteractionDebounce(id);
@@ -157,10 +165,15 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
             return false;
         }
         Location location = fallbackLocation != null ? fallbackLocation : npc.location();
+        if (nametags != null) {
+            nametags.detach(npc.profile().getUUID());
+        }
+        npc.nametagTarget = null;
         npc.definition(copy(definition));
         npc.location(location.clone());
         UserProfile profile = profile(id, definition);
         npc.profile(profile);
+        bindNametag(npc);
         reshow(npc);
         resolveAndApplySkin(id, definition, profile);
         return true;
@@ -209,7 +222,102 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
     }
 
     @Override
+    public void setNametags(Nametag nametags) {
+        if (this.nametags != null) {
+            for (PacketNpc npc : List.copyOf(npcs.values())) {
+                this.nametags.detach(npc.profile().getUUID());
+            }
+        }
+        this.nametags = nametags;
+        if (nametags != null) {
+            for (PacketNpc npc : List.copyOf(npcs.values())) {
+                bindNametag(npc);
+            }
+        }
+    }
+
+    private void bindNametag(PacketNpc npc) {
+        if (nametags == null) {
+            return;
+        }
+        nametags.detach(npc.profile().getUUID());
+        String reference = text(npc.definition(), "nametag").trim();
+        if (reference.isBlank() || "none".equalsIgnoreCase(reference)) {
+            return;
+        }
+        nametags.attach(nametagTarget(npc.id()), reference);
+    }
+
+    @Override
+    public Nametag.Target nametagTarget(String id) {
+        PacketNpc npc = npcs.get(id);
+        if (npc == null) {
+            return null;
+        }
+        if (npc.nametagTarget != null) {
+            return npc.nametagTarget;
+        }
+        String name = PlainTextComponentSerializer.plainText().serialize(nameComponent(npc));
+        UUID targetId = npc.profile().getUUID();
+        npc.nametagTarget = new Nametag.Target() {
+            @Override
+            public UUID id() {
+                return targetId;
+            }
+
+            @Override
+            public int entityId() {
+                return npc.entityId();
+            }
+
+            @Override
+            public Set<Player> viewers() {
+                if (npcs.get(npc.id()) != npc || npc.nametagTarget != this) {
+                    return Set.of();
+                }
+                Set<Player> viewers = new HashSet<>();
+                for (UUID viewer : npc.viewers) {
+                    Player player = Bukkit.getPlayer(viewer);
+                    if (player != null && sameWorld(player.getWorld(), npc.location().getWorld())) {
+                        viewers.add(player);
+                    }
+                }
+                return viewers;
+            }
+
+            @Override
+            public Nametag.Position position() {
+                return npcs.get(npc.id()) == npc && npc.nametagTarget == this ? new Nametag.Position(npc.location(), 1.8) : null;
+            }
+
+            @Override
+            public Nametag.State capture() {
+                return npcs.get(npc.id()) == npc && npc.nametagTarget == this
+                    ? new Nametag.State(name, "", Double.NaN, Double.NaN, null) : null;
+            }
+
+            @Override
+            public boolean hidesName() {
+                return true;
+            }
+
+            @Override
+            public void visible(boolean visible) {
+                if (npcs.get(npc.id()) != npc || npc.nametagTarget != this) {
+                    return;
+                }
+                if (npc.nametagVisible != visible) {
+                    npc.nametagVisible = visible;
+                    updateNameVisibility(npc);
+                }
+            }
+        };
+        return npc.nametagTarget;
+    }
+
+    @Override
     public void shutdown() {
+        setNametags(null);
         for (PacketNpc npc : List.copyOf(npcs.values())) {
             hideFromAll(npc);
         }
@@ -250,6 +358,9 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
         UUID playerId = event.getPlayer().getUniqueId();
+        for (PacketNpc npc : npcs.values()) {
+            npc.viewers.remove(playerId);
+        }
         interactionDebounce.keySet().removeIf(key -> key.playerId().equals(playerId));
         cancelInfoRemovalTasks(key -> key.playerId().equals(playerId));
     }
@@ -468,6 +579,7 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
             send(player, new WrapperPlayServerEntityMetadata(npc.entityId(), metadata(npc)));
             sendEquipment(player, npc);
             schedulePlayerInfoRemoval(player, npc);
+            npc.viewers.add(player.getUniqueId());
             return true;
         } catch (RuntimeException exception) {
             reportPacketFailure("show", player, npc, exception);
@@ -483,6 +595,7 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
     }
 
     private void hide(Player player, PacketNpc npc) {
+        npc.viewers.remove(player.getUniqueId());
         try {
             send(player, new WrapperPlayServerDestroyEntities(npc.entityId()));
             send(player, teamRemovePacket(npc));
@@ -549,18 +662,33 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
         return new WrapperPlayServerSpawnPlayer(npc.entityId(), npc.profile().getUUID(), location, metadata(npc));
     }
 
+    private void updateNameVisibility(PacketNpc npc) {
+        Component name = npc.name == null ? Component.empty() : npc.name;
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (sameWorld(player.getWorld(), npc.location().getWorld())) {
+                try {
+                    send(player, new WrapperPlayServerTeams(teamName(npc), WrapperPlayServerTeams.TeamMode.UPDATE, teamInfo(npc, name)));
+                } catch (RuntimeException exception) {
+                    reportPacketFailure("update name visibility for", player, npc, exception);
+                }
+            }
+        }
+    }
+
     private PacketWrapper<?> teamCreatePacket(PacketNpc npc) {
-        Component name = nameComponent(npc);
-        WrapperPlayServerTeams.ScoreBoardTeamInfo teamInfo = new WrapperPlayServerTeams.ScoreBoardTeamInfo(
+        return new WrapperPlayServerTeams(teamName(npc), WrapperPlayServerTeams.TeamMode.CREATE, teamInfo(npc, npc.name), npc.profile().getName());
+    }
+
+    private WrapperPlayServerTeams.ScoreBoardTeamInfo teamInfo(PacketNpc npc, Component name) {
+        return new WrapperPlayServerTeams.ScoreBoardTeamInfo(
             name,
             name,
             Component.empty(),
-            WrapperPlayServerTeams.NameTagVisibility.ALWAYS,
+            npc.nametagVisible ? WrapperPlayServerTeams.NameTagVisibility.NEVER : WrapperPlayServerTeams.NameTagVisibility.ALWAYS,
             WrapperPlayServerTeams.CollisionRule.NEVER,
             NamedTextColor.WHITE,
             WrapperPlayServerTeams.OptionData.NONE
         );
-        return new WrapperPlayServerTeams(teamName(npc), WrapperPlayServerTeams.TeamMode.CREATE, teamInfo, npc.profile().getName());
     }
 
     private PacketWrapper<?> teamRemovePacket(PacketNpc npc) {
@@ -806,7 +934,8 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
     }
 
     private Component nameComponent(PacketNpc npc) {
-        return TextFormatter.parse(displayName(npc));
+        npc.name = TextFormatter.parse(displayName(npc));
+        return npc.name;
     }
 
     private String displayName(String id, JsonObject definition) {
@@ -877,11 +1006,15 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
     private static final class PacketNpc {
         private final String id;
         private final int entityId;
+        private final Set<UUID> viewers = ConcurrentHashMap.newKeySet();
         private final String instanceUuid = UUID.randomUUID().toString();
         private volatile UserProfile profile;
         private Location location;
         private JsonObject definition;
         private double verticalVelocity;
+        private boolean nametagVisible;
+        private Nametag.Target nametagTarget;
+        private Component name;
 
         private PacketNpc(String id, int entityId, UserProfile profile, Location location, JsonObject definition) {
             this.id = id;

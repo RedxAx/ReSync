@@ -201,6 +201,20 @@ public interface FlowResourceAdapter<T> {
         throw new UnsupportedOperationException("Resource reload is unsupported");
     }
 
+    @SuppressWarnings("unchecked")
+    default String runtimeId(Object value) {
+        return id((T) value);
+    }
+
+    @SuppressWarnings("unchecked")
+    default FlowOperationResult<Object> applyValue(Object value, Object context) {
+        return applyResult((T) value, context);
+    }
+
+    default FlowOperationResult<Object> applyResult(T value, Object context) {
+        return FlowOperationResult.success(apply(value, context));
+    }
+
     default Object apply(T value, Object context) {
         throw new UnsupportedOperationException("Resource application is unsupported");
     }

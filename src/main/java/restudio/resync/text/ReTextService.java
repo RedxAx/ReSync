@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.kyori.adventure.text.minimessage.tag.resolver.TagResolver;
+import net.kyori.adventure.text.object.PlayerHeadObjectContents;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
@@ -30,6 +31,7 @@ public class ReTextService {
     private static final Pattern RESOURCE_PATTERN = Pattern.compile("%resync_text[:_]([^%]+)%", Pattern.CASE_INSENSITIVE);
     private static final Pattern MINIMESSAGE_PATTERN = Pattern.compile("<[^>]+>");
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
+    private final ReTextHeads heads = new ReTextHeads();
     private final LegacyComponentSerializer legacySerializer = LegacyComponentSerializer.builder()
         .character('&')
         .hexColors()
@@ -51,17 +53,17 @@ public class ReTextService {
 
     public Component render(String input, Player subject, Player viewer) {
         String text = renderPlain(input, subject, viewer, System.currentTimeMillis());
-        return parse(text, false);
+        return parse(text, false, heads(text, subject, Map.of()).resolver());
     }
 
     public Component render(String input, Player subject, Player viewer, TagResolver... resolvers) {
         String text = renderPlain(input, subject, viewer, System.currentTimeMillis());
-        return parse(text, false, resolvers);
+        return parse(text, false, TagResolver.builder().resolver(heads(text, subject, Map.of()).resolver()).resolvers(resolvers).build());
     }
 
     public Component renderStrict(String input, Player subject, Player viewer) {
         String text = renderPlain(input, subject, viewer, System.currentTimeMillis());
-        return parse(text, true);
+        return parse(text, true, heads(text, subject, Map.of()).resolver());
     }
 
     public String renderLegacy(String input, Player subject, Player viewer) {
@@ -81,8 +83,18 @@ public class ReTextService {
         return viewer != null && viewer != subject ? ReSyncPlaceholderUtil.apply(viewer, text, true) : text;
     }
 
+    public HeadContext heads(String input, Player subject, Map<String, String> values) {
+        return heads.prepare(input, subject, values);
+    }
+
+    public record HeadContext(Map<String, PlayerHeadObjectContents> stamp, TagResolver resolver) {
+        public HeadContext {
+            stamp = Map.copyOf(stamp);
+        }
+    }
+
     public Component parse(String input, boolean strict) {
-        return parse(input, strict, new TagResolver[0]);
+        return parse(input, strict, heads(input, null, Map.of()).resolver());
     }
 
     public Component parse(String input, boolean strict, TagResolver... resolvers) {
@@ -274,7 +286,7 @@ public class ReTextService {
             return entries.entrySet().stream().filter(entry -> entry.getKey().equalsIgnoreCase(key.trim())).map(Map.Entry::getValue).findFirst().orElse(fallback == null ? "" : fallback);
         }
 
-        private static ReTextResource fromJson(String id, JsonObject json) {
+        public static ReTextResource fromJson(String id, JsonObject json) {
             if (json == null) {
                 return null;
             }

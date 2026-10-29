@@ -9,12 +9,14 @@ import org.bukkit.Location;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabExecutor;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Villager;
 import org.bukkit.inventory.ItemStack;
 import restudio.flow.data.CustomContentDefinition;
 import restudio.flow.data.TabDefinition;
 import restudio.resync.ReSync;
+import restudio.resync.api.Nametag;
 import restudio.resync.customization.ReSyncJsonResourceStorage;
 import restudio.resync.customcontent.CustomContentService;
 import restudio.resync.customcontent.ItemAttributeSchemaService;
@@ -31,6 +33,7 @@ import restudio.resync.migration.AuthorityUseGrant;
 import restudio.resync.migration.ProductionAuthorityBundle;
 import restudio.resync.modules.FlowRuntimeModule;
 import restudio.resync.modules.FlowModule;
+import restudio.resync.nametag.NametagDefinition;
 import restudio.resync.runtime.LootTableService;
 import restudio.resync.runtime.NpcService;
 import restudio.resync.runtime.TradeProfileService;
@@ -64,6 +67,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
@@ -106,6 +110,7 @@ public class ReSyncCommand implements TabExecutor {
         register("quickedit", "Quick Item Editing", (sender, args) -> handleQuickEdit(sender), args -> List.of());
         register("item", "Custom Items", this::handleItem, this::tabCompleteItem);
         register("npc", "NPCs", this::handleNpc, this::tabCompleteNpc);
+        register("nametag", "Nametags", this::handleNametag, this::tabCompleteNametag);
         register("trade", "Trades", this::handleTrade, this::tabCompleteTrade);
         register("resource", "Shared Resources", this::handleResource, this::tabCompleteResource);
         register("metadata", "Metadata Extraction", this::handleMetadata, args ->
@@ -686,6 +691,7 @@ public class ReSyncCommand implements TabExecutor {
             sendUsageLine(sender, "/resync resource enable <type> <id>");
             sendUsageLine(sender, "/resync resource disable <type> <id>");
             sendUsageLine(sender, "/resync resource set <type> <id> <field> <value>");
+            sendUsageLine(sender, "/resync resource apply <type> <id> [target]");
             sendUsageLine(sender, "/resync resource delete <type> <id>");
             return true;
         }
@@ -853,6 +859,9 @@ public class ReSyncCommand implements TabExecutor {
             sendError(sender, "Resource Not Found", id);
             return true;
         }
+        if (ReSyncResourceCatalog.NAMETAG_DEFINITION.equals(type)) {
+            return applyNametagResource(sender, id, args);
+        }
         if (ReSyncResourceCatalog.DIALOG.equals(type)) {
             return applyDialogResource(sender, storage, id, args);
         }
@@ -867,6 +876,152 @@ public class ReSyncCommand implements TabExecutor {
         }
         sendError(sender, "Unsupported Resource Apply", prettyResourceType(type));
         return true;
+    }
+
+    private boolean handleNametag(CommandSender sender, String[] args) {
+        if (args.length < 2) {
+            sendUsageLine(sender, "/resync nametag apply <id> [target]");
+            sendUsageLine(sender, "/resync nametag remove [target]");
+            sendUsageLine(sender, "/resync nametag auto [player]");
+            sendUsageLine(sender, "/resync nametag info [target]");
+            return true;
+        }
+        String action = args[1].toLowerCase(Locale.ROOT);
+        if ("apply".equals(action)) {
+            String id = requiredArg(sender, args, 2, "/resync nametag apply <id> [target]");
+            if (id == null) return true;
+            String[] resourceArgs = args.length > 3
+                ? new String[]{"resource", "apply", ReSyncResourceCatalog.NAMETAG_DEFINITION, id, args[3]}
+                : new String[]{"resource", "apply", ReSyncResourceCatalog.NAMETAG_DEFINITION, id};
+            return handleResourceApply(sender, getJsonResourceStorage(), resourceArgs);
+        }
+        if (!"remove".equals(action) && !"info".equals(action) && !"auto".equals(action)) {
+            sendError(sender, "Unknown Nametag Action", action);
+            return true;
+        }
+        Nametag nametags = plugin.getReSyncServer().getModuleContext().getService(Nametag.class);
+        if (nametags == null) {
+            sendError(sender, "Nametag Service Unavailable");
+            return true;
+        }
+        List<Entity> targets = nametagTargets(sender, args.length > 2 ? args[2] : "", "/resync nametag " + action + " [target]");
+        if (targets.isEmpty()) return true;
+        if ("auto".equals(action)) {
+            for (Entity target : targets) {
+                if (!(target instanceof Player player)) {
+                    sendError(sender, "Player Required", target.getName());
+                    continue;
+                }
+                Nametag.Result result = nametags.automatic(player);
+                if (result.successful()) {
+                    sendSuccess(sender, "Automatic Nametag", player.getName() + (result.detail().isBlank() ? "" : " · " + result.detail()));
+                } else {
+                    sendError(sender, "Nametag Selection Failed", player.getName() + ": " + result.detail());
+                }
+            }
+        } else if ("remove".equals(action)) {
+            int removed = 0;
+            for (Entity target : targets) {
+                Nametag.Result result = nametags.detach(target.getUniqueId());
+                if (result.successful()) {
+                    removed++;
+                } else {
+                    sendError(sender, "Nametag Remove Failed", target.getName() + ": " + result.detail());
+                }
+            }
+            sendInfo(sender, "Nametags Removed", Integer.toString(removed));
+        } else {
+            int shown = 0;
+            for (Entity target : targets) {
+                if (shown++ >= 32) break;
+                var attachment = nametags.query(target.getUniqueId());
+                if (attachment.isEmpty()) {
+                    sendInfo(sender, target.getName(), "No Nametag");
+                    continue;
+                }
+                Nametag.Attachment value = attachment.get();
+                String state = value.visible() ? "Visible" : value.detail();
+                sendInfo(sender, target.getName(), value.definitionId() + " · " + state);
+            }
+            if (targets.size() > 32) sendInfo(sender, "More Targets", Integer.toString(targets.size() - 32));
+        }
+        return true;
+    }
+
+    private boolean applyNametagResource(CommandSender sender, String id, String[] args) {
+        Nametag nametags = plugin.getReSyncServer().getModuleContext().getService(Nametag.class);
+        if (nametags == null) {
+            sendError(sender, "Nametag Service Unavailable", id);
+            return true;
+        }
+        List<Entity> targets = nametagTargets(sender, args.length > 4 ? args[4] : "", "/resync resource apply nametag_definition " + id + " [target]");
+        if (targets.isEmpty()) return true;
+        int applied = 0;
+        int pending = 0;
+        String failure = "";
+        for (Entity target : targets) {
+            Nametag.Result result = nametags.attach(target, id);
+            if (result.successful()) {
+                applied++;
+            } else if (result.attached() && result.failure() == Nametag.Failure.RESOURCES_PENDING) {
+                pending++;
+            } else if (failure.isEmpty()) {
+                failure = target.getName() + ": " + result.detail();
+            }
+        }
+        if (applied > 0) sendSuccess(sender, "Nametag Applied", id + " · " + applied);
+        if (pending > 0) sendInfo(sender, "Nametag Pending", id + " · " + pending + " targets are waiting for definitions to finish loading");
+        if (!failure.isEmpty()) sendError(sender, "Nametag Apply Failed", failure);
+        return true;
+    }
+
+    private List<Entity> nametagTargets(CommandSender sender, String value, String usage) {
+        if (value == null || value.isBlank()) {
+            if (sender instanceof Player player) return List.of(player);
+            sendError(sender, "Target Required", usage);
+            return List.of();
+        }
+        Player player = Bukkit.getPlayerExact(value);
+        if (player != null) return List.of(player);
+        if (value.startsWith("@")) {
+            try {
+                List<Entity> targets = Bukkit.selectEntities(sender, value);
+                if (targets.isEmpty()) sendError(sender, "No Targets Found", value);
+                if (targets.size() > 4096) {
+                    sendError(sender, "Too Many Targets", "Select up to 4096 entities");
+                    return List.of();
+                }
+                return targets;
+            } catch (IllegalArgumentException exception) {
+                sendError(sender, "Invalid Target", exception.getMessage());
+                return List.of();
+            }
+        }
+        try {
+            Entity entity = Bukkit.getEntity(UUID.fromString(value));
+            if (entity != null) return List.of(entity);
+        } catch (IllegalArgumentException ignored) {
+        }
+        sendError(sender, "Target Not Found", value);
+        return List.of();
+    }
+
+    private List<String> tabCompleteNametag(String[] args) {
+        if (args.length == 2) return filter(List.of("apply", "remove", "auto", "info"), args[1]);
+        if (args.length == 3 && "apply".equalsIgnoreCase(args[1])) {
+            return filter(resourceIds(getJsonResourceStorage(), ReSyncResourceCatalog.NAMETAG_DEFINITION), args[2]);
+        }
+        if (args.length == 4 && "apply".equalsIgnoreCase(args[1])
+            || args.length == 3 && ("remove".equalsIgnoreCase(args[1]) || "auto".equalsIgnoreCase(args[1]) || "info".equalsIgnoreCase(args[1]))) {
+            return filter(nametagTargetOptions(), args[args.length - 1]);
+        }
+        return List.of();
+    }
+
+    private List<String> nametagTargetOptions() {
+        List<String> targets = new ArrayList<>(Bukkit.getOnlinePlayers().stream().map(Player::getName).toList());
+        targets.addAll(List.of("@s", "@p", "@a", "@e"));
+        return targets;
     }
 
     private boolean applyLootResource(CommandSender sender, String id, String[] args) {
@@ -1032,8 +1187,10 @@ public class ReSyncCommand implements TabExecutor {
         if (args.length == 6 && "set".equalsIgnoreCase(args[1])) {
             return filter(resourceValueOptions(resourceTypeAlias(args[2]), args[4]), args[5]);
         }
-        if (args.length == 5 && "apply".equalsIgnoreCase(args[1]) && List.of(ReSyncResourceCatalog.DIALOG, ReSyncResourceCatalog.LOOT_TABLE, ReSyncResourceCatalog.NPC_DEFINITION).contains(resourceTypeAlias(args[2]))) {
-            return filter(Bukkit.getOnlinePlayers().stream().map(Player::getName).toList(), args[4]);
+        if (args.length == 5 && "apply".equalsIgnoreCase(args[1]) && List.of(ReSyncResourceCatalog.DIALOG, ReSyncResourceCatalog.LOOT_TABLE, ReSyncResourceCatalog.NPC_DEFINITION, ReSyncResourceCatalog.NAMETAG_DEFINITION).contains(resourceTypeAlias(args[2]))) {
+            List<String> targets = ReSyncResourceCatalog.NAMETAG_DEFINITION.equals(resourceTypeAlias(args[2]))
+                ? nametagTargetOptions() : Bukkit.getOnlinePlayers().stream().map(Player::getName).toList();
+            return filter(targets, args[4]);
         }
         return List.of();
     }
@@ -1065,6 +1222,7 @@ public class ReSyncCommand implements TabExecutor {
             case "dialog", "dialogs" -> ReSyncResourceCatalog.DIALOG;
             case "trade", "trade_profile" -> ReSyncResourceCatalog.TRADE_PROFILE;
             case "npc", "npcs", "npc_definition" -> ReSyncResourceCatalog.NPC_DEFINITION;
+            case "nametag", "nametags", "nametag_definition" -> ReSyncResourceCatalog.NAMETAG_DEFINITION;
             case "loot", "loot_table" -> ReSyncResourceCatalog.LOOT_TABLE;
             default -> type.toLowerCase(Locale.ROOT);
         };
@@ -1124,13 +1282,25 @@ public class ReSyncCommand implements TabExecutor {
             case ReSyncResourceCatalog.ADVANCEMENT_TREE -> List.of("displayName", "enabled", "nodes");
             case ReSyncResourceCatalog.DIALOG -> List.of("displayName", "enabled", "type", "title", "external_title", "pause", "can_close_with_escape", "after_action", "columns", "body", "inputs", "actions");
             case ReSyncResourceCatalog.TRADE_PROFILE -> List.of("displayName", "enabled", "profession", "villagerType", "level", "maxUses", "restockTicks", "lootTable", "offers", "hooks.openAction", "hooks.completeAction", "hooks.deniedAction");
-            case ReSyncResourceCatalog.NPC_DEFINITION -> List.of("displayName", "enabled", "entityType", "skin.username", "ai", "gravity", "invulnerable", "followPlayer", "followRange", "dialog", "tradeProfile", "lootTable", "equipment.mainHand", "equipment.offHand", "equipment.helmet", "equipment.chestplate", "equipment.leggings", "equipment.boots", "hooks.spawnAction", "hooks.interactAction", "hooks.rightClickAction", "hooks.leftClickAction", "hooks.damageAction", "hooks.deathAction", "hooks.despawnAction");
+            case ReSyncResourceCatalog.NPC_DEFINITION -> List.of("displayName", "enabled", "entityType", "nametag", "skin.username", "ai", "gravity", "invulnerable", "followPlayer", "followRange", "dialog", "tradeProfile", "lootTable", "equipment.mainHand", "equipment.offHand", "equipment.helmet", "equipment.chestplate", "equipment.leggings", "equipment.boots", "hooks.spawnAction", "hooks.interactAction", "hooks.rightClickAction", "hooks.leftClickAction", "hooks.damageAction", "hooks.deathAction", "hooks.despawnAction");
+            case ReSyncResourceCatalog.NAMETAG_DEFINITION -> List.of("schemaVersion", "enabled", "permission", "priority", "lines", "offsetY", "scale", "lineWidth", "backgroundColor", "textShadow", "seeThrough", "billboard", "alignment", "viewRange", "refreshTicks");
             case ReSyncResourceCatalog.LOOT_TABLE -> List.of("displayName", "enabled", "trigger", "trigger.event", "trigger.target", "trigger.entity", "trigger.tool", "trigger.overrideDrops", "pools", "pools.0.rolls", "pools.0.entries.0.item", "pools.0.entries.0.minAmount", "pools.0.entries.0.maxAmount", "pools.0.entries.0.weight", "pools.0.entries.0.chance", "hooks.beforeRollAction", "hooks.afterRollAction", "hooks.deniedRollAction");
             default -> List.of("enabled", "priority", "displayName", "template", "prefix", "format");
         };
     }
 
     private List<String> resourceValueOptions(String type, String field) {
+        if (ReSyncResourceCatalog.NAMETAG_DEFINITION.equals(type)) {
+            if ("billboard".equalsIgnoreCase(field)) {
+                return List.of("center", "vertical", "horizontal", "fixed");
+            }
+            if ("alignment".equalsIgnoreCase(field)) {
+                return List.of("left", "center", "right");
+            }
+            if ("textShadow".equalsIgnoreCase(field) || "seeThrough".equalsIgnoreCase(field)) {
+                return booleanOptions();
+            }
+        }
         if ("enabled".equalsIgnoreCase(field)) {
             return booleanOptions();
         }
@@ -1174,6 +1344,11 @@ public class ReSyncCommand implements TabExecutor {
     }
 
     private JsonObject defaultResource(String type, String id) {
+        if (ReSyncResourceCatalog.NAMETAG_DEFINITION.equals(type)) {
+            JsonObject resource = NametagDefinition.defaults(id);
+            resource.addProperty("folder", ReSyncResourceCatalog.defaultFolder(type));
+            return resource;
+        }
         JsonObject resource = new JsonObject();
         resource.addProperty("id", id);
         resource.addProperty("enabled", true);
@@ -3925,6 +4100,7 @@ public class ReSyncCommand implements TabExecutor {
             case "flow" -> List.of("reload", "registry", "clients", "diagnostics");
             case "item" -> List.of("list", "give");
             case "npc" -> List.of("list", "info", "spawn", "remove");
+            case "nametag" -> List.of("apply", "remove", "auto", "info");
             case "trade" -> List.of("list", "info", "spawn", "open");
             case "resource" -> List.of("types", "list", "info", "create", "enable", "disable", "set", "apply", "delete");
             default -> List.of();

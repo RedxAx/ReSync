@@ -18,6 +18,7 @@ import restudio.resync.migration.MigrationReportsPersistenceParticipant;
 import restudio.resync.migration.RecipeMigrationReportContract;
 import restudio.resync.modules.flow.FlowResourceMutationStamp;
 import restudio.resync.modules.flow.FlowResourceAdapter;
+import restudio.resync.nametag.NametagDefinition;
 import restudio.resync.player.HistoryTypeDefinition;
 import restudio.resync.resources.AssetFileFormat;
 import restudio.resync.resources.JsonAssetInventory;
@@ -443,10 +444,13 @@ public class ReSyncJsonResourceStorage {
                 "lootTable", "offers", "hooks", "hooks.openAction", "hooks.completeAction", "hooks.deniedAction");
             case ReSyncResourceCatalog.NPC_DEFINITION -> Set.of(
                 "id", "folder", "displayName", "enabled", "entityType", "skin", "skin.username", "ai", "gravity", "invulnerable",
-                "followPlayer", "followRange", "dialog", "tradeProfile", "lootTable", "equipment", "equipment.mainHand",
+                "followPlayer", "followRange", "dialog", "tradeProfile", "lootTable", "nametag", "equipment", "equipment.mainHand",
                 "equipment.offHand", "equipment.helmet", "equipment.chestplate", "equipment.leggings", "equipment.boots", "hooks",
                 "hooks.spawnAction", "hooks.interactAction", "hooks.rightClickAction", "hooks.leftClickAction", "hooks.damageAction",
                 "hooks.deathAction", "hooks.despawnAction");
+            case ReSyncResourceCatalog.NAMETAG_DEFINITION -> Set.of(
+                "id", "folder", "schemaVersion", "enabled", "lines", "offsetY", "scale", "lineWidth", "backgroundColor",
+                "textShadow", "seeThrough", "billboard", "alignment", "viewRange", "refreshTicks", "permission", "priority");
             case ReSyncResourceCatalog.HISTORY_TYPE_DEFINITION -> Set.of("id", "folder", "displayName", "description", "enabled");
             case ReSyncResourceCatalog.LOOT_TABLE -> Set.of(
                 "id", "folder", "displayName", "enabled", "trigger", "trigger.event", "trigger.target", "trigger.entity", "trigger.tool",
@@ -1096,6 +1100,9 @@ public class ReSyncJsonResourceStorage {
     private void validate(String type, JsonObject value) {
         if (ReSyncResourceCatalog.HISTORY_TYPE_DEFINITION.equals(type)) {
             HistoryTypeDefinition.from(value);
+        }
+        if (ReSyncResourceCatalog.NAMETAG_DEFINITION.equals(type)) {
+            NametagDefinition.from(value);
         }
         if (ReSyncResourceCatalog.SCHEDULE_DEFINITION.equals(type)) {
             ScheduleDefinition.from(value, id(value));

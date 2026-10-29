@@ -26,6 +26,7 @@ import org.bukkit.util.Vector;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextDecoration;
+import restudio.resync.nametag.NametagDefinition;
 
 import java.util.Deque;
 import java.util.List;
@@ -59,6 +60,7 @@ public final class FlowDataType {
     public static final FlowDataType ADVANCEMENT_TREE_ID = new FlowDataType("advancement_tree_id", STRING, String.class, null, 0xFFD34E);
     public static final FlowDataType DIALOG_ID = new FlowDataType("dialog_id", STRING, String.class, null, 0xC274FF);
     public static final FlowDataType TRADE_PROFILE_ID = new FlowDataType("trade_profile_id", STRING, String.class, null, 0xD6A84B);
+    public static final FlowDataType NAMETAG_ID = new FlowDataType("nametag_id", STRING, String.class, null, 0xE5A5FF);
     public static final FlowDataType NPC_ID = new FlowDataType("npc_id", STRING, String.class, null, 0xBF7A4A);
     public static final FlowDataType LOOT_TABLE_ID = new FlowDataType("loot_table_id", STRING, String.class, null, 0xE87948);
     public static final FlowDataType WORLDGEN_ID = new FlowDataType("worldgen_id", STRING, String.class, null, 0x1DBBB7);
@@ -124,6 +126,7 @@ public final class FlowDataType {
     public static final FlowDataType LOOT_TABLE_DEFINITION = new FlowDataType("loot_table_definition", null, JsonObject.class, null, 0xE87948);
     public static final FlowDataType LOOT_POOL_DEFINITION = new FlowDataType("loot_pool_definition", null, JsonObject.class, null, 0xD9683C);
     public static final FlowDataType LOOT_ENTRY_DEFINITION = new FlowDataType("loot_entry_definition", null, JsonObject.class, null, 0xC95A34);
+    public static final FlowDataType NAMETAG_DEFINITION = new FlowDataType("nametag_definition", null, NametagDefinition.class, null, 0xE5A5FF);
     public static final FlowDataType NPC_DEFINITION = new FlowDataType("npc_definition", null, JsonObject.class, null, 0xBF7A4A);
     public static final FlowDataType ADVANCEMENT_TREE_DEFINITION = new FlowDataType("advancement_tree_definition", null, JsonObject.class, null, 0xFFD34E);
     public static final FlowDataType RECIPE_DEFINITION = new FlowDataType("recipe_definition", null, JsonObject.class, null, 0x71C76F);

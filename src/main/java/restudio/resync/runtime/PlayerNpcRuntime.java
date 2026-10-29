@@ -3,6 +3,7 @@ package restudio.resync.runtime;
 import com.google.gson.JsonObject;
 import org.bukkit.Location;
 import org.bukkit.entity.Player;
+import restudio.resync.api.Nametag;
 
 import java.util.List;
 
@@ -28,6 +29,13 @@ public interface PlayerNpcRuntime {
     List<String> activeIds();
 
     boolean teleport(String id, String world, double x, double y, double z, float yaw, float pitch);
+
+    default Nametag.Target nametagTarget(String id) {
+        return null;
+    }
+
+    default void setNametags(Nametag nametags) {
+    }
 
     void shutdown();
 

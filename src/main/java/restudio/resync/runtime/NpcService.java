@@ -15,6 +15,7 @@ import org.bukkit.entity.Projectile;
 import org.bukkit.entity.Villager;
 import org.bukkit.event.Event;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
@@ -29,6 +30,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 import restudio.flow.data.FlowNpcHandle;
 import restudio.resync.Log;
+import restudio.resync.api.Nametag;
 import restudio.resync.customcontent.CustomContentService;
 import restudio.resync.customization.ReSyncJsonResourceStorage;
 import restudio.resync.customization.ReSyncJsonResourceStorage.ResourceSnapshotValue;
@@ -67,6 +69,7 @@ public class NpcService implements Listener {
     private final PlayerNpcInstanceStorage playerNpcInstances;
     private final NamespacedKey npcIdKey;
     private final LegacyRuntimeActivationGate legacyRuntimeGate;
+    private Nametag nametags;
     private BukkitTask followTask;
     private BukkitTask restoreTask;
 
@@ -127,6 +130,27 @@ public class NpcService implements Listener {
         return storage != null ? storage.get(ReSyncResourceCatalog.NPC_DEFINITION, id) : null;
     }
 
+    public void setNametags(Nametag nametags) {
+        if (this.nametags != null) {
+            for (NativeNpc npc : activeNpcs.values()) {
+                this.nametags.detach(npc.entityUuid());
+            }
+        }
+        this.nametags = nametags;
+        if (playerNpcRuntime != null) {
+            playerNpcRuntime.setNametags(nametags);
+        }
+        if (nametags != null) {
+            for (Map.Entry<String, NativeNpc> entry : activeNpcs.entrySet()) {
+                Entity entity = activeEntity(entry.getKey());
+                JsonObject definition = activeDefinitions.get(entry.getKey());
+                if (entity != null && definition != null) {
+                    applyNametag(entity, definition);
+                }
+            }
+        }
+    }
+
     public Entity spawn(String id, Location location) {
         if (!persistenceWritable()) {
             return null;
@@ -182,8 +206,8 @@ public class NpcService implements Listener {
                 throw new IllegalStateException("The previous Player NPC instance could not be removed");
             }
         } catch (RuntimeException exception) {
-            entity.remove();
             remove(id, entity.getUniqueId());
+            entity.remove();
             activeDefinitions.remove(id);
             throw exception;
         }
@@ -207,6 +231,9 @@ public class NpcService implements Listener {
                 activeNpcs.put(id, instance);
             }
             return false;
+        }
+        if (instance != null && nametags != null) {
+            nametags.detach(instance.entityUuid());
         }
         if (entity != null) {
             entity.remove();
@@ -274,6 +301,7 @@ public class NpcService implements Listener {
     }
 
     public void shutdown() {
+        setNametags(null);
         if (followView != null) {
             followView.reset();
         }
@@ -459,6 +487,7 @@ public class NpcService implements Listener {
                 Entity entity = activeEntity(id);
                 if (entity != null && !entity.isDead()) {
                     Location spawnLocation = entity.getLocation();
+                    remove(id, entity.getUniqueId());
                     entity.remove();
                     activeNpcs.remove(id);
                     boolean activated = false;
@@ -512,6 +541,7 @@ public class NpcService implements Listener {
             }
             if (entity.getType() != nextType) {
                 Location spawnLocation = entity.getLocation();
+                remove(id, entity.getUniqueId());
                 entity.remove();
                 activeNpcs.remove(id);
                 spawn(id, spawnLocation);
@@ -556,6 +586,18 @@ public class NpcService implements Listener {
             }
         }
         return List.copyOf(handles);
+    }
+
+    public Nametag.Target nametagTarget(FlowNpcHandle handle) {
+        if (handle == null || !handle.active() || !handle.packetBacked() || playerNpcRuntime == null) {
+            return null;
+        }
+        FlowNpcHandle current = handle(handle.definitionId());
+        if (current == null || !current.active() || !current.packetBacked() || !current.instanceUuid().equals(handle.instanceUuid())
+            || !current.entityUuid().equals(handle.entityUuid())) {
+            return null;
+        }
+        return playerNpcRuntime.nametagTarget(handle.definitionId());
     }
 
     public Location location(String id) {
@@ -651,6 +693,9 @@ public class NpcService implements Listener {
 
     private void remove(String id, UUID entityUuid) {
         activeNpcs.computeIfPresent(id, (key, current) -> current.entityUuid().equals(entityUuid) ? null : current);
+        if (nametags != null) {
+            nametags.detach(entityUuid);
+        }
     }
 
     private record NativeNpc(UUID entityUuid, String instanceUuid) {
@@ -661,6 +706,9 @@ public class NpcService implements Listener {
         Entity entity = instance != null && plugin != null ? plugin.getServer().getEntity(instance.entityUuid()) : null;
         if (instance != null && (entity == null || entity.isDead() || !entity.isValid())) {
             activeNpcs.remove(id, instance);
+            if (nametags != null) {
+                nametags.detach(instance.entityUuid());
+            }
             return null;
         }
         return entity;
@@ -750,6 +798,9 @@ public class NpcService implements Listener {
     }
 
     private void applyDefinition(Entity entity, JsonObject definition) {
+        if (nametags != null) {
+            nametags.detach(entity.getUniqueId());
+        }
         String displayName = text(definition, "displayName");
         if (!displayName.isBlank()) {
             entity.customName(TextFormatter.parse(displayName));
@@ -758,6 +809,7 @@ public class NpcService implements Listener {
             entity.customName(null);
             entity.setCustomNameVisible(false);
         }
+        applyNametag(entity, definition);
         entity.setInvulnerable(bool(definition, "invulnerable", true));
         entity.setGravity(bool(definition, "gravity", true));
         if (entity instanceof LivingEntity living) {
@@ -784,6 +836,13 @@ public class NpcService implements Listener {
             } else {
                 throw new IllegalStateException("Trade profile service is unavailable");
             }
+        }
+    }
+
+    private void applyNametag(Entity entity, JsonObject definition) {
+        String reference = text(definition, "nametag").trim();
+        if (nametags != null && !reference.isBlank() && !"none".equalsIgnoreCase(reference)) {
+            nametags.attach(entity, reference);
         }
     }
 
@@ -990,7 +1049,7 @@ public class NpcService implements Listener {
         }
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onChunkUnload(ChunkUnloadEvent event) {
         for (Entity entity : event.getChunk().getEntities()) {
             String id = npcId(entity);

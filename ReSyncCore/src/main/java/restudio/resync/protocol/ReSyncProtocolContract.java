@@ -586,6 +586,13 @@ public final class ReSyncProtocolContract {
         )
         ),
         new ResourceContract(
+            "nametag_definition",
+            "Nametag Definition",
+            "Content/Nametags",
+            true,
+            null
+        ),
+        new ResourceContract(
             "history_type_definition",
             "History Type",
             "Players/History Types",

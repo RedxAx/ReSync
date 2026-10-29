@@ -2236,13 +2236,18 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             return FlowOperationResult.failure("RESOURCE_VALUE_REQUIRED", "Resource value is required", Map.of("resourceType", typeId));
         }
         FlowResourceAdapter<Object> adapter = adapter(rawAdapter);
-        String id = adapter.id(value);
+        String id;
+        try {
+            id = adapter.runtimeId(value);
+        } catch (RuntimeException exception) {
+            return FlowOperationResult.failure("RESOURCE_VALUE_INVALID", failureMessage(exception), Map.of("resourceType", typeId));
+        }
         if (id == null || id.isBlank()) {
             return FlowOperationResult.failure("RESOURCE_ID_REQUIRED", "Resource value has no ID", Map.of("resourceType", typeId));
         }
         return authorizedMutation(typeId, id, "apply", mutationContext, () -> {
             try {
-                return FlowOperationResult.success(adapter.apply(value, runtimeContext));
+                return adapter.applyValue(value, runtimeContext);
             } catch (RuntimeException exception) {
                 return FlowOperationResult.failure("RESOURCE_APPLY_FAILED", failureMessage(exception),
                     Map.of("resourceType", typeId, "resourceId", id));
@@ -2268,7 +2273,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             if (value == null) {
                 return FlowOperationResult.failure("RESOURCE_NOT_FOUND", "Resource not found: " + id, Map.of("resourceType", typeId, "resourceId", id));
             }
-            return FlowOperationResult.success(adapter.apply(value, context));
+            return adapter.applyResult(value, context);
         } catch (RuntimeException exception) {
             return FlowOperationResult.failure("RESOURCE_APPLY_FAILED", failureMessage(exception), Map.of("resourceType", typeId, "resourceId", id));
         }

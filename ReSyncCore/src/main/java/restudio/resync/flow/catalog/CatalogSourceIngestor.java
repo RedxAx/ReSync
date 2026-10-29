@@ -48,7 +48,7 @@ public final class CatalogSourceIngestor {
         "entity_type", "execution", "flow_definition", "function_definition", "gamemode", "gui_definition", "http_response", "instant",
         "integer", "inventory", "item", "item_attribute", "item_component", "item_component_list", "item_components", "itemstack",
         "job_reference", "living_entity", "location", "loot_entry_definition", "loot_pool_definition", "loot_table_definition", "material",
-        "message_rule", "motd_profile", "network_scope", "network_transfer_result", "network_variable", "npc_definition", "npc_handle", "number",
+        "message_rule", "motd_profile", "nametag_definition", "network_scope", "network_transfer_result", "network_variable", "npc_definition", "npc_handle", "number",
         "permission", "permission_context", "permission_group", "player", "potion_effect", "recipe_definition", "recipe_ingredient_definition", "rgb_color",
         "runtime_data_category", "runtime_data_entry", "scheduled_task", "scoreboard_definition", "sound", "string", "tab_definition", "text_template",
         "trade_definition", "trade_profile", "uuid", "vector", "world", "worldgen_job");

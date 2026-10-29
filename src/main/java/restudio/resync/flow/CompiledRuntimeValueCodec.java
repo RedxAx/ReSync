@@ -1,5 +1,6 @@
 package restudio.resync.flow;
 
+import com.google.gson.JsonObject;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -24,6 +25,7 @@ import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
 import restudio.resync.flow.type.TypedValue;
+import restudio.resync.nametag.NametagDefinition;
 
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
@@ -188,6 +190,11 @@ public final class CompiledRuntimeValueCodec {
         }
 
         private Object scalar(String id, Object raw, int depth) {
+            if ("nametag_definition".equals(id)) {
+                NametagDefinition definition = encoding && raw instanceof JsonObject json
+                    ? NametagDefinition.from(json) : NametagDefinition.fromValue(raw);
+                return encoding ? portable(definition.value(), depth) : definition;
+            }
             if (List.of("player", "living_entity", "entity", "world", "block", "location", "vector", "item", "itemstack", "inventory", "npc_handle").contains(id)) {
                 return encoding ? encodeHost(id, raw) : decodeHost(id, raw);
             }

@@ -5,12 +5,15 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import org.bukkit.Bukkit;
 import restudio.flow.data.CustomContentDefinition;
 import restudio.flow.data.FlowGraph;
+import restudio.flow.data.FlowOperationResult;
 import restudio.flow.data.FlowSerializer;
 import restudio.flow.data.GuiDefinition;
 import restudio.flow.data.ScoreboardDefinition;
 import restudio.flow.data.TabDefinition;
+import restudio.resync.api.Nametag;
 import restudio.resync.core.Session;
 import restudio.resync.customization.ReSyncJsonResourceStorage;
 import restudio.resync.customcontent.CustomContentService;
@@ -1870,7 +1873,56 @@ public class FlowResourcePacketRouter {
 
             @Override
             public Set<String> supportedOperations() {
-                return resourceOperationsWithDuplicateAndReload();
+                return ReSyncResourceCatalog.NAMETAG_DEFINITION.equals(type)
+                    ? Set.of("discover", "query", "get", "create", "validate", "save", "update", "duplicate", "delete", "reload", "apply")
+                    : resourceOperationsWithDuplicateAndReload();
+            }
+
+            @Override
+            public String runtimeId(Object value) {
+                return ReSyncResourceCatalog.NAMETAG_DEFINITION.equals(type) && value instanceof NametagDefinition definition
+                    ? definition.id() : FlowResourceAdapter.super.runtimeId(value);
+            }
+
+            @Override
+            public FlowOperationResult<Object> applyResult(JsonObject value, Object context) {
+                return ReSyncResourceCatalog.NAMETAG_DEFINITION.equals(type) ? applyValue(value, context)
+                    : FlowResourceAdapter.super.applyResult(value, context);
+            }
+
+            @Override
+            public FlowOperationResult<Object> applyValue(Object value, Object context) {
+                if (!ReSyncResourceCatalog.NAMETAG_DEFINITION.equals(type)) {
+                    return FlowResourceAdapter.super.applyValue(value, context);
+                }
+                NametagDefinition requested;
+                try {
+                    requested = value instanceof NametagDefinition definition ? definition
+                        : value instanceof JsonObject json ? NametagDefinition.from(json) : NametagDefinition.fromValue(value);
+                } catch (IllegalArgumentException exception) {
+                    return FlowOperationResult.failure("NAMETAG_DEFINITION_INVALID", exception.getMessage(), Map.of());
+                }
+                if (!(context instanceof FlowContext flow) || flow.getPlayer() == null) {
+                    return FlowOperationResult.failure("NAMETAG_INVALID_TARGET", "Nametag application requires a player context", Map.of());
+                }
+                if (!Bukkit.isPrimaryThread()) {
+                    return FlowOperationResult.failure("NAMETAG_WRONG_THREAD", "Nametag operations require the Bukkit primary thread", Map.of());
+                }
+                Nametag service = Bukkit.getServicesManager().load(Nametag.class);
+                if (service == null) {
+                    return FlowOperationResult.failure("NAMETAG_SERVICE_UNAVAILABLE", "Nametag service is unavailable", Map.of());
+                }
+                Nametag.DefinitionResult current = service.definition(requested.id());
+                if (!current.successful()) {
+                    return FlowOperationResult.failure("NAMETAG_" + current.failure().name(), current.detail(), Map.of());
+                }
+                if (!current.value().equals(requested)) {
+                    return FlowOperationResult.failure("NAMETAG_DEFINITION_STALE", "Reload the committed Nametag Definition before applying it", Map.of());
+                }
+                Nametag.Result result = service.attach(flow.getPlayer(), current.value().id());
+                return result.successful() ? FlowOperationResult.success(result.attached())
+                    : new FlowOperationResult<>(false, null, "NAMETAG_" + result.failure().name(), result.detail(), Map.of("attached", result.attached()),
+                        result.attached() ? FlowOperationResult.Effect.APPLIED : FlowOperationResult.Effect.NONE);
             }
 
             @Override
@@ -1920,6 +1972,7 @@ public class FlowResourcePacketRouter {
                     case ReSyncResourceCatalog.DIALOG -> "DialogService";
                     case ReSyncResourceCatalog.TRADE_PROFILE -> "TradeProfileService";
                     case ReSyncResourceCatalog.NPC_DEFINITION -> "NpcService";
+                    case ReSyncResourceCatalog.NAMETAG_DEFINITION -> "NametagService";
                     case ReSyncResourceCatalog.LOOT_TABLE -> "LootTableService";
                     case ReSyncResourceCatalog.TEXT_TEMPLATE -> "ReTextService";
                     default -> "ReSyncJsonResourceStorage:" + type;
@@ -1929,7 +1982,7 @@ public class FlowResourcePacketRouter {
             @Override
             public boolean activeRefresh() {
                 return Set.of(ReSyncResourceCatalog.TRADE_PROFILE, ReSyncResourceCatalog.NPC_DEFINITION, ReSyncResourceCatalog.RECIPE_DEFINITION,
-                    ReSyncResourceCatalog.ADVANCEMENT_TREE, ReSyncResourceCatalog.TEXT_TEMPLATE).contains(type);
+                    ReSyncResourceCatalog.ADVANCEMENT_TREE, ReSyncResourceCatalog.TEXT_TEMPLATE, ReSyncResourceCatalog.NAMETAG_DEFINITION).contains(type);
             }
         };
     }

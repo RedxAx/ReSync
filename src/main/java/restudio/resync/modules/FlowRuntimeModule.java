@@ -1,11 +1,13 @@
 package restudio.resync.modules;
 
+import com.github.retrooper.packetevents.PacketEvents;
 import com.google.gson.JsonObject;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Event;
 import org.bukkit.event.HandlerList;
 import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.ServicePriority;
 import org.bukkit.scheduler.BukkitTask;
 import restudio.flow.data.FlowGraph;
 import restudio.flow.data.FlowDataObjectAdapter;
@@ -15,6 +17,7 @@ import restudio.flow.data.FlowResourceReference;
 import restudio.flow.data.FlowTypeRef;
 import restudio.resync.ReSync;
 import restudio.resync.Log;
+import restudio.resync.api.Nametag;
 import restudio.resync.api.OptionCatalogItem;
 import restudio.resync.api.OptionCatalogCapture;
 import restudio.resync.api.OptionCatalogQuery;
@@ -113,6 +116,7 @@ import restudio.resync.flow.handler.generic.LogicHandler;
 import restudio.resync.flow.handler.generic.ResultHandler;
 import restudio.resync.flow.handler.generic.ResourceValueHandler;
 import restudio.resync.flow.handler.generic.MenuHandler;
+import restudio.resync.flow.handler.generic.NametagHandler;
 import restudio.resync.flow.handler.generic.MiscHandler;
 import restudio.resync.flow.handler.generic.NetworkFlowHandler;
 import restudio.resync.flow.handler.generic.ParticleHandler;
@@ -217,6 +221,7 @@ import restudio.resync.worldgen.WorldGenOperationService;
 import restudio.resync.worldgen.registry.WorldGenFlowCatalogContribution;
 import restudio.resync.runtime.LootTableService;
 import restudio.resync.runtime.JsonRuntimeResourceValidator;
+import restudio.resync.runtime.NametagService;
 import restudio.resync.runtime.NpcService;
 import restudio.resync.runtime.PlayerNpcRuntime;
 import restudio.resync.runtime.ToastRuntime;
@@ -286,6 +291,7 @@ public class FlowRuntimeModule implements Module {
     private LootTableService lootTableService;
     private TradeProfileService tradeProfileService;
     private NpcService npcService;
+    private NametagService nametagService;
     private FlowTraceService traceService;
     private FlowDebugService debugService;
     private BukkitTask tickTask;
@@ -723,6 +729,10 @@ public class FlowRuntimeModule implements Module {
             legacyRuntimeGate
         );
         context.registerService(DialogService.class, dialogService);
+        nametagService = new NametagService(context.getPlugin(), jsonResourceStorage, context.getRequiredService(ReTextService.class),
+            context.getScheduler(), PacketEvents.getAPI());
+        context.registerService(Nametag.class, nametagService);
+        context.registerService(NametagService.class, nametagService);
         npcService = new NpcService(context.getPlugin(), jsonResourceStorage, customContentService, runtimeFlowDispatcher, tradeProfileService, lootTableService, dialogService,
             context.getRequiredService(PlayerNpcRuntime.class), legacyRuntimeGate, dataRoot);
         context.registerService(NpcService.class, npcService);
@@ -1056,6 +1066,10 @@ public class FlowRuntimeModule implements Module {
             Bukkit.getPluginManager().registerEvents(lootTableService, context.getPlugin());
             Bukkit.getPluginManager().registerEvents(tradeProfileService, context.getPlugin());
             Bukkit.getPluginManager().registerEvents(npcService, context.getPlugin());
+            Bukkit.getPluginManager().registerEvents(nametagService, context.getPlugin());
+            nametagService.start();
+            Bukkit.getServicesManager().register(Nametag.class, nametagService, context.getPlugin(), ServicePriority.Normal);
+            npcService.setNametags(nametagService);
             if (customContentService != null) {
                 customContentService.reconcileAllItems();
             }
@@ -1094,6 +1108,12 @@ public class FlowRuntimeModule implements Module {
         failure = cleanupFailure(failure, () -> {
             if (task != null) {
                 task.cancel();
+            }
+        });
+        failure = cleanupFailure(failure, () -> {
+            if (nametagService != null) {
+                Bukkit.getServicesManager().unregister(Nametag.class, nametagService);
+                nametagService.shutdown();
             }
         });
         failure = cleanupFailure(failure, TabListService::stopUpdater);
@@ -2554,6 +2574,7 @@ public class FlowRuntimeModule implements Module {
         new BlockActionHandler().registerTo(handlerRegistry);
         new InventoryActionHandler(customContentService, jsonResourceStorage, serverId).registerTo(handlerRegistry);
         new ReSyncRuntimeResourceHandler(resourceRegistry, serverId).registerTo(handlerRegistry);
+        new NametagHandler(() -> moduleContext.getService(Nametag.class), () -> npcService, serverId).registerTo(handlerRegistry);
         new MiscHandler().registerTo(handlerRegistry);
         new RestoredNodeHandler().registerTo(handlerRegistry);
         JsonFamilyHandler.registerFamilies(handlerRegistry, propertyRegistry);
@@ -2726,6 +2747,12 @@ public class FlowRuntimeModule implements Module {
         tickTask = null;
         failure = cleanupFailure(failure, () -> {
             if (task != null) task.cancel();
+        });
+        failure = cleanupFailure(failure, () -> {
+            if (nametagService != null) {
+                Bukkit.getServicesManager().unregister(Nametag.class, nametagService);
+                nametagService.shutdown();
+            }
         });
         failure = cleanupFailure(failure, TabListService::stopUpdater);
         AutomationTaskService taskService = automationTasks;

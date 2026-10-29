@@ -8,6 +8,7 @@ import restudio.resync.flow.identity.NodeId;
 import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.PinId;
 
+import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -18,6 +19,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 public class NodeDefinition {
     public enum PinType {
@@ -269,6 +271,40 @@ public class NodeDefinition {
         return category;
     }
 
+    public PinDefinition resolvePin(String pinName, PinDirection direction) {
+        if (pinName == null || pinName.isBlank()) {
+            return null;
+        }
+        List<PinDefinition> pins = direction == PinDirection.INPUT
+            ? inputs : outputs;
+        for (PinDefinition pin : pins) {
+            if (pinName.equals(pin.getName()) || pinName.equals(pin.getRuntimeName())) {
+                return pin;
+            }
+        }
+        for (PinDefinition pin : pins) {
+            RepeatablePin repeatable = pin.getRepeatable();
+            if (repeatable == null) {
+                continue;
+            }
+            for (String base : List.of(pin.getName(), pin.getRuntimeName())) {
+                String prefix = base + "_";
+                if (!pinName.startsWith(prefix)) {
+                    continue;
+                }
+                String suffix = pinName.substring(prefix.length());
+                if (suffix.isEmpty() || suffix.length() > 9 || !suffix.chars().allMatch(Character::isDigit)) {
+                    continue;
+                }
+                int index = Integer.parseInt(suffix);
+                if (index >= 1 && index <= repeatable.getMaxItems()) {
+                    return pin;
+                }
+            }
+        }
+        return null;
+    }
+
     public List<PinDefinition> getInputs() {
         return inputs;
     }
@@ -468,16 +504,16 @@ public class NodeDefinition {
             return copy;
         }
         if (value instanceof List<?> list) {
-            return list.stream().map(NodeDefinition::copyValue).collect(java.util.stream.Collectors.toCollection(ArrayList::new));
+            return list.stream().map(NodeDefinition::copyValue).collect(Collectors.toCollection(ArrayList::new));
         }
         if (value instanceof java.util.Set<?> set) {
-            return set.stream().map(NodeDefinition::copyValue).collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+            return set.stream().map(NodeDefinition::copyValue).collect(Collectors.toCollection(LinkedHashSet::new));
         }
         if (value != null && value.getClass().isArray()) {
-            int length = java.lang.reflect.Array.getLength(value);
-            Object copy = java.lang.reflect.Array.newInstance(value.getClass().getComponentType(), length);
+            int length = Array.getLength(value);
+            Object copy = Array.newInstance(value.getClass().getComponentType(), length);
             for (int index = 0; index < length; index++) {
-                java.lang.reflect.Array.set(copy, index, copyValue(java.lang.reflect.Array.get(value, index)));
+                Array.set(copy, index, copyValue(Array.get(value, index)));
             }
             return copy;
         }

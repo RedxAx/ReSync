@@ -451,6 +451,10 @@ public final class ExtensionRegistryActivation {
             return definition == null ? null : definition.copy();
         }
 
+        public NodeDefinition.PinDefinition nodePin(String id, String pinName, NodeDefinition.PinDirection direction) {
+            return nodeDefinitions == null ? null : nodeDefinitions.resolvePin(id, pinName, direction);
+        }
+
         public NodeDefinition nodeDefinition(String owner, String id) {
             NodeDefinition definition = nodeDefinitions == null ? null : nodeDefinitions.get(owner, id);
             return definition == null ? null : definition.copy();

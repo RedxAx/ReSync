@@ -1,6 +1,7 @@
 package restudio.resync.flow;
 
 import org.junit.jupiter.api.Test;
+import restudio.resync.api.ExtensionRegistryActivation;
 import restudio.flow.data.FlowConnection;
 import restudio.flow.data.FlowGraph;
 import restudio.flow.data.FlowNode;
@@ -14,6 +15,8 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FlowRuntimePinAliasTest {
@@ -77,6 +80,52 @@ class FlowRuntimePinAliasTest {
         runtime.triggerOutput(node, "flow");
 
         assertEquals("output_flow", runtime.consumeTriggeredOutput());
+    }
+
+    @Test
+    void publishedPinsStayIsolatedAndFollowRegistryReplacement() {
+        NodeDefinitionRegistry source = new NodeDefinitionRegistry(false);
+        NodeDefinition first = definition();
+        source.register(first);
+        ExtensionRegistryActivation activation = new ExtensionRegistryActivation(ExtensionRegistryActivation.capture(1, source,
+            null, null, null, null, null, null, null, null, null, null, null));
+        NodeDefinitionRegistry definitions = new NodeDefinitionRegistry(false);
+        definitions.bindActivation(activation);
+        FlowNode node = new FlowNode("alias.node", 0, 0, Map.of());
+        FlowRuntime runtime = new FlowRuntime(new FlowGraph("published-pins", Map.of("node", node), List.of(), List.of()),
+            new TypeAdapterRegistry(), Map.of(), Map.of(), definitions);
+
+        first.getInputs().clear();
+        definitions.get("alias.node").getInputs().clear();
+        NodeDefinition.PinDefinition pin = runtime.resolveInputPin(node, "input_value");
+        assertEquals("value", pin.getName());
+        assertThrows(UnsupportedOperationException.class, () -> pin.getOptions().add("changed"));
+        assertThrows(UnsupportedOperationException.class, () -> pin.getVisibleWhen().put("changed", "true"));
+        assertTrue(runtime.inputPinMatches(node, "input_value", "value"));
+        assertEquals("result", runtime.normalizeOutputPin(node, "output_result"));
+        assertNull(definitions.get("other/alias.node"));
+        assertNull(definitions.get("builtin/alias.node/extra"));
+        assertEquals("alias.node", definitions.get("builtin/alias.node").getId());
+
+        NodeDefinition next = new NodeDefinition.Builder("alias.node", "Replacement", NodeDefinition.NodeCategory.DATA)
+            .input(new NodeDefinition.PinBuilder(PinId.of("replacement"), "Replacement", NodeDefinition.PinType.DATA,
+                NodeDefinition.PinDirection.INPUT, FlowDataType.STRING).runtimeName("input_value").defaultValue("updated").build())
+            .build();
+        NodeDefinitionRegistry replacement = new NodeDefinitionRegistry(false);
+        replacement.register(next);
+        activation.readConsistent(state -> {
+            activation.publish(ExtensionRegistryActivation.capture(2, replacement, null, null, null, null, null, null,
+                null, null, null, null, null));
+            assertEquals("value", runtime.normalizeInputPin(node, "input_value"));
+            assertTrue(runtime.inputPinMatches(node, "input_value", "value"));
+            return null;
+        });
+
+        assertEquals("replacement", runtime.normalizeInputPin(node, "input_value"));
+        assertEquals("updated", runtime.resolveInput(node, "replacement"));
+        assertFalse(runtime.inputPinMatches(node, "input_value", "value"));
+        definitions.unregisterPlugin("standard");
+        assertNull(runtime.resolveInputPin(node, "input_value"));
     }
 
     private NodeDefinition definition() {

@@ -218,16 +218,27 @@ public class NodeDefinitionRegistry {
         if (direct != null) {
             return direct;
         }
-        try {
-            ContractRef<NodeId> reference = ContractRef.parseCanonicalText(id, NodeId::new);
-            NodeDefinition qualified = current.definitions.get(reference.ownerId() + '\u0000' + reference.localId());
-            if (qualified != null) {
-                return qualified;
+        if (id.indexOf('/') >= 0) {
+            try {
+                ContractRef<NodeId> reference = ContractRef.parseCanonicalText(id, NodeId::new);
+                NodeDefinition qualified = current.definitions.get(reference.ownerId() + '\u0000' + reference.localId());
+                if (qualified != null) {
+                    return qualified;
+                }
+            } catch (IllegalArgumentException ignored) {
             }
-        } catch (IllegalArgumentException ignored) {
         }
         List<String> identities = current.identitiesByNodeId.get(id);
         return identities != null && identities.size() == 1 ? current.definitions.get(identities.getFirst()) : null;
+    }
+
+    public NodeDefinition.PinDefinition resolvePin(String id, String pinName, NodeDefinition.PinDirection direction) {
+        ExtensionRegistryActivation current = activation;
+        if (current != null) {
+            return current.snapshot().nodePin(id, pinName, direction);
+        }
+        NodeDefinition definition = get(id);
+        return definition == null ? null : definition.resolvePin(pinName, direction);
     }
 
     public NodeDefinition get(String owner, String id) {

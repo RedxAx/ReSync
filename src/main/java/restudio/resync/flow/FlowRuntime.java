@@ -5,6 +5,7 @@ import org.bukkit.Server;
 import restudio.flow.data.FlowConnection;
 import restudio.flow.data.FlowGraph;
 import restudio.flow.data.FlowNode;
+import restudio.resync.api.ExtensionRegistryActivation;
 import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
 import restudio.resync.flow.registry.NodeDefinition;
 import restudio.resync.flow.registry.NodeDefinitionRegistry;
@@ -419,11 +420,7 @@ public class FlowRuntime {
         if (nodeDefinitions == null || node == null || node.getType() == null || pinName == null) {
             return null;
         }
-        NodeDefinition definition = getDefinition(node);
-        if (definition == null) {
-            return null;
-        }
-        NodeDefinition.PinDefinition pin = resolveInputPin(definition, pinName);
+        NodeDefinition.PinDefinition pin = resolveInputPin(node, pinName);
         if (pin == null || pin.getDefaultValue() == null) {
             return null;
         }
@@ -443,11 +440,16 @@ public class FlowRuntime {
     }
 
     public NodeDefinition.PinDefinition resolveInputPin(FlowNode node, String pinName) {
-        return resolveInputPin(getDefinition(node), pinName);
+        return resolveNodePin(node, pinName, NodeDefinition.PinDirection.INPUT);
     }
 
     public NodeDefinition.PinDefinition resolveOutputPin(FlowNode node, String pinName) {
-        return resolveOutputPin(getDefinition(node), pinName);
+        return resolveNodePin(node, pinName, NodeDefinition.PinDirection.OUTPUT);
+    }
+
+    private NodeDefinition.PinDefinition resolveNodePin(FlowNode node, String pinName, NodeDefinition.PinDirection direction) {
+        return nodeDefinitions == null || node == null || node.getType() == null ? null
+            : nodeDefinitions.resolvePin(node.getType(), pinName, direction);
     }
 
     public static NodeDefinition.PinDefinition resolveInputPin(NodeDefinition definition, String pinName) {
@@ -459,11 +461,11 @@ public class FlowRuntime {
     }
 
     public String normalizeInputPin(FlowNode node, String pinName) {
-        return normalizeInputPin(getDefinition(node), pinName);
+        return normalizePin(resolveInputPin(node, pinName), pinName);
     }
 
     public String normalizeOutputPin(FlowNode node, String pinName) {
-        return normalizeOutputPin(getDefinition(node), pinName);
+        return normalizePin(resolveOutputPin(node, pinName), pinName);
     }
 
     public String normalizeOutputPin(String nodeId, String pinName) {
@@ -490,11 +492,27 @@ public class FlowRuntime {
     }
 
     public boolean inputPinMatches(FlowNode node, String persistedPin, String requestedPin) {
-        return inputPinMatches(getDefinition(node), persistedPin, requestedPin);
+        return nodePinMatches(node, persistedPin, requestedPin, NodeDefinition.PinDirection.INPUT);
     }
 
     public boolean outputPinMatches(FlowNode node, String persistedPin, String requestedPin) {
-        return outputPinMatches(getDefinition(node), persistedPin, requestedPin);
+        return nodePinMatches(node, persistedPin, requestedPin, NodeDefinition.PinDirection.OUTPUT);
+    }
+
+    private boolean nodePinMatches(FlowNode node, String persistedPin, String requestedPin, NodeDefinition.PinDirection direction) {
+        if (Objects.equals(persistedPin, requestedPin)) {
+            return true;
+        }
+        if (persistedPin == null || requestedPin == null || nodeDefinitions == null || node == null || node.getType() == null) {
+            return false;
+        }
+        ExtensionRegistryActivation activation = nodeDefinitions.activation();
+        if (activation == null) {
+            return pinMatches(nodeDefinitions.get(node.getType()), persistedPin, requestedPin, direction);
+        }
+        ExtensionRegistryActivation.State state = activation.snapshot();
+        return normalizePin(state.nodePin(node.getType(), persistedPin, direction), persistedPin)
+            .equals(normalizePin(state.nodePin(node.getType(), requestedPin, direction), requestedPin));
     }
 
     public static boolean inputPinMatches(NodeDefinition definition, String persistedPin, String requestedPin) {
@@ -525,7 +543,10 @@ public class FlowRuntime {
         if (pinName == null || pinName.isBlank() || definition == null) {
             return pinName;
         }
-        NodeDefinition.PinDefinition pin = resolvePin(definition, pinName, direction);
+        return normalizePin(resolvePin(definition, pinName, direction), pinName);
+    }
+
+    private static String normalizePin(NodeDefinition.PinDefinition pin, String pinName) {
         if (pin == null) {
             return pinName;
         }
@@ -548,37 +569,7 @@ public class FlowRuntime {
 
     private static NodeDefinition.PinDefinition resolvePin(NodeDefinition definition, String pinName,
                                                             NodeDefinition.PinDirection direction) {
-        if (definition == null || pinName == null || pinName.isBlank()) {
-            return null;
-        }
-        List<NodeDefinition.PinDefinition> pins = direction == NodeDefinition.PinDirection.INPUT
-            ? definition.getInputs() : definition.getOutputs();
-        for (NodeDefinition.PinDefinition pin : pins) {
-            if (pinName.equals(pin.getName()) || pinName.equals(pin.getRuntimeName())) {
-                return pin;
-            }
-        }
-        for (NodeDefinition.PinDefinition pin : pins) {
-            NodeDefinition.RepeatablePin repeatable = pin.getRepeatable();
-            if (repeatable == null) {
-                continue;
-            }
-            for (String base : List.of(pin.getName(), pin.getRuntimeName())) {
-                String prefix = base + "_";
-                if (!pinName.startsWith(prefix)) {
-                    continue;
-                }
-                String suffix = pinName.substring(prefix.length());
-                if (suffix.isEmpty() || suffix.length() > 9 || !suffix.chars().allMatch(Character::isDigit)) {
-                    continue;
-                }
-                int index = Integer.parseInt(suffix);
-                if (index >= 1 && index <= repeatable.getMaxItems()) {
-                    return pin;
-                }
-            }
-        }
-        return null;
+        return definition == null ? null : definition.resolvePin(pinName, direction);
     }
 
     private Object findStoredInput(FlowNode node, String pinName) {

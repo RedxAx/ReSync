@@ -243,7 +243,7 @@ public final class CompiledFunctionExecutionBridge {
             (resolver == null ? source.checksum() : resolver.sourceChecksum(source)).canonicalText());
         return new CompiledFunctionExecutionRequest(execution, request.catalogBinding(), request.capabilityFingerprint(),
             request.authority(), request.principal(), request.runtimeContext(), request.sessionReference(), request.requestedDeadlineMillis(),
-            request.creatorPrincipal(), request.creatorSessionReference());
+            request.creatorPrincipal(), request.creatorSessionReference(), request.observation());
     }
 
     public CompiledFunctionExecutionRequest requestForSource(

@@ -909,7 +909,14 @@ public class FlowExecutor {
         }
         String reason = result.reason();
         return switch (result.status()) {
-            case EXECUTED -> CompletableFuture.completedFuture(null);
+            case EXECUTED -> {
+                for (Diagnostic diagnostic : result.diagnostics()) if (Boolean.TRUE.equals(diagnostic.evidence().get("unhandled"))) {
+                    Log.warn("Unhandled graph operation failure in " + (graph == null ? "unknown" : graph.getId())
+                            + " at node " + diagnostic.evidence().get("nodeId") + ": " + diagnostic.evidence().get("operationCode")
+                            + " - " + diagnostic.evidence().get("operationMessage") + " [" + diagnostic.correlationId() + "]");
+                }
+                yield CompletableFuture.completedFuture(null);
+            }
             case UNSUPPORTED -> bridgeFailure(
                 "CORE_EXECUTION_UNSUPPORTED", bridgeReason(reason, "Compiled Core execution is unsupported for this graph"), result.failure(), graph, startNodeId,
                 "Migrate the graph to the compiled Core graph contract", result.diagnostics());

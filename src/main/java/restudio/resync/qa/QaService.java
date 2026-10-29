@@ -18,6 +18,10 @@ public interface QaService extends AutoCloseable {
 
     Map<String, Object> poll(CommandSender actor, UUID runId);
 
+    default Map<String, Object> poll(CommandSender actor, UUID runId, Map<String, Object> selection) {
+        return poll(actor, runId);
+    }
+
     default Map<String, Object> parse(String json) {
         if (json == null) throw new IllegalArgumentException("QA input is required");
         Object value = CanonicalJson.parse(json, CanonicalLimits.standard());

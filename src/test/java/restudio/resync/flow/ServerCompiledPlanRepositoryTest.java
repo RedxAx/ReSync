@@ -21,6 +21,11 @@ import restudio.resync.flow.graph.GraphEndpoint;
 import restudio.resync.flow.graph.ExecutionTarget;
 import restudio.resync.flow.graph.FunctionBinding;
 import restudio.resync.flow.graph.GraphDocument;
+import restudio.resync.flow.graph.GraphCompilationException;
+import restudio.resync.flow.graph.ValidationResult;
+import restudio.resync.flow.diagnostic.Diagnostic;
+import restudio.resync.flow.diagnostic.DiagnosticPhase;
+import restudio.resync.flow.diagnostic.DiagnosticSeverity;
 import restudio.resync.flow.graph.OpaqueData;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.CatalogBinding;
@@ -373,11 +378,18 @@ class ServerCompiledPlanRepositoryTest {
         ServerCompiledPlanRepository rejected = new ServerCompiledPlanRepository(authority, () -> ACTIVATION,
             (source, catalog, runtime) -> {
                 rejectedCompilations.incrementAndGet();
-                throw new CompiledPlanAdmissionException(CompiledPlanAdmissionException.Reason.COMPILATION_REJECTED,
-                    source.resource(), "Rejected");
+                throw new GraphCompilationException(ValidationResult.of(List.of(Diagnostic.builder("GRAPH.LOOP_SCOPE_INVALID",
+                    DiagnosticSeverity.ERROR, DiagnosticPhase.SEMANTIC, "graph")
+                    .messageKey(ContractRef.of(OwnerId.of("resync"), OperationId.of("graph-validation")))
+                    .correlationId(UUID.randomUUID())
+                    .evidence(Map.of("nodeInstanceId", START.canonicalText(), "reason", "Loop scope is incomplete")).build())));
             });
         rejected.initialize();
-        assertThrows(CompiledPlanAdmissionException.class, () -> rejected.acquire(target(graph, START)));
+        CompiledPlanAdmissionException failure = assertThrows(CompiledPlanAdmissionException.class,
+            () -> rejected.acquire(target(graph, START)));
+        assertTrue(failure.getMessage().contains("GRAPH.LOOP_SCOPE_INVALID"));
+        assertTrue(failure.getMessage().contains(START.canonicalText()));
+        assertTrue(failure.getCause() instanceof GraphCompilationException);
         assertThrows(CompiledPlanAdmissionException.class, () -> rejected.acquire(target(graph, START)));
         assertEquals(1, rejectedCompilations.get());
 

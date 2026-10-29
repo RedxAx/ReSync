@@ -16,6 +16,10 @@ import restudio.resync.flow.CoreGraphStorageBoundary;
 import restudio.resync.flow.FlowExecutor;
 import restudio.resync.flow.FlowStorage;
 import restudio.resync.flow.graph.GraphDocument;
+import restudio.resync.flow.graph.CompiledExecutionRunner;
+import restudio.resync.flow.function.FunctionParameterContract;
+import restudio.resync.flow.type.TypeExpr;
+import restudio.resync.flow.type.TypeReference;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.CorrelationId;
@@ -47,10 +51,12 @@ public final class QaExecutionAdapter {
     private static final Map<String, Object> DESCRIPTION = Map.of("operations", List.of(
         operation("execution.describe", "Describe execution QA operations", List.of(), List.of()),
         operation("execution.discover", "List existing typed graphs and registered event bindings", List.of(), List.of()),
+        operation("resource.test", "Run the current committed graph with a player. Captures revision, checksum and a unique start node on the server. This executes game actions and does not test command registration or player interaction",
+            List.of("resourceType", "resourceId", "playerId"), List.of("inputs", "variables", "timeoutMillis", "startNodeId", "invocationId")),
         operation("flow.run", "Run an existing Flow or Command graph through its compiled runtime",
             List.of("resourceType", "resourceId", "revision", "checksum", "startNodeId"),
             List.of("variables", "playerId", "timeoutMillis", "invocationId")),
-        operation("function.run", "Run an existing typed Function and return its typed result",
+        operation("function.run", "Run an existing typed Function and return its typed result and individual node operations when available",
             List.of("resourceType", "resourceId", "revision", "checksum"),
             List.of("inputs", "variables", "playerId", "timeoutMillis", "invocationId")),
         operation("event.inject", "Dispatch a Block Break event fixture to real registered listeners",
@@ -123,6 +129,7 @@ public final class QaExecutionAdapter {
             return switch (Objects.requireNonNull(operation, "QA Operation Is Required")) {
                 case "execution.describe" -> CompletableFuture.completedFuture(describe());
                 case "execution.discover" -> CompletableFuture.completedFuture(discover());
+                case "resource.test" -> testResource(actor, operator, request);
                 case "flow.run" -> runFlow(actor, operator, request);
                 case "function.run" -> runFunction(actor, operator, request);
                 case "event.inject" -> admitEvent(request);
@@ -141,8 +148,42 @@ public final class QaExecutionAdapter {
         }
         RuntimePrincipal principal = principal(actor, operator);
         Map<String, Object> committed = resource(source);
+        Set<String> pureNodes = flows.pureNodes(source.graphDocument());
         return triggers.executeSourceObserved(source, start, player(actor, input), null, object(input, "variables"), principal,
-            invocationId(input), deadline(input)).thenApply(result -> withResource(committed, result.canonicalValue()));
+            invocationId(input), deadline(input)).thenApply(result -> withResource(committed,
+                QaResults.describe(result.canonicalValue(), source.graphDocument(), pureNodes)));
+    }
+
+    private CompletionStage<Map<String, Object>> testResource(CommandSender actor, String operator, Map<String, Object> input) {
+        String type = text(input, "resourceType");
+        String id = text(input, "resourceId");
+        if (!Set.of("flow", "function", "command").contains(type)) throw new IllegalArgumentException("QA testing requires a Flow, Function or Command");
+        CoreGraphStorageBoundary.Decoded source = storage.getCoreGraph(type, id).orElseThrow(() -> new IllegalArgumentException("The committed graph is unavailable"));
+        Map<String, Object> prepared = new LinkedHashMap<>(input);
+        prepared.put("revision", source.envelope().assetRevision());
+        prepared.put("checksum", source.envelope().assetHash().canonicalText());
+        if (type.equals("function")) {
+            if (source.functionSourceDocument() == null) throw new IllegalArgumentException("The committed Function has no typed source. Migrate it before QA execution");
+            Player player = onlinePlayer(text(input, "playerId"));
+            List<FunctionParameterContract> players = source.functionSourceDocument().signature().inputs().stream()
+                .filter(parameter -> parameter.type().equals(TypeExpr.named(TypeReference.of("builtin", "player")))).toList();
+            if (players.size() == 1) {
+                FunctionParameterContract parameter = players.getFirst();
+                Map<String, Object> inputs = new LinkedHashMap<>(object(input, "inputs"));
+                if (!inputs.containsKey(parameter.id().canonicalText()) && !inputs.containsKey(parameter.unknown().get("name"))) inputs.put(parameter.id().canonicalText(), player);
+                prepared.put("inputs", inputs);
+            }
+            return runFunction(actor, operator, prepared);
+        }
+        if (!prepared.containsKey("startNodeId")) {
+            GraphDocument graph = source.graphDocument();
+            List<String> starts = graph.nodes().stream()
+                .filter(node -> node.definition().owner().equals(OwnerId.of("restudio.resync")) && node.definition().id().value().startsWith("event."))
+                .map(node -> node.instanceId().canonicalText()).toList();
+            if (starts.size() != 1) throw new IllegalArgumentException("The graph has no unique event entry. Supply startNodeId from execution.discover");
+            prepared.put("startNodeId", starts.getFirst());
+        }
+        return runFlow(actor, operator, prepared);
     }
 
     private CompletionStage<Map<String, Object>> runFunction(CommandSender actor, String operator, Map<String, Object> input) {
@@ -159,13 +200,25 @@ public final class QaExecutionAdapter {
         }
         CorrelationId invocationId = invocationId(input);
         Map<String, Object> committed = resource(source);
+        Set<String> pureNodes = flows.pureNodes(source.functionSourceDocument().graph());
+        AtomicReference<CompiledExecutionRunner.ExecutionResult> observed = new AtomicReference<>();
         CompiledFunctionExecutionRequest request = functions.requestForSource(source.functionSourceDocument(), player, null, object(input, "inputs"),
-            variables, serverId, authority, principal, invocationId, context.context(), deadline(input), operator, null);
+            variables, serverId, authority, principal, invocationId, context.context(), deadline(input), operator, null).withObservation(observed::set);
         return executor.executeCompiledFunction(request, functions).thenApply(result -> {
             Map<String, Object> output = new LinkedHashMap<>(result.canonicalValue());
             output.put("invocationId", invocationId.canonicalText());
             output.put("physicalComplete", true);
-            return withResource(committed, output);
+            CompiledExecutionRunner.ExecutionResult execution = observed.get();
+            output.put("nodeResultsAvailable", execution != null);
+            if (execution != null) {
+                Map<String, Object> nodes = new LinkedHashMap<>();
+                execution.nodeResults().entrySet().stream().sorted(Map.Entry.comparingByKey())
+                    .forEach(entry -> nodes.put(entry.getKey().canonicalText(), entry.getValue().canonicalValue()));
+                output.put("nodeResults", Map.copyOf(nodes));
+            } else {
+                output.put("nodeResultsUnavailable", "This invocation was recovered or its Function provider does not expose graph node results");
+            }
+            return withResource(committed, QaResults.describe(output, source.functionSourceDocument().graph(), pureNodes));
         });
     }
 

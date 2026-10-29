@@ -33,6 +33,7 @@ import restudio.resync.flow.runtime.RuntimeRegistrySnapshot;
 import restudio.resync.flow.runtime.RuntimeProviderDescriptor;
 import restudio.resync.flow.runtime.RuntimeProviderState;
 import restudio.resync.flow.runtime.RuntimeResult;
+import restudio.resync.flow.runtime.RuntimeSemantics;
 import restudio.resync.flow.runtime.RuntimeFailure;
 import restudio.resync.flow.runtime.RuntimePrincipal;
 import restudio.resync.flow.runtime.RuntimeExecutionContext;
@@ -206,10 +207,20 @@ public final class CompiledExecutionRunner {
     public FunctionExecutionHandle executeFunctionObserved(ExecutionTemplate template, FunctionSignature signature,
             FunctionInputMap inputs, RuntimeCancellationToken cancellationToken, CompiledRuntimeContext runtimeContext,
             CorrelationId invocationId, long requestedDeadlineMillis) {
+        return executeFunctionObserved(template, signature, inputs, cancellationToken, runtimeContext, invocationId,
+            requestedDeadlineMillis, null);
+    }
+
+    public FunctionExecutionHandle executeFunctionObserved(ExecutionTemplate template, FunctionSignature signature,
+            FunctionInputMap inputs, RuntimeCancellationToken cancellationToken, CompiledRuntimeContext runtimeContext,
+            CorrelationId invocationId, long requestedDeadlineMillis, Consumer<ExecutionResult> observation) {
         FunctionState function = new FunctionState(template, signature, inputs);
         ExecutionHandle handle = executeObserved(template, Map.of(), cancellationToken, runtimeContext, invocationId,
             requestedDeadlineMillis, function);
-        CompletionStage<FunctionResult> result = handle.result().thenApply(function::result);
+        CompletionStage<FunctionResult> result = handle.result().thenApply(execution -> {
+            if (observation != null) observation.accept(execution);
+            return function.result(execution);
+        });
         return new FunctionExecutionHandle(result, handle.physicalCompletion());
     }
 
@@ -368,6 +379,7 @@ public final class CompiledExecutionRunner {
         private final CompiledExecutionPlan plan;
         private final NodeInstanceId startNodeId;
         private final List<CompiledExecutionStep> scoped;
+        private final Set<NodeInstanceId> pureNodes;
         private final Map<GraphEndpoint, List<RoutedConnection>> routes;
         private final Map<NodeInstanceId, TemplateBinding> templates;
         private final Map<NodeInstanceId, Set<PinId>> executionInputs;
@@ -396,6 +408,8 @@ public final class CompiledExecutionRunner {
             this.plan = plan;
             this.startNodeId = startNodeId;
             this.scoped = scoped;
+            this.pureNodes = scoped.stream().filter(step -> step.semantics() != null && step.semantics().effect() == RuntimeSemantics.Effect.PURE)
+                .map(CompiledExecutionStep::nodeId).collect(Collectors.toUnmodifiableSet());
             this.routes = routes;
             this.templates = templates;
             this.executionInputs = executionInputs;
@@ -436,6 +450,10 @@ public final class CompiledExecutionRunner {
 
         public NodeInstanceId startNodeId() {
             return startNodeId;
+        }
+
+        public Set<NodeInstanceId> pureNodes() {
+            return pureNodes;
         }
     }
 

@@ -60,7 +60,7 @@ public final class CompiledGraphFunctionProvider implements CompiledFunctionExec
                 ? new CompiledRuntimeContext(null, null, Map.of(), request.principal()) : request.runtimeContext();
             handle = bridge.executeFunctionObserved(current.functionSource(), current.entryNodeId(), request.execution().inputs(),
                 cancellation, context, CorrelationId.of(request.execution().invocationId()),
-                Math.min(request.requestedDeadlineMillis(), request.execution().cancellation().deadlineMillis()));
+                Math.min(request.requestedDeadlineMillis(), request.execution().cancellation().deadlineMillis()), request.observation());
             CompletableFuture<FunctionResult> completion = new CompletableFuture<>();
             handle.result().whenComplete((result, failure) -> handle.physicalCompletion().whenComplete((ignored, physicalFailure) -> {
                 if (failure != null) {

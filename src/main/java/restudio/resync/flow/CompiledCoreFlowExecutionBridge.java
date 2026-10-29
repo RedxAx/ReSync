@@ -15,12 +15,16 @@ import restudio.resync.flow.graph.CompiledPlanLease;
 import restudio.resync.flow.graph.ExecutionTarget;
 import restudio.resync.flow.graph.GraphCompilationResult;
 import restudio.resync.flow.graph.GraphCompiler;
+import restudio.resync.flow.graph.GraphDocument;
+import restudio.resync.flow.runtime.RuntimeSemantics;
 import restudio.resync.flow.identity.CapabilityId;
+import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.CorrelationId;
 import restudio.resync.flow.identity.NodeInstanceId;
 import restudio.resync.flow.identity.OwnerId;
+import restudio.resync.flow.identity.PinId;
 import restudio.resync.flow.runtime.RuntimeAuthority;
 import restudio.resync.flow.runtime.RuntimeBindingManifest;
 import restudio.resync.flow.runtime.RuntimeBindingRegistry;
@@ -30,6 +34,9 @@ import restudio.resync.flow.runtime.RuntimePrincipal;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -38,7 +45,9 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 public final class CompiledCoreFlowExecutionBridge implements FlowExecutionBridge {
     private static final ContentHash AUTHORITY_HASH = ContentHash.of(CanonicalJson.sha256(
@@ -174,6 +183,13 @@ public final class CompiledCoreFlowExecutionBridge implements FlowExecutionBridg
     public CompiledExecutionRunner.FunctionExecutionHandle executeFunctionObserved(FunctionSourceDocument source,
             NodeInstanceId entry, FunctionInputMap inputs, RuntimeCancellationToken cancellation,
             CompiledRuntimeContext context, CorrelationId invocationId, long deadlineMillis) {
+        return executeFunctionObserved(source, entry, inputs, cancellation, context, invocationId, deadlineMillis, null);
+    }
+
+    public CompiledExecutionRunner.FunctionExecutionHandle executeFunctionObserved(FunctionSourceDocument source,
+            NodeInstanceId entry, FunctionInputMap inputs, RuntimeCancellationToken cancellation,
+            CompiledRuntimeContext context, CorrelationId invocationId, long deadlineMillis,
+            Consumer<CompiledExecutionRunner.ExecutionResult> observation) {
         Objects.requireNonNull(source, "Authoritative Function Source Is Required");
         if (planAuthority == null) {
             throw new IllegalStateException("Function Execution Requires The Resident Compiled Plan Authority");
@@ -185,7 +201,7 @@ public final class CompiledCoreFlowExecutionBridge implements FlowExecutionBridg
             CompiledExecutionRunner.ExecutionTemplate template = lease.executionTemplate().orElseThrow(() ->
                 new IllegalStateException("Function Execution Requires An Admitted Resident Template"));
             CompiledExecutionRunner.FunctionExecutionHandle handle = runner.executeFunctionObserved(template,
-                source.signature(), inputs, cancellation, context, invocationId, deadlineMillis);
+                source.signature(), inputs, cancellation, context, invocationId, deadlineMillis, observation);
             return new CompiledExecutionRunner.FunctionExecutionHandle(handle.result(),
                 handle.physicalCompletion().whenComplete((ignored, failure) -> lease.close()));
         } catch (RuntimeException | Error failure) {
@@ -198,6 +214,17 @@ public final class CompiledCoreFlowExecutionBridge implements FlowExecutionBridg
             }
             throw failure;
         }
+    }
+
+    public Set<String> pureNodes(GraphDocument graph) {
+        CatalogSnapshot catalog = activationSupplier != null ? activationSupplier.get().catalog() : catalogSupplier.get();
+        if (catalog == null || !graph.catalogBinding().equals(new CatalogBinding(
+                catalog.generation(), catalog.contentChecksum(), catalog.bindingManifestHash()))) {
+            return Set.of();
+        }
+        return graph.nodes().stream().filter(node -> catalog.definition(node.definition())
+                .map(owned -> owned.descriptor().semantics().effect() == RuntimeSemantics.Effect.PURE).orElse(false))
+            .map(node -> node.instanceId().canonicalText()).collect(Collectors.toUnmodifiableSet());
     }
 
     public int activeInvocationCount() {
@@ -319,13 +346,14 @@ public final class CompiledCoreFlowExecutionBridge implements FlowExecutionBridg
                         "startNodeId", context.startNodeId() == null ? "" : context.startNodeId())))));
         }
         try {
-            CompiledExecutionRunner.ExecutionHandle handle = runner.executeObserved(runner.prepare(compilation.plan(), startNodeId),
+            CompiledExecutionRunner.ExecutionTemplate template = runner.prepare(compilation.plan(), startNodeId);
+            CompiledExecutionRunner.ExecutionHandle handle = runner.executeObserved(template,
                 Map.of(), new RuntimeCancellationToken(), runtimeContext, context.invocationId(), context.requestedDeadlineMillis());
             if (observation != null) {
                 observation.attach(handle);
             }
             return handle.result()
-                .thenApply(CompiledCoreFlowExecutionBridge::executionResult);
+                .thenApply(result -> executionResult(result, context, metadata, template.pureNodes()));
         } catch (RuntimeException failure) {
             return CompletableFuture.completedFuture(Result.failed(
                 "Compiled Core execution could not start", failure,
@@ -397,10 +425,12 @@ public final class CompiledCoreFlowExecutionBridge implements FlowExecutionBridg
                         "catalogBinding", target.expectedBinding().canonicalText())))));
         }
         CompletionStage<CompiledExecutionRunner.ExecutionResult> execution;
+        Set<NodeInstanceId> pureNodes;
         try {
             CompiledExecutionPlan plan = planLease.plan();
             CompiledExecutionRunner.ExecutionTemplate template = planLease.executionTemplate()
                 .orElseGet(() -> runner.prepare(plan, startNodeId));
+            pureNodes = template.pureNodes();
             CompiledExecutionRunner.ExecutionHandle handle = runner.executeObserved(template, Map.of(), new RuntimeCancellationToken(),
                 runtimeContext, context.invocationId(), context.requestedDeadlineMillis());
             handle = new CompiledExecutionRunner.ExecutionHandle(handle.result(),
@@ -450,7 +480,7 @@ public final class CompiledCoreFlowExecutionBridge implements FlowExecutionBridg
                     "GRAPH.RUNTIME_BINDING_MISSING", metadata, executionFailure.getMessage(), Map.of(
                         "boundary", "compiled-plan-authority"))));
             }
-            return executionResult(result);
+            return executionResult(result, context, metadata, pureNodes);
         });
     }
 
@@ -559,8 +589,31 @@ public final class CompiledCoreFlowExecutionBridge implements FlowExecutionBridg
         }
     }
 
-    private static Result executionResult(CompiledExecutionRunner.ExecutionResult result) {
-        List<Diagnostic> diagnostics = result.failure() == null ? List.of() : List.of(result.failure().diagnostic());
+    private static Result executionResult(CompiledExecutionRunner.ExecutionResult result, Context context, CompiledGraphMetadata metadata, Set<NodeInstanceId> pureNodes) {
+        List<Diagnostic> diagnostics = new ArrayList<>();
+        if (result.failure() != null) diagnostics.add(result.failure().diagnostic());
+        Set<NodeInstanceId> handled = new HashSet<>();
+        if (context.mappingContext() != null) context.mappingContext().connectionMappings().values().stream()
+                .filter(connection -> connection.source().pinId().value().equals("failed"))
+                .forEach(connection -> handled.add(connection.source().nodeId()));
+        metadata.connections().keySet().stream().filter(address -> address.sourcePin().equals("failed"))
+                .map(address -> metadata.nodeInstances().get(address.sourceNodeId())).filter(Objects::nonNull).forEach(handled::add);
+        for (var entry : result.nodeResults().entrySet()) {
+            var success = entry.getValue().outputs().get(PinId.of("success"));
+            if (success == null || !Boolean.FALSE.equals(success.value()) || pureNodes.contains(entry.getKey()) || handled.contains(entry.getKey())) continue;
+            var code = entry.getValue().outputs().get(PinId.of("error_code"));
+            var message = entry.getValue().outputs().get(PinId.of("message"));
+            String errorCode = code != null && code.value() instanceof String text ? text : "OPERATION_FAILED";
+            String errorMessage = message != null && message.value() instanceof String text ? text : "The node operation failed";
+            if (errorCode.length() > 256) errorCode = errorCode.substring(0, 256);
+            if (errorMessage.length() > 512) errorMessage = errorMessage.substring(0, 512);
+            diagnostics.add(Diagnostic.builder("RUNTIME.HANDLER_FAILURE", DiagnosticSeverity.ERROR, DiagnosticPhase.ENVIRONMENT, "execution")
+                    .messageKey(ContractRef.of(OwnerId.of("resync"), CapabilityId.of("runtime-handler-failure")))
+                    .resource(metadata.resource()).catalogGeneration(metadata.catalogBinding().generation())
+                    .correlationId(context.invocationId().value())
+                    .evidence(Map.of("nodeId", entry.getKey().canonicalText(), "operationCode", errorCode,
+                            "operationMessage", errorMessage, "unhandled", true, "handlerExecuted", true)).build());
+        }
         if (result.status() == CompiledExecutionRunner.Status.CANCELLED) {
             return Result.cancelled("Compiled Core execution was cancelled", null, diagnostics);
         }
@@ -569,7 +622,7 @@ public final class CompiledCoreFlowExecutionBridge implements FlowExecutionBridg
             return Result.timeout("Compiled Core execution timed out", null, diagnostics);
         }
         return result.status() == CompiledExecutionRunner.Status.SUCCESS
-            ? Result.executed()
+            ? new Result(Status.EXECUTED, "", null, diagnostics)
             : Result.failed("Compiled Core execution did not complete successfully", null, diagnostics);
     }
 

@@ -641,7 +641,7 @@ public final class ServerCompiledPlanRepository implements CompiledPlanAuthority
             return plan;
         } catch (GraphCompilationException failure) {
             throw new CompiledPlanAdmissionException(CompiledPlanAdmissionException.Reason.COMPILATION_REJECTED,
-                source.graph().resource(), "Graph Compilation Was Rejected", failure, true);
+                source.graph().resource(), "Graph Compilation Was Rejected: " + failure.getMessage(), failure, true);
         }
     }
 

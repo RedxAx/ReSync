@@ -38,11 +38,15 @@ public final class ServerQaService implements QaService {
         Objects.requireNonNull(handler, "QA handler is required");
         if (closed || !runs.isEmpty()) throw new IllegalStateException("QA operations are already active");
         if (!(group.get("operations") instanceof List<?> descriptors)) throw new IllegalArgumentException("QA operation descriptions are required");
+        Map<String, Object> context = new LinkedHashMap<>(group);
+        context.remove("operations");
         for (Object descriptor : descriptors) {
             if (!(descriptor instanceof Map<?, ?> map) || !(map.get("id") instanceof String id) || id.isBlank()) {
                 throw new IllegalArgumentException("QA operation identity is required");
             }
-            Map<String, Object> admitted = immutable((Map<String, Object>) map);
+            Map<String, Object> declared = new LinkedHashMap<>((Map<String, Object>) map);
+            if (!context.isEmpty()) declared.put("context", Map.copyOf(context));
+            Map<String, Object> admitted = immutable(QaOperationContract.describe(declared));
             if (operations.putIfAbsent(id, new Operation(admitted, handler)) != null) throw new IllegalArgumentException("Duplicate QA operation: " + id);
         }
         description = null;
@@ -54,7 +58,9 @@ public final class ServerQaService implements QaService {
             description = immutable(Map.of("version", 1, "processId", processId.toString(), "operations",
                 operations.values().stream().map(Operation::description).toList(), "limits", Map.of(
                     "activeRequests", MAX_ACTIVE, "retainedReceipts", MAX_RECEIPTS, "receiptBytes", MAX_RECEIPT_BYTES,
-                    "requestBytes", CanonicalLimits.standard().inputBytes()), "receiptLifetime", "This server process"));
+                    "requestBytes", CanonicalLimits.standard().inputBytes(), "networkRequestBytes", 32768,
+                    "networkResultPageEntries", 50), "receiptLifetime", "This server process",
+                    "completion", "Completed means execution ended. Inspect operationSucceeded, nodeResults and diagnostics for failed node operations"));
         }
         return description;
     }
@@ -124,6 +130,14 @@ public final class ServerQaService implements QaService {
         return run == null || !run.actorId.equals(actorId) ? error("QA_RECEIPT_NOT_FOUND", "QA receipt is unavailable") : run.snapshot;
     }
 
+    @Override
+    public synchronized Map<String, Object> poll(CommandSender actor, UUID runId, Map<String, Object> selection) {
+        Map<String, Object> receipt = poll(actor, runId);
+        Run run = runs.get(runId);
+        return !receipt.containsKey("runId") || run == null || !run.snapshot.containsKey("result")
+            || selection.isEmpty() && run.direct ? receipt : QaReceiptPage.select(receipt, selection);
+    }
+
     public synchronized CompletionStage<Void> whenIdle() {
         return CompletableFuture.allOf(runs.values().stream().filter(run -> !run.terminal)
             .map(run -> run.completion).toArray(CompletableFuture[]::new));
@@ -154,6 +168,7 @@ public final class ServerQaService implements QaService {
                 if (run.terminal) return;
                 residentBytes -= run.bytes;
                 run.snapshot = snapshot;
+                run.direct = QaReceiptPage.direct(snapshot);
                 run.bytes = bytes;
                 run.terminal = true;
                 active--;
@@ -169,6 +184,7 @@ public final class ServerQaService implements QaService {
                 outcome.put("code", invalid instanceof ReceiptTooLarge ? "QA_RESULT_TOO_LARGE" : "QA_RESULT_INVALID");
                 outcome.put("message", message(invalid));
                 run.snapshot = immutable(outcome);
+                run.direct = true;
                 run.bytes = 4L * stringify(run.snapshot).length();
                 run.terminal = true;
                 active--;
@@ -241,6 +257,7 @@ public final class ServerQaService implements QaService {
         private Map<String, Object> snapshot;
         private long bytes;
         private boolean terminal;
+        private boolean direct = true;
 
         private Run(UUID id, String actorId, String operation, String fingerprint, long epoch) {
             this.actorId = actorId;

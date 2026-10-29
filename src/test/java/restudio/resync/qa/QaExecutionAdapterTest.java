@@ -31,6 +31,7 @@ import restudio.resync.flow.TypeAdapterRegistry;
 import restudio.resync.flow.catalog.CatalogSnapshot;
 import restudio.resync.flow.catalog.CatalogVersion;
 import restudio.resync.flow.graph.GraphDocument;
+import restudio.resync.flow.graph.CompiledExecutionRunner;
 import restudio.resync.flow.graph.FunctionBinding;
 import restudio.resync.flow.graph.OpaqueData;
 import restudio.resync.flow.function.FunctionLocator;
@@ -46,7 +47,9 @@ import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.CorrelationId;
 import restudio.resync.flow.identity.FunctionParameterId;
+import restudio.resync.flow.identity.NodeInstanceId;
 import restudio.resync.flow.identity.OwnerId;
+import restudio.resync.flow.identity.PinId;
 import restudio.resync.flow.identity.ResourceTypeId;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
@@ -58,6 +61,7 @@ import restudio.resync.flow.runtime.RuntimeBindingRegistry;
 import restudio.resync.flow.runtime.RuntimePrincipalAuthority;
 import restudio.resync.flow.runtime.RuntimeCancellationToken;
 import restudio.resync.flow.runtime.RuntimeReceiptStore;
+import restudio.resync.flow.runtime.RuntimeResult;
 import restudio.resync.flow.triggers.TriggerDispatcher;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
@@ -154,6 +158,42 @@ class QaExecutionAdapterTest {
             }
         } finally {
             MockBukkit.unmock();
+        }
+    }
+
+    @Test
+    void completedExecutionRetainsFailedNodeOperationAndUnhandledFailureDiagnostic() {
+        String node = UUID.randomUUID().toString();
+        String random = UUID.randomUUID().toString();
+        Map<String, Object> outputs = Map.of(
+            "success", TypedValue.value(TypeExpr.named(TypeReference.of("builtin", "boolean")), false).canonicalValue(),
+            "error_code", TypedValue.value(TypeExpr.named(TypeReference.of("builtin", "string")), "RESOURCE_OWNER_MISMATCH").canonicalValue(),
+            "message", TypedValue.value(TypeExpr.named(TypeReference.of("builtin", "string")), "Resource authority differs").canonicalValue());
+        Map<String, Object> observed = QaResults.describe(Map.of("status", "success", "nodeResults",
+            Map.of(node, Map.of("status", "success", "outputs", outputs),
+                random, Map.of("status", "success", "outputs", Map.of("success", outputs.get("success")))),
+            "diagnostics", List.of()), functionSource("failure", 1L).graph(), Set.of(random));
+        try (ServerQaService qa = new ServerQaService(() -> 1L)) {
+            qa.register(Map.of("operations", List.of(Map.of("id", "flow.run", "description", "Run a graph", "input", Map.of()))),
+                (sender, operation, input) -> CompletableFuture.completedFuture(observed));
+            UUID run = UUID.randomUUID();
+            qa.submit(actor, "flow.run", Map.of("requestId", run.toString()));
+            Map<String, Object> receipt = qa.poll(actor, run);
+            assertEquals("completed", receipt.get("status"));
+            Map<?, ?> result = (Map<?, ?>) receipt.get("result");
+            assertEquals(false, result.get("operationSucceeded"));
+            assertEquals(BigDecimal.ONE, result.get("failedOperations"));
+            Map<?, ?> status = (Map<?, ?>) ((Map<?, ?>) result.get("nodeResults")).get(node);
+            assertEquals("success", status.get("executionStatus"));
+            assertEquals("failed", status.get("operationStatus"));
+            Map<?, ?> randomStatus = (Map<?, ?>) ((Map<?, ?>) result.get("nodeResults")).get(random);
+            assertEquals("success", randomStatus.get("executionStatus"));
+            assertEquals("succeeded", randomStatus.get("operationStatus"));
+            assertEquals(1, ((List<?>) result.get("diagnostics")).size());
+            Map<?, ?> diagnostic = (Map<?, ?>) ((List<?>) result.get("diagnostics")).getFirst();
+            assertEquals("RESOURCE_OWNER_MISMATCH", diagnostic.get("error_code"));
+            assertEquals(node, diagnostic.get("nodeId"));
+            assertEquals(false, diagnostic.get("failurePathConnected"));
         }
     }
 
@@ -325,12 +365,25 @@ class QaExecutionAdapterTest {
         assertEquals(BigDecimal.valueOf(7), admitted.get().execution().inputs().value(parameter).value());
         try (FlowExecutor.AdmissionFence fence = executor.fenceAdmissions()) {
             assertFalse(fence.whenDrained().isDone());
+            NodeInstanceId grant = NodeInstanceId.deterministic("qa-function-failed-grant");
+            Map<PinId, TypedValue> outputs = Map.of(
+                PinId.of("success"), TypedValue.value(TypeExpr.named(TypeReference.of("builtin", "boolean")), false),
+                PinId.of("error_code"), TypedValue.value(TypeExpr.named(TypeReference.of("builtin", "string")), "CONTENT_ITEM_UNAVAILABLE"),
+                PinId.of("message"), TypedValue.value(TypeExpr.named(TypeReference.of("builtin", "string")), "The content item is unavailable"));
+            admitted.get().observation().accept(new CompiledExecutionRunner.ExecutionResult(CompiledExecutionRunner.Status.SUCCESS,
+                Map.of(grant, RuntimeResult.success(outputs, null)), Map.of(), null));
             FunctionParameterId output = source.signature().outputs().getFirst().id();
             physical.complete(FunctionResult.success(source.signature(), new FunctionOutputMap(Map.of(output,
                 TypedValue.value(source.signature().outputs().getFirst().type(), BigDecimal.valueOf(8)))), 1));
             Map<String, Object> response = result.get(5, TimeUnit.SECONDS);
             assertEquals("success", response.get("status"));
             assertEquals(true, response.get("physicalComplete"));
+            assertEquals(true, response.get("nodeResultsAvailable"));
+            assertEquals(false, response.get("operationSucceeded"));
+            Map<?, ?> grantResult = (Map<?, ?>) ((Map<?, ?>) response.get("nodeResults")).get(grant.canonicalText());
+            assertEquals("success", grantResult.get("executionStatus"));
+            assertEquals("failed", grantResult.get("operationStatus"));
+            assertEquals("CONTENT_ITEM_UNAVAILABLE", ((Map<?, ?>) ((List<?>) response.get("diagnostics")).getFirst()).get("code"));
             assertEquals(stored.envelope().assetHash().canonicalText(), ((Map<?, ?>) response.get("resource")).get("checksum"));
             fence.whenDrained().get(5, TimeUnit.SECONDS);
         }

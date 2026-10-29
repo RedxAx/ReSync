@@ -3694,6 +3694,10 @@ public class ReSyncServer {
 
     public void setProtocolEnvelopeHandler(ProtocolEnvelopeHandler handler) {
         resourceProtocolHandler = handler instanceof FlowResourceProtocolEnvelopeHandler resources ? resources : null;
+        if (resourceProtocolHandler != null) resourceProtocolHandler.qaService(this::getQaService, action -> {
+            if (Bukkit.isPrimaryThread()) action.run();
+            else Bukkit.getScheduler().runTask(moduleContext.getPlugin(), action);
+        });
         protocolEnvelopeDispatch.setHandler(handler);
     }
 

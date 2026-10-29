@@ -3,6 +3,7 @@ package restudio.resync.flow;
 import restudio.resync.flow.function.FunctionExecutionRequest;
 import restudio.resync.flow.function.FunctionLocator;
 import restudio.resync.flow.function.FunctionRevision;
+import restudio.resync.flow.graph.CompiledExecutionRunner;
 import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.runtime.CompiledRuntimeContext;
@@ -11,6 +12,7 @@ import restudio.resync.flow.runtime.RuntimeExecutionContext;
 import restudio.resync.flow.runtime.RuntimePrincipal;
 
 import java.util.Objects;
+import java.util.function.Consumer;
 
 public record CompiledFunctionExecutionRequest(
     FunctionExecutionRequest execution,
@@ -22,8 +24,23 @@ public record CompiledFunctionExecutionRequest(
     String sessionReference,
     long requestedDeadlineMillis,
     String creatorPrincipal,
-    String creatorSessionReference
+    String creatorSessionReference,
+    Consumer<CompiledExecutionRunner.ExecutionResult> observation
 ) {
+    public CompiledFunctionExecutionRequest(FunctionExecutionRequest execution,
+                                            CatalogBinding catalogBinding,
+                                            ContentHash capabilityFingerprint,
+                                            RuntimeAuthority authority,
+                                            RuntimePrincipal principal,
+                                            CompiledRuntimeContext runtimeContext,
+                                            String sessionReference,
+                                            long requestedDeadlineMillis,
+                                            String creatorPrincipal,
+                                            String creatorSessionReference) {
+        this(execution, catalogBinding, capabilityFingerprint, authority, principal, runtimeContext, sessionReference,
+            requestedDeadlineMillis, creatorPrincipal, creatorSessionReference, null);
+    }
+
     public CompiledFunctionExecutionRequest(FunctionExecutionRequest execution,
                                             CatalogBinding catalogBinding,
                                             ContentHash capabilityFingerprint) {
@@ -86,5 +103,11 @@ public record CompiledFunctionExecutionRequest(
 
     public FunctionRevision revision() {
         return execution.revision();
+    }
+
+    public CompiledFunctionExecutionRequest withObservation(Consumer<CompiledExecutionRunner.ExecutionResult> observer) {
+        return new CompiledFunctionExecutionRequest(execution, catalogBinding, capabilityFingerprint, authority, principal,
+            runtimeContext, sessionReference, requestedDeadlineMillis, creatorPrincipal, creatorSessionReference,
+            Objects.requireNonNull(observer, "Function Execution Observer Is Required"));
     }
 }

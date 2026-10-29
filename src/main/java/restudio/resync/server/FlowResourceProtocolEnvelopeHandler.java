@@ -3,6 +3,7 @@ package restudio.resync.server;
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
+import org.bukkit.command.CommandSender;
 import restudio.flow.data.FlowOperationResult;
 import restudio.flow.data.FlowResourceReference;
 import restudio.resync.Log;
@@ -27,6 +28,7 @@ import restudio.resync.flow.protocol.ProtocolEnvelope;
 import restudio.resync.flow.protocol.ProtocolRejectionCode;
 import restudio.resync.flow.protocol.ResourceActivateRequest;
 import restudio.resync.flow.protocol.ResourceAuthoringQuery;
+import restudio.resync.flow.protocol.QaQuery;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceCreateRequest;
 import restudio.resync.flow.protocol.ResourceDeleteRequest;
@@ -49,11 +51,13 @@ import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.modules.flow.FlowResourceAdapter;
 import restudio.resync.modules.flow.FlowResourceRegistry;
 import restudio.resync.protocol.ReSyncProtocolContract;
+import restudio.resync.qa.QaService;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -61,6 +65,11 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelopeHandler {
@@ -72,7 +81,7 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
     private static final Set<String> SUPPORTED_CAPABILITIES = Set.of(
         "resources", "resource_revisions", "resource_events", "opaque_resources", "authorization", "asset_integrity",
         "transaction_recovery", "deltas", "diagnostics", "resource_activation", "resource_create_presentation",
-        "option_queries", "resource_authoring", "resource_schemas"
+        "option_queries", "resource_authoring", "resource_schemas", "qa"
     );
     private static final ContractRef<CapabilityId> AUTHORING_CAPABILITY = ContractRef.of(PROTOCOL_OWNER,
         new CapabilityId("catalog_authoring"));
@@ -85,6 +94,8 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
     private final OptionQueryAuthority optionQueryAuthority;
     private final ProviderOptionQueryService optionQueryService;
     private final FlowResourceOptionQueryAdapter optionQueryAdapter;
+    private Supplier<QaService> qaService = () -> null;
+    private Consumer<Runnable> qaThread = action -> { throw new IllegalStateException("QA admission is unavailable"); };
     private final Gson gson = new Gson();
     private final ResourcePayloadCodec<Map<String, Object>> payloadCodec = ResourcePayloadCodecs.json();
 
@@ -161,7 +172,10 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
     public boolean supports(ProtocolEnvelope<Map<String, Object>> envelope) {
         long started = TemporaryLifecycleDiagnostics.start();
         boolean supported;
-        if (isResourceAuthoring(envelope)) {
+        if (isQa(envelope)) {
+            supported = ReSyncProtocolContract.supportsGenericResourceContract(envelope.contractVersion())
+                && envelope.capabilities().equals(Set.of(QaQuery.CAPABILITY));
+        } else if (isResourceAuthoring(envelope)) {
             supported = ReSyncProtocolContract.supportsGenericResourceContract(envelope.contractVersion())
                 && envelope.capabilities().contains(ResourceAuthoringQuery.CAPABILITY)
                 && capabilitiesSupported(envelope.capabilities());
@@ -195,6 +209,16 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
             && ResourceAuthoringQuery.OPERATION.equals(envelope.operation()) && ResourceAuthoringQuery.TYPE.equals(envelope.payloadType());
     }
 
+    public void qaService(Supplier<QaService> service, Consumer<Runnable> primaryThread) {
+        qaService = Objects.requireNonNull(service, "QA service supplier is required");
+        qaThread = Objects.requireNonNull(primaryThread, "QA admission thread is required");
+    }
+
+    private static boolean isQa(ProtocolEnvelope<Map<String, Object>> envelope) {
+        return envelope != null && envelope.kind() == ProtocolEnvelope.Kind.REQUEST && envelope.body() instanceof ProtocolBody.ControlRequest
+            && QaQuery.OPERATION.equals(envelope.operation()) && QaQuery.TYPE.equals(envelope.payloadType());
+    }
+
     private boolean payloadTypeMatches(ProtocolEnvelope<Map<String, Object>> envelope) {
         if (!(envelope.body() instanceof ProtocolBody.ResourceRequest request)) {
             return false;
@@ -219,6 +243,15 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
                                       ProtocolEnvelope<Map<String, Object>> envelope) {
         if (!supports(envelope)) {
             return false;
+        }
+        if (isQa(envelope)) {
+            try {
+                QaQuery.decode((ProtocolBody.ControlRequest) envelope.body());
+                return ProtocolRequestAuthority.trustedClientId(connection, session) != null && connection.hasProtocolResourceAccess()
+                    && connection.hasNegotiatedFlowCapability(QaQuery.CAPABILITY.id().value()) && serverId.equals(envelope.serverId())
+                    && authorityEpoch.current() == envelope.authorityEpoch() && envelope.resource() == null
+                    && envelope.mutationId() == null && envelope.revision() == 0L && envelope.canonicalPayload() == null;
+            } catch (RuntimeException invalid) { return false; }
         }
         if (isResourceAuthoring(envelope)) {
             try {
@@ -274,6 +307,7 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
         if (!supports(envelope)) {
             return reject(ProtocolRejectionCode.UNSUPPORTED_GENERATION, "Protocol envelope operation is unsupported");
         }
+        if (isQa(envelope)) return handleQa(connection, session, envelope);
         if (isResourceAuthoring(envelope)) {
             if (!authorizeInternal(connection, session, envelope)) {
                 return reject(ProtocolRejectionCode.AUTHORIZATION_DENIED, "Resource authoring query is not authorized");
@@ -364,6 +398,65 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
             return reject(envelope.mutationId() == null ? ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE
                 : ProtocolRejectionCode.RESOURCE_MUTATION_PENDING, "Resource Status Is Unavailable. Retry The Original Request");
         }
+    }
+
+    private ProtocolEnvelopeDispatchResult handleQa(ConnectionInfo connection, Session session, ProtocolEnvelope<Map<String, Object>> envelope) {
+        if (!authorizeInternal(connection, session, envelope)) return reject(ProtocolRejectionCode.AUTHORIZATION_DENIED, "QA request is not authorized");
+        QaQuery query = QaQuery.decode((ProtocolBody.ControlRequest) envelope.body());
+        QaService service = qaService.get();
+        if (service == null) return reject(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE, "QA service is unavailable");
+        String processId = (String) service.describe().get("processId");
+        CompletableFuture<Map<String, Object>> admitted = new CompletableFuture<>();
+        AtomicBoolean live = new AtomicBoolean(true);
+        try {
+            qaThread.accept(() -> {
+                if (!live.get() || !authorizeInternal(connection, session, envelope)) {
+                    admitted.complete(Map.of("status", "error", "code", "QA_AUTHORITY_CHANGED", "message", "QA admission authority changed"));
+                    return;
+                }
+                try {
+                    if (qaService.get() != service) throw new IllegalStateException("The QA process changed before admission");
+                    CommandSender actor = ProtocolQaActor.create(connection, session, authorityEpoch, envelope.authorityEpoch());
+                    Map<String, Object> result;
+                    if (query.processId() != null && !query.processId().toString().equals(processId)) {
+                        result = Map.of("status", "error", "code", "QA_PROCESS_CHANGED", "message", "The original QA process ended. The run cannot be replayed safely");
+                    } else if (query.action() == QaQuery.Action.DESCRIBE) {
+                        result = query.operation().isEmpty() ? service.describe() : service.describe(query.operation());
+                    } else if (query.action() == QaQuery.Action.POLL) {
+                        result = service.poll(actor, query.runId(), query.input());
+                    } else {
+                        Map<String, Object> operation = service.describe(query.operation());
+                        if (query.action() == QaQuery.Action.INSPECT && !Boolean.TRUE.equals(operation.get("readOnly"))) {
+                            result = Map.of("status", "error", "code", "QA_OPERATION_MUTATES", "message", "This operation can execute graphs or change game state. Use QA Run with its own authorization");
+                        } else {
+                            Map<String, Object> input = new LinkedHashMap<>(query.input());
+                            input.put("requestId", query.runId().toString());
+                            result = service.submit(actor, query.operation(), input);
+                            if (result.containsKey("runId")) result = service.poll(actor, query.runId(), Map.of());
+                        }
+                    }
+                    admitted.complete(result);
+                } catch (RuntimeException failure) {
+                    admitted.complete(Map.of("status", "error", "code", failure instanceof IllegalArgumentException || failure instanceof ArithmeticException ? "QA_INVALID_ARGUMENT" : "QA_UNAVAILABLE",
+                        "message", failure.getMessage() == null ? "QA request failed" : failure.getMessage()));
+                }
+            });
+            Map<String, Object> values = new LinkedHashMap<>();
+            values.put("serverId", serverId.canonicalText());
+            values.put("authorityEpoch", Long.toString(envelope.authorityEpoch()));
+            values.put("processId", processId);
+            values.put("result", admitted.get(5L, TimeUnit.SECONDS));
+            return ProtocolEnvelopeDispatchResult.handled(new ProtocolEnvelope<>(ProtocolEnvelope.Kind.RESPONSE,
+                envelope.contractVersion(), UUID.randomUUID(), envelope.requestId(), envelope.correlationId(), envelope.traceId(),
+                serverId, null, 0L, envelope.authorityEpoch(), null, QaQuery.OPERATION, Set.of(QaQuery.CAPABILITY), QaQuery.TYPE,
+                null, null, false, null, null, null, null, null, 0L, ProtocolEnvelope.Status.OK, List.of(), Map.of(),
+                new ProtocolBody.ControlResponse(query.action().name().toLowerCase(Locale.ROOT), Map.copyOf(values))));
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            return reject(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE, "QA admission was interrupted. Inspect the original run ID before retrying");
+        } catch (Exception failure) {
+            return reject(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE, "QA admission was not confirmed. Inspect the original run ID before retrying");
+        } finally { live.set(false); }
     }
 
     public ProtocolEnvelopeDispatchResult handleOperator(ProtocolRequestAuthority.OperatorGrant grant,

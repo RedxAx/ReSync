@@ -57,6 +57,8 @@ public final class ProtocolRequestAuthority {
         if (!Bukkit.isPrimaryThread() || actor == null || !actor.hasPermission("resync.qa")) {
             return null;
         }
+        String client = ProtocolQaActor.identity(actor);
+        if (client != null) return client;
         if (actor instanceof Player player) {
             return OPERATOR_PREFIX + "player/" + player.getUniqueId();
         }

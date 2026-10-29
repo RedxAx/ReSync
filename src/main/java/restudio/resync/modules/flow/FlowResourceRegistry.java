@@ -2876,14 +2876,14 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             Map.of("catalogSource", adapter.catalogSource(), "authoritativeService", adapter.authoritativeService()));
     }
 
-    private <T> FlowOperationResult<T> unavailable(String typeId, String operation) {
-        return FlowOperationResult.failure("RESOURCE_AUTHORITY_UNAVAILABLE", "Resource authority is unavailable: " + typeId,
-            Map.of("resourceType", typeId != null ? typeId : "", "operation", operation));
-    }
-
     private String protocolOwner(ResourceRegistration registration) {
         return "builtin".equals(registration.owner()) && ReSyncResourceCatalog.byType(registration.adapter().descriptor().typeId()) != null
             ? CORE_GRAPH_OWNER.canonicalText() : registration.owner();
+    }
+
+    private <T> FlowOperationResult<T> unavailable(String typeId, String operation) {
+        return FlowOperationResult.failure("RESOURCE_AUTHORITY_UNAVAILABLE", "Resource authority is unavailable: " + typeId,
+            Map.of("resourceType", typeId != null ? typeId : "", "operation", operation));
     }
 
     private <T> FlowOperationResult<T> unsupported(String typeId, String operation) {

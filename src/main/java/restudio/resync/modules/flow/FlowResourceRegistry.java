@@ -81,11 +81,15 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
     private final AtomicReference<CoreGraphResourceAuthority> coreGraphAuthority;
     private AtomicReference<Supplier<NetworkCoreMutations>> networkCoreMutations = new AtomicReference<>();
     private final CoreResourceMutationBus coreMutationBus;
-    private Consumer<String> changeListener = ignored -> {
-    };
+    private Object publicationMonitor = new Object();
+    private Map<ServerResourceLocator, PublicationStamp> catalogPublications = new LinkedHashMap<>();
+    private Map<ServerResourceLocator, PublicationStamp> networkPublications = new LinkedHashMap<>();
+    private Map<ServerResourceLocator, PublicationStamp> clientPublications = new LinkedHashMap<>();
+    private AtomicReference<Consumer<String>> changeListener = new AtomicReference<>(ignored -> {
+    });
     private Consumer<Runnable> liveRefreshExecutor = Runnable::run;
-    private FlowResourceMutationListener mutationListener = FlowResourceMutationListener.NONE;
-    private FlowResourceCommitListener commitListener = FlowResourceCommitListener.NONE;
+    private AtomicReference<FlowResourceMutationListener> mutationListener = new AtomicReference<>(FlowResourceMutationListener.NONE);
+    private AtomicReference<FlowResourceCommitListener> commitListener = new AtomicReference<>(FlowResourceCommitListener.NONE);
     private FlowWorkspaceService workspaces;
     private volatile ExtensionRegistryActivation activation;
     private volatile String genericMutationAuthorityReason = "";
@@ -371,11 +375,6 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
         Objects.requireNonNull(resource, "Aggregate create resource is required");
         Objects.requireNonNull(mutationId, "Aggregate create mutation ID is required");
         if (isCoreGraphResource(resource)) {
-            long started = TemporaryLifecycleDiagnostics.start();
-            requireCoreGraphAuthority(resource, "publish committed create").publishCommitted(resource, mutationId);
-            TemporaryLifecycleDiagnostics.event("aggregate_create_primary_publication", started,
-                TemporaryLifecycleDiagnostics.identity(resource.serverId(), resource.resourceType().value() + ':' + resource.id(),
-                    mutationId, null, null, null, null, null));
             publishAggregateProjectMetadata(resource, mutationId);
             return;
         }
@@ -428,12 +427,9 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             throw new IllegalStateException("Project metadata is unavailable during aggregate create publication");
         }
         long refreshStarted = TemporaryLifecycleDiagnostics.start();
-        RefreshOutcome refresh = refreshAfterSave(adapter, current);
+        changeListener.get().accept(adapter.catalogSource());
         TemporaryLifecycleDiagnostics.event("aggregate_create_metadata_refresh", refreshStarted,
-            TemporaryLifecycleDiagnostics.with(identity, "outcome", refresh.succeeded() ? "refreshed" : "failed"));
-        if (!refresh.succeeded()) {
-            throw new IllegalStateException("Aggregate create project metadata publication failed: " + refresh.error());
-        }
+            TemporaryLifecycleDiagnostics.with(identity, "outcome", "published"));
         long publicationStarted = TemporaryLifecycleDiagnostics.start();
         RuntimeException publicationFailure = publishSessionSaved(null, adapter, current);
         TemporaryLifecycleDiagnostics.event("aggregate_create_metadata_publication", publicationStarted,
@@ -449,8 +445,11 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
     }
 
     public void setChangeListener(Consumer<String> changeListener) {
-        this.changeListener = changeListener != null ? changeListener : ignored -> {
-        };
+        synchronized (publicationMonitor) {
+            catalogPublications.clear();
+            this.changeListener.set(changeListener != null ? changeListener : ignored -> {
+            });
+        }
     }
 
     public void setLiveRefreshExecutor(Consumer<Runnable> liveRefreshExecutor) {
@@ -639,11 +638,78 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
     }
 
     public void setMutationListener(FlowResourceMutationListener mutationListener) {
-        this.mutationListener = mutationListener != null ? mutationListener : FlowResourceMutationListener.NONE;
+        synchronized (publicationMonitor) {
+            networkPublications.clear();
+            this.mutationListener.set(mutationListener != null ? mutationListener : FlowResourceMutationListener.NONE);
+        }
     }
 
     public void setCommitListener(FlowResourceCommitListener commitListener) {
-        this.commitListener = commitListener != null ? commitListener : FlowResourceCommitListener.NONE;
+        synchronized (publicationMonitor) {
+            clientPublications.clear();
+            this.commitListener.set(commitListener != null ? commitListener : FlowResourceCommitListener.NONE);
+        }
+    }
+
+    public void publishCommittedMutation(ServerResourceLocator resource, long epoch, FlowResourceMutationStamp stamp,
+                                         String payload) {
+        FlowResourceRegistry activeRegistry = activeRegistry();
+        if (activeRegistry != this) {
+            activeRegistry.publishCommittedMutation(resource, epoch, stamp, payload);
+            return;
+        }
+        Objects.requireNonNull(resource, "Committed resource locator is required");
+        Objects.requireNonNull(stamp, "Committed resource stamp is required");
+        ResourceRegistration registration = registration(resource.resourceType().value());
+        if (epoch < 1L || registration == null || isCoreGraphResource(resource)
+            || !resource.resourceType().value().equals(stamp.type()) || !resource.id().equals(stamp.id())
+            || !stamp.deleted() && (payload == null || payload.isBlank())) {
+            throw new IllegalArgumentException("Committed resource publication identity is invalid");
+        }
+        PublicationStamp publication = new PublicationStamp(epoch, stamp);
+        synchronized (publicationMonitor) {
+            if (commitListener.get() == FlowResourceCommitListener.NONE) {
+                throw new IllegalStateException("Committed resource publication subscribers are unavailable");
+            }
+            RuntimeException failure = publishOnce(catalogPublications, resource, publication,
+                () -> changeListener.get().accept(registration.adapter().catalogSource()));
+            RuntimeException networkFailure = publishOnce(networkPublications, resource, publication, () -> {
+                if (stamp.deleted()) mutationListener.get().deleted(stamp.type(), stamp.id());
+                else mutationListener.get().saved(stamp.type(), stamp.id(), payload);
+            });
+            if (networkFailure != null) failure = appendFailure(failure, networkFailure);
+            RuntimeException clientFailure = publishOnce(clientPublications, resource, publication, () -> {
+                if (stamp.deleted()) commitListener.get().deleted(stamp.type(), stamp.id());
+                else commitListener.get().saved(stamp.type(), stamp.id(), payload);
+            });
+            if (clientFailure != null) failure = appendFailure(failure, clientFailure);
+            if (failure != null) throw failure;
+        }
+    }
+
+    private RuntimeException publishOnce(Map<ServerResourceLocator, PublicationStamp> delivered,
+                                           ServerResourceLocator resource, PublicationStamp publication, Runnable action) {
+        try {
+            PublicationStamp current = delivered.get(resource);
+            if (current != null) {
+                if (current.epoch() > publication.epoch()
+                    || current.epoch() == publication.epoch() && current.stamp().revision() > publication.stamp().revision()) {
+                    return null;
+                }
+                if (current.epoch() == publication.epoch() && current.stamp().revision() == publication.stamp().revision()) {
+                    if (current.equals(publication)) return null;
+                    throw new IllegalStateException("Committed resource publication revision collision");
+                }
+            }
+            action.run();
+            delivered.put(resource, publication);
+            return null;
+        } catch (RuntimeException failure) {
+            return failure;
+        }
+    }
+
+    private record PublicationStamp(long epoch, FlowResourceMutationStamp stamp) {
     }
 
     public void setWorkspaceService(FlowWorkspaceService workspaces) {
@@ -981,7 +1047,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             failure = appendFailure(failure, exception);
         }
         try {
-            changeListener.accept(adapter.catalogSource());
+            changeListener.get().accept(adapter.catalogSource());
         } catch (RuntimeException exception) {
             failure = appendFailure(failure, exception);
         }
@@ -1556,6 +1622,10 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             coreMutationBus);
         copy.registrations.putAll(registrations);
         copy.networkCoreMutations = networkCoreMutations;
+        copy.publicationMonitor = publicationMonitor;
+        copy.catalogPublications = catalogPublications;
+        copy.networkPublications = networkPublications;
+        copy.clientPublications = clientPublications;
         copy.auditRecords.addAll(auditRecords);
         copy.changeListener = changeListener;
         copy.liveRefreshExecutor = liveRefreshExecutor;
@@ -1799,7 +1869,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
                         return;
                     }
                     try {
-                        changeListener.accept(adapter.catalogSource());
+                        changeListener.get().accept(adapter.catalogSource());
                     } catch (RuntimeException exception) {
                     }
                     notifySaved(adapter, latest);
@@ -1919,14 +1989,14 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
                     } else {
                         adapter.save(updated);
                     }
-                    RefreshOutcome refresh = refreshAfterSaveReliably(adapter, updated);
+                    RefreshOutcome refresh = refreshAfterSaveReliably(adapter, updated, !exact);
                     if (!refresh.succeeded()) {
                         if (!exact) {
                             rollbackEnabled(adapter, resourceId, previousEnabled);
                         }
                         throw new IllegalStateException("The live resource could not be refreshed: " + refresh.error());
                     }
-                    notifySaved(session, adapter, updated);
+                    if (!exact) notifySaved(session, adapter, updated);
                     return adapter.serialize(updated);
                 } catch (ResourceRevisionConflictException exception) {
                     if (exact || attempt == 2) {
@@ -1942,9 +2012,13 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
     }
 
     private RefreshOutcome refreshAfterSaveReliably(FlowResourceAdapter<Object> adapter, Object value) {
-        RefreshOutcome refresh = refreshAfterSave(adapter, value);
+        return refreshAfterSaveReliably(adapter, value, true);
+    }
+
+    private RefreshOutcome refreshAfterSaveReliably(FlowResourceAdapter<Object> adapter, Object value, boolean notify) {
+        RefreshOutcome refresh = refreshAfterSave(adapter, value, notify);
         for (int attempt = 1; attempt < 3 && !refresh.succeeded(); attempt++) {
-            refresh = refreshAfterSave(adapter, value);
+            refresh = refreshAfterSave(adapter, value, notify);
         }
         return refresh;
     }
@@ -2071,8 +2145,8 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             } else {
                 adapter.save(value);
             }
-            RefreshOutcome refresh = refreshAfterSave(adapter, value);
-            notifySaved(adapter, value);
+            RefreshOutcome refresh = refreshAfterSave(adapter, value, !exact);
+            if (!exact) notifySaved(adapter, value);
             return new FlowOperationResult<>(true, reference(registration, id, true), "", "",
                 mutationDetails(typeId, id, !existed, existed, false, adapter, refresh));
         } catch (FlowResourceAdapter.PreCommitRejection rejection) {
@@ -2158,8 +2232,8 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             } else {
                 adapter.save(copy);
             }
-            RefreshOutcome refresh = refreshAfterSave(adapter, copy);
-            notifySaved(adapter, copy);
+            RefreshOutcome refresh = refreshAfterSave(adapter, copy, !exact);
+            if (!exact) notifySaved(adapter, copy);
             return new FlowOperationResult<>(true, reference(registration, targetId, true), "", "",
                 mutationDetails(typeId, targetId, true, false, false, adapter, refresh));
         } catch (FlowResourceAdapter.PreCommitRejection rejection) {
@@ -2197,7 +2271,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             }
             String refreshError = "";
             try {
-                changeListener.accept(rawAdapter.catalogSource());
+                changeListener.get().accept(rawAdapter.catalogSource());
             } catch (RuntimeException exception) {
                 refreshError = failureMessage(exception);
             }
@@ -2410,8 +2484,8 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             } else {
                 deleteSerialized(adapter, id);
             }
-            RefreshOutcome refresh = refreshAfterDelete(adapter, id);
-            notifyDeleted(typeId, id);
+            RefreshOutcome refresh = refreshAfterDelete(adapter, id, !exact);
+            if (!exact) notifyDeleted(typeId, id);
             return new FlowOperationResult<>(true, reference(registration, id, false), "", "",
                 mutationDetails(typeId, id, false, false, true, adapter, refresh));
         } catch (FlowResourceAdapter.PreCommitRejection rejection) {
@@ -2558,7 +2632,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             failure = appendFailure(failure, exception);
         }
         try {
-            changeListener.accept(adapter.catalogSource());
+            changeListener.get().accept(adapter.catalogSource());
         } catch (RuntimeException exception) {
             failure = appendFailure(failure, exception);
         }
@@ -2899,6 +2973,10 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
     }
 
     private RefreshOutcome refreshAfterSave(FlowResourceAdapter<Object> adapter, Object value) {
+        return refreshAfterSave(adapter, value, true);
+    }
+
+    private RefreshOutcome refreshAfterSave(FlowResourceAdapter<Object> adapter, Object value, boolean notify) {
         String error = "";
         try {
             FlowResourceKey key = new FlowResourceKey(adapter.descriptor().typeId(), adapter.id(value));
@@ -2907,7 +2985,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             error = failureMessage(exception);
         }
         try {
-            changeListener.accept(adapter.catalogSource());
+            if (notify) changeListener.get().accept(adapter.catalogSource());
         } catch (RuntimeException exception) {
             error = appendError(error, failureMessage(exception));
         }
@@ -2915,6 +2993,10 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
     }
 
     private RefreshOutcome refreshAfterDelete(FlowResourceAdapter<?> adapter, String id) {
+        return refreshAfterDelete(adapter, id, true);
+    }
+
+    private RefreshOutcome refreshAfterDelete(FlowResourceAdapter<?> adapter, String id, boolean notify) {
         String error = "";
         try {
             FlowResourceKey key = new FlowResourceKey(adapter.descriptor().typeId(), id);
@@ -2923,7 +3005,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             error = failureMessage(exception);
         }
         try {
-            changeListener.accept(adapter.catalogSource());
+            if (notify) changeListener.get().accept(adapter.catalogSource());
         } catch (RuntimeException exception) {
             error = appendError(error, failureMessage(exception));
         }
@@ -2988,15 +3070,15 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             return;
         }
         try {
-            mutationListener.saved(type, resourceId, payload);
+            mutationListener.get().saved(type, resourceId, payload);
         } catch (RuntimeException exception) {
             Log.warn("Publish ReSync resource change failed: " + failureMessage(exception));
         }
         try {
             if (session != null) {
-                commitListener.saved(session, type, resourceId, payload);
+                commitListener.get().saved(session, type, resourceId, payload);
             } else {
-                commitListener.saved(type, resourceId, payload);
+                commitListener.get().saved(type, resourceId, payload);
             }
         } catch (RuntimeException exception) {
             Log.warn("Broadcast ReSync resource change failed: " + failureMessage(exception));
@@ -3017,16 +3099,16 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
         }
         RuntimeException failure = null;
         try {
-            mutationListener.saved(type, resourceId, payload);
+            mutationListener.get().saved(type, resourceId, payload);
         } catch (RuntimeException exception) {
             Log.warn("Publish ReSync resource change failed: " + failureMessage(exception));
             failure = appendFailure(failure, exception);
         }
         try {
             if (session != null) {
-                commitListener.saved(session, type, resourceId, payload);
+                commitListener.get().saved(session, type, resourceId, payload);
             } else {
-                commitListener.saved(type, resourceId, payload);
+                commitListener.get().saved(type, resourceId, payload);
             }
         } catch (RuntimeException exception) {
             Log.warn("Broadcast ReSync resource change failed: " + failureMessage(exception));
@@ -3041,15 +3123,15 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
 
     void notifyDeleted(Session session, String typeId, String resourceId) {
         try {
-            mutationListener.deleted(typeId, resourceId);
+            mutationListener.get().deleted(typeId, resourceId);
         } catch (RuntimeException exception) {
             Log.warn("Publish ReSync resource deletion failed: " + failureMessage(exception));
         }
         try {
             if (session != null) {
-                commitListener.deleted(session, typeId, resourceId);
+                commitListener.get().deleted(session, typeId, resourceId);
             } else {
-                commitListener.deleted(typeId, resourceId);
+                commitListener.get().deleted(typeId, resourceId);
             }
         } catch (RuntimeException exception) {
             Log.warn("Broadcast ReSync resource deletion failed: " + failureMessage(exception));
@@ -3059,16 +3141,16 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
     private RuntimeException publishSessionDeleted(Session session, String typeId, String resourceId) {
         RuntimeException failure = null;
         try {
-            mutationListener.deleted(typeId, resourceId);
+            mutationListener.get().deleted(typeId, resourceId);
         } catch (RuntimeException exception) {
             Log.warn("Publish ReSync resource deletion failed: " + failureMessage(exception));
             failure = appendFailure(failure, exception);
         }
         try {
             if (session != null) {
-                commitListener.deleted(session, typeId, resourceId);
+                commitListener.get().deleted(session, typeId, resourceId);
             } else {
-                commitListener.deleted(typeId, resourceId);
+                commitListener.get().deleted(typeId, resourceId);
             }
         } catch (RuntimeException exception) {
             Log.warn("Broadcast ReSync resource deletion failed: " + failureMessage(exception));

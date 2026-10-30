@@ -119,17 +119,24 @@ public final class FlowCollaborationService implements FlowResourceCommitListene
     }
 
     public void publishCoreMutation(CoreResourceMutationTransition transition) {
-        String json = coreResourcePayload(transition);
+        sendResourceEvent(transition.deleted(), coreResourcePayload(transition));
+    }
+
+    private void sendResourceEvent(boolean deleted, String json) {
+        RuntimeException failure = null;
         for (Session session : sessions) {
             if (!supports(session, "resource_events")) {
                 continue;
             }
-            if (transition.deleted()) {
-                sender.sendResourceDeleted(session, json);
-            } else {
-                sender.sendResourceChanged(session, json);
+            try {
+                if (deleted) sender.sendResourceDeleted(session, json);
+                else sender.sendResourceChanged(session, json);
+            } catch (RuntimeException exception) {
+                if (failure == null) failure = exception;
+                else if (failure != exception) failure.addSuppressed(exception);
             }
         }
+        if (failure != null) throw failure;
     }
 
     static CoreResourceEvent coreResourceEvent(CoreResourceMutationTransition transition) {
@@ -232,20 +239,12 @@ public final class FlowCollaborationService implements FlowResourceCommitListene
         ResourceEvent event = new ResourceEvent(safe(type, 64), safe(resourceId, 256), payload != null ? payload : "",
             source != null ? source.getSessionId() : "", source != null ? source.getCollaborationIdentity() : null, System.currentTimeMillis());
         String json = gson.toJson(event);
-        for (Session session : sessions) {
-            if (!supports(session, "resource_events")) {
-                continue;
-            }
-            if (deleted) {
-                sender.sendResourceDeleted(session, json);
-            } else {
-                sender.sendResourceChanged(session, json);
-            }
-        }
+        sendResourceEvent(deleted, json);
     }
 
     private boolean supports(Session session, String capability) {
-        return session != null && session.getConnection().getClientCapabilities().contains(capability);
+        return session != null && session.getConnection() != null && session.getConnection().isOpen()
+            && session.getConnection().getClientCapabilities().contains(capability);
     }
 
     private String safe(String value, int limit) {

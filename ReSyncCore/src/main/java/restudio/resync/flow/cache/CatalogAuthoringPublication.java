@@ -8,6 +8,7 @@ import restudio.resync.flow.catalog.CatalogSnapshot;
 import restudio.resync.flow.catalog.CatalogVersion;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.CatalogBinding;
+import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.IdentitySupport;
 import restudio.resync.flow.identity.OwnerId;
@@ -46,6 +47,7 @@ public final class CatalogAuthoringPublication {
     private final Set<ContractRef<CapabilityId>> advertisedEditCapabilities;
     private final Map<String, Object> unknown;
     private final boolean compatible;
+    private transient volatile ContentHash checksum;
 
     public CatalogAuthoringPublication(CatalogBinding binding, CatalogVersion contractVersion,
                                       CatalogProjectionVersion projectionVersion,
@@ -279,6 +281,15 @@ public final class CatalogAuthoringPublication {
 
     public Map<String, Object> unknown() {
         return unknown;
+    }
+
+    ContentHash checksum() {
+        ContentHash current = checksum;
+        if (current != null) return current;
+        synchronized (this) {
+            if (checksum == null) checksum = CatalogCachePublicationCodec.computeAuthoringChecksum(this);
+            return checksum;
+        }
     }
 
     @Override

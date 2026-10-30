@@ -149,9 +149,56 @@ public class FlowStorage {
     private FlowGraphValidator graphValidator;
     private Function<FlowGraph, FlowGraphValidationResult> graphValidationFunction;
     private Consumer<GraphChange> graphChangeListener;
-    private volatile Consumer<String> typedCommandGraphChangeListener;
+    private volatile Consumer<GraphChange> typedCommandGraphChangeListener;
     private long typedCommandGraphChangeListenerGeneration;
     private final Set<TypedCommandRefreshProof> typedCommandRefreshProofs = new LinkedHashSet<>();
+    private CommandIndex commandIndex;
+    private CommandChanges commandChanges;
+    private long commandIndexGeneration;
+
+    private static final class CommandChanges {
+        private final AssetTransactionCoordinator coordinator;
+        private final Map<String, Long> pending = new LinkedHashMap<>();
+        private AssetTransactionCoordinator.ListenerRegistration registration;
+        private long sequence = -1L;
+        private long generation;
+
+        private CommandChanges(AssetTransactionCoordinator coordinator) {
+            this.coordinator = coordinator;
+        }
+
+        private synchronized void committed(AssetTransactionCoordinator.TransactionResult result) {
+            if (sequence >= 0L && result.rootSequence() != sequence + 1L) generation++;
+            result.states().keySet().stream().filter(key -> "command".equals(key.type()))
+                .forEach(key -> pending.put(key.id(), result.rootSequence()));
+            sequence = result.rootSequence();
+        }
+    }
+
+    private static final class CommandIndex {
+        private final AssetTransactionCoordinator coordinator;
+        private final long generation;
+        private final long changeGeneration;
+        private final long incarnation;
+        private final Map<String, CommandResource> resources = new LinkedHashMap<>();
+        private final Map<String, TypedCommandGraphAdapter.Rejection> failures = new LinkedHashMap<>();
+        private final Map<String, Set<String>> labels = new LinkedHashMap<>();
+        private final Set<String> collisions = new LinkedHashSet<>();
+        private long sequence;
+
+        private CommandIndex(AssetTransactionCoordinator coordinator, long generation, long changeGeneration, long incarnation) {
+            this.coordinator = coordinator;
+            this.generation = generation;
+            this.changeGeneration = changeGeneration;
+            this.incarnation = incarnation;
+        }
+    }
+
+    public record CommandResource(String id, RuntimeObservation observation,
+                                   AssetTransactionCoordinator.CommittedAsset stamp,
+                                   CoreGraphStorageBoundary.Decoded source,
+                                   TypedCommandGraphAdapter.CommandBinding binding) {
+    }
 
     private enum PersistenceState {
         OPEN,
@@ -577,8 +624,16 @@ public class FlowStorage {
             || !decoded.envelope().assetMutationId().equals(stamp.mutationId().value())) {
             throw new IOException("Core graph live state diverged from the shared asset coordinator: " + type + ':' + id);
         }
-        long bytes = Math.multiplyExact((long) source.length, 4L);
+        retainCoreGraph(coordinator, key, stamp, decoded, source.length);
+        return Optional.of(decoded);
+    }
+
+    private void retainCoreGraph(AssetTransactionCoordinator coordinator, AssetTransactionCoordinator.AssetKey key,
+                                 AssetTransactionCoordinator.CommittedAsset stamp,
+                                 CoreGraphStorageBoundary.Decoded decoded, int length) {
+        long bytes = Math.multiplyExact((long) length, 4L);
         synchronized (coreGraphs) {
+            removeResidentCoreGraph(key);
             if (bytes <= 32L * 1024 * 1024) {
                 coreGraphs.put(key, new ResidentCoreGraph(coordinator, persistenceGeneration, stamp, decoded, null, bytes));
                 coreGraphBytes += bytes;
@@ -587,7 +642,6 @@ public class FlowStorage {
                 }
             }
         }
-        return Optional.of(decoded);
     }
 
     public synchronized Optional<LegacyCoreRecoverySource> coordinatedRawGraphSource(ServerResourceLocator resource) {
@@ -1306,7 +1360,7 @@ public class FlowStorage {
         }
         if (typedCommandGraphChangeListener != null) {
             try {
-                typedCommandGraphChangeListener.accept(safeId);
+                typedCommandGraphChangeListener.accept(new GraphChange(type, safeId));
             } catch (Throwable failure) {
                 Log.error("Typed command graph post-commit listener failed for " + safeId, failure);
                 IllegalStateException typedFailure = new IllegalStateException(
@@ -1509,6 +1563,13 @@ public class FlowStorage {
                     }
                     metadataIdentity = committedMetadata;
                 }
+                AssetTransactionCoordinator.CommittedAsset stamp = coordinator.committedAsset(assetKey(type, safeId))
+                    .orElseThrow(() -> new IOException("Committed Core graph identity is missing"));
+                if (!saved.equals(stamp.state()) || !mutationId.toString().equals(stamp.mutationId().value())
+                    || !file.toAbsolutePath().normalize().equals(stamp.path())) {
+                    throw new IOException("Committed Core graph identity changed during publication");
+                }
+                retainCoreGraph(coordinator, assetKey(type, safeId), stamp, primary, encoded.length);
                 committed = new CoreSaveResult(primary, metadataIdentity,
                     createOnly ? aggregateMetadataJson : metadataJson, transaction.replay());
             } catch (IOException exception) {
@@ -2937,6 +2998,10 @@ public class FlowStorage {
     }
 
     public void setTypedCommandGraphChangeListener(Consumer<String> listener) {
+        setTypedCommandResourceChangeListener(listener == null ? null : change -> listener.accept(change.id()));
+    }
+
+    public void setTypedCommandResourceChangeListener(Consumer<GraphChange> listener) {
         synchronized (typedCommandRefreshProofs) {
             typedCommandRefreshProofs.clear();
             typedCommandGraphChangeListener = listener;
@@ -3242,7 +3307,7 @@ public class FlowStorage {
                 Log.error("Flow graph post-commit listener failed for " + graphId, failure);
             }
         }
-        Consumer<String> typedCommandListener;
+        Consumer<GraphChange> typedCommandListener;
         long typedCommandListenerGeneration;
         synchronized (typedCommandRefreshProofs) {
             typedCommandListener = typedCommandGraphChangeListener;
@@ -3251,7 +3316,7 @@ public class FlowStorage {
         }
         if (typedCommandListener != null) {
             try {
-                typedCommandListener.accept(graphId == null ? "" : graphId);
+                typedCommandListener.accept(new GraphChange(graphType, graphId));
                 typedCommandNotified = true;
                 retainTypedCommandRefreshProof(refreshProof, typedCommandListenerGeneration);
             } catch (Throwable failure) {
@@ -4938,6 +5003,11 @@ public class FlowStorage {
 
     public synchronized TypedCommandGraphAdapter.Snapshot typedCommandGraphSnapshot() {
         try (AssetPersistenceGate.MutationLease ignored = requirePersistenceReadOpen()) {
+            if (hasCoreGraphAuthority()) {
+                CommandIndex index = committedCommandIndex();
+                return TypedCommandGraphAdapter.indexBindings(index.resources.values().stream()
+                    .map(CommandResource::binding).toList(), index.failures.values());
+            }
             List<TypedCommandGraphAdapter.CommandBinding> bindings = new ArrayList<>();
             List<TypedCommandGraphAdapter.Rejection> failures = new ArrayList<>();
             for (String graphId : listGraphIds("command")) {
@@ -4953,6 +5023,158 @@ public class FlowStorage {
                 }
             }
             return TypedCommandGraphAdapter.indexBindings(bindings, failures);
+        }
+    }
+
+    public synchronized CommandResource readCommittedCommand(String id) {
+        try (AssetPersistenceGate.MutationLease ignored = requirePersistenceReadOpen()) {
+            CommandIndex index = committedCommandIndex();
+            TypedCommandGraphAdapter.Rejection failure = index.failures.get(id);
+            if (failure != null) throw new IllegalStateException(failure.detail());
+            CommandResource current = index.resources.get(id);
+            if (current != null && current.binding().enabled() && current.binding().labels().stream()
+                .anyMatch(label -> index.labels.getOrDefault(label, Set.of()).size() > 1)) {
+                throw new IllegalStateException("The command label is claimed by more than one enabled typed command graph");
+            }
+            if (current != null) return current;
+            RuntimeObservation observation = new RuntimeObservation(this, persistenceGeneration, index.coordinator, index.sequence);
+            AssetTransactionCoordinator.CommittedAsset stamp = index.coordinator.committedAsset(assetKey("command", id)).orElse(null);
+            if (stamp != null && stamp.state() instanceof AssetTransactionCoordinator.Live) {
+                throw new IllegalStateException("Committed command index changed during admission");
+            }
+            return new CommandResource(id, observation, stamp, null, null);
+        }
+    }
+
+    public synchronized long commandIndexGeneration() {
+        return committedCommandIndex().incarnation;
+    }
+
+    public record CommandRecovery(long generation, long sequence, Set<String> ids) {
+        public CommandRecovery { ids = Set.copyOf(ids); }
+    }
+
+    public synchronized CommandRecovery commandRecovery() {
+        CommandIndex index = committedCommandIndex();
+        return new CommandRecovery(index.incarnation, index.sequence, index.collisions);
+    }
+
+    public synchronized void commandRecoveryComplete(CommandRecovery recovery) {
+        CommandIndex index = committedCommandIndex();
+        if (index.incarnation == recovery.generation() && index.sequence == recovery.sequence()) {
+            index.collisions.removeAll(recovery.ids());
+        }
+    }
+
+    public synchronized boolean commandRefreshRequired(String id, long generation) {
+        CommandIndex index = committedCommandIndex();
+        CommandResource current = index.resources.get(id);
+        return index.incarnation != generation || index.collisions.contains(id)
+            || current != null && current.binding().enabled() && current.binding().labels().stream()
+                .anyMatch(label -> index.labels.getOrDefault(label, Set.of()).size() > 1);
+    }
+
+    public boolean isCommittedCommandCurrent(CommandResource resource) {
+        if (resource == null) return false;
+        RuntimeObservation observation = resource.observation();
+        if (observation == null || observation.owner() != this || persistenceTransition
+            || persistenceGeneration != observation.generation() || persistenceState != PersistenceState.OPEN
+            || !assetsGate.isOpen() || assetTransactions != observation.coordinator()) return false;
+        try {
+            boolean matches = Objects.equals(resource.stamp(), observation.coordinator()
+                .committedAsset(assetKey("command", resource.id())).orElse(null));
+            return matches && !persistenceTransition && persistenceGeneration == observation.generation()
+                && persistenceState == PersistenceState.OPEN && assetsGate.isOpen()
+                && assetTransactions == observation.coordinator();
+        } catch (IllegalStateException closed) {
+            return false;
+        }
+    }
+
+    private CommandIndex committedCommandIndex() {
+        AssetTransactionCoordinator coordinator = requireAssetTransactions();
+        CommandChanges changes = commandChanges;
+        if (changes == null || changes.coordinator != coordinator) {
+            if (changes != null) changes.registration.close();
+            changes = new CommandChanges(coordinator);
+            changes.registration = coordinator.addListener(changes::committed);
+            synchronized (changes) {
+                if (changes.sequence < 0L) changes.sequence = coordinator.committedSequence();
+            }
+            commandChanges = changes;
+            commandIndex = null;
+        }
+        for (int attempt = 0; attempt < 3; attempt++) {
+            long generation = persistenceGeneration;
+            AssetTransactionCoordinator.Snapshot snapshot = coordinator.read(Function.identity());
+            Map<String, Long> pending;
+            long changeGeneration;
+            long sequence;
+            synchronized (changes) {
+                pending = new LinkedHashMap<>(changes.pending);
+                changeGeneration = changes.generation;
+                sequence = changes.sequence;
+            }
+            CommandIndex index = commandIndex;
+            boolean cold = index == null || index.coordinator != coordinator || index.generation != generation
+                || index.changeGeneration != changeGeneration || index.sequence != snapshot.rootSequence()
+                    && sequence != snapshot.rootSequence();
+            if (cold) {
+                index = new CommandIndex(coordinator, generation, changeGeneration, ++commandIndexGeneration);
+                for (String id : listGraphIds("command")) refreshCommandIndex(index, id, snapshot);
+            } else if (index.sequence != snapshot.rootSequence()) {
+                for (Map.Entry<String, Long> change : pending.entrySet()) {
+                    if (change.getValue() > index.sequence && change.getValue() <= snapshot.rootSequence()) {
+                        refreshCommandIndex(index, change.getKey(), snapshot);
+                    }
+                }
+            }
+            if (coordinator == assetTransactions && generation == persistenceGeneration
+                && coordinator.committedSequence() == snapshot.rootSequence()) {
+                index.sequence = snapshot.rootSequence();
+                commandIndex = index;
+                synchronized (changes) {
+                    for (Map.Entry<String, Long> change : pending.entrySet()) {
+                        if (change.getValue() <= snapshot.rootSequence()) changes.pending.remove(change.getKey(), change.getValue());
+                    }
+                }
+                return index;
+            }
+            commandIndex = null;
+        }
+        throw new IllegalStateException("Command index authority changed during admission");
+    }
+
+    private void refreshCommandIndex(CommandIndex index, String id, AssetTransactionCoordinator.Snapshot snapshot) {
+        CommandResource previous = index.resources.remove(id);
+        if (previous != null && previous.binding().enabled()) {
+            for (String label : previous.binding().labels()) {
+                Set<String> owners = index.labels.get(label);
+                if (owners != null) {
+                    if (owners.size() > 1) index.collisions.addAll(owners);
+                    owners.remove(id);
+                    if (owners.isEmpty()) index.labels.remove(label);
+                }
+            }
+        }
+        index.failures.remove(id);
+        if (!(snapshot.state(assetKey("command", id)).orElse(null) instanceof AssetTransactionCoordinator.Live)) return;
+        try {
+            CoreGraphStorageBoundary.Decoded source = getCoreGraph("command", id)
+                .orElseThrow(() -> new IllegalStateException("Committed command source is unavailable"));
+            TypedCommandGraphAdapter.CommandBinding binding = TypedCommandGraphAdapter.read(source.graphDocument(),
+                source.envelope().assetActivationState() == ResourceActivationState.ACTIVE);
+            RuntimeObservation observation = new RuntimeObservation(this, index.generation, index.coordinator, snapshot.rootSequence());
+            AssetTransactionCoordinator.CommittedAsset stamp = index.coordinator.committedAsset(assetKey("command", id)).orElseThrow();
+            CommandResource admitted = new CommandResource(id, observation, stamp, source, binding);
+            if (!isCommittedCommandCurrent(admitted)) throw new IllegalStateException("Committed command authority changed");
+            index.resources.put(id, admitted);
+            if (binding.enabled()) {
+                binding.labels().forEach(label -> index.labels.computeIfAbsent(label, ignored -> new LinkedHashSet<>()).add(id));
+            }
+        } catch (RuntimeException invalid) {
+            index.failures.put(id, new TypedCommandGraphAdapter.Rejection(id, "", "COMMAND_GRAPH_UNAVAILABLE",
+                invalid.getMessage() == null ? "The typed command header could not be loaded" : invalid.getMessage()));
         }
     }
 
@@ -5418,6 +5640,7 @@ public class FlowStorage {
     }
 
     public synchronized void clearCache() {
+        commandIndex = null;
         persistenceGeneration++;
         coreMetadata = null;
         synchronized (coreGraphs) {
@@ -5803,6 +6026,15 @@ public class FlowStorage {
     }
 
     private void ensureCommandLabelAvailable(TypedCommandGraphAdapter.CommandBinding candidate, String candidateId) {
+        if (hasCoreGraphAuthority()) {
+            CommandIndex index = committedCommandIndex();
+            for (String label : candidate.labels()) {
+                if (index.labels.getOrDefault(label, Set.of()).stream().anyMatch(id -> !candidateId.equals(id))) {
+                    throw new IllegalArgumentException("The command label is claimed by more than one enabled typed command graph: " + label);
+                }
+            }
+            return;
+        }
         List<TypedCommandGraphAdapter.CommandBinding> bindings = new ArrayList<>();
         List<TypedCommandGraphAdapter.Rejection> failures = new ArrayList<>();
         for (String graphId : listGraphIds("command")) {

@@ -2,6 +2,8 @@ package restudio.resync.modules.flow;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.google.gson.TypeAdapter;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonWriter;
@@ -924,11 +926,11 @@ public class FlowPacketSender {
     }
 
     public void sendResourceChanged(Session session, String json) {
-        sendJsonPacket(session, ReSyncProtocolContract.FLOW_PACKET_RESOURCE_CHANGED, json, "RESOURCE_EVENT_TOO_LARGE", "Resource event exceeds maximum size");
+        sendJsonPacket(session, ReSyncProtocolContract.FLOW_PACKET_RESOURCE_CHANGED, json, "RESOURCE_EVENT_TOO_LARGE", "Resource event exceeds maximum size", true);
     }
 
     public void sendResourceDeleted(Session session, String json) {
-        sendJsonPacket(session, ReSyncProtocolContract.FLOW_PACKET_RESOURCE_DELETED, json, "RESOURCE_EVENT_TOO_LARGE", "Resource event exceeds maximum size");
+        sendJsonPacket(session, ReSyncProtocolContract.FLOW_PACKET_RESOURCE_DELETED, json, "RESOURCE_EVENT_TOO_LARGE", "Resource event exceeds maximum size", true);
     }
 
     public void sendWorkspaceSnapshot(Session session, String json) {
@@ -949,26 +951,51 @@ public class FlowPacketSender {
     }
 
     public void sendWorkspaceResync(Session session, String json) {
-        sendJsonPacket(session, ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_RESYNC, json, "WORKSPACE_TOO_LARGE", "Workspace resync exceeds maximum size");
+        sendJsonPacket(session, ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_RESYNC, json, "WORKSPACE_TOO_LARGE", "Workspace resync exceeds maximum size", true);
     }
 
     private void sendJsonPacket(Session session, byte packetId, String json, String errorCode, String errorMessage) {
+        sendJsonPacket(session, packetId, json, errorCode, errorMessage, false);
+    }
+
+    private void sendJsonPacket(Session session, byte packetId, String json, String errorCode, String errorMessage,
+                                  boolean publication) {
         String outboundJson;
         try {
             outboundJson = requiredAuthorityEpoch().withCurrentEpoch(json);
         } catch (RuntimeException exception) {
             sendError(session, errorCode, errorMessage);
+            if (publication) throw new IllegalStateException(errorMessage, exception);
             return;
         }
         byte[] jsonBytes = (outboundJson == null ? "" : outboundJson).getBytes(StandardCharsets.UTF_8);
+        if (jsonBytes.length > MAX_PACKET_SIZE && publication
+            && (packetId == ReSyncProtocolContract.FLOW_PACKET_RESOURCE_CHANGED
+                || packetId == ReSyncProtocolContract.FLOW_PACKET_RESOURCE_DELETED)) {
+            JsonObject source = JsonParser.parseString(outboundJson).getAsJsonObject();
+            JsonObject invalidation = new JsonObject();
+            for (String key : List.of("type", "resourceId", "authorityEpoch", "authorSessionId", "changedAt")) {
+                if (source.has(key)) invalidation.add(key, source.get(key));
+            }
+            invalidation.addProperty("payload", "");
+            invalidation.addProperty("invalidation", true);
+            jsonBytes = invalidation.toString().getBytes(StandardCharsets.UTF_8);
+        }
         if (jsonBytes.length > MAX_PACKET_SIZE) {
             sendError(session, errorCode, errorMessage);
+            if (publication) throw new IllegalStateException(errorMessage);
             return;
         }
         ByteBuffer buffer = ByteBuffer.allocate(1 + jsonBytes.length);
         buffer.put(packetId);
         buffer.put(jsonBytes);
-        sendRaw(session, buffer.array(), false);
+        if (publication) {
+            if (!sendRawAcknowledged(session, buffer.array(), false)) {
+                throw new IllegalStateException("Resource publication transport admission failed");
+            }
+        } else {
+            sendRaw(session, buffer.array(), false);
+        }
     }
 
     private void sendIdAck(Session session, byte packetId, String id) {
@@ -1035,6 +1062,9 @@ public class FlowPacketSender {
     }
 
     public void sendRaw(Session session, byte[] payload, boolean compress) {
+        if (session != null && session.getConnection() != null && !session.getConnection().isOpen()) {
+            return;
+        }
         sendRawAcknowledged(session, payload, compress);
     }
 
@@ -1048,8 +1078,17 @@ public class FlowPacketSender {
             DataMessage msg = new DataMessage();
             msg.setChannel(channelId);
             msg.setPayload(payload);
-            codec.sendMessage(session.getConnection().getFrameSender(), msg, channelId, compress);
-            return true;
+            byte[] frame = codec.encodeFrame(msg, channelId, compress);
+            FrameSender.SendResult result = session.getConnection().getFrameSender().trySend(frame);
+            if (result != FrameSender.SendResult.ACCEPTED) {
+                session.getConnection().setState(ConnectionState.CLOSING);
+                boolean pressured = result == FrameSender.SendResult.BACKPRESSURED;
+                session.getConnection().getFrameSender().close(pressured ? 1013 : 1011,
+                    pressured ? "ReSync Output Queue Full" : "ReSync Output Unavailable");
+            }
+            CatalogFrameSendResult admission = catalogFrameSendResult(result);
+            publishCatalogFrameSendResult(admission);
+            return admission.accepted();
         } catch (RuntimeException exception) {
             recordCatalogPublicationSendFailure("CATALOG_PUBLICATION.SEND_FAILED");
             return false;

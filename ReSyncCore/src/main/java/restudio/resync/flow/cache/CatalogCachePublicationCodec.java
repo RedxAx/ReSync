@@ -51,7 +51,10 @@ public final class CatalogCachePublicationCodec implements CanonicalCodec<Catalo
     }
 
     public static ContentHash authoringPublicationChecksum(CatalogAuthoringPublication publication) {
-        Objects.requireNonNull(publication, "Authoring publication is required");
+        return Objects.requireNonNull(publication, "Authoring publication is required").checksum();
+    }
+
+    static ContentHash computeAuthoringChecksum(CatalogAuthoringPublication publication) {
         byte[] canonical = DEFAULT_AUTHORING_CODEC.encodeBytes(publication);
         return new ContentHash(CanonicalHash.sha256(AUTHORING_PUBLICATION_HASH_DOMAIN, canonical));
     }

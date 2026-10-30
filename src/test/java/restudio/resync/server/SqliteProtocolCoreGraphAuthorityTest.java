@@ -259,6 +259,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
     void routesFunctionSourceThroughTheSameCoreAuthority(@TempDir Path directory) {
         FlowStorage storage = storage(directory);
         FlowResourceRegistry registry = new FlowResourceRegistry();
+        registry.addCoreMutationListener(transition -> { });
         ServerResourceLocator resource = resource("function", "core-function");
         UUID mutationId = UUID.fromString("77777777-7777-4777-8777-777777777777");
         CoreGraphStorageBoundary boundary = new CoreGraphStorageBoundary();
@@ -413,7 +414,8 @@ class SqliteProtocolCoreGraphAuthorityTest {
         try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory,
             new FlowStorageCoreGraphResourceAuthority(storage, SERVER))) {
             ProtocolEnvelopeDispatchResult result = mutate(authority, request);
-            assertTrue(result.handled(), result.code() + ": " + result.message());
+            assertFalse(result.handled());
+            assertEquals("RESOURCE_MUTATION_PENDING", result.code());
             assertEquals(1L, authority.load(resource).revision());
             ProtocolEnvelopeDispatchResult blocked = mutate(authority, next);
             assertFalse(blocked.handled());
@@ -450,6 +452,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
     void duplicatesCoreGraphsOntoANewResource(@TempDir Path directory) {
         FlowStorage storage = storage(directory);
         FlowResourceRegistry registry = new FlowResourceRegistry();
+        registry.addCoreMutationListener(transition -> { });
         ServerResourceLocator source = resource("flow", "core-source");
         ServerResourceLocator target = resource("flow", "core-copy");
         UUID createMutation = UUID.fromString("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
@@ -479,6 +482,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
     void duplicatesCoreFunctionSourcesOntoANewResource(@TempDir Path directory) {
         FlowStorage storage = storage(directory);
         FlowResourceRegistry registry = new FlowResourceRegistry();
+        registry.addCoreMutationListener(transition -> { });
         ServerResourceLocator source = resource("function", "core-function-source");
         ServerResourceLocator target = resource("function", "core-function-copy");
         UUID createMutation = UUID.fromString("cccccccc-cccc-4ccc-8ccc-cccccccccccc");

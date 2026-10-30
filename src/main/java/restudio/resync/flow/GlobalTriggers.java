@@ -12,6 +12,7 @@ import org.bukkit.event.Listener;
 import org.bukkit.plugin.java.JavaPlugin;
 import restudio.flow.data.FlowGraph;
 import restudio.resync.flow.graph.GraphDocument;
+import restudio.resync.flow.catalog.CatalogRuntimeActivation;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.runtime.RuntimeExecutionContext;
 import restudio.resync.Log;
@@ -25,7 +26,6 @@ import restudio.resync.flow.identity.CorrelationId;
 import restudio.resync.text.ReTextService;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
@@ -33,10 +33,12 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 public class GlobalTriggers implements Listener {
     private final JavaPlugin plugin;
@@ -48,9 +50,20 @@ public class GlobalTriggers implements Listener {
     private final Consumer<Runnable> primaryRefresh;
     private SystemEventListener systemEventListener;
     private volatile boolean runtimeBindingsActive;
-    private volatile Map<String, CommandTrigger> commandTriggers = Map.of();
+    private volatile Map<String, CommandTrigger> commandTriggers = new ConcurrentHashMap<>();
     private final Map<String, RuntimeFlowCommand> runtimeCommands = new ConcurrentHashMap<>();
+    private long commandGeneration;
+    private long commandStorageGeneration = -1L;
+    private boolean commandIndexReady;
+    private Supplier<CommandAuthority> commandAuthority = () -> null;
+
+    public record CommandAuthority(long epoch, CatalogRuntimeActivation.ActivationRecord activation) {
+    }
+
     private static class CommandTrigger {
+        private final TypedCommandGraphAdapter.CommandBinding binding;
+        private final FlowStorage.CommandResource resource;
+        private final CommandAuthority authority;
         private final String bindingId;
         private final String flowId;
         private final String startNode;
@@ -59,25 +72,27 @@ public class GlobalTriggers implements Listener {
         private final List<String> subcommands;
         private final List<List<String>> commandPaths;
         private final boolean structured;
-        private final boolean enabled;
         private final String permission;
         private final String permissionMessage;
         private final String description;
         private final String usage;
-        private final Map<String, Object> metadata;
         private final FlowGraph graph;
         private final CoreGraphStorageBoundary.Decoded source;
 
-        private CommandTrigger(TypedCommandGraphAdapter.CommandBinding binding, CoreGraphStorageBoundary.Decoded source) {
-            this(binding, null, Objects.requireNonNull(source, "Committed Command Source Is Required"));
+        private CommandTrigger(TypedCommandGraphAdapter.CommandBinding binding, FlowGraph graph) {
+            this(binding, Objects.requireNonNull(graph, "Legacy Command Fixture Is Required"), null, null, null);
         }
 
-        private CommandTrigger(TypedCommandGraphAdapter.CommandBinding binding, FlowGraph graph) {
-            this(binding, Objects.requireNonNull(graph, "Legacy Command Fixture Is Required"), null);
+        private CommandTrigger(FlowStorage.CommandResource resource, CommandAuthority authority) {
+            this(resource.binding(), null, resource.source(), resource, authority);
         }
 
         private CommandTrigger(TypedCommandGraphAdapter.CommandBinding binding, FlowGraph graph,
-                               CoreGraphStorageBoundary.Decoded source) {
+                               CoreGraphStorageBoundary.Decoded source, FlowStorage.CommandResource resource,
+                               CommandAuthority authority) {
+            this.binding = binding;
+            this.resource = resource;
+            this.authority = authority;
             this.bindingId = binding.bindingId();
             this.flowId = binding.graphId();
             this.startNode = binding.nodeId();
@@ -86,12 +101,10 @@ public class GlobalTriggers implements Listener {
             this.subcommands = binding.subcommands();
             this.commandPaths = binding.commandPaths();
             this.structured = binding.structured();
-            this.enabled = binding.enabled();
             this.permission = binding.permission();
             this.permissionMessage = binding.permissionMessage();
             this.description = binding.description();
             this.usage = binding.usage();
-            this.metadata = binding.metadata();
             this.graph = graph;
             this.source = source;
         }
@@ -147,20 +160,7 @@ public class GlobalTriggers implements Listener {
         }
 
         private boolean matches(CommandTrigger expected, Map<String, Command> knownCommands, String pluginPrefix) {
-            if (!trigger.bindingId.equals(expected.bindingId)
-                || trigger.revision() != expected.revision()
-                || !Objects.equals(trigger.checksum(), expected.checksum())
-                || !trigger.command.equals(expected.command)
-                || !trigger.aliases.equals(expected.aliases)
-                || !trigger.subcommands.equals(expected.subcommands)
-                || !trigger.commandPaths.equals(expected.commandPaths)
-                || trigger.structured != expected.structured
-                || trigger.enabled != expected.enabled
-                || !trigger.permission.equals(expected.permission)
-                || !trigger.permissionMessage.equals(expected.permissionMessage)
-                || !trigger.description.equals(expected.description)
-                || !trigger.usage.equals(expected.usage)
-                || !trigger.metadata.equals(expected.metadata)) {
+            if (!trigger.binding.equals(expected.binding)) {
                 return false;
             }
             return knownCommands == null
@@ -177,8 +177,9 @@ public class GlobalTriggers implements Listener {
             if (!testPermission(sender)) {
                 return true;
             }
-            return trigger.matchesLabel(normalizedLabel)
-                && executeCommandTrigger(trigger, normalizedLabel, List.of(args), sender);
+            CommandTrigger current = commandTriggers.get(trigger.flowId);
+            return current != null && current.binding.equals(trigger.binding) && current.matchesLabel(normalizedLabel)
+                && executeCommandTrigger(current, normalizedLabel, List.of(args), sender);
         }
 
         @Override
@@ -198,11 +199,10 @@ public class GlobalTriggers implements Listener {
                     }
                 }
             }
-            for (CommandTrigger trigger : commandTriggers.values()) {
-                if (!trigger.matchesLabel(normalizedLabel) || trigger.commandPaths.isEmpty()) {
-                    continue;
-                }
-                completions.addAll(collectPathSuggestions(trigger, argsTokens, currentArg));
+            CommandTrigger current = commandTriggers.get(trigger.flowId);
+            if (current != null && current.binding.equals(trigger.binding)
+                && current.matchesLabel(normalizedLabel) && !current.commandPaths.isEmpty()) {
+                completions.addAll(collectPathSuggestions(current, argsTokens, currentArg));
             }
             return completions;
         }
@@ -241,7 +241,11 @@ public class GlobalTriggers implements Listener {
             systemEventListener.setCompiledExecution(triggerDispatcher.getCompiledExecution());
         }
         runtimeBindingsActive = true;
-        storage.setTypedCommandGraphChangeListener(ignored -> refreshBindings());
+        synchronized (this) {
+            commandGeneration++;
+            commandIndexReady = false;
+        }
+        storage.setTypedCommandResourceChangeListener(this::refreshCommand);
         try {
             refreshBindings();
         } catch (RuntimeException | Error failure) {
@@ -259,13 +263,43 @@ public class GlobalTriggers implements Listener {
     }
 
     public void setCompiledExecution(CompiledTriggerExecution compiledExecution) {
-        triggerDispatcher.setCompiledExecution(compiledExecution);
+        boolean ready;
+        long generation;
+        synchronized (this) {
+            generation = ++commandGeneration;
+            ready = commandIndexReady;
+            commandIndexReady = false;
+            triggerDispatcher.setCompiledExecution(compiledExecution);
+        }
         if (compiledExecution != null) {
             commandTriggers.values().stream().distinct().forEach(trigger -> trigger.prepare(compiledExecution));
             if (systemEventListener != null) {
                 systemEventListener.setCompiledExecution(compiledExecution);
             }
         }
+        synchronized (this) {
+            if (generation == commandGeneration && compiledExecution == triggerDispatcher.getCompiledExecution()) {
+                commandIndexReady = ready;
+            }
+        }
+    }
+
+    public synchronized void setCommandAuthority(Supplier<CommandAuthority> authority) {
+        commandAuthority = Objects.requireNonNull(authority, "Command runtime authority is required");
+        commandGeneration++;
+    }
+
+    private CommandAuthority currentCommandAuthority() {
+        CommandAuthority authority = commandAuthority.get();
+        if (authority != null && (authority.epoch() < 1L || authority.activation() == null)) {
+            throw new IllegalStateException("Command runtime authority is unavailable");
+        }
+        return authority;
+    }
+
+    private boolean sameCommandAuthority(CommandAuthority expected, CommandAuthority current) {
+        return expected == null ? current == null : current != null && expected.epoch() == current.epoch()
+            && expected.activation() == current.activation();
     }
 
     public SystemEventListener getSystemEventListener() {
@@ -658,13 +692,15 @@ public class GlobalTriggers implements Listener {
         }
     }
 
-    public void shutdownRuntimeCommands() {
+    public synchronized void shutdownRuntimeCommands() {
         runtimeBindingsActive = false;
+        commandGeneration++;
+        commandIndexReady = false;
         storage.setTypedCommandGraphChangeListener(null);
         CommandMap commandMap = resolveCommandMap();
         if (commandMap == null) {
             runtimeCommands.clear();
-            commandTriggers = Map.of();
+            commandTriggers = new ConcurrentHashMap<>();
             return;
         }
         Map<String, Command> knownCommands = resolveKnownCommands(commandMap);
@@ -682,7 +718,7 @@ public class GlobalTriggers implements Listener {
             }
         }
         runtimeCommands.clear();
-        commandTriggers = Map.of();
+        commandTriggers = new ConcurrentHashMap<>();
     }
 
     private void refreshRuntimeCommands() {
@@ -775,18 +811,154 @@ public class GlobalTriggers implements Listener {
             || RuntimeFlowCommand.class.getName().equals(command.getClass().getName());
     }
 
+    private void refreshCommand(FlowStorage.GraphChange change) {
+        if (!runtimeBindingsActive) return;
+        if (change == null || !"command".equals(change.type()) || change.id().isBlank() || !storage.hasCoreGraphAuthority()) {
+            refreshBindings();
+            return;
+        }
+        Map<String, CommandTrigger> commands;
+        CommandTrigger previous;
+        long generation;
+        long storageGeneration;
+        boolean ready;
+        CommandAuthority authority;
+        CompiledTriggerExecution execution;
+        synchronized (this) {
+            if (!runtimeBindingsActive) return;
+            ready = commandIndexReady;
+            commands = commandTriggers;
+            previous = commands.get(change.id());
+            generation = commandGeneration;
+            storageGeneration = commandStorageGeneration;
+            execution = triggerDispatcher.getCompiledExecution();
+            authority = currentCommandAuthority();
+        }
+        if (!ready || storage.commandRefreshRequired(change.id(), storageGeneration)) {
+            refreshBindings(change.id());
+            return;
+        }
+        FlowStorage.CommandResource resource = storage.readCommittedCommand(change.id());
+        if (previous != null && previous.resource != null
+            && previous.resource.observation().coordinator() == resource.observation().coordinator()
+            && previous.resource.observation().generation() == resource.observation().generation()
+            && Objects.equals(previous.resource.stamp(), resource.stamp()) && sameCommandAuthority(previous.authority, authority)) {
+            synchronized (this) {
+                requireCommandUpdate(commands, previous, generation, execution, resource, authority);
+            }
+            return;
+        }
+        CommandTrigger next = resource.source() == null || !resource.binding().enabled() ? null : new CommandTrigger(resource, authority);
+        if (next != null && execution != null) next.prepare(execution);
+        synchronized (this) {
+            requireCommandUpdate(commands, previous, generation, execution, resource, authority);
+            boolean sameBinding = previous == null ? next == null : next != null && previous.binding.equals(next.binding);
+            RuntimeFlowCommand registered = previous == null ? null : runtimeCommands.get(previous.command);
+            if (sameBinding && (previous == null || registered != null && registered.trigger.binding.equals(previous.binding))) {
+                if (next == null) commands.remove(change.id());
+                else commands.put(change.id(), next);
+                return;
+            }
+        }
+        primaryRefresh.accept(() -> installCommand(commands, previous, next, generation, execution, resource, authority));
+    }
+
+    private void requireCommandUpdate(Map<String, CommandTrigger> commands, CommandTrigger previous, long generation,
+                                        CompiledTriggerExecution execution, FlowStorage.CommandResource resource,
+                                        CommandAuthority authority) {
+        if (!runtimeBindingsActive || !commandIndexReady || generation != commandGeneration
+            || execution != triggerDispatcher.getCompiledExecution() || commands != commandTriggers
+            || commands.get(resource.id()) != previous || !storage.isCommittedCommandCurrent(resource)
+            || !sameCommandAuthority(authority, currentCommandAuthority())) {
+            throw new IllegalStateException("Committed command runtime authority changed during admission");
+        }
+    }
+
+    private synchronized void installCommand(Map<String, CommandTrigger> commands, CommandTrigger previous,
+                                               CommandTrigger next, long generation, CompiledTriggerExecution execution,
+                                               FlowStorage.CommandResource resource, CommandAuthority authority) {
+        requireCommandUpdate(commands, previous, generation, execution, resource, authority);
+        CommandMap commandMap = resolveCommandMap();
+        if (commandMap == null) throw new IllegalStateException("Server command registration is unavailable");
+        Map<String, Command> knownCommands = resolveKnownCommands(commandMap);
+        String pluginPrefix = plugin.getName().toLowerCase(Locale.ROOT) + ":";
+        RuntimeFlowCommand current = previous == null ? null : runtimeCommands.get(previous.command);
+        Set<RuntimeFlowCommand> replacing = new LinkedHashSet<>();
+        if (current != null && current.trigger.flowId.equals(resource.id())) replacing.add(current);
+        Set<String> labels = new LinkedHashSet<>();
+        if (previous != null) labels.addAll(previous.binding.labels());
+        if (next != null) labels.addAll(next.binding.labels());
+        if (knownCommands != null) {
+            for (String label : labels) {
+                for (String key : List.of(label, pluginPrefix + label)) {
+                    Command owner = knownCommands.get(key);
+                    if (owner instanceof RuntimeFlowCommand owned && owned.trigger.flowId.equals(resource.id())) {
+                        replacing.add(owned);
+                    } else if (owner != null && next != null && next.binding.labels().contains(label)) {
+                        throw new IllegalStateException("A server command already owns the committed command label");
+                    }
+                }
+            }
+        }
+        RuntimeFlowCommand replacement = next == null ? null : new RuntimeFlowCommand(next);
+        replacing.forEach(command -> removeCommand(commandMap, knownCommands, pluginPrefix, command));
+        try {
+            if (replacement != null) {
+                commandMap.register(plugin.getName().toLowerCase(Locale.ROOT), replacement);
+                if (!replacement.matches(next, knownCommands, pluginPrefix)) {
+                    throw new IllegalStateException("Committed command registration was not admitted");
+                }
+                runtimeCommands.put(next.command, replacement);
+            }
+            for (Player player : Bukkit.getOnlinePlayers()) player.updateCommands();
+            requireCommandUpdate(commands, previous, generation, execution, resource, authority);
+            if (next == null) commands.remove(resource.id());
+            else commands.put(resource.id(), next);
+        } catch (RuntimeException | Error failure) {
+            if (replacement != null) removeCommand(commandMap, knownCommands, pluginPrefix, replacement);
+            throw failure;
+        }
+    }
+
+    private void removeCommand(CommandMap commandMap, Map<String, Command> knownCommands, String pluginPrefix,
+                                 RuntimeFlowCommand command) {
+        command.unregister(commandMap);
+        runtimeCommands.remove(command.baseLabel, command);
+        if (knownCommands != null) {
+            knownCommands.remove(command.baseLabel, command);
+            knownCommands.remove(pluginPrefix + command.baseLabel, command);
+            command.aliases().forEach(alias -> {
+                knownCommands.remove(alias, command);
+                knownCommands.remove(pluginPrefix + alias, command);
+            });
+        }
+    }
+
     public void refreshBindings() {
+        refreshBindings(null);
+    }
+
+    private void refreshBindings(String requiredCommand) {
         if (!runtimeBindingsActive) {
+            if (requiredCommand != null) throw new IllegalStateException("Committed command runtime is unavailable");
             return;
         }
         long started = TemporaryLifecycleDiagnostics.start();
         boolean queued = !Bukkit.isPrimaryThread();
         try {
             primaryRefresh.accept(() -> {
-                if (runtimeBindingsActive) refreshBindingsNow();
+                synchronized (this) {
+                    FlowStorage.CommandRecovery recovery = storage.hasCoreGraphAuthority() ? storage.commandRecovery() : null;
+                    if (runtimeBindingsActive) refreshBindingsNow();
+                    if (requiredCommand != null) requireCommandInstalled(requiredCommand);
+                    if (recovery != null) {
+                        for (String id : recovery.ids()) requireCommandInstalled(id);
+                        storage.commandRecoveryComplete(recovery);
+                    }
+                }
             });
         } catch (RuntimeException exception) {
-            if (!runtimeBindingsActive) return;
+            if (!runtimeBindingsActive && requiredCommand == null) return;
             TemporaryLifecycleDiagnostics.terminal("command_refresh_wait", started, Map.of("operation", "refreshBindings"),
                 "failed", "COMMAND_REFRESH.WAIT_FAILED", exception.getClass().getSimpleName());
             throw new IllegalStateException("Could not refresh flow commands on the server thread", exception);
@@ -796,10 +968,34 @@ public class GlobalTriggers implements Listener {
                 "queueWaitMs", queued ? elapsedMillis(started) : 0L)));
     }
 
+    private void requireCommandInstalled(String id) {
+        if (!runtimeBindingsActive || !commandIndexReady) throw new IllegalStateException("Committed command runtime is unavailable");
+        FlowStorage.CommandResource resource = storage.readCommittedCommand(id);
+        CommandTrigger current = commandTriggers.get(id);
+        if (!storage.isCommittedCommandCurrent(resource)) throw new IllegalStateException("Committed command runtime authority changed");
+        if (resource.source() == null || !resource.binding().enabled()) {
+            if (current != null || runtimeCommands.values().stream().anyMatch(command -> command.trigger.flowId.equals(id))) {
+                throw new IllegalStateException("Inactive command registration was not retired");
+            }
+            return;
+        }
+        RuntimeFlowCommand registered = runtimeCommands.get(resource.binding().command());
+        CommandMap map = resolveCommandMap();
+        if (current == null || current.resource == null || map == null
+            || !Objects.equals(current.resource.stamp(), resource.stamp())
+            || !sameCommandAuthority(current.authority, currentCommandAuthority())
+            || registered == null || !registered.matches(current, resolveKnownCommands(map), plugin.getName().toLowerCase(Locale.ROOT) + ":")) {
+            throw new IllegalStateException("Committed command registration was not installed");
+        }
+    }
+
     private synchronized void refreshBindingsNow() {
         if (!runtimeBindingsActive) {
             return;
         }
+        commandGeneration++;
+        commandIndexReady = false;
+        CommandAuthority authority = currentCommandAuthority();
         long started = TemporaryLifecycleDiagnostics.start();
         TypedCommandGraphAdapter.Snapshot commandSnapshot = storage.getTypedCommandGraphSnapshot();
         commandSnapshot.rejections().forEach(rejection -> Log.warn("Rejected typed command graph " + rejection.graphId() + ": " + rejection.detail()));
@@ -808,19 +1004,11 @@ public class GlobalTriggers implements Listener {
             CompiledTriggerExecution execution = triggerDispatcher.getCompiledExecution();
             CommandTrigger trigger;
             if (storage.hasCoreGraphAuthority()) {
-                CoreGraphStorageBoundary.Decoded source = execution == null
-                    ? storage.getCoreGraph("command", binding.graphId()).orElse(null)
-                    : execution.source("command", binding.graphId()).orElse(null);
-                if (source == null) {
-                    Log.warn("Rejected typed command graph " + binding.graphId() + ": committed command source is unavailable");
-                    continue;
+                FlowStorage.CommandResource resource = storage.readCommittedCommand(binding.graphId());
+                if (!binding.equals(resource.binding()) || !storage.isCommittedCommandCurrent(resource)) {
+                    throw new IllegalStateException("Committed command binding changed during refresh");
                 }
-                boolean enabled = source.envelope().assetActivationState() == ResourceActivationState.ACTIVE;
-                if (!binding.equals(TypedCommandGraphAdapter.read(source.graphDocument(), enabled))) {
-                    Log.warn("Rejected typed command graph " + binding.graphId() + ": command metadata changed during refresh");
-                    continue;
-                }
-                trigger = new CommandTrigger(binding, source);
+                trigger = new CommandTrigger(resource, authority);
             } else {
                 FlowGraph graph = storage.getCommandGraph(binding.graphId());
                 if (graph == null) {
@@ -838,12 +1026,10 @@ public class GlobalTriggers implements Listener {
                     continue;
                 }
             }
-            for (String label : binding.labels()) {
-                nextCommands.put(label + "\u0000" + binding.bindingId(), trigger);
-            }
+            nextCommands.put(binding.graphId(), trigger);
         }
         triggerDispatcher.clearBindings();
-        commandTriggers = Collections.unmodifiableMap(new LinkedHashMap<>(nextCommands));
+        commandTriggers = new ConcurrentHashMap<>(nextCommands);
 
         if (triggerRegistry == null) {
             TemporaryLifecycleDiagnostics.event("command_refresh", started,
@@ -857,6 +1043,7 @@ public class GlobalTriggers implements Listener {
             registerTrigger(binding.getContext(), binding.getFlowId());
         }
         refreshRuntimeCommands();
+        commandStorageGeneration = storage.hasCoreGraphAuthority() ? storage.commandIndexGeneration() : -1L;
 
         if (systemEventListener != null) {
             systemEventListener.refreshBindings();
@@ -864,6 +1051,10 @@ public class GlobalTriggers implements Listener {
                 systemEventListener.registerTrigger(binding.getContext(), binding.getFlowId());
             }
         }
+        if (!sameCommandAuthority(authority, currentCommandAuthority())) {
+            throw new IllegalStateException("Command runtime authority changed during refresh");
+        }
+        commandIndexReady = true;
         TemporaryLifecycleDiagnostics.event("command_refresh", started,
             TemporaryLifecycleDiagnostics.with(Map.of("operation", "refreshBindings", "activeCount", commandSnapshot.activeBindings().size(),
                 "rejectionCount", commandSnapshot.rejections().size(), "runtimeCount", runtimeCommands.size(),

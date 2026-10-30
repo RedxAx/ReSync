@@ -145,7 +145,7 @@ class FlowCoreMutationSubscriberTest {
         assertTrue(refresh.contains("transition.deleted() && consumeTypedCommandRefreshProof(transition)"));
         assertTrue(refresh.contains("customFunctionDefinitionChanged(transition.locator().id(), true)"));
         assertTrue(refresh.contains("refreshCustomFunctionDefinitions();"));
-        assertTrue(refresh.contains("refreshSharedResource(transition.locator().resourceType().value(), transition.locator().id(), transition.deleted());"));
+        assertTrue(refresh.contains("refreshSharedResource(type, transition.locator().id(), transition.deleted());"));
     }
 
     @Test

@@ -592,6 +592,8 @@ public class FlowRuntimeModule implements Module {
             }
         };
         globalTriggers = new GlobalTriggers(storage, executor, triggerRegistry, context.getRequiredService(ReTextService.class), false, this::runLiveRefresh);
+        globalTriggers.setCommandAuthority(() -> new GlobalTriggers.CommandAuthority(authorityEpoch.current(),
+            delegate == null ? null : delegate.activeCatalogRuntimeActivation()));
         networkFlowBridge = new NetworkFlowBridge(context.getPlugin());
         flowEventRegistry = new FlowEventRegistry(globalTriggers.getTriggerDispatcher(), typeAdapterRegistry);
         flowEventRegistry.registerFromJson(new ArrayList<>(startupDefinitions.values()));

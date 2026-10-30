@@ -937,7 +937,12 @@ public class FlowModule implements Module {
             }
             return;
         }
-        refreshSharedResource(transition.locator().resourceType().value(), transition.locator().id(), transition.deleted());
+        String type = transition.locator().resourceType().value();
+        if (Set.of(ReSyncResourceCatalog.FLOW, ReSyncResourceCatalog.FUNCTION, ReSyncResourceCatalog.COMMAND).contains(type)) {
+            storage.publishCoreGraph(type, transition.locator().id());
+            if (ReSyncResourceCatalog.COMMAND.equals(type)) return;
+        }
+        refreshSharedResource(type, transition.locator().id(), transition.deleted());
     }
 
     private boolean consumeTypedCommandRefreshProof(CoreResourceMutationTransition transition) {

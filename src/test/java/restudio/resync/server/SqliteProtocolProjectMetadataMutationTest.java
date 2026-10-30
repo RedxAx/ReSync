@@ -36,6 +36,7 @@ import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
 import restudio.resync.flow.protocol.CanonicalPayload;
 import restudio.resync.flow.protocol.ProtocolBody;
 import restudio.resync.flow.protocol.ProtocolEnvelope;
+import restudio.resync.flow.protocol.ProtocolRejectionCode;
 import restudio.resync.flow.protocol.ResourceActivateRequest;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceCreateRequest;
@@ -1055,6 +1056,18 @@ class SqliteProtocolProjectMetadataMutationTest {
 
             ProtocolEnvelopeDispatchResult firstSave;
             ProtocolEnvelopeDispatchResult firstDelete;
+            try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+                assertEquals(ProtocolRejectionCode.RESOURCE_MUTATION_PENDING.legacyValue(), mutate(authority, save).code());
+                assertEquals(ProtocolRejectionCode.RESOURCE_MUTATION_PENDING.legacyValue(), mutate(authority, delete).code());
+            }
+            registry.setMutationListener(FlowResourceMutationListener.NONE);
+            registry.setCommitListener(new FlowResourceCommitListener() {
+                @Override
+                public void saved(String type, String resourceId, String payload) { }
+
+                @Override
+                public void deleted(String type, String resourceId) { }
+            });
             try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
                 firstSave = mutate(authority, save);
                 assertTrue(firstSave.handled(), firstSave.code() + ": " + firstSave.message());

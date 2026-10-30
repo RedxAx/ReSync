@@ -180,7 +180,7 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
                 assertTrue(authority.list(SERVER, ContractRef.of(OWNER, ResourceTypeId.of(entry.getKey())),
                     "missing").isEmpty());
             }
-            assertEquals(3, transitions.size());
+            assertEquals(6, transitions.size());
         }
     }
 
@@ -191,6 +191,7 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
         registerProjectMetadata(registry, storage);
         FlowStorageCoreGraphResourceAuthority core = new FlowStorageCoreGraphResourceAuthority(storage, SERVER);
         registry.bindCoreGraphResourceAuthority(core);
+        registry.addCoreMutationListener(transition -> { });
         ServerResourceLocator resource = resource("flow", "initial-inactive");
         UUID mutation = UUID.nameUUIDFromBytes("initial-inactive-create".getBytes(StandardCharsets.UTF_8));
         CanonicalPayload<Map<String, Object>> authored = payload(BOUNDARY.encode(graph(resource, 1L),
@@ -221,7 +222,7 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
         }
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("resource.db"));
              PreparedStatement state = connection.prepareStatement("UPDATE resource_mutation_state SET activation_state = 'active' WHERE resource = ?");
-             PreparedStatement receipt = connection.prepareStatement("UPDATE resource_mutation_receipt SET result_activation_state = 'active' WHERE mutation_id = ?")) {
+             PreparedStatement receipt = connection.prepareStatement("UPDATE resource_mutation_receipt SET result_activation_state = 'active', transition_published = 0, transition_hash = NULL, transition_envelope = NULL WHERE mutation_id = ?")) {
             state.setString(1, resource.canonicalText());
             assertEquals(1, state.executeUpdate());
             receipt.setString(1, mutation.toString());
@@ -555,8 +556,10 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
                 recreated.put(resource, mutation);
                 requests.put(resource, request);
             }
-            assertEquals(3, transitions.size());
-            assertTrue(transitions.stream().allMatch(transition -> transition.deleted() && transition.revision() == 2L));
+            assertEquals(9, transitions.size());
+            assertEquals(3L, transitions.stream().filter(transition -> transition.deleted() && transition.revision() == 2L).count());
+            assertEquals(3L, transitions.stream().filter(transition -> !transition.deleted() && transition.revision() == 1L).count());
+            assertEquals(3L, transitions.stream().filter(transition -> !transition.deleted() && transition.revision() == 3L).count());
         }
         try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
             registry, SERVER, directory.resolve("resource.db"), core, ProtocolResourceAuthorizer.serverGranted(),

@@ -90,6 +90,7 @@ public abstract class ReSyncWebSocketListener {
         private Socket(int port) {
             super(new InetSocketAddress(config.getBindHost(), port));
             setReuseAddr(true);
+            setTcpNoDelay(true);
             if (tls != null) {
                 setWebSocketFactory(new DefaultSSLWebSocketServerFactory(tls));
             }

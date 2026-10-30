@@ -140,7 +140,26 @@ final class LifecycleDiagnosticPolicy {
         return key.toString();
     }
 
+    private static final Map<String, Boolean> fieldClasses = new LinkedHashMap<>();
+
     static boolean sensitiveField(String field) {
+        if (field == null || field.isBlank()) return true;
+        if (field.length() > MAX_VALUE_CHARS) return classifyField(field);
+        synchronized (fieldClasses) {
+            Boolean known = fieldClasses.get(field);
+            if (known != null) return known;
+        }
+        boolean classified = classifyField(field);
+        synchronized (fieldClasses) {
+            if (fieldClasses.size() >= 128 && !fieldClasses.containsKey(field)) {
+                fieldClasses.remove(fieldClasses.keySet().iterator().next());
+            }
+            fieldClasses.put(field, classified);
+        }
+        return classified;
+    }
+
+    private static boolean classifyField(String field) {
         if (field == null || field.isBlank()) {
             return true;
         }

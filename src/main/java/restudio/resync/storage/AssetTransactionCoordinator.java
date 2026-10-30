@@ -1089,6 +1089,8 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             requireWritable();
             long started = System.nanoTime();
             long accountedBefore = phaseTimings.accountedNanos() + manager.timedCommitNanos();
+            PhaseTiming phases = TemporaryLifecycleDiagnostics.enabled() ? phaseTimings.snapshot() : null;
+            AssetTransactionManager.PhaseTiming commit = phases == null ? null : manager.phaseTiming();
             try {
                 return transactNow(request, intentScope, expectedSequence);
             } finally {
@@ -1098,6 +1100,24 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 phaseTimings.transactionAttemptCount++;
                 phaseTimings.transactionNanos += elapsed;
                 phaseTimings.residualNanos += Math.max(0L, elapsed - accounted);
+                if (phases != null) {
+                    AssetTransactionManager.PhaseTiming after = manager.phaseTiming();
+                    TemporaryLifecycleDiagnostics.eventElapsed("asset_transaction_phases", elapsed / 1_000_000L,
+                        TemporaryLifecycleDiagnostics.with(TemporaryLifecycleDiagnostics.identity(null, "asset_coordinator",
+                            request.mutationId().toString(), null, null, state.rootSequence, null, state.rootSequence),
+                            "participantTimings", Map.ofEntries(
+                                Map.entry("recoveryMs", (phaseTimings.recoveryNanos - phases.recoveryNanos()) / 1_000_000.0),
+                                Map.entry("normalizeMs", (phaseTimings.normalizationNanos - phases.normalizationNanos()) / 1_000_000.0),
+                                Map.entry("metadataMs", (phaseTimings.metadataValidationNanos - phases.metadataValidationNanos()) / 1_000_000.0),
+                                Map.entry("hashMs", (phaseTimings.trackedAssetHashNanos - phases.trackedAssetHashNanos()) / 1_000_000.0),
+                                Map.entry("traversalMs", (phaseTimings.externalTraversalNanos - phases.externalTraversalNanos()) / 1_000_000.0),
+                                Map.entry("stateMs", (phaseTimings.stateWorkNanos - phases.stateWorkNanos()) / 1_000_000.0),
+                                Map.entry("acceptMs", (phaseTimings.acceptedTipNanos - phases.acceptedTipNanos()) / 1_000_000.0),
+                                Map.entry("prepareMs", (after.prepareNanos() - commit.prepareNanos()) / 1_000_000.0),
+                                Map.entry("applyMs", (after.applyNanos() - commit.applyNanos()) / 1_000_000.0),
+                                Map.entry("journalMs", (after.journalDurabilityNanos() - commit.journalDurabilityNanos()) / 1_000_000.0),
+                                Map.entry("managerResidualMs", (after.residualNanos() - commit.residualNanos()) / 1_000_000.0))));
+                }
             }
         }
 

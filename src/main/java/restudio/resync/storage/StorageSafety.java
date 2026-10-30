@@ -297,7 +297,6 @@ public final class StorageSafety {
             Path candidate = parent.resolve(".resync-" + UUID.randomUUID() + suffix);
             try (FileChannel channel = FileChannel.open(candidate, StandardOpenOption.CREATE_NEW,
                 StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
-                channel.force(true);
             } catch (FileAlreadyExistsException collision) {
                 continue;
             }

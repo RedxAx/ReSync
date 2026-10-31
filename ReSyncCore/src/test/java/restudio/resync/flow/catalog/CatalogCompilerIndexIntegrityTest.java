@@ -128,7 +128,24 @@ class CatalogCompilerIndexIntegrityTest {
         assertEquals(expected.canonicalContent(), restored.canonicalContent());
         String[] record = Files.readString(directory.resolve(CatalogStartupIndex.FILE_NAME)).split("\n", 7);
         assertEquals("6", record[2]);
-        assertEquals(CatalogCanonicalizer.compactSnapshotContent(expected.canonicalContent()), record[6]);
+        assertEquals(expected.canonicalContent(), record[6]);
+    }
+
+    @Test
+    void committedBindingDoesNotAdmitATamperedBodyWithARecomputedDigest() throws Exception {
+        CatalogContribution current = contribution("Runs a current authored operation with clear behavior.", Map.of(), null);
+        CatalogSnapshot expected = compiler(current).compile(List.of(current), 4, directory).snapshot().orElseThrow();
+        CatalogBinding committed = new CatalogBinding(4, expected.contentChecksum(), expected.bindingManifestHash());
+        Path file = directory.resolve(CatalogStartupIndex.FILE_NAME);
+        String[] record = Files.readString(file).split("\n", 7);
+        record[6] = record[6].replace("Runs a current", "Runs a forged");
+        record[5] = CanonicalJson.genericCanonicalContentHash(record[6].getBytes(StandardCharsets.UTF_8));
+        Files.writeString(file, String.join("\n", record));
+        CatalogStartupIndex.invalidate(directory);
+
+        CatalogSnapshot restored = compiler(current).compile(List.of(current), 4, directory, committed).snapshot().orElseThrow();
+
+        assertEquals(expected.canonicalContent(), restored.canonicalContent());
     }
 
     @Test
@@ -156,7 +173,7 @@ class CatalogCompilerIndexIntegrityTest {
         CatalogSnapshot restored = compiler(current).compile(List.of(current), 4, directory).snapshot().orElseThrow();
 
         assertEquals(expected.canonicalContent(), restored.canonicalContent());
-        assertEquals(CatalogCanonicalizer.compactSnapshotContent(expected.canonicalContent()), Files.readString(file).split("\n", 7)[6]);
+        assertEquals(expected.canonicalContent(), Files.readString(file).split("\n", 7)[6]);
     }
 
     @Test
@@ -173,7 +190,7 @@ class CatalogCompilerIndexIntegrityTest {
 
         String rebased = CatalogCanonicalizer.rebaseSnapshotGeneration(original.canonicalContent(), 9);
         assertEquals(rebased, restored.canonicalContent());
-        assertEquals(CatalogCanonicalizer.compactSnapshotContent(rebased), Files.readString(file).split("\n", 7)[6]);
+        assertEquals(rebased, Files.readString(file).split("\n", 7)[6]);
     }
 
     @Test
@@ -184,8 +201,8 @@ class CatalogCompilerIndexIntegrityTest {
         Path file = directory.resolve(CatalogStartupIndex.FILE_NAME);
         String committed = Files.readString(file);
         String[] legacy = committed.split("\n", 7);
-        assertEquals("catalog-startup-index-3", legacy[0]);
-        assertTrue(legacy[6].length() < original.canonicalContent().length());
+        assertEquals("catalog-startup-index-4", legacy[0]);
+        assertEquals(original.canonicalContent(), legacy[6]);
         CatalogBinding binding = new CatalogBinding(original.generation(), original.contentChecksum(), original.bindingManifestHash());
         assertEquals(original.canonicalContent(), CatalogStartupIndex.readCommitted(directory, binding).canonicalContent());
         legacy[0] = "catalog-startup-index-2";

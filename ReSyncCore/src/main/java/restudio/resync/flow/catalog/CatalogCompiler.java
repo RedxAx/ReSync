@@ -6,6 +6,7 @@ import restudio.resync.flow.diagnostic.DiagnosticProvenance;
 import restudio.resync.flow.diagnostic.DiagnosticSet;
 import restudio.resync.flow.diagnostic.DiagnosticSeverity;
 import restudio.resync.flow.diagnostic.DiagnosticSourceKind;
+import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
@@ -73,6 +74,11 @@ public final class CatalogCompiler {
     }
 
     public CatalogCompilationResult compile(Collection<CatalogContribution> input, long generation, Path startupIndex) {
+        return compile(input, generation, startupIndex, null);
+    }
+
+    public CatalogCompilationResult compile(Collection<CatalogContribution> input, long generation, Path startupIndex,
+                                            CatalogBinding committed) {
         Validation validation = new Validation();
         if (generation < 1) {
             validation.error("CATALOG.GENERATION_INVALID", DiagnosticPhase.SEMANTIC, "generation", "Catalog generation must be positive", null, null, null);
@@ -194,7 +200,7 @@ public final class CatalogCompiler {
             }
         };
         CatalogCanonicalizer.DerivedSnapshot derived = startupIndex == null ? null
-            : CatalogStartupIndex.find(startupIndex, fingerprint, generation, expected).orElse(null);
+            : CatalogStartupIndex.find(startupIndex, fingerprint, generation, expected, committed).orElse(null);
         if (derived == null) {
             derived = expected.get();
             if (startupIndex != null) {

@@ -27,7 +27,8 @@ import java.util.function.Supplier;
 public final class CatalogStartupIndex {
     public static final String DIRECTORY = "catalog-startup-index";
     static final String FILE_NAME = "snapshot.index";
-    private static final String FORMAT = "catalog-startup-index-3";
+    private static final String FORMAT = "catalog-startup-index-4";
+    private static final String COMPACT_FORMAT = "catalog-startup-index-3";
     private static final String LEGACY_FORMAT = "catalog-startup-index-2";
     private static final int MAX_RECORD_BYTES = CanonicalLimits.catalog().canonicalBytes() + 1_024;
     private static final long MAX_RESIDENT_BYTES = 268_435_456L;
@@ -72,7 +73,7 @@ public final class CatalogStartupIndex {
         } catch (RuntimeException exception) {
             throw new IOException("Committed catalog snapshot fingerprint is invalid", exception);
         }
-        Record record = read(new Key(root, fingerprint), null, bytes);
+        Record record = read(new Key(root, fingerprint), null, null, bytes);
         if (record == null || !binding.catalogChecksum().equals(record.contentChecksum())
             || !binding.bindingManifestHash().equals(record.bindingManifestHash())) {
             throw new IOException("Committed catalog snapshot differs from its activation record");
@@ -136,11 +137,17 @@ public final class CatalogStartupIndex {
     }
 
     public static Optional<CatalogCanonicalizer.DerivedSnapshot> find(Path directory, String fingerprint, long generation) {
-        return find(directory, fingerprint, generation, null);
+        return find(directory, fingerprint, generation, null, null);
     }
 
     static Optional<CatalogCanonicalizer.DerivedSnapshot> find(Path directory, String fingerprint, long generation,
                                                               Supplier<CatalogCanonicalizer.DerivedSnapshot> expected) {
+        return find(directory, fingerprint, generation, expected, null);
+    }
+
+    static Optional<CatalogCanonicalizer.DerivedSnapshot> find(Path directory, String fingerprint, long generation,
+                                                              Supplier<CatalogCanonicalizer.DerivedSnapshot> expected,
+                                                              CatalogBinding committed) {
         if (generation < 1 || directory == null) {
             return Optional.empty();
         }
@@ -152,12 +159,12 @@ public final class CatalogStartupIndex {
             expectedEpoch = epoch;
         }
         if (resident == null) {
-            Record record = read(key, expected);
+            Record record = read(key, expected, committed);
             if (record == null) {
                 return Optional.empty();
             }
             resident = admit(key, record, expectedEpoch, expected != null);
-            if (resident != null && expected != null && !record.compact()) {
+            if (resident != null && expected != null && !record.current()) {
                 write(key.directory(), record);
             }
         }
@@ -241,7 +248,7 @@ public final class CatalogStartupIndex {
         }
     }
 
-    private static Record read(Key key, Supplier<CatalogCanonicalizer.DerivedSnapshot> expected) {
+    private static Record read(Key key, Supplier<CatalogCanonicalizer.DerivedSnapshot> expected, CatalogBinding committed) {
         try {
             Path directory = MigrationPaths.requireDirectory(key.directory(), "Catalog startup index directory");
             Path file = directory.resolve(FILE_NAME);
@@ -255,13 +262,14 @@ public final class CatalogStartupIndex {
             if (bytes.length > MAX_RECORD_BYTES) {
                 return null;
             }
-            return read(key, expected, bytes);
+            return read(key, expected, committed, bytes);
         } catch (IOException | RuntimeException exception) {
             return null;
         }
     }
 
-    private static Record read(Key key, Supplier<CatalogCanonicalizer.DerivedSnapshot> expected, byte[] bytes) {
+    private static Record read(Key key, Supplier<CatalogCanonicalizer.DerivedSnapshot> expected, CatalogBinding committed,
+                               byte[] bytes) {
         try {
             int bodyStart = 0;
             int lines = 0;
@@ -274,11 +282,12 @@ public final class CatalogStartupIndex {
                 return null;
             }
             String[] fields = new String(bytes, 0, bodyStart - 1, StandardCharsets.UTF_8).split("\n", -1);
-            if (fields.length != 6 || !(FORMAT.equals(fields[0]) || LEGACY_FORMAT.equals(fields[0]))
-                || !key.fingerprint().equals(fields[1])) {
+            if (fields.length != 6 || !(FORMAT.equals(fields[0]) || COMPACT_FORMAT.equals(fields[0])
+                || LEGACY_FORMAT.equals(fields[0])) || !key.fingerprint().equals(fields[1])) {
                 return null;
             }
-            boolean compact = FORMAT.equals(fields[0]);
+            boolean current = FORMAT.equals(fields[0]);
+            boolean compact = COMPACT_FORMAT.equals(fields[0]);
             long generation = Long.parseLong(fields[2]);
             ContentHash contentChecksum = ContentHash.parseCanonicalText(fields[3]);
             ContentHash bindingManifestHash = ContentHash.parseCanonicalText(fields[4]);
@@ -286,6 +295,13 @@ public final class CatalogStartupIndex {
                 return null;
             }
             if (expected != null) {
+                if (current && committed != null && contentChecksum.equals(committed.catalogChecksum())
+                    && bindingManifestHash.equals(committed.bindingManifestHash())) {
+                    Record proven = proven(key, generation, contentChecksum, bindingManifestHash, bytes, bodyStart);
+                    if (proven != null) {
+                        return proven;
+                    }
+                }
                 CatalogCanonicalizer.DerivedSnapshot authoritative = Objects.requireNonNull(expected.get(),
                     "Expected Catalog Snapshot Is Required");
                 if (!contentChecksum.equals(authoritative.contentChecksum())
@@ -301,7 +317,7 @@ public final class CatalogStartupIndex {
                     || !fields[5].equals(CanonicalJson.genericCanonicalContentHash(canonicalBytes))) {
                     return null;
                 }
-                return new Record(key.fingerprint(), generation, contentChecksum, bindingManifestHash, canonical, compact);
+                return new Record(key.fingerprint(), generation, contentChecksum, bindingManifestHash, canonical, current);
             }
             byte[] storedBytes = Arrays.copyOfRange(bytes, bodyStart, bytes.length);
             Object parsed = CanonicalJson.parse(storedBytes, CanonicalLimits.catalog());
@@ -327,16 +343,22 @@ public final class CatalogStartupIndex {
                 || !contentChecksum.equals(CatalogCanonicalizer.checksumForParsedContent(parsed))) {
                 return null;
             }
-            return new Record(key.fingerprint(), generation, contentChecksum, bindingManifestHash, canonical, compact);
+            return new Record(key.fingerprint(), generation, contentChecksum, bindingManifestHash, canonical, current);
         } catch (RuntimeException exception) {
             return null;
         }
     }
 
+    private static Record proven(Key key, long generation, ContentHash contentChecksum, ContentHash bindingManifestHash,
+                                 byte[] bytes, int bodyStart) {
+        String canonical = new String(bytes, bodyStart, bytes.length - bodyStart, StandardCharsets.UTF_8);
+        return CatalogCanonicalizer.provesSnapshotText(canonical, generation, contentChecksum, bindingManifestHash)
+            ? new Record(key.fingerprint(), generation, contentChecksum, bindingManifestHash, canonical, true) : null;
+    }
+
     private static void write(Path directory, Record record) {
         try {
             byte[] canonicalBytes = record.canonicalContent().getBytes(StandardCharsets.UTF_8);
-            byte[] storedBytes = CatalogCanonicalizer.compactSnapshotContent(record.canonicalContent()).getBytes(StandardCharsets.UTF_8);
             String header = FORMAT + "\n" + record.fingerprint() + "\n" + record.generation() + "\n"
                 + record.contentChecksum().canonicalText() + "\n" + record.bindingManifestHash().canonicalText() + "\n"
                 + CanonicalJson.genericCanonicalContentHash(canonicalBytes) + "\n";
@@ -344,9 +366,9 @@ public final class CatalogStartupIndex {
             if (canonicalBytes.length > CanonicalLimits.catalog().canonicalBytes()) {
                 return;
             }
-            byte[] bytes = new byte[headerBytes.length + storedBytes.length];
+            byte[] bytes = new byte[headerBytes.length + canonicalBytes.length];
             System.arraycopy(headerBytes, 0, bytes, 0, headerBytes.length);
-            System.arraycopy(storedBytes, 0, bytes, headerBytes.length, storedBytes.length);
+            System.arraycopy(canonicalBytes, 0, bytes, headerBytes.length, canonicalBytes.length);
             AtomicFiles.write(directory.resolve(FILE_NAME), bytes);
         } catch (IOException | RuntimeException exception) {
             return;
@@ -357,7 +379,7 @@ public final class CatalogStartupIndex {
     }
 
     private record Record(String fingerprint, long generation, ContentHash contentChecksum, ContentHash bindingManifestHash,
-                          String canonicalContent, boolean compact) {
+                          String canonicalContent, boolean current) {
     }
 
     private static final class Resident {

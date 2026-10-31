@@ -121,6 +121,20 @@ public final class CoreGraphMutationValidator {
             runtimeManifest.bindingManifestHash());
     }
 
+    public Optional<CatalogSnapshot> activeCopyCatalog() {
+        if (!strict) return Optional.empty();
+        CatalogRuntimeActivation.ActivationRecord activation = Objects.requireNonNull(activationSupplier.get(),
+            "An Active Copy Catalog Is Required");
+        CatalogBinding binding = activeBinding();
+        CatalogSnapshot catalog = activation.catalog();
+        if (activationSupplier.get() != activation || catalog.generation() != binding.generation()
+            || !catalog.contentChecksum().equals(binding.catalogChecksum())
+            || !catalog.bindingManifestHash().equals(binding.bindingManifestHash())) {
+            throw new IllegalStateException("Copy Catalog Changed During Admission");
+        }
+        return Optional.of(catalog);
+    }
+
     public Optional<CoreCatalogEvolution.Proof> activeEvolution() {
         if (!strict) {
             return Optional.empty();

@@ -2,6 +2,7 @@ package restudio.resync.protocol;
 
 import restudio.resync.flow.catalog.CatalogVersion;
 import restudio.resync.flow.protocol.ResourceAuthoringQuery;
+import restudio.resync.flow.protocol.ResourceDuplicateRequest;
 import restudio.resync.flow.protocol.QaQuery;
 import restudio.resync.flow.workspace.WorkspaceSnapshotProtocol;
 import restudio.resync.flow.identity.CapabilityId;
@@ -34,6 +35,7 @@ public final class ReSyncProtocolContract {
         Set.of(
             ContractRef.of(new OwnerId("restudio.resync"), CapabilityId.of("resource_activation")),
             ContractRef.of(new OwnerId("restudio.resync"), CapabilityId.of("resource_create_presentation")),
+            ResourceDuplicateRequest.COPY_CAPABILITY,
             ContractRef.of(new OwnerId("restudio.resync"), CapabilityId.of("option_queries")),
             ResourceAuthoringQuery.CAPABILITY,
             ResourceAuthoringQuery.SCHEMA_CAPABILITY, QaQuery.CAPABILITY

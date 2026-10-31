@@ -13,6 +13,7 @@ import restudio.resync.flow.diagnostic.DiagnosticRedaction;
 import restudio.resync.flow.diagnostic.DiagnosticSeverity;
 import restudio.resync.flow.diagnostic.DiagnosticSourceKind;
 import restudio.resync.flow.identity.CapabilityId;
+import restudio.resync.flow.graph.CoreResourceCopies;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.InspectorFieldId;
@@ -75,6 +76,7 @@ public final class ProtocolEnvelopeCodec<P> {
         if (!envelope.typedBody()) {
             throw new IllegalArgumentException("Typed envelope body is required for wire encoding");
         }
+        requireCopyCapability(envelope.body(), envelope.capabilities());
         boolean activationSupported = ProtocolEnvelope.supportsResourceActivation(envelope.contractVersion(), envelope.capabilities());
         boolean presentationSupported = ProtocolEnvelope.supportsResourceCreatePresentation(envelope.contractVersion(), envelope.capabilities());
         boolean optionSupported = ProtocolEnvelope.supportsOptionQueries(envelope.contractVersion(), envelope.capabilities());
@@ -155,6 +157,7 @@ public final class ProtocolEnvelopeCodec<P> {
         boolean optionSupported = ProtocolEnvelope.supportsOptionQueries(contractVersion, capabilities);
         ServerId serverId = ServerId.parseCanonicalText(text(object, "serverId"));
         ProtocolBody body = decodeBody(require(object, "body"), activationSupported, presentationSupported, optionSupported, serverId);
+        requireCopyCapability(body, capabilities);
         ServerResourceLocator resource = optional(object, "resource").map(IdentityCodec::decodeLocator).orElse(null);
         ContentHash payloadHash = optionalText(object, "payloadHash").map(ContentHash::new).orElse(null);
         UUID mutationId = optionalText(object, "mutationId").map(UUID::fromString).orElse(null);
@@ -357,6 +360,15 @@ public final class ProtocolEnvelopeCodec<P> {
                 known.put("target", IdentityCodec.encode(request.target()));
                 known.put("expectedRevision", request.expectedRevision());
                 known.put("mutationId", request.mutationId().toString());
+                if (request.presentation() != null) {
+                    known.put("presentation", presentation(request.presentation()));
+                }
+                if (!request.copies().isEmpty()) {
+                    known.put("copies", request.copies().entrySet().stream()
+                        .sorted(Comparator.comparing(entry -> entry.getKey().canonicalText()))
+                        .map(entry -> Map.of("source", IdentityCodec.encodeLocator(entry.getKey()),
+                            "target", IdentityCodec.encodeLocator(entry.getValue()))).toList());
+                }
             }
             case ResourceActivateRequest request -> {
                 if (!activationSupported) {
@@ -567,7 +579,8 @@ public final class ProtocolEnvelopeCodec<P> {
             case MOVE -> new ResourceMoveRequest(IdentityCodec.decodeLocator(require(object, "resource")), requireLong(object, "expectedRevision"),
                 text(object, "destination"), UUID.fromString(text(object, "mutationId")));
             case DUPLICATE -> new ResourceDuplicateRequest(IdentityCodec.decodeLocator(require(object, "source")),
-                IdentityCodec.decodeLocator(require(object, "target")), requireLong(object, "expectedRevision"), UUID.fromString(text(object, "mutationId")));
+                IdentityCodec.decodeLocator(require(object, "target")), requireLong(object, "expectedRevision"), UUID.fromString(text(object, "mutationId")),
+                optional(object, "presentation").map(this::decodePresentation).orElse(null), decodeCopies(object));
             case ACTIVATE -> {
                 if (!activationSupported) {
                     throw new IllegalArgumentException("Resource activation requires generic resource contract 1.1 and resource_activation capability");
@@ -908,6 +921,33 @@ public final class ProtocolEnvelopeCodec<P> {
         return payloadCodec.verify(payload, expectedHash);
     }
 
+    private static void requireCopyCapability(ProtocolBody body, Set<ContractRef<CapabilityId>> capabilities) {
+        if (body instanceof ProtocolBody.ResourceRequest request && request.operation() instanceof ResourceDuplicateRequest copy
+            && (copy.presentation() != null || !copy.copies().isEmpty()) && !capabilities.contains(ResourceDuplicateRequest.COPY_CAPABILITY)) {
+            throw new IllegalArgumentException("Resource Copy Requires resource_copy_identity Capability");
+        }
+    }
+
+    private static Map<ServerResourceLocator, ServerResourceLocator> decodeCopies(JsonValue.JsonObject object) {
+        if (!object.contains("copies")) {
+            return Map.of();
+        }
+        JsonValue.JsonArray copies = requireArray(object, "copies");
+        if (copies.values().size() > CoreResourceCopies.MAX_RESOURCES) {
+            throw new IllegalArgumentException("Resource Copy Exceeds Maximum Resources");
+        }
+        Map<ServerResourceLocator, ServerResourceLocator> decoded = new LinkedHashMap<>();
+        for (JsonValue value : copies.values()) {
+            JsonValue.JsonObject pair = object(value, "Copied Resource");
+            if (!pair.fields().keySet().equals(Set.of("source", "target"))
+                || decoded.putIfAbsent(IdentityCodec.decodeLocator(require(pair, "source")),
+                    IdentityCodec.decodeLocator(require(pair, "target"))) != null) {
+                throw new IllegalArgumentException("Copied Resource Identity Is Invalid Or Repeated");
+            }
+        }
+        return decoded;
+    }
+
     private static Map<String, Object> presentation(ResourcePresentationIntent presentation) {
         return Map.of("displayName", presentation.displayName(), "path", presentation.path(), "sortOrder", presentation.sortOrder());
     }
@@ -967,7 +1007,7 @@ public final class ProtocolEnvelopeCodec<P> {
             case LIST_REQUEST, QUERY_REQUEST, LOAD_REQUEST, CREATE_REQUEST, SAVE_REQUEST, RENAME_REQUEST, MOVE_REQUEST,
                 DUPLICATE_REQUEST, ACTIVATE_REQUEST, DELETE_REQUEST, SUBSCRIBE_REQUEST -> Set.of("bodyKind", "operation", "type", "resource",
                 "source", "target", "cursor", "limit", "search", "filters", "expectedRevision", "newName", "destination", "mutationId",
-                "payloadHash", "payload", "presentation", "targetState", "activationState", "afterRevision", "includePayload");
+                "payloadHash", "payload", "presentation", "copies", "targetState", "activationState", "afterRevision", "includePayload");
             case OPTION_QUERY -> Set.of("bodyKind", "sourceRef", "query", "serverId", "resource", "context", "dependencies", "cursor",
                 "limit", "search", "revision", "invalidationKey");
             case OPTION_PAGE -> Set.of("bodyKind", "sourceRef", "query", "revision", "invalidationKey", "items", "nextCursor", "complete",

@@ -4,10 +4,21 @@ import com.github.retrooper.packetevents.PacketEvents;
 import com.github.retrooper.packetevents.PacketEventsAPI;
 import com.github.retrooper.packetevents.manager.server.ServerVersion;
 import com.github.retrooper.packetevents.settings.PacketEventsSettings;
+import com.github.retrooper.packetevents.util.adventure.AdventureConversionInjector;
+import io.github.retrooper.packetevents.bukkit.InternalGlobalBukkitListener;
 import io.github.retrooper.packetevents.factory.spigot.SpigotPacketEventsBuilder;
+import java.util.IdentityHashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.bukkit.Bukkit;
 import org.bukkit.event.HandlerList;
 import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.RegisteredListener;
 import restudio.resync.Log;
 import restudio.resync.runtime.NpcService;
 import restudio.resync.runtime.PlayerNpcPacketRuntime;
@@ -17,10 +28,230 @@ import restudio.resync.runtime.ToastRuntime;
 
 public class PlayerNpcPacketModule implements Module {
     private static final ModuleMetadata METADATA = ModuleMetadata.of("playerNpcPackets", "PlayerNpcs");
+    private static final Object LIFECYCLE = new Object();
+    private static final Map<Plugin, Preload> WARMUPS = new IdentityHashMap<>();
+    private static final long LOAD_TIMEOUT_SECONDS = 30;
+    private static Preload owner;
     private PacketEventsAPI<Plugin> packetEvents;
     private PlayerNpcPacketRuntime runtime;
     private ToastRuntime toasts;
-    private boolean ownsPacketEvents;
+    private Preload preload;
+
+    public static void warmup(Plugin plugin) {
+        synchronized (LIFECYCLE) {
+            if (owner != null && owner.plugin == plugin && !owner.cancelled) {
+                return;
+            }
+        }
+        prepare(plugin);
+    }
+
+    public static void cancelWarmup(Plugin plugin) {
+        Preload pending;
+        synchronized (LIFECYCLE) {
+            pending = WARMUPS.get(plugin);
+        }
+        if (pending != null) {
+            abandon(pending);
+        }
+    }
+
+    private static Preload prepare(Plugin plugin) {
+        Preload pending;
+        synchronized (LIFECYCLE) {
+            pending = WARMUPS.get(Objects.requireNonNull(plugin, "plugin"));
+            if (pending != null && !pending.cancelled) {
+                return pending;
+            }
+            if (owner != null && owner.plugin == plugin && !owner.cancelled && owner.claimant != null) {
+                throw new IllegalStateException("Player NPC packet runtime already owns PacketEvents");
+            }
+            pending = new Preload(plugin);
+            WARMUPS.put(plugin, pending);
+        }
+        begin(pending);
+        return pending;
+    }
+
+    private static void begin(Preload pending) {
+        CompletableFuture<?> predecessor = null;
+        synchronized (LIFECYCLE) {
+            if (pending.cancelled) {
+                return;
+            }
+            PacketEventsAPI<?> existing = PacketEvents.getAPI();
+            if (owner != null && owner.cancelled) {
+                predecessor = owner.released;
+            } else if (existing != null) {
+                pending.api = cast(existing);
+                pending.ready.complete(pending.api);
+                return;
+            } else if (owner != null) {
+                if (owner.ready.isDone()) {
+                    pending.ready.completeExceptionally(new IllegalStateException("PacketEvents owner lost its API"));
+                    pending.cancelled = true;
+                    WARMUPS.remove(pending.plugin, pending);
+                    pending.released.complete(null);
+                    return;
+                }
+                predecessor = owner.ready;
+            } else {
+                owner = pending;
+                pending.owned = true;
+                pending.loading = true;
+            }
+        }
+        if (predecessor != null) {
+            predecessor.whenComplete((ignored, failure) -> begin(pending));
+        } else {
+            try {
+                Thread thread = new Thread(() -> load(pending), "ReSync-PacketEvents-Load");
+                thread.setDaemon(true);
+                thread.start();
+            } catch (RuntimeException | Error failure) {
+                synchronized (LIFECYCLE) {
+                    pending.loading = false;
+                    pending.cancelled = true;
+                    pending.cleanupStarted = true;
+                    pending.ready.completeExceptionally(failure);
+                    WARMUPS.remove(pending.plugin, pending);
+                    if (owner == pending) {
+                        owner = null;
+                    }
+                }
+                pending.released.complete(null);
+            }
+        }
+    }
+
+    private static void load(Preload pending) {
+        try {
+            PacketEventsSettings settings = new PacketEventsSettings()
+                .checkForUpdates(false)
+                .bStats(false)
+                .debug(false)
+                .kickOnPacketException(false)
+                .kickIfTerminated(false);
+            PacketEventsAPI<Plugin> api = SpigotPacketEventsBuilder.buildNoCache(pending.plugin, settings);
+            synchronized (LIFECYCLE) {
+                if (pending.cancelled || owner != pending) {
+                    return;
+                }
+                PacketEventsAPI<?> existing = PacketEvents.getAPI();
+                if (existing != null) {
+                    pending.api = cast(existing);
+                    pending.owned = false;
+                    owner = null;
+                } else {
+                    pending.api = api;
+                    PacketEvents.setAPI(api);
+                }
+            }
+            if (pending.owned) {
+                api.load();
+            }
+        } catch (Throwable failure) {
+            synchronized (LIFECYCLE) {
+                pending.cancelled = true;
+                pending.ready.completeExceptionally(failure);
+                WARMUPS.remove(pending.plugin, pending);
+            }
+        } finally {
+            synchronized (LIFECYCLE) {
+                pending.loading = false;
+                if (!pending.cancelled) {
+                    pending.ready.complete(pending.api);
+                }
+            }
+            cleanAbandoned(pending);
+        }
+    }
+
+    private static void abandon(Preload pending) {
+        synchronized (LIFECYCLE) {
+            pending.cancelled = true;
+            WARMUPS.remove(pending.plugin, pending);
+            pending.ready.completeExceptionally(new CancellationException("PacketEvents preload was cancelled"));
+        }
+        cleanAbandoned(pending);
+    }
+
+    private static void cleanAbandoned(Preload pending) {
+        synchronized (LIFECYCLE) {
+            if (!pending.cancelled || pending.loading || pending.initializing || pending.cleanupStarted) {
+                return;
+            }
+            pending.cleanupStarted = true;
+            if (!pending.owned) {
+                pending.released.complete(null);
+                return;
+            }
+        }
+        Thread thread = new Thread(() -> {
+            try {
+                PacketEventsAPI<Plugin> api;
+                synchronized (LIFECYCLE) {
+                    api = owner == pending && PacketEvents.getAPI() == pending.api ? pending.api : null;
+                }
+                if (api != null) {
+                    try {
+                        if (api.isInitialized()) {
+                            api.terminate();
+                        } else {
+                            try {
+                                api.getInjector().uninject();
+                            } finally {
+                                try {
+                                    api.getEventManager().unregisterAllListeners();
+                                } finally {
+                                    AdventureConversionInjector.uninject();
+                                }
+                            }
+                        }
+                    } finally {
+                        if (PacketEvents.getAPI() == api) {
+                            for (RegisteredListener listener : HandlerList.getRegisteredListeners(pending.plugin)) {
+                                if (listener.getListener().getClass().getPackageName().equals(InternalGlobalBukkitListener.class.getPackageName())) {
+                                    HandlerList.unregisterAll(listener.getListener());
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable failure) {
+                pending.plugin.getLogger().warning("Failed to clean up Player NPC PacketEvents: " + failure);
+            } finally {
+                synchronized (LIFECYCLE) {
+                    if (owner == pending) {
+                        if (pending.api != null && PacketEvents.getAPI() == pending.api) {
+                            PacketEvents.setAPI(null);
+                        }
+                        owner = null;
+                    }
+                }
+                pending.released.complete(null);
+            }
+        }, "ReSync-PacketEvents-Cleanup");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private static final class Preload {
+        private final Plugin plugin;
+        private final CompletableFuture<PacketEventsAPI<Plugin>> ready = new CompletableFuture<>();
+        private final CompletableFuture<Void> released = new CompletableFuture<>();
+        private PacketEventsAPI<Plugin> api;
+        private PlayerNpcPacketModule claimant;
+        private boolean owned;
+        private boolean loading;
+        private boolean initializing;
+        private boolean cancelled;
+        private boolean cleanupStarted;
+
+        private Preload(Plugin plugin) {
+            this.plugin = plugin;
+        }
+    }
 
     @Override
     public ModuleMetadata getMetadata() {
@@ -29,25 +260,42 @@ public class PlayerNpcPacketModule implements Module {
 
     @Override
     public void initialize(ModuleContext context) {
-        RuntimeNotificationService notifications = context.getService(RuntimeNotificationService.class);
-        if (notifications == null) {
-            notifications = new RuntimeNotificationService(context);
-            context.registerService(RuntimeNotificationService.class, notifications);
+        if (runtime != null) {
+            return;
         }
-        PacketEventsAPI<?> previous = PacketEvents.getAPI();
+        RuntimeNotificationService notifications = null;
+        Preload attempt = null;
         try {
-            PacketEventsAPI<?> existing = PacketEvents.getAPI();
-            if (existing == null) {
-                PacketEventsSettings settings = new PacketEventsSettings()
-                    .checkForUpdates(false)
-                    .bStats(false)
-                    .debug(false)
-                    .kickOnPacketException(false)
-                    .kickIfTerminated(false);
-                packetEvents = SpigotPacketEventsBuilder.buildNoCache(context.getPlugin(), settings);
-                ownsPacketEvents = true;
-                PacketEvents.setAPI(packetEvents);
-                packetEvents.load();
+            preload = prepare(context.getPlugin());
+            attempt = preload;
+            synchronized (LIFECYCLE) {
+                if (preload.claimant != null && preload.claimant != this) {
+                    preload = null;
+                    attempt = null;
+                    throw new IllegalStateException("PacketEvents preload was already claimed");
+                }
+                preload.claimant = this;
+            }
+            notifications = context.getService(RuntimeNotificationService.class);
+            if (notifications == null) {
+                notifications = new RuntimeNotificationService(context);
+                context.registerService(RuntimeNotificationService.class, notifications);
+            }
+            try {
+                packetEvents = preload.ready.get(LOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                throw exception;
+            } catch (TimeoutException exception) {
+                throw new IllegalStateException("PacketEvents preload exceeded " + LOAD_TIMEOUT_SECONDS + " seconds", exception);
+            }
+            synchronized (LIFECYCLE) {
+                if (preload.cancelled || WARMUPS.get(context.getPlugin()) != preload || PacketEvents.getAPI() != packetEvents) {
+                    throw new IllegalStateException("PacketEvents preload ownership changed");
+                }
+                preload.initializing = true;
+            }
+            if (preload.owned) {
                 assertSupported(packetEvents);
                 assertCompatibility();
                 packetEvents.init();
@@ -55,7 +303,6 @@ public class PlayerNpcPacketModule implements Module {
                     throw new IllegalStateException("PacketEvents did not initialize for this server version");
                 }
             } else {
-                packetEvents = cast(existing);
                 if (!packetEvents.isInitialized()) {
                     throw new IllegalStateException("PacketEvents is not initialized");
                 }
@@ -73,14 +320,31 @@ public class PlayerNpcPacketModule implements Module {
                 }
             });
             context.registerService(PlayerNpcRuntime.class, runtime);
+            synchronized (LIFECYCLE) {
+                if (preload.cancelled || !context.getPlugin().isEnabled() || PacketEvents.getAPI() != packetEvents) {
+                    throw new IllegalStateException("PacketEvents initialization was cancelled");
+                }
+                WARMUPS.remove(context.getPlugin(), preload);
+            }
             Log.info("Player NPC packet runtime enabled");
         } catch (Throwable error) {
             String message = "ReSync Player NPCs do not support this server version: " + clean(error);
-            cleanupFailedInitialization(previous);
+            cleanup();
             toasts = new ToastRuntime(null, "Toasts do not support this server version: " + clean(error));
             context.registerService(ToastRuntime.class, toasts);
             context.registerService(PlayerNpcRuntime.class, PlayerNpcRuntime.disabled(message, notifications));
-            notifications.broadcastError(message);
+            if (notifications != null) {
+                notifications.broadcastError(message);
+            } else {
+                Log.warn(message, error);
+            }
+        } finally {
+            if (attempt != null) {
+                synchronized (LIFECYCLE) {
+                    attempt.initializing = false;
+                }
+                cleanAbandoned(attempt);
+            }
         }
     }
 
@@ -93,55 +357,40 @@ public class PlayerNpcPacketModule implements Module {
 
     @Override
     public void stop(ModuleContext context) {
-        if (toasts != null) {
-            toasts.shutdown();
-            toasts = null;
-        }
-        if (runtime != null) {
-            HandlerList.unregisterAll(runtime);
-            runtime.shutdown();
-            runtime = null;
-        }
-        if (ownsPacketEvents && packetEvents != null) {
-            try {
-                packetEvents.terminate();
-            } catch (RuntimeException exception) {
-                Log.warn("Failed to stop the Player NPC packet runtime: " + clean(exception), exception);
-            }
-            if (PacketEvents.getAPI() == packetEvents) {
-                PacketEvents.setAPI(null);
-            }
-        }
-        packetEvents = null;
-        ownsPacketEvents = false;
+        cleanup();
     }
 
     @SuppressWarnings("unchecked")
-    private PacketEventsAPI<Plugin> cast(PacketEventsAPI<?> api) {
+    private static PacketEventsAPI<Plugin> cast(PacketEventsAPI<?> api) {
         return (PacketEventsAPI<Plugin>) api;
     }
 
-    private void cleanupFailedInitialization(PacketEventsAPI<?> previous) {
-        if (toasts != null) {
-            toasts.shutdown();
+    private void cleanup() {
+        try {
+            if (toasts != null) {
+                toasts.shutdown();
+            }
+        } catch (RuntimeException failure) {
+            Log.warn("Failed to stop Player NPC toasts: " + clean(failure), failure);
+        } finally {
             toasts = null;
-        }
-        if (ownsPacketEvents && packetEvents != null) {
             try {
-                packetEvents.terminate();
-            } catch (RuntimeException exception) {
-                Log.warn("Failed to clean up Player NPC packet initialization: " + clean(exception), exception);
+                if (runtime != null) {
+                    HandlerList.unregisterAll(runtime);
+                    runtime.shutdown();
+                }
+            } catch (RuntimeException failure) {
+                Log.warn("Failed to stop the Player NPC packet runtime: " + clean(failure), failure);
+            } finally {
+                runtime = null;
+                packetEvents = null;
+                Preload previous = preload;
+                preload = null;
+                if (previous != null) {
+                    abandon(previous);
+                }
             }
         }
-        if (previous == null && PacketEvents.getAPI() == packetEvents) {
-            PacketEvents.setAPI(null);
-        }
-        if (previous == null) {
-            SpigotPacketEventsBuilder.clearBuildCache();
-        }
-        packetEvents = null;
-        runtime = null;
-        ownsPacketEvents = false;
     }
 
     private void assertSupported(PacketEventsAPI<Plugin> api) {
@@ -192,6 +441,9 @@ public class PlayerNpcPacketModule implements Module {
     }
 
     private String clean(Throwable error) {
+        if (error instanceof ExecutionException && error.getCause() != null) {
+            error = error.getCause();
+        }
         String message = error.getMessage();
         if (message == null || message.isBlank()) {
             message = error.getClass().getSimpleName();

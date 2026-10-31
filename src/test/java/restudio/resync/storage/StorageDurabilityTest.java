@@ -1,9 +1,5 @@
 package restudio.resync.storage;
 
-import com.google.gson.Gson;
-import com.google.gson.JsonArray;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import restudio.resync.flow.CoreGraphStorageBoundary;
@@ -21,13 +17,10 @@ import restudio.resync.resources.AssetFileFormat;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -134,131 +127,6 @@ class StorageDurabilityTest {
             } catch (IOException ignored) {
             }
             running.handle((ignored, failure) -> null).get(1, TimeUnit.SECONDS);
-        }
-    }
-
-    @Test
-    void transactionSnapshotsCanBePreviewedAndExplicitlyRestored() throws Exception {
-        Path assets = tempDir.resolve("assets");
-        Gson gson = new Gson();
-        AssetTransactionManager transactions = new AssetTransactionManager(assets, gson);
-        Path graph = assets.resolve("Blueprints").resolve("Flows").resolve("main.json");
-        Path project = assets.resolve("project.json");
-        transactions.commit(Map.of(graph, "{\"value\":1}", project, "{\"resources\":[1]}"), "first");
-        Map<Path, String> update = new LinkedHashMap<>();
-        update.put(graph, "{\"value\":2}");
-        update.put(project, "{\"resources\":[2]}");
-        String transactionId = transactions.commit(update, "second");
-
-        AssetTransactionManager.RestorePreview preview = transactions.previewRestore(transactionId);
-        assertEquals(2, preview.files().size());
-        assertEquals("{\"value\":2}", Files.readString(graph));
-
-        transactions.restore(transactionId, "restore");
-
-        assertEquals("{\"value\":1}", Files.readString(graph));
-        assertEquals("{\"resources\":[1]}", Files.readString(project));
-    }
-
-    @Test
-    void restoringCreationDeletesTheCreatedAsset() throws Exception {
-        Path assets = tempDir.resolve("assets");
-        AssetTransactionManager transactions = new AssetTransactionManager(assets, new Gson());
-        Path graph = assets.resolve("Blueprints").resolve("Flows").resolve("created.json");
-        String transactionId = transactions.commit(Map.of(graph, "{\"value\":1}"), "create");
-
-        assertTrue(Files.isRegularFile(graph));
-        assertEquals(1, transactions.previewRestore(transactionId).files().size());
-
-        transactions.restore(transactionId, "restore-create");
-
-        assertFalse(Files.exists(graph));
-    }
-
-    @Test
-    void preparedTransactionsAreRecoveredBeforeNewerCommits() throws Exception {
-        Path assets = tempDir.resolve("assets");
-        Path target = assets.resolve("Blueprints").resolve("Flows").resolve("ordered.json");
-        Path transaction = assets.resolve(".transactions").resolve("prepared");
-        Files.createDirectories(transaction);
-        byte[] older = "{\"value\":1}".getBytes(StandardCharsets.UTF_8);
-        Files.write(transaction.resolve("content-0.json"), older);
-        JsonObject entry = new JsonObject();
-        entry.addProperty("target", assets.relativize(target).toString());
-        entry.addProperty("staged", "content-0.json");
-        entry.addProperty("hash", StorageSafety.sha256(older));
-        entry.addProperty("delete", false);
-        entry.addProperty("existed", false);
-        JsonArray entries = new JsonArray();
-        entries.add(entry);
-        JsonObject journal = new JsonObject();
-        journal.addProperty("version", 2);
-        journal.addProperty("id", "prepared");
-        journal.addProperty("mutationId", "older");
-        journal.addProperty("state", "PREPARED");
-        journal.add("entries", entries);
-        Files.writeString(transaction.resolve("journal.json"), journal.toString());
-
-        AssetTransactionManager transactions = new AssetTransactionManager(assets, new Gson());
-        transactions.commit(Map.of(target, "{\"value\":2}"), "newer");
-
-        assertEquals("{\"value\":2}", Files.readString(target));
-        assertTrue(Files.readString(transaction.resolve("journal.json")).contains("\"COMMITTED\""));
-    }
-
-    @Test
-    void committedMutationIdsRequireExactReplay() throws Exception {
-        Path assets = tempDir.resolve("assets");
-        AssetTransactionManager transactions = new AssetTransactionManager(assets, new Gson());
-        Path target = assets.resolve("Blueprints").resolve("Flows").resolve("idempotent.json");
-        Path other = assets.resolve("Blueprints").resolve("Flows").resolve("other.json");
-        String mutationId = UUID.fromString("55555555-5555-4555-8555-555555555555").toString();
-
-        String first = transactions.commit(Map.of(target, "{\"value\":1}"), mutationId);
-        String duplicate = transactions.commit(Map.of(target, "{\"value\":1}"), mutationId);
-
-        assertEquals(first, duplicate);
-        assertThrows(IOException.class,
-            () -> transactions.commit(Map.of(target, "{\"value\":2}"), mutationId));
-        assertThrows(IOException.class,
-            () -> transactions.commit(Map.of(other, "{\"value\":1}"), mutationId));
-        assertEquals("{\"value\":1}", Files.readString(target));
-        assertFalse(Files.exists(other));
-    }
-
-    @Test
-    void invalidTransactionTargetsLeaveNoOrphanJournal() throws Exception {
-        Path assets = tempDir.resolve("assets");
-        AssetTransactionManager transactions = new AssetTransactionManager(assets, new Gson());
-        Path target = assets.resolve("Blueprints").resolve("Flows").resolve("duplicate.json");
-        Map<Path, String> writes = new LinkedHashMap<>();
-        writes.put(target, "{\"value\":1}");
-        writes.put(target.getParent().resolve("nested").resolve("..").resolve(target.getFileName()), "{\"value\":2}");
-
-        assertThrows(IOException.class, () -> transactions.commit(writes, "duplicate"));
-        assertThrows(IOException.class, () -> transactions.commit(Map.of(assets.resolve(".transactions").resolve("journal.json"), "{}"), "reserved"));
-
-        try (var transactionsOnDisk = Files.list(assets.resolve(".transactions"))) {
-            assertTrue(transactionsOnDisk.findAny().isEmpty());
-        }
-    }
-
-    @Test
-    void corruptJournalFallsBackToPreviousAndQuarantinesEvidence() throws Exception {
-        Path file = tempDir.resolve("automation-tasks.json");
-        RecoverableJsonStore store = new RecoverableJsonStore(file, new Gson());
-        store.save(JsonParser.parseString("[{\"id\":\"first\"}]"));
-        store.save(JsonParser.parseString("[{\"id\":\"second\"}]"));
-        Files.writeString(file, "{broken");
-
-        assertEquals("first", store.load().getAsJsonArray().get(0).getAsJsonObject().get("id").getAsString());
-        store.save(JsonParser.parseString("[{\"id\":\"third\"}]"));
-        Files.writeString(file, "{broken-again");
-        assertEquals("first", store.load().getAsJsonArray().get(0).getAsJsonObject().get("id").getAsString());
-        Path quarantine = tempDir.resolve(".quarantine").resolve("journals");
-        assertTrue(Files.isDirectory(quarantine));
-        try (var files = Files.list(quarantine)) {
-            assertFalse(files.toList().isEmpty());
         }
     }
 

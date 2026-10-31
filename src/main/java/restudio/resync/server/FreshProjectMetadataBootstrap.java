@@ -14,9 +14,8 @@ import restudio.resync.storage.AssetTransactionCoordinator.Live;
 import restudio.resync.storage.AssetTransactionCoordinator.ProjectDelta;
 import restudio.resync.storage.AssetTransactionCoordinator.Snapshot;
 import restudio.resync.storage.ProjectMetadataLineage;
-import restudio.resync.upgrade.AssetCoordinatorMigration;
-import restudio.resync.upgrade.AssetCoordinatorMigration.FreshRootAuthority;
 import restudio.resync.worldgen.WorldGenGeneratedRebuildRecipe;
+import restudio.resync.worldgen.WorldGenGeneratedOutputRebuilder;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -33,31 +32,17 @@ import java.util.Set;
 import java.util.UUID;
 
 final class FreshProjectMetadataBootstrap {
-    private static final AssetKey LINEAGE_KEY = new AssetKey("project_metadata.lineage", "project");
-    private static final String LINEAGE_PATH = ".durability/project-metadata-lineage.v1.json";
-    private static final String RECIPE_PATH = ".durability/worldgen-generated-rebuild-recipe.v1";
+    private static final AssetKey LINEAGE_KEY = ProjectMetadataLineage.KEY;
+    private static final String RECIPE_PATH = WorldGenGeneratedOutputRebuilder.RECIPE_FILE;
 
     private FreshProjectMetadataBootstrap() {
     }
 
-    static Admission preflight(Path coordinationRoot, Path activeRoot, AssetCoordinatorMigration.Result migration)
-        throws IOException {
-        Path requestedRoot = MigrationPaths.requireDirectory(activeRoot, "activeRoot");
-        FreshRootAuthority fresh = Objects.requireNonNull(migration, "migration")
-            .freshRootAuthority(coordinationRoot, requestedRoot).orElse(null);
-        return preflight(requestedRoot, fresh);
+    static Admission preflight(Path activeRoot, boolean fresh) throws IOException {
+        return new Admission(MigrationPaths.requireDirectory(activeRoot, "activeRoot").toRealPath(), fresh);
     }
 
-    static Admission preflight(Path activeRoot, FreshRootAuthority fresh) throws IOException {
-        Path requestedRoot = MigrationPaths.requireDirectory(activeRoot, "activeRoot");
-        Path root = requestedRoot.toRealPath();
-        if (fresh != null && !fresh.activeRoot().equals(root)) {
-            throw new IOException("Fresh project metadata authority is not bound to the active root");
-        }
-        return new Admission(root, fresh);
-    }
-
-    record Admission(Path activeRoot, FreshRootAuthority freshAuthority) {
+    record Admission(Path activeRoot, boolean fresh) {
         Admission {
             activeRoot = MigrationPaths.requirePath(activeRoot, "activeRoot");
         }
@@ -70,8 +55,8 @@ final class FreshProjectMetadataBootstrap {
             currentIdentity.healthCheck();
 
             Snapshot snapshot = currentCoordinator.read(current -> current);
-            Path lineage = currentCoordinator.canonicalRoot().resolve(LINEAGE_PATH).toAbsolutePath().normalize();
-            if (freshAuthority != null && initial(snapshot)) {
+            Path lineage = ProjectMetadataLineage.path(currentCoordinator.canonicalRoot());
+            if (fresh && initial(snapshot)) {
                 if (Files.exists(lineage, LinkOption.NOFOLLOW_LINKS)) {
                     throw new IOException("Fresh project metadata lineage has ambiguous existing evidence");
                 }
@@ -90,7 +75,7 @@ final class FreshProjectMetadataBootstrap {
             }
             requireCanonicalPair(snapshot, currentIdentity.serverId().canonicalText(),
                 currentCoordinator.canonicalRoot(), serializer);
-            if (freshAuthority != null && emptyBootstrap(snapshot, currentCoordinator.canonicalRoot())) {
+            if (fresh && emptyBootstrap(snapshot, currentCoordinator.canonicalRoot())) {
                 UUID mutationId = UUID.randomUUID();
                 List<ProjectDelta> projectDeltas = emptyIndexes();
                 AssetDelta lineageDelta = ProjectMetadataLineage.writer(currentCoordinator.canonicalRoot(), serializer)
@@ -110,7 +95,7 @@ final class FreshProjectMetadataBootstrap {
     }
 
     private static boolean emptyBootstrap(Snapshot snapshot, Path root) throws IOException {
-        if (snapshot.project().revision() != 1L || !snapshot.blocked().isEmpty()
+        if (snapshot.project().revision() != 1L
             || !snapshot.metadata().document().keySet().equals(Set.of("serverId"))) return false;
         Set<AssetKey> keys = snapshot.states().keySet();
         if ((!keys.equals(Set.of(LINEAGE_KEY)) && !keys.equals(Set.of(LINEAGE_KEY, WorldGenGeneratedRebuildRecipe.ASSET_KEY)))
@@ -126,7 +111,7 @@ final class FreshProjectMetadataBootstrap {
         Set<Path> allowed = new HashSet<>(snapshot.paths().values());
         allowed.add(root.resolve("project.json"));
         allowed.add(root.resolve(".migrations/replacement-activation.record"));
-        Set<Path> history = Set.of(root.resolve(".asset-coordinator"), root.resolve(".transactions"), root.resolve(".snapshots"));
+        Set<Path> history = Set.of(root.resolve(".store"), root.resolve(".asset-coordinator"), root.resolve(".transactions"), root.resolve(".snapshots"));
         Set<Path> directories = Set.of(root, root.resolve(".durability"), root.resolve(".migrations"));
         class Inventory extends SimpleFileVisitor<Path> {
             private boolean empty = true;
@@ -165,7 +150,7 @@ final class FreshProjectMetadataBootstrap {
     private static boolean initial(Snapshot snapshot) {
         return snapshot.rootSequence() == 0L && snapshot.project().revision() == 0L
             && snapshot.projectMutationId().isEmpty() && snapshot.metadata().canonicalJson().equals("{}")
-            && snapshot.states().isEmpty() && snapshot.blocked().isEmpty();
+            && snapshot.states().isEmpty();
     }
 
     private static void requireCanonicalPair(Snapshot snapshot, String serverId, Path assetsRoot, Gson gson)

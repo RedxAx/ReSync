@@ -396,12 +396,20 @@ public class WorldGenProjectStorage {
         }
         MutationView history;
         try {
-            history = coordinator.mutation(mutationId).orElseThrow(
-                () -> new IllegalStateException("WorldGen mutation is not durably recorded: " + mutationId));
+            history = coordinator.mutation(mutationId).orElse(null);
         } catch (IOException exception) {
             throw new IllegalStateException("WorldGen mutation history could not be read: " + mutationId, exception);
         }
-        ExpectedState state = history.result().states().get(new AssetKey(ReSyncResourceCatalog.WORLDGEN, safeId));
+        AssetKey key = new AssetKey(ReSyncResourceCatalog.WORLDGEN, safeId);
+        ExpectedState state;
+        if (history == null) {
+            Snapshot snapshot = coordinator.read(current -> current);
+            if (!snapshot.mutationValue(key).filter(mutationId.toString()::equals).isPresent()) return;
+            state = snapshot.state(key).orElse(null);
+            if (state == null || state.revision() != revision || (state instanceof Deleted) != deleted) return;
+        } else {
+            state = history.result().states().get(key);
+        }
         if (state == null || state.revision() != revision || (state instanceof Deleted) != deleted) {
             throw new IllegalStateException("WorldGen recipe recovery does not match its durable mutation: " + mutationId);
         }

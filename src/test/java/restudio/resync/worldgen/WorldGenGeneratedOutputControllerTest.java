@@ -1227,8 +1227,7 @@ class WorldGenGeneratedOutputControllerTest {
         WorldGenGeneratedOutputController controller = new WorldGenGeneratedOutputController(
             dataRoot, fence, Duration.ofSeconds(2), rebuilder);
         controller.quiesce();
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(
-            dataRoot, temporary.resolve(id + "-coordination"), fence);
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         StartupParticipant authoritative = new StartupParticipant(
             "authoritative", authoritativeRoot, "authoritative",
             PersistenceParticipantClassification.AUTHORITATIVE, new AtomicBoolean(true));
@@ -1262,8 +1261,7 @@ class WorldGenGeneratedOutputControllerTest {
             ? WorldGenGeneratedOutputPolicy.RELATIVE_ROOT : "derived";
         Path derivedRoot = Files.createDirectories(dataRoot.resolve(derivedRelativeRoot));
         MigrationFence fence = new MigrationFence();
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(
-            dataRoot, temporary.resolve(id + "-coordination"), fence);
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         AtomicBoolean derivedAvailable = new AtomicBoolean();
         coordinator.register(new StartupParticipant("authoritative", authoritativeRoot, "authoritative",
             PersistenceParticipantClassification.AUTHORITATIVE, new AtomicBoolean(true)));

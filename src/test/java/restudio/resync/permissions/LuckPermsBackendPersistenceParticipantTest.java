@@ -2,9 +2,6 @@ package restudio.resync.permissions;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.migration.MigrationFence;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
 import restudio.resync.server.ReSyncPersistenceTopology;
 import restudio.resync.server.ReSyncServer;
@@ -43,8 +40,7 @@ class LuckPermsBackendPersistenceParticipantTest {
         assertSame(participant, binding.participant());
         assertSame(capability, participant.capability());
 
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(
-            dataRoot, temporary.resolve("coordination"), new MigrationFence());
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(
             coordinator, dataRoot, List.of(binding));
         assertTrue(registration.sealed());
@@ -83,28 +79,12 @@ class LuckPermsBackendPersistenceParticipantTest {
         assertTrue(binding.unavailableReason().contains("backend"));
         assertFalse(capability.readiness().available());
 
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(
-            dataRoot, temporary.resolve("coordination-incapable"), new MigrationFence());
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(
             coordinator, dataRoot, List.of(binding));
         assertFalse(registration.sealed());
         assertTrue(registration.unavailableOwners().contains(LuckPermsBackendPersistenceParticipant.OWNER));
         assertTrue(coordinator.registeredParticipants().isEmpty());
-    }
-
-    @Test
-    void ownershipIndexIncludesTheBackendRootAndDescendants() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync-index"));
-        LuckPermsBackendPersistenceCapability capability =
-            new LuckPermsBackendPersistenceCapability(new FakeAdapter(true));
-        LuckPermsBackendPersistenceParticipant participant =
-            new LuckPermsBackendPersistenceParticipant(dataRoot, capability);
-        PersistenceOwnershipContext context = new PersistenceOwnershipContext(dataRoot, participant.root());
-        PersistenceOwnershipIndex index = participant.ownershipIndex(context);
-
-        assertTrue(index.owns(context.relativeToSource(participant.root())));
-        assertTrue(index.owns(context.relativeToSource(participant.root().resolve("nested/snapshot.bin"))));
-        participant.close();
     }
 
     @Test

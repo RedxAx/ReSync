@@ -32,6 +32,7 @@ import restudio.resync.flow.protocol.ResourceOperation;
 import restudio.resync.flow.protocol.ResourcePresentationIntent;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import restudio.resync.modules.flow.FlowResourceAdapter;
+import restudio.resync.modules.flow.FlowResourceCommitListener;
 import restudio.resync.modules.flow.FlowResourceMutationStamp;
 import restudio.resync.modules.flow.FlowResourcePacketRouter;
 import restudio.resync.modules.flow.FlowResourceRegistry;
@@ -93,14 +94,23 @@ class SqliteProtocolCustomContentAggregateCreateTest {
                 AtomicReference<FlowResourceMutationStamp> admittedIdentity = new AtomicReference<>();
                 contentStorage.setGraphAdmission((definition, intended) -> admittedIdentity.set(intended));
                 FlowResourceRegistry registry = new FlowResourceRegistry();
+                registry.setCommitListener(new FlowResourceCommitListener() {
+                    @Override
+                    public void saved(String type, String resourceId, String payload) {
+                    }
+
+                    @Override
+                    public void deleted(String type, String resourceId) {
+                    }
+                });
                 new FlowResourcePacketRouter(flowStorage, contentStorage, null, null, null, null, null,
                     registry, ignored -> {
                     }, attributes);
                 ServerResourceLocator contentResource = resource(ReSyncResourceCatalog.CUSTOM_CONTENT, "steel-wand");
                 assertTrue(registry.available(contentResource));
 
-                try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
-                    registry, SERVER, temporary.resolve("resource-mutations.db"), CoreGraphResourceAuthority.unavailable(),
+                try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
+                    registry, SERVER, temporary.resolve("resource-mutations.json"), CoreGraphResourceAuthority.unavailable(),
                     ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry)) {
                     ServerResourceLocator metadataResource = resource(ReSyncResourceCatalog.PROJECT_METADATA,
                         SERVER.canonicalText());
@@ -208,7 +218,7 @@ class SqliteProtocolCustomContentAggregateCreateTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static <T> void assertTypedCreate(SqliteProtocolResourceMutationAuthority authority,
+    private static <T> void assertTypedCreate(FileProtocolResourceMutationAuthority authority,
                                                FlowResourceRegistry registry,
                                                AssetTransactionCoordinator coordinator,
                                                FlowStorage storage,
@@ -228,7 +238,7 @@ class SqliteProtocolCustomContentAggregateCreateTest {
         adapter.validate(storageValue);
         ResourcePresentationIntent presentation = new ResourcePresentationIntent(displayName, path, sortOrder);
         ResourcePresentationIntent canonicalPresentation =
-            SqliteProtocolResourceMutationAuthority.canonicalCreatePresentation(resource, presentation);
+            FileProtocolResourceMutationAuthority.canonicalCreatePresentation(resource, presentation);
         ResourceCreateRequest<Map<String, Object>> create = create(resource, payload, mutationId, presentation);
         ProtocolEnvelope<Map<String, Object>> request = envelope(resource, create);
 
@@ -296,7 +306,7 @@ class SqliteProtocolCustomContentAggregateCreateTest {
             new ProtocolBody.ResourceRequest(operation));
     }
 
-    private static ProtocolEnvelopeDispatchResult mutate(SqliteProtocolResourceMutationAuthority authority,
+    private static ProtocolEnvelopeDispatchResult mutate(FileProtocolResourceMutationAuthority authority,
                                                            ProtocolEnvelope<Map<String, Object>> request) {
         ConnectionInfo connection = new ConnectionInfo(null, new FrameSender() {
             @Override

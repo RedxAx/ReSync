@@ -3,8 +3,6 @@ package restudio.resync.network.paper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import restudio.resync.migration.MigrationException;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
 import restudio.resync.migration.PersistenceParticipantRegistry;
 import restudio.resync.migration.PersistenceRebindStatus;
 
@@ -88,22 +86,6 @@ class NetworkPersistenceParticipantTest {
         Path other = Files.createDirectories(temporary.resolve("other").resolve("network"));
 
         assertThrows(IllegalArgumentException.class, () -> new NetworkPersistenceParticipant(source.getParent(), new FakeController(other)));
-    }
-
-    @Test
-    void ownershipIndexIncludesTheNetworkRootAndDescendants() throws Exception {
-        Path source = Files.createDirectories(temporary.resolve("source-index").resolve("network"));
-        NetworkPersistenceParticipant participant = new NetworkPersistenceParticipant(
-            source.getParent(), new FakeController(source));
-        PersistenceOwnershipContext context = new PersistenceOwnershipContext(source.getParent(), participant.root());
-        PersistenceOwnershipIndex index = participant.ownershipIndex(context);
-
-        assertTrue(index.owns(context.relativeToSource(participant.root())));
-        assertTrue(index.owns(context.relativeToSource(participant.root().resolve("nested/network.json"))));
-        assertTrue(index.owns(context.relativeToSource(participant.root().resolve(
-            ".resync-00000000-0000-0000-0000-000000000001.tmp"))));
-        assertTrue(index.owns(context.relativeToSource(participant.root().resolve(
-            ".quarantine/network-exact-files/temporary.00000000-0000-0000-0000-000000000001.evidence"))));
     }
 
     private static final class FakeController implements NetworkPersistenceParticipant.Controller {

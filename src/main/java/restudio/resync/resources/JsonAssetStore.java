@@ -57,7 +57,7 @@ import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 public class JsonAssetStore<T> implements AutoCloseable {
-    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Gson GSON = new GsonBuilder().serializeNulls().setPrettyPrinting().create();
     private static final long NO_EXPECTED_REVISION = -1L;
     private static final int MAX_READ_RETRIES = 3;
     private static final int MAX_ASSET_BYTES = 32 * 1024 * 1024;
@@ -197,10 +197,12 @@ public class JsonAssetStore<T> implements AutoCloseable {
         private final boolean deleted;
         private final Runnable committed;
         private final TransactionResult replay;
+        private final String semanticHash;
+        private final JsonObject semanticIntent;
 
         private PreparedMutation(JsonAssetStore<?> owner, UUID mutationId, Snapshot snapshot, List<AssetDelta> assets,
                                  ProjectResourceEdit projectEdit, AssetKey primaryKey, long nextRevision, boolean deleted,
-                                 Runnable committed, TransactionResult replay) {
+                                 Runnable committed, TransactionResult replay, byte[] semanticBytes) {
             this.owner = owner;
             this.mutationId = mutationId;
             this.snapshotSequence = snapshot.rootSequence();
@@ -212,6 +214,9 @@ public class JsonAssetStore<T> implements AutoCloseable {
             this.deleted = deleted;
             this.committed = committed;
             this.replay = replay;
+            this.semanticHash = semanticBytes.length == 0 ? "" : StorageSafety.sha256(semanticBytes);
+            this.semanticIntent = semanticBytes.length == 0 ? new JsonObject()
+                : JsonParser.parseString(new String(semanticBytes, StandardCharsets.UTF_8)).getAsJsonObject();
         }
     }
     public interface JsonReader<T> {
@@ -984,7 +989,13 @@ public class JsonAssetStore<T> implements AutoCloseable {
             throw new IOException("JSON Asset Inventory Root Does Not Match Store Root: " + requiredInventory.root());
         }
         Map<String, List<Path>> ownedAssets = collectOwnedAssetFiles(requiredInventory);
-        validateDefaultFolderFiles(requiredInventory, ownedAssets);
+        Snapshot snapshot = coordinator.committedSnapshot();
+        for (Map.Entry<AssetKey, ExpectedState> entry : snapshot.states().entrySet()) {
+            if (typeId.equals(entry.getKey().type()) && entry.getValue() instanceof Live
+                && !ownedAssets.getOrDefault(entry.getKey().id(), List.of()).contains(snapshot.paths().get(entry.getKey()))) {
+                throw new IOException("Tracked JSON resource is missing or changed identity: " + entry.getKey().id());
+            }
+        }
         for (Map.Entry<String, List<Path>> entry : ownedAssets.entrySet()) {
             if (entry.getValue().size() > 1) {
                 throw new IOException("Duplicate " + typeId + " asset identity: " + entry.getKey());
@@ -1253,13 +1264,13 @@ public class JsonAssetStore<T> implements AutoCloseable {
                 requireSaveReplay(snapshot, key, value, safeId, writes, mutationId, expectedRevision, requestedEdit);
                 TransactionResult replay = history.orElseThrow().result();
                 return new PreparedMutation(this, mutationId, snapshot, List.of(), requestedEdit, key, current.revision(), false,
-                    () -> invalidate(safeId), replay);
+                    () -> invalidate(safeId), replay, new byte[0]);
             }
             if (history.isPresent()) {
                 TransactionResult replay = requireHistoricalSaveReplay(history.get(), key, value, writes, mutationId,
                     expectedRevision, requestedEdit);
                 return new PreparedMutation(this, mutationId, snapshot, List.of(), requestedEdit, key,
-                    replay.states().get(key).revision(), false, () -> invalidate(safeId), replay);
+                    replay.states().get(key).revision(), false, () -> invalidate(safeId), replay, new byte[0]);
             }
             checkExpectedRevision(safeId, expectedRevision, current.revision());
             if (current instanceof Deleted) {
@@ -1283,12 +1294,11 @@ public class JsonAssetStore<T> implements AutoCloseable {
             assets.add(AssetDelta.write(key, target, current, bytes));
             addTombstoneRetirement(snapshot, safeId, assets);
             addBinaryWrites(snapshot, writes, assets);
-            addIntentWrite(snapshot, safeId, saveIntentBytes(value, writes, requestedEdit), assets);
             String relative = assetsRoot.relativize(target).toString().replace('\\', '/');
             ProjectResourceEdit edit = requestedEdit != null ? requestedEdit
                 : new ProjectResourceEdit(typeId, safeId, null, relative, null, false);
             return new PreparedMutation(this, mutationId, snapshot, assets, edit, key, nextRevision, false,
-                () -> invalidate(safeId), null);
+                () -> invalidate(safeId), null, saveIntentBytes(value, writes, requestedEdit));
         } catch (IOException exception) {
             throw coordinatedFailure("prepare save", safeId, exception);
         }
@@ -1314,12 +1324,12 @@ public class JsonAssetStore<T> implements AutoCloseable {
                 requireDeleteReplay(snapshot, key, safeId, mutationId, expectedRevision);
                 TransactionResult replay = history.orElseThrow().result();
                     return new PreparedMutation(this, mutationId, snapshot, List.of(), null, key, current.revision(), true,
-                    () -> invalidate(safeId), replay);
+                    () -> invalidate(safeId), replay, new byte[0]);
             }
             if (history.isPresent()) {
                 TransactionResult replay = requireHistoricalDeleteReplay(history.get(), key, safeId, expectedRevision);
                 return new PreparedMutation(this, mutationId, snapshot, List.of(), null, key,
-                    replay.states().get(key).revision(), true, () -> invalidate(safeId), replay);
+                    replay.states().get(key).revision(), true, () -> invalidate(safeId), replay, new byte[0]);
             }
             checkExpectedRevision(safeId, expectedRevision, current.revision());
             long nextRevision = Math.addExact(current.revision(), 1L);
@@ -1331,10 +1341,9 @@ public class JsonAssetStore<T> implements AutoCloseable {
             byte[] tombstoneBytes = GSON.toJson(tombstone(safeId, nextRevision, mutationId, payloadHash)).getBytes(StandardCharsets.UTF_8);
             List<AssetDelta> assets = List.of(
                 AssetDelta.delete(key, target, current),
-                AssetDelta.write(tombstoneKey, tombstonePath(safeId), tombstoneState, tombstoneBytes),
-                intentWrite(snapshot, safeId, deleteIntentBytes()));
+                AssetDelta.write(tombstoneKey, tombstonePath(safeId), tombstoneState, tombstoneBytes));
             ProjectResourceEdit edit = new ProjectResourceEdit(typeId, safeId, null, "", null, true);
-            return new PreparedMutation(this, mutationId, snapshot, assets, edit, key, nextRevision, true, () -> invalidate(safeId), null);
+            return new PreparedMutation(this, mutationId, snapshot, assets, edit, key, nextRevision, true, () -> invalidate(safeId), null, deleteIntentBytes());
         } catch (IOException exception) {
             throw coordinatedFailure("prepare delete", safeId, exception);
         }
@@ -1400,7 +1409,14 @@ public class JsonAssetStore<T> implements AutoCloseable {
                         projectMetadataLineage = lineage;
                     }
                 }
-                result = coordinator.transact(new TransactionRequest(mutationId, snapshot.project(), assets, projectDeltas));
+                JsonObject semantic = new JsonObject();
+                plans.forEach(plan -> semantic.addProperty(plan.primaryKey.canonical(), plan.semanticHash));
+                JsonObject facts = new JsonObject();
+                plans.forEach(plan -> facts.add(plan.primaryKey.canonical(), plan.semanticIntent.deepCopy()));
+                JsonObject scope = new JsonObject();
+                scope.add("resourceIntents", semantic);
+                scope.add("resourceSemantics", facts);
+                result = coordinator.transactWithScope(new TransactionRequest(mutationId, snapshot.project(), assets, projectDeltas), scope);
                 for (PreparedMutation plan : plans) {
                     ExpectedState committed = result.states().get(plan.primaryKey);
                     if (plan.deleted && !(committed instanceof Deleted) || !plan.deleted && !(committed instanceof Live)
@@ -1439,10 +1455,6 @@ public class JsonAssetStore<T> implements AutoCloseable {
         return new AssetKey(typeId + ".tombstone", safeId);
     }
 
-    private AssetKey intentKey(String safeId) {
-        return new AssetKey(typeId + ".intent", safeId);
-    }
-
     private AssetKey blobKey(Path path) throws IOException {
         Path normalized = requireAuxiliaryPath(path);
         String relative = assetsRoot.relativize(normalized).toString().replace('\\', '/');
@@ -1450,7 +1462,7 @@ public class JsonAssetStore<T> implements AutoCloseable {
     }
 
     private boolean ownsCoordinatorKey(AssetKey key) {
-        return key.type().equals(typeId) || key.type().equals(typeId + ".tombstone") || key.type().equals(typeId + ".intent");
+        return key.type().equals(typeId) || key.type().equals(typeId + ".tombstone");
     }
 
     private boolean isCurrentMutation(Snapshot snapshot, AssetKey key, UUID mutationId) {
@@ -1464,12 +1476,7 @@ public class JsonAssetStore<T> implements AutoCloseable {
         JsonObject asset = historicalAsset(history, key, "WRITE");
         long priorRevision = historicalExpectedRevision(asset);
         checkExpectedRevision(key.id(), expectedRevision, priorRevision);
-        JsonObject intent = historicalAsset(history, intentKey(key.id()), "WRITE");
-        byte[] bytes = saveIntentBytes(value, binaryWrites, presentation);
-        if (!StorageSafety.sha256(bytes).equals(text(intent, "payloadHash"))
-            || intent.get("payloadSize").getAsLong() != bytes.length) {
-            throw new IllegalStateException("Mutation ID payload does not match its persisted JSON resource intent: " + key.id());
-        }
+        requireSemanticIntent(history, key, saveIntentBytes(value, binaryWrites, presentation));
         ExpectedState result = history.result().states().get(key);
         if (!(result instanceof Live live) || live.revision() != priorRevision + 1L) {
             throw new IOException("Persisted JSON resource save result is incomplete: " + key.id());
@@ -1482,12 +1489,7 @@ public class JsonAssetStore<T> implements AutoCloseable {
         JsonObject asset = historicalAsset(history, key, "DELETE");
         long priorRevision = historicalExpectedRevision(asset);
         checkExpectedRevision(safeId, expectedRevision, priorRevision);
-        JsonObject intent = historicalAsset(history, intentKey(safeId), "WRITE");
-        byte[] intentBytes = deleteIntentBytes();
-        if (!StorageSafety.sha256(intentBytes).equals(text(intent, "payloadHash"))
-            || intent.get("payloadSize").getAsLong() != intentBytes.length) {
-            throw new IllegalStateException("Mutation ID delete intent does not match its persisted JSON resource intent: " + safeId);
-        }
+        requireSemanticIntent(history, key, deleteIntentBytes());
         ExpectedState result = history.result().states().get(key);
         if (!(result instanceof Deleted deleted) || deleted.revision() != priorRevision + 1L) {
             throw new IOException("Persisted JSON resource delete result is incomplete: " + safeId);
@@ -1573,19 +1575,33 @@ public class JsonAssetStore<T> implements AutoCloseable {
     }
 
     private void requireCurrentIntent(Snapshot snapshot, String safeId, byte[] requested, UUID mutationId) throws IOException {
-        AssetKey key = intentKey(safeId);
-        ExpectedState state = snapshot.state(key)
-            .orElseThrow(() -> new IOException("JSON resource replay has no semantic intent: " + safeId));
-        if (!(state instanceof Live live)
-            || snapshot.mutationValue(key).filter(mutationId.toString()::equals).isEmpty()) {
-            throw new IOException("JSON resource replay semantic intent lineage is incomplete: " + safeId);
+        MutationView mutation = coordinator.mutation(mutationId)
+            .orElseThrow(() -> new IOException("JSON resource replay receipt is unavailable: " + safeId));
+        requireSemanticIntent(mutation, assetKey(safeId), requested);
+    }
+
+    public static JsonObject semanticIntent(MutationView mutation, AssetKey key) throws IOException {
+        JsonObject scope = mutation.intent().getAsJsonObject("scope");
+        JsonObject hashes = scope == null ? null : scope.getAsJsonObject("resourceIntents");
+        JsonObject facts = scope == null ? null : scope.getAsJsonObject("resourceSemantics");
+        if (hashes == null || facts == null || !hashes.keySet().equals(facts.keySet())
+            || !facts.has(key.canonical()) || !facts.get(key.canonical()).isJsonObject()
+            || !hashes.has(key.canonical()) || !hashes.get(key.canonical()).isJsonPrimitive()
+            || !hashes.getAsJsonPrimitive(key.canonical()).isString()) {
+            throw new IOException("Resource mutation has no exact semantic intent: " + key.canonical());
         }
-        Path path = snapshot.path(key)
-            .orElseThrow(() -> new IOException("JSON resource replay semantic intent has no path: " + safeId));
-        byte[] persisted = readAssetBytes(path);
-        String requestedHash = StorageSafety.sha256(requested);
-        if (!live.hash().equals(requestedHash) || !live.hash().equals(StorageSafety.sha256(persisted))) {
-            throw new IllegalStateException("Mutation ID semantic intent does not match the requested JSON resource operation: " + safeId);
+        JsonObject semantic = facts.getAsJsonObject(key.canonical());
+        if (!StorageSafety.sha256(GSON.toJson(semantic)).equals(hashes.get(key.canonical()).getAsString())) {
+            throw new IOException("Resource mutation semantic intent differs from its committed hash: " + key.canonical());
+        }
+        return semantic.deepCopy();
+    }
+
+    private void requireSemanticIntent(MutationView mutation, AssetKey key, byte[] requested) throws IOException {
+        JsonObject scope = mutation.intent().getAsJsonObject("scope");
+        JsonObject intents = scope == null ? null : scope.getAsJsonObject("resourceIntents");
+        if (intents == null || !StorageSafety.sha256(requested).equals(text(intents, key.canonical()))) {
+            throw new IOException("Mutation ID semantic intent differs from the requested JSON resource operation: " + key.id());
         }
     }
 
@@ -1631,18 +1647,6 @@ public class JsonAssetStore<T> implements AutoCloseable {
             }
             assets.add(AssetDelta.write(key, path, expected, bytes));
         }
-    }
-
-    private void addIntentWrite(Snapshot snapshot, String safeId, byte[] bytes, List<AssetDelta> assets) throws IOException {
-        assets.add(intentWrite(snapshot, safeId, bytes));
-    }
-
-    private AssetDelta intentWrite(Snapshot snapshot, String safeId, byte[] bytes) throws IOException {
-        requireAssetSize(bytes);
-        AssetKey key = intentKey(safeId);
-        ExpectedState expected = snapshot.state(key).orElse(Missing.INSTANCE);
-        Path path = assetsRoot.resolve(".mutation-intents").resolve(typeId).resolve(AssetFileFormat.idOnlyFileName(safeId)).normalize();
-        return AssetDelta.write(key, path, expected, bytes);
     }
 
     private byte[] saveIntentBytes(T value, Map<Path, byte[]> binaryWrites,
@@ -1782,6 +1786,13 @@ public class JsonAssetStore<T> implements AutoCloseable {
         String primaryLineage = snapshot.mutationValue(primaryKey)
             .orElseThrow(() -> new IOException("Deleted JSON resource has no coordinator lineage: " + safeId));
         AssetKey tombstoneKey = tombstoneKey(safeId);
+        if (snapshot.state(tombstoneKey).isEmpty()) {
+            Path path = snapshot.path(primaryKey).orElseThrow();
+            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Deleted JSON resource still has a physical payload: " + safeId);
+            }
+            return new AssetStamp(typeId, safeId, primary.revision(), primaryLineage, primary.hash(), true);
+        }
         ExpectedState tombstone = snapshot.state(tombstoneKey)
             .orElseThrow(() -> new IOException("Deleted JSON resource has no tombstone state: " + safeId));
         if (!(tombstone instanceof Live live)) {
@@ -1861,7 +1872,7 @@ public class JsonAssetStore<T> implements AutoCloseable {
                 throw new IllegalArgumentException("payload is not an object");
             }
             JsonObject object = parsed.getAsJsonObject();
-            if (!typeId.equals(text(object, "resourceType")) || !safeId.equals(text(object, "id"))
+            if (!typeId.equals(text(object, "resourceType")) || !AssetFileFormat.hasIdentity(object, safeId)
                 || live.revision() != exactLong(object, AssetFileFormat.REVISION, assetsRoot)
                 || !mutationId.toString().equals(exactText(object, AssetFileFormat.MUTATION_ID, assetsRoot))) {
                 throw new IllegalArgumentException("payload identity differs from committed state");
@@ -1874,9 +1885,8 @@ public class JsonAssetStore<T> implements AutoCloseable {
 
     private Path presentationAssetPath(String safeId, String path) {
         String normalized = normalizeAssetPath(path);
-        if (!normalized.equals(path) || (!normalized.endsWith("/" + AssetFileFormat.idOnlyFileName(safeId))
-            && !normalized.equals(AssetFileFormat.idOnlyFileName(safeId)))) {
-            throw new IllegalArgumentException("Aggregate create path must end with the resource ID: " + path);
+        if (!normalized.equals(path) || !normalized.endsWith(".json") || normalized.endsWith("/.json") || normalized.equals(".json")) {
+            throw new IllegalArgumentException("Asset path must name a JSON file: " + path);
         }
         Path target = assetsRoot.resolve(normalized.replace('/', File.separatorChar)).toAbsolutePath().normalize();
         Path root = assetsRoot.toAbsolutePath().normalize();
@@ -1957,6 +1967,7 @@ public class JsonAssetStore<T> implements AutoCloseable {
         tombstone.addProperty("type", typeId);
         tombstone.addProperty("id", safeId);
         tombstone.addProperty("resourceType", typeId);
+        tombstone.addProperty(AssetFileFormat.ASSET_ID, safeId);
         tombstone.addProperty("assetFormatVersion", AssetFileFormat.CURRENT_FORMAT_VERSION);
         tombstone.addProperty("revision", revision);
         tombstone.addProperty(AssetFileFormat.REVISION, revision);
@@ -2051,7 +2062,8 @@ public class JsonAssetStore<T> implements AutoCloseable {
             throw new IOException("JSON resource identity is not an object: " + file);
         }
         JsonObject object = parsed.getAsJsonObject();
-        if (!typeId.equals(text(object, "resourceType")) || !safeId.equals(text(object, "id"))) {
+        if (!typeId.equals(text(object, "resourceType"))
+            || !(deleted ? safeId.equals(AssetFileFormat.contentId(object)) : AssetFileFormat.hasIdentity(object, safeId))) {
             throw new IOException("JSON resource identity mismatch: " + file);
         }
         long revision = exactLong(object, AssetFileFormat.REVISION, file);
@@ -2183,7 +2195,7 @@ public class JsonAssetStore<T> implements AutoCloseable {
 
     public static JsonObject logicalPayload(JsonObject source) {
         JsonObject payload = source.deepCopy();
-        for (String field : List.of("resourceType", "assetFormatVersion", "assetRevision", "assetHash", "assetMutationId",
+        for (String field : List.of("assetId", "resourceType", "assetFormatVersion", "assetRevision", "assetHash", "assetMutationId",
             "resourceRevision", "resourceHash", "resourceMutationId", "revision", "mutationId", AUXILIARY_HASH)) {
             payload.remove(field);
         }
@@ -2246,7 +2258,7 @@ public class JsonAssetStore<T> implements AutoCloseable {
             throw new IOException("JSON resource payload is not an object");
         }
         JsonObject payload = parsed.getAsJsonObject().deepCopy();
-        for (String field : List.of("resourceType", "assetFormatVersion", "assetRevision", "assetHash", "assetMutationId",
+        for (String field : List.of("assetId", "resourceType", "assetFormatVersion", "assetRevision", "assetHash", "assetMutationId",
             "resourceRevision", "resourceHash", "resourceMutationId", "revision", "mutationId", AUXILIARY_HASH)) {
             payload.remove(field);
         }
@@ -2264,7 +2276,7 @@ public class JsonAssetStore<T> implements AutoCloseable {
         } catch (RuntimeException exception) {
             throw new IOException("Invalid JSON resource: " + file, exception);
         }
-        if (!typeId.equals(text(object, AssetFileFormat.RESOURCE_TYPE))
+        if (!typeId.equals(text(object, AssetFileFormat.RESOURCE_TYPE)) || !AssetFileFormat.hasIdentity(object, expectedId)
                 || AssetFileFormat.contentHashOf(object).isBlank()
                 || !AssetFileFormat.verify(object)) {
             throw new IOException("JSON resource integrity failed: " + file);
@@ -2290,18 +2302,6 @@ public class JsonAssetStore<T> implements AutoCloseable {
             }
         }
         return owned;
-    }
-
-    private void validateDefaultFolderFiles(JsonAssetInventory inventory, Map<String, List<Path>> ownedAssets) throws IOException {
-        Path folder = safeAssetFolder(defaultFolder);
-        for (JsonAssetInventory.Entry entry : inventory.jsonFilesUnder(folder)) {
-            if (!typeId.equals(entry.type()) && ReSyncResourceCatalog.byType(entry.type()) != null) {
-                continue;
-            }
-            if (!typeId.equals(entry.type()) || !ownedAssets.containsKey(entry.id())) {
-                throw new IOException("Unrecognized " + typeId + " asset file: " + entry.path());
-            }
-        }
     }
 
     private void validateTombstones(JsonAssetInventory inventory) throws IOException {
@@ -2355,7 +2355,7 @@ public class JsonAssetStore<T> implements AutoCloseable {
         if (relative.getNameCount() == 0) {
             return false;
         }
-        return Set.of(".transactions", ".snapshots", ".asset-coordinator", ".mutation-intents", ".quarantine", ".durability",
+        return Set.of(".store", ".transactions", ".snapshots", ".asset-coordinator", ".mutation-intents", ".quarantine", ".durability",
                 ".tombstones", ".migrations", "migration-backups")
             .contains(relative.getName(0).toString());
     }

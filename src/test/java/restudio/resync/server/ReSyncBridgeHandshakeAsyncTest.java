@@ -27,7 +27,6 @@ import restudio.resync.flow.triggers.TriggerBinding;
 import restudio.resync.flow.triggers.TriggerRegistry;
 import restudio.resync.flow.triggers.TriggerType;
 import restudio.resync.memory.MemoryMonitor;
-import restudio.resync.migration.MigrationFence;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
 import restudio.resync.modules.Module;
 import restudio.resync.modules.ModuleContext;
@@ -444,8 +443,7 @@ class ReSyncBridgeHandshakeAsyncTest {
     private Fixture fixture(String name) throws Exception {
         Path root = Files.createDirectory(temporary.resolve(name));
         Path persistenceRoot = Files.createDirectory(root.resolve("persistence"));
-        ReSyncPersistenceCoordinator persistence = new ReSyncPersistenceCoordinator(
-            persistenceRoot, root.resolve("coordination"), new MigrationFence());
+        ReSyncPersistenceCoordinator persistence = new ReSyncPersistenceCoordinator(persistenceRoot, false);
         persistence.prepareActiveRoot();
 
         Path identityRoot = Files.createDirectory(root.resolve("identity"));

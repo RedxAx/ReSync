@@ -35,7 +35,7 @@ public final class ProductionAuthorityBundle {
     public static final String HASH_DOMAIN = "resync.authority-bundle";
     public static final String AUTHORITY_DIRECTORY = "authority";
     public static final String AUTHORITY_FILE = "authority-bundle.json";
-    public static final String INSTALL_AUTHORITY_FILE = ".resync-install-authority.db";
+    public static final String INSTALL_AUTHORITY_FILE = "authority/install.json";
     public static final String SIGNATURE_ALGORITHM = "Ed25519";
     public static final Duration MAX_FRESHNESS_AGE = Duration.ofDays(7);
     public static final Duration MAX_FUTURE_SKEW = Duration.ofMinutes(5);

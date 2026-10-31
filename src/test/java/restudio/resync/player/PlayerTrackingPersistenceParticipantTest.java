@@ -3,8 +3,6 @@ package restudio.resync.player;
 import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -213,15 +211,4 @@ class PlayerTrackingPersistenceParticipantTest {
         assertEquals(Map.of("state", "committed"), manager.getDossier(playerId).getFacets().get("status").getData().get("nested"));
     }
 
-    @Test
-    void ownershipIndexIncludesTheDossierRootAndDescendants() throws Exception {
-        Path source = Files.createDirectory(temporary.resolve("source-index"));
-        PlayerTrackingManager manager = new PlayerTrackingManager(source);
-        PlayerTrackingPersistenceParticipant participant = new PlayerTrackingPersistenceParticipant(source, manager);
-        PersistenceOwnershipContext context = new PersistenceOwnershipContext(source, participant.root());
-        PersistenceOwnershipIndex index = participant.ownershipIndex(context);
-
-        assertTrue(index.owns(context.relativeToSource(participant.root())));
-        assertTrue(index.owns(context.relativeToSource(participant.root().resolve("nested/player.json"))));
-    }
 }

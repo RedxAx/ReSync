@@ -163,7 +163,7 @@ class PersistenceShutdownLifecycleTest {
     }
 
     private ReSyncPersistenceCoordinator coordinator(Path dataRoot) throws IOException {
-        return new ReSyncPersistenceCoordinator(dataRoot, temporary.resolve("coordination"), new MigrationFence());
+        return new ReSyncPersistenceCoordinator(dataRoot, false);
     }
 
     private static final class TrackingParticipant implements RebindablePersistenceParticipant {

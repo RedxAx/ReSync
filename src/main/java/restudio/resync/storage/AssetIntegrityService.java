@@ -24,7 +24,7 @@ import java.util.function.Consumer;
 public final class AssetIntegrityService {
     private static final Set<String> GRAPH_TYPES = Set.of("flow", "function", "command");
     private static final Set<String> NON_FILE_TYPES = Set.of("world");
-    private static final Set<String> INTERNAL_DIRECTORIES = Set.of(".transactions", ".snapshots", ".quarantine", ".durability",
+    private static final Set<String> INTERNAL_DIRECTORIES = Set.of(".store", ".transactions", ".snapshots", ".quarantine", ".durability",
         ".tombstones", ".migrations", ".asset-coordinator", ".mutation-intents", "migration-backups");
     private final Path assetsRoot;
     private final CoreGraphStorageBoundary coreGraphs = new CoreGraphStorageBoundary();
@@ -302,7 +302,8 @@ public final class AssetIntegrityService {
         if (relative.getNameCount() == 0) {
             return false;
         }
-        return INTERNAL_DIRECTORIES.contains(relative.getName(0).toString());
+        return file.toAbsolutePath().normalize().equals(ProjectMetadataLineage.path(assetsRoot))
+            || INTERNAL_DIRECTORIES.contains(relative.getName(0).toString());
     }
 
     private void observe(Path path) {

@@ -15,7 +15,6 @@ import restudio.resync.flow.registry.NodeDefinitionValidator;
 import restudio.resync.migration.PersistenceRootReadiness;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
 import restudio.resync.server.ReSyncPersistenceTopology;
-import restudio.resync.server.ReSyncUncoveredWriterInventory;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -83,19 +82,14 @@ class ManagedFlowFileUnavailableCatalogTest {
     void unavailableStorageLeavesPersistenceReadinessFailClosed() throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("readiness"));
         Path flowRoot = Files.createDirectory(dataRoot.resolve(ManagedFlowFileCapability.ROOT_DIRECTORY));
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(
-            dataRoot, temporary.resolve("coordination"));
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         String unavailableReason = "Managed flow-file capability is unavailable; File nodes remain registered but fail closed; "
             + "If legacy physical FileHandler bytes are present, they require an explicit manifest-backed offline migration";
 
-        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.unavailable(
+        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(coordinator, dataRoot, List.of(ReSyncPersistenceTopology.unavailable(
                 ManagedFlowFilePersistenceParticipant.OWNER,
                 flowRoot,
-                unavailableReason)),
-            ReSyncUncoveredWriterInventory.forDataRoot(dataRoot));
+                unavailableReason)));
 
         assertFalse(registration.sealed());
         assertTrue(registration.readiness().unavailableOwners().stream()

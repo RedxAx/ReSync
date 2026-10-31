@@ -13,7 +13,6 @@ import restudio.resync.flow.identity.NodeId;
 import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.PinId;
 import restudio.resync.flow.identity.ResourceTypeId;
-import restudio.resync.flow.identity.OperationId;
 import restudio.resync.flow.inspector.InspectorCapability;
 import restudio.resync.flow.inspector.InspectorFallback;
 import restudio.resync.flow.inspector.InspectorOptionSource;

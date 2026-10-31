@@ -2,9 +2,6 @@ package restudio.resync.worldgen.datapack;
 
 import restudio.resync.migration.CloseablePersistenceParticipant;
 import restudio.resync.migration.MigrationPaths;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceOwnershipProvider;
 import restudio.resync.migration.PersistenceParticipantClassification;
 import restudio.resync.server.TemporaryLifecycleDiagnostics;
 
@@ -15,7 +12,7 @@ import java.util.Map;
 import java.util.Objects;
 
 public final class WorldGenInstalledDatapackPersistenceParticipant
-    implements CloseablePersistenceParticipant, PersistenceOwnershipProvider {
+    implements CloseablePersistenceParticipant {
     public static final String DIRECTORY = "worldgen/installed-datapack-lifecycle";
     private final Path scopeRoot;
     private volatile Path root;
@@ -58,10 +55,6 @@ public final class WorldGenInstalledDatapackPersistenceParticipant
         return false;
     }
 
-    @Override
-    public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-        return PersistenceOwnershipIndex.empty();
-    }
 
     @Override
     public void flush() throws IOException {

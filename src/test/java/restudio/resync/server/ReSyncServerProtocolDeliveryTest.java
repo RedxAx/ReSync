@@ -28,7 +28,6 @@ import restudio.resync.protocol.MessageType;
 import restudio.resync.protocol.ProtocolEnvelopeBoundary;
 import restudio.resync.protocol.ReSyncProtocolContract;
 import restudio.resync.protocol.messages.ErrorMessage;
-import restudio.resync.protocol.messages.ProtocolEnvelopeMessage;
 import restudio.resync.queue.RateLimiter;
 import restudio.resync.security.ClientIdentity;
 import sun.misc.Unsafe;

@@ -1,9 +1,14 @@
 package restudio.resync.resources;
 
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import restudio.resync.contract.canonical.CanonicalCodec;
+import restudio.resync.flow.canonical.CanonicalJson;
+import restudio.resync.flow.storage.CoreGraphAssetCodec;
+import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.storage.StorageSafety;
 
 import java.io.IOException;
@@ -12,13 +17,14 @@ import java.nio.file.Path;
 import java.util.Locale;
 
 public final class AssetFileFormat {
+    public static final String ASSET_ID = "assetId";
     public static final String RESOURCE_TYPE = "resourceType";
     public static final String FORMAT_VERSION = "assetFormatVersion";
     public static final String REVISION = "assetRevision";
     public static final String CONTENT_HASH = "assetHash";
     public static final String MUTATION_ID = "assetMutationId";
     public static final int CURRENT_FORMAT_VERSION = 3;
-    private static final Gson GSON = new Gson();
+    private static final Gson GSON = new GsonBuilder().serializeNulls().create();
 
     private AssetFileFormat() {
     }
@@ -42,13 +48,64 @@ public final class AssetFileFormat {
     }
 
     private static String withResourceIdentity(JsonObject object, String type, long revision, String mutationId) {
+        String id = contentId(object);
+        if (id.isBlank()) {
+            throw new IllegalArgumentException("Asset content identity is missing");
+        }
+        boolean core = object.has(CoreGraphAssetCodec.CORE_PAYLOAD_KIND);
+        if (core) {
+            long version = number(object, FORMAT_VERSION, 0L);
+            if (version != CoreGraphAssetCodec.LEGACY_ASSET_FORMAT_VERSION
+                && version != CoreGraphAssetCodec.PREVIOUS_ASSET_FORMAT_VERSION
+                && version != CoreGraphAssetCodec.CURRENT_ASSET_FORMAT_VERSION) {
+                throw new IllegalArgumentException("Unsupported Core asset format version");
+            }
+            if (version == CoreGraphAssetCodec.LEGACY_ASSET_FORMAT_VERSION
+                && object.has(CoreGraphAssetCodec.ASSET_ACTIVATION_STATE)
+                || version >= CoreGraphAssetCodec.PREVIOUS_ASSET_FORMAT_VERSION
+                && !object.has(CoreGraphAssetCodec.ASSET_ACTIVATION_STATE)) {
+                throw new IllegalArgumentException("Core asset activation metadata differs from its format version");
+            }
+            if (version < CoreGraphAssetCodec.CURRENT_ASSET_FORMAT_VERSION && object.has(ASSET_ID)) {
+                throw new IllegalArgumentException("Permanent asset ID requires Core asset format version 5");
+            }
+        }
+        object.addProperty(ASSET_ID, id);
         object.addProperty(RESOURCE_TYPE, type);
-        object.addProperty(FORMAT_VERSION, CURRENT_FORMAT_VERSION);
+        if (core) {
+            object.addProperty(FORMAT_VERSION, CoreGraphAssetCodec.CURRENT_ASSET_FORMAT_VERSION);
+            if (!object.has(CoreGraphAssetCodec.ASSET_ACTIVATION_STATE)) {
+                object.addProperty(CoreGraphAssetCodec.ASSET_ACTIVATION_STATE, ResourceActivationState.ACTIVE.wireName());
+            }
+        } else {
+            object.addProperty(FORMAT_VERSION, CURRENT_FORMAT_VERSION);
+        }
         object.addProperty(REVISION, Math.max(0L, revision));
         object.addProperty(MUTATION_ID, mutationId != null ? mutationId : "");
+        if (core) {
+            if (object.has("graph") && object.get("graph").isJsonObject()) {
+                object.getAsJsonObject("graph").addProperty("revision", revision);
+                object.getAsJsonObject("signature").addProperty("revision", revision);
+            } else {
+                object.addProperty("revision", revision);
+            }
+        } else {
+            for (String field : new String[]{"revision", "resourceRevision"}) {
+                if (object.has(field)) {
+                    object.addProperty(field, revision);
+                }
+            }
+            for (String field : new String[]{"mutationId", "resourceMutationId"}) {
+                if (object.has(field)) {
+                    object.addProperty(field, mutationId);
+                }
+            }
+        }
         object.remove(CONTENT_HASH);
-        object.addProperty(CONTENT_HASH, StorageSafety.sha256(GSON.toJson(object)));
-        return GSON.toJson(object);
+        String hash = core ? CanonicalJson.sha256Canonical(CoreGraphAssetCodec.ASSET_HASH_DOMAIN,
+            CanonicalCodec.decodePermissive(GSON.toJson(object)).canonicalBytes()) : StorageSafety.sha256(GSON.toJson(object));
+        object.addProperty(CONTENT_HASH, hash);
+        return core ? CanonicalCodec.decodePermissive(GSON.toJson(object)).canonicalText() : GSON.toJson(object);
     }
 
     public static String readResourceType(Path file) {
@@ -93,9 +150,18 @@ public final class AssetFileFormat {
         if (expected.isBlank()) {
             return true;
         }
-        JsonObject copy = object.deepCopy();
-        copy.remove(CONTENT_HASH);
-        return expected.equals(StorageSafety.sha256(GSON.toJson(copy)));
+        try {
+            contentId(object);
+            JsonObject copy = object.deepCopy();
+            copy.remove(CONTENT_HASH);
+            String actual = object.has(CoreGraphAssetCodec.CORE_PAYLOAD_KIND)
+                ? CanonicalJson.sha256Canonical(CoreGraphAssetCodec.ASSET_HASH_DOMAIN,
+                    CanonicalCodec.decodePermissive(GSON.toJson(copy)).canonicalBytes())
+                : StorageSafety.sha256(GSON.toJson(copy));
+            return expected.equals(actual);
+        } catch (RuntimeException invalid) {
+            return false;
+        }
     }
 
     public static long revisionOf(JsonObject object) {
@@ -149,8 +215,8 @@ public final class AssetFileFormat {
     }
 
     public static boolean needsRewrite(Path file, String type) {
-        String fileName = file != null && file.getFileName() != null ? file.getFileName().toString() : "";
-        return !isIdOnlyFileName(fileName) || !declaresResourceType(file, type);
+        JsonObject object = readObject(file);
+        return object == null || !type.equals(text(object, RESOURCE_TYPE)) || text(object, ASSET_ID).isBlank();
     }
 
     public static void rewriteTyped(Path source, Path target, String type) throws IOException {
@@ -177,7 +243,37 @@ public final class AssetFileFormat {
         return normalized.isBlank() ? suffix : normalized + "/" + suffix;
     }
 
-    private static JsonObject readObject(Path file) {
+    public static String readId(Path file) {
+        JsonObject object = readObject(file);
+        return object == null ? "" : contentId(object);
+    }
+
+    public static String contentId(JsonObject object) {
+        String id = text(object, "id");
+        if (id.isBlank() && object != null && object.has(CoreGraphAssetCodec.CORE_PAYLOAD_KIND)) {
+            JsonObject payload = object.has("graph") ? object.getAsJsonObject("graph") : object;
+            JsonObject resource = payload.getAsJsonObject("resource");
+            id = text(resource, "id");
+            if (id.isBlank() && resource != null && resource.has("key")) {
+                id = text(resource.getAsJsonObject("key"), "id");
+            }
+        }
+        String permanent = text(object, ASSET_ID);
+        if (!permanent.isBlank() && !permanent.equals(id)) {
+            throw new IllegalArgumentException("Asset ID differs from content identity");
+        }
+        return id;
+    }
+
+    public static boolean hasIdentity(JsonObject object, String id) {
+        try {
+            return id.equals(contentId(object)) && id.equals(text(object, ASSET_ID));
+        } catch (RuntimeException invalid) {
+            return false;
+        }
+    }
+
+    public static JsonObject readObject(Path file) {
         if (file == null || !Files.isRegularFile(file)) {
             return null;
         }

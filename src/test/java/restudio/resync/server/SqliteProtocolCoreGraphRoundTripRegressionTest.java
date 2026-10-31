@@ -1,6 +1,8 @@
 package restudio.resync.server;
-
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -12,13 +14,12 @@ import restudio.resync.core.ConnectionState;
 import restudio.resync.core.Session;
 import restudio.resync.flow.CoreGraphStorageBoundary;
 import restudio.resync.flow.CoreGraphTransfer;
+import restudio.resync.flow.FlowStorage;
+import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.catalog.CatalogActivationAuthority;
 import restudio.resync.flow.catalog.CatalogCanonicalizer;
 import restudio.resync.flow.catalog.CatalogRuntimeActivation;
 import restudio.resync.flow.catalog.CatalogSnapshot;
-import restudio.resync.flow.runtime.RuntimeRegistrySnapshot;
-import restudio.resync.flow.FlowStorage;
-import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.catalog.CatalogVersion;
 import restudio.resync.flow.command.CommandGraphContract;
 import restudio.resync.flow.function.FunctionLocator;
@@ -29,6 +30,7 @@ import restudio.resync.flow.function.FunctionSourceDocumentCodec;
 import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.graph.GraphDocumentCodec;
 import restudio.resync.flow.graph.GraphNode;
+import restudio.resync.flow.graph.GraphVariable;
 import restudio.resync.flow.graph.OpaqueData;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.CatalogBinding;
@@ -48,20 +50,21 @@ import restudio.resync.flow.protocol.ResourceActivateRequest;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceCreateRequest;
 import restudio.resync.flow.protocol.ResourceCreateResult;
-import restudio.resync.flow.protocol.ResourceDocument;
 import restudio.resync.flow.protocol.ResourceDeleteRequest;
+import restudio.resync.flow.protocol.ResourceDocument;
+import restudio.resync.flow.protocol.ResourceDuplicateRequest;
 import restudio.resync.flow.protocol.ResourceOperation;
 import restudio.resync.flow.protocol.ResourcePresentationIntent;
+import restudio.resync.flow.type.TypeExpr;
+import restudio.resync.flow.type.TypeReference;
+import restudio.resync.flow.type.TypedValue;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
+import restudio.resync.flow.runtime.RuntimeRegistrySnapshot;
+import restudio.resync.migration.AtomicFiles;
+import restudio.resync.modules.flow.CoreResourceMutationTransition;
 import restudio.resync.modules.flow.FlowResourceAdapter;
 import restudio.resync.modules.flow.FlowResourceMutationStamp;
 import restudio.resync.modules.flow.FlowResourceRegistry;
-import restudio.resync.modules.flow.CoreResourceMutationTransition;
-import restudio.resync.migration.AggregateActivationV3;
-import restudio.resync.migration.ReSyncDataFix;
-import restudio.resync.migration.ReSyncDataFixer;
-import restudio.resync.migration.ReSyncPersistenceCoordinator;
-import restudio.resync.migration.RewriteGraphsV2;
 import restudio.resync.protocol.FrameSender;
 import restudio.resync.protocol.ReSyncProtocolContract;
 import restudio.resync.resources.ReSyncManagedResource;
@@ -70,29 +73,20 @@ import restudio.resync.security.ClientIdentity;
 import restudio.resync.storage.AssetPersistenceGate;
 import restudio.resync.storage.AssetTransactionCoordinator;
 import restudio.resync.storage.ProjectMetadataLineage;
-import restudio.resync.storage.StorageSafety;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.PreparedStatement;
-import java.sql.Statement;
-import java.util.LinkedHashMap;
-import java.util.HexFormat;
-import java.util.Collections;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -106,6 +100,58 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
     private static final CoreGraphStorageBoundary BOUNDARY = new CoreGraphStorageBoundary();
     private AssetPersistenceGate assetsGate;
     private AssetTransactionCoordinator coordinator;
+
+    @Test
+    void copiesPresentationAndOnlyInternalReferencesAcrossRestart(@TempDir Path directory) throws Exception {
+        FlowStorage storage = storage(directory);
+        FlowResourceRegistry registry = new FlowResourceRegistry();
+        registerProjectMetadata(registry, storage);
+        registry.addCoreMutationListener(transition -> { });
+        CoreGraphResourceAuthority core = new FlowStorageCoreGraphResourceAuthority(storage, SERVER);
+        registry.bindCoreGraphResourceAuthority(core);
+        ServerResourceLocator source = resource("flow", "copy-source");
+        ServerResourceLocator target = resource("flow", "copy-target");
+        ServerResourceLocator outside = resource("flow", "outside-copy");
+        TypeExpr type = TypeExpr.resource(TypeReference.of("restudio.resync", "flow"));
+        GraphDocument authored = new GraphDocument(new CatalogVersion(1, 0), source, 1L, BINDING, Set.of(),
+            List.of(), List.of(), List.of(), List.of(
+                new GraphVariable(UUID.randomUUID(), "Self", type, TypedValue.locator(type, source)),
+                new GraphVariable(UUID.randomUUID(), "Outside", type, TypedValue.locator(type, outside))), List.of(), OpaqueData.empty());
+        UUID create = UUID.randomUUID();
+        UUID copy = UUID.randomUUID();
+        CanonicalPayload<Map<String, Object>> payload = payload(BOUNDARY.encode(authored,
+            new CoreGraphStorageBoundary.AssetMetadata("flow", 1L, create, ResourceActivationState.ACTIVE), source));
+        ResourcePresentationIntent presentation = new ResourcePresentationIntent("Shared Name",
+            "Blueprints/Flows/Destination/Shared Name.json", 0);
+        ResourceDuplicateRequest request = new ResourceDuplicateRequest(source, target, 1L, copy,
+            presentation, Map.of(source, target));
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
+            registry, SERVER, directory.resolve("resource.json"), core, ProtocolResourceAuthorizer.serverGranted(),
+            AuthorityEpoch.fixed(1L), registry)) {
+            ProtocolEnvelopeDispatchResult created = mutate(authority, envelope(source,
+                new ResourceCreateRequest<>(source, payload, create, new ResourcePresentationIntent("Shared Name",
+                    "Blueprints/Flows/Original/Shared Name.json", 0))));
+            assertTrue(created.handled(), created.code() + ": " + created.message());
+            ProtocolEnvelopeDispatchResult copied = mutate(authority, envelope(target, request));
+            assertTrue(copied.handled(), copied.code() + ": " + copied.message());
+        }
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
+            registry, SERVER, directory.resolve("resource.json"), core, ProtocolResourceAuthorizer.serverGranted(),
+            AuthorityEpoch.fixed(1L), registry)) {
+            ProtocolEnvelopeDispatchResult replay = mutate(authority, envelope(target, request));
+            assertTrue(replay.handled(), replay.code() + ": " + replay.message());
+            ResourceDocument<Map<String, Object>> loaded = authority.load(target);
+            GraphDocument copied = (GraphDocument) BOUNDARY.decode(CanonicalJson.canonicalBytes(loaded.payload()), target).payload();
+            assertEquals(target, copied.variables().stream().filter(variable -> variable.name().equals("Self"))
+                .findFirst().orElseThrow().value().locator());
+            assertEquals(outside, copied.variables().stream().filter(variable -> variable.name().equals("Outside"))
+                .findFirst().orElseThrow().value().locator());
+            assertEquals(1L, loaded.revision());
+            assertEquals(copy, loaded.mutationId());
+            assertTrue(Files.isRegularFile(directory.resolve("assets").resolve(presentation.path())));
+            assertTrue(Files.isRegularFile(directory.resolve("assets/Blueprints/Flows/Original/Shared Name.json")));
+        }
+    }
 
     @AfterEach
     void tearDown() throws Exception {
@@ -131,8 +177,8 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
         resources.put("flow", resource("flow", "round-trip-flow"));
         resources.put("function", resource("function", "round-trip-function"));
 
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
-            registry, SERVER, directory.resolve("resource.db"), core, ProtocolResourceAuthorizer.serverGranted(),
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
+            registry, SERVER, directory.resolve("resource.json"), core, ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), registry)) {
             int sortOrder = 1;
             for (Map.Entry<String, ServerResourceLocator> entry : resources.entrySet()) {
@@ -140,7 +186,7 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
                 ServerResourceLocator resource = entry.getValue();
                 UUID createMutation = UUID.nameUUIDFromBytes((type + "-create").getBytes(StandardCharsets.UTF_8));
                 UUID activateMutation = UUID.nameUUIDFromBytes((type + "-activate").getBytes(StandardCharsets.UTF_8));
-                long metadataRevision = Math.multiplyExact(sortOrder, 2L);
+                long metadataRevision = Math.addExact(sortOrder, 1L);
                 ResourcePresentationIntent presentation = new ResourcePresentationIntent(
                     "Round Trip " + type, "Core/" + type + '/' + resource.id() + ".json", sortOrder++);
                 ProtocolEnvelope<Map<String, Object>> create = create(resource, createMutation, presentation);
@@ -199,8 +245,8 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
         ResourcePresentationIntent presentation = new ResourcePresentationIntent("Initial Inactive",
             "Blueprints/Flows/initial-inactive.json", 0);
         ResourceDocument<?> created;
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
-            registry, SERVER, directory.resolve("resource.db"), core, ProtocolResourceAuthorizer.serverGranted(),
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
+            registry, SERVER, directory.resolve("resource.json"), core, ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), registry)) {
             ProtocolEnvelopeDispatchResult result = mutate(authority,
                 envelope(resource, new ResourceCreateRequest<>(resource, authored, mutation, presentation), true));
@@ -220,16 +266,8 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
             assertCanonical(listed.getFirst(), resource, 1L, mutation, ResourceActivationState.INACTIVE);
             assertEquals(created.payloadHash(), listed.getFirst().payloadHash());
         }
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("resource.db"));
-             PreparedStatement state = connection.prepareStatement("UPDATE resource_mutation_state SET activation_state = 'active' WHERE resource = ?");
-             PreparedStatement receipt = connection.prepareStatement("UPDATE resource_mutation_receipt SET result_activation_state = 'active', transition_published = 0, transition_hash = NULL, transition_envelope = NULL WHERE mutation_id = ?")) {
-            state.setString(1, resource.canonicalText());
-            assertEquals(1, state.executeUpdate());
-            receipt.setString(1, mutation.toString());
-            assertEquals(1, receipt.executeUpdate());
-        }
-        try (SqliteProtocolResourceMutationAuthority reopened = new SqliteProtocolResourceMutationAuthority(
-            registry, SERVER, directory.resolve("resource.db"), core, ProtocolResourceAuthorizer.serverGranted(),
+        try (FileProtocolResourceMutationAuthority reopened = new FileProtocolResourceMutationAuthority(
+            registry, SERVER, directory.resolve("resource.json"), core, ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), registry)) {
             ResourceDocument<Map<String, Object>> loaded = reopened.load(resource);
             assertCanonical(loaded, resource, 1L, mutation, ResourceActivationState.INACTIVE);
@@ -243,279 +281,6 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
     }
 
     @Test
-    void stagedDataFixPreservesPreviouslyCommittedInactiveAggregate(@TempDir Path directory) throws Exception {
-        Path origin = Files.createDirectory(directory.resolve("source"));
-        ServerIdentityStore.open(origin.resolve(ServerIdentityStore.FILE_NAME), null, SERVER);
-        ReSyncPersistenceCoordinator.PreparedBootstrap bootstrap = ReSyncPersistenceCoordinator.bootstrapPrepared(
-            origin, directory.resolve("coordination"));
-        ReSyncPersistenceCoordinator persistence = bootstrap.coordinator();
-        Path source = bootstrap.activeRoot();
-        persistence.prepareDataFixes(new ReSyncDataFixer(2, List.of(new RewriteGraphsV2())), true);
-        FlowStorage storage = storage(source);
-        FlowResourceRegistry registry = new FlowResourceRegistry();
-        registerProjectMetadata(registry, storage);
-        registry.addCoreMutationListener(ignored -> {
-        });
-        FlowStorageCoreGraphResourceAuthority core = new FlowStorageCoreGraphResourceAuthority(storage, SERVER);
-        registry.bindCoreGraphResourceAuthority(core);
-        ServerResourceLocator resource = resource("flow", "historical-inactive");
-        UUID mutation = UUID.nameUUIDFromBytes("historical-inactive-create".getBytes(StandardCharsets.UTF_8));
-        CanonicalPayload<Map<String, Object>> authored = payload(BOUNDARY.encode(graph(resource, 1L),
-            new CoreGraphStorageBoundary.AssetMetadata("flow", 1L, mutation, ResourceActivationState.INACTIVE), resource));
-        ServerResourceLocator superseded = resource("flow", "historical-superseded");
-        UUID originalMutation = UUID.nameUUIDFromBytes("historical-superseded-create".getBytes(StandardCharsets.UTF_8));
-        UUID successorMutation = UUID.nameUUIDFromBytes("historical-superseded-activate".getBytes(StandardCharsets.UTF_8));
-        ResourceCreateRequest<Map<String, Object>> originalRequest = new ResourceCreateRequest<>(superseded,
-            payload(BOUNDARY.encode(graph(superseded, 1L), new CoreGraphStorageBoundary.AssetMetadata(
-                "flow", 1L, originalMutation, ResourceActivationState.INACTIVE), superseded)), originalMutation,
-            new ResourcePresentationIntent("Historical Superseded", "Blueprints/Flows/historical-superseded.json", 3));
-        ResourceCreateResult originalResult;
-        ResourceDocument<Map<String, Object>> successor;
-        Path database = source.resolve("runtime/resource-mutations.db");
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
-            registry, SERVER, database, core, ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry)) {
-            ProtocolEnvelopeDispatchResult result = mutate(authority, envelope(resource,
-                new ResourceCreateRequest<>(resource, authored, mutation,
-                    new ResourcePresentationIntent("Historical Inactive", "Blueprints/Flows/historical-inactive.json", 2)), true));
-            assertTrue(result.handled(), result.message());
-            assertCanonical(createResult(result).resource(), resource, 1L, mutation, ResourceActivationState.INACTIVE);
-            ProtocolEnvelopeDispatchResult created = mutate(authority, envelope(superseded, originalRequest, true));
-            assertTrue(created.handled(), created.message());
-            originalResult = createResult(created);
-            assertCanonical(originalResult.resource(), superseded, 1L, originalMutation, ResourceActivationState.INACTIVE);
-            ProtocolEnvelopeDispatchResult activated = mutate(authority, envelope(superseded,
-                new ResourceActivateRequest(superseded, 1L, ResourceActivationState.ACTIVE, successorMutation)));
-            assertTrue(activated.handled(), activated.message());
-            successor = document(activated);
-            assertCanonical(successor, superseded, 2L, successorMutation, ResourceActivationState.ACTIVE);
-        }
-        Path opaquePath = coordinator.canonicalRoot().resolve("attachments/export.json");
-        AssetTransactionCoordinator.AssetKey opaqueKey = new AssetTransactionCoordinator.AssetKey("blob",
-            StorageSafety.sha256("attachments/export.json"));
-        byte[] opaque = new byte[24 * 1024 * 1024];
-        for (int version = 0; version < 3; version++) {
-            opaque[0] = (byte) version;
-            AssetTransactionCoordinator.Snapshot snapshot = coordinator.committedSnapshot();
-            coordinator.transact(new AssetTransactionCoordinator.TransactionRequest(UUID.nameUUIDFromBytes(
-                ("opaque-history-" + version).getBytes(StandardCharsets.UTF_8)), snapshot.project(),
-                List.of(AssetTransactionCoordinator.AssetDelta.write(opaqueKey, opaquePath,
-                    snapshot.state(opaqueKey).orElse(AssetTransactionCoordinator.Missing.INSTANCE), opaque)), List.of()));
-        }
-        AssetTransactionCoordinator.Snapshot binarySnapshot = coordinator.committedSnapshot();
-        AssetTransactionCoordinator.AssetKey binaryKey = new AssetTransactionCoordinator.AssetKey("model", "binary-attachment");
-        coordinator.transact(new AssetTransactionCoordinator.TransactionRequest(UUID.nameUUIDFromBytes(
-            "binary-attachment".getBytes(StandardCharsets.UTF_8)), binarySnapshot.project(),
-            List.of(AssetTransactionCoordinator.AssetDelta.write(binaryKey,
-                coordinator.canonicalRoot().resolve("attachments/model.bin"), AssetTransactionCoordinator.Missing.INSTANCE,
-                new byte[]{0, 1, 2, 3})), List.of()));
-        Path asset = coordinator.committedSnapshot().path(new AssetTransactionCoordinator.AssetKey("flow", resource.id())).orElseThrow();
-        Path relativeAsset = source.relativize(asset);
-        byte[] original = Files.readAllBytes(asset);
-        Path successorAsset = coordinator.committedSnapshot().path(new AssetTransactionCoordinator.AssetKey("flow", superseded.id())).orElseThrow();
-        Path relativeSuccessor = source.relativize(successorAsset);
-        byte[] successorBytes = Files.readAllBytes(successorAsset);
-        long committedSequence = coordinator.committedSequence();
-        Map<String, List<Map<String, Object>>> expected = activationRows(database);
-        assetsGate.quiesce();
-        coordinator.close();
-        coordinator = null;
-        Map<String, String> originalAssets = assetTree(source.resolve("assets"));
-        try (var paths = Files.walk(source.resolve("assets"))) {
-            long inventoryBytes = 0L;
-            for (Path path : paths.filter(Files::isRegularFile).toList()) inventoryBytes += Files.size(path);
-            assertTrue(inventoryBytes > 128L * 1024L * 1024L);
-        }
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             PreparedStatement state = connection.prepareStatement("UPDATE resource_mutation_state SET activation_state = 'active' WHERE resource = ?");
-             PreparedStatement receipt = connection.prepareStatement("UPDATE resource_mutation_receipt SET result_activation_state = 'active' WHERE mutation_id = ?")) {
-            connection.setAutoCommit(false);
-            state.setString(1, resource.canonicalText());
-            receipt.setString(1, mutation.toString());
-            assertEquals(1, state.executeUpdate());
-            assertEquals(1, receipt.executeUpdate());
-            receipt.setString(1, originalMutation.toString());
-            assertEquals(1, receipt.executeUpdate());
-            connection.commit();
-        }
-        Map<String, List<Map<String, Object>>> inconsistent = activationRows(database);
-        AggregateActivationV3 activation = new AggregateActivationV3();
-        ReSyncDataFix observed = new ReSyncDataFix() {
-            @Override
-            public String id() {
-                return activation.id();
-            }
-
-            @Override
-            public int sourceVersion() {
-                return activation.sourceVersion();
-            }
-
-            @Override
-            public void apply(Context context) throws IOException {
-                Path assets = context.root().resolve("assets");
-                Map<String, String> before = assetTree(assets);
-                try {
-                    activation.apply(context);
-                } finally {
-                    assertAssetTree(before, assets);
-                }
-            }
-        };
-        ReSyncDataFixer fixer = new ReSyncDataFixer(3, List.of(new RewriteGraphsV2(), observed));
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             PreparedStatement receipt = connection.prepareStatement("UPDATE resource_mutation_receipt SET result_hash = ? WHERE mutation_id = ?")) {
-            receipt.setString(1, "0".repeat(64));
-            receipt.setString(2, mutation.toString());
-            assertEquals(1, receipt.executeUpdate());
-            Map<String, List<Map<String, Object>>> tampered = activationRows(database);
-            assertThrows(IOException.class, () -> persistence.prepareDataFixes(fixer, false));
-            assertEquals(tampered, activationRows(database));
-            assertEquals(2, ReSyncDataFixer.installedVersion(source).orElseThrow());
-            assertAssetTree(originalAssets, source.resolve("assets"));
-            receipt.setString(1, authored.checksum().canonicalText());
-            assertEquals(1, receipt.executeUpdate());
-        }
-        assertEquals(inconsistent, activationRows(database));
-        Map<String, Object> aggregate = inconsistent.get("resource_create_aggregate_receipt").stream()
-            .filter(row -> mutation.toString().equals(row.get("mutation_id"))).findFirst().orElseThrow();
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             PreparedStatement delete = connection.prepareStatement("DELETE FROM resource_create_aggregate_receipt WHERE mutation_id = ?")) {
-            delete.setString(1, mutation.toString());
-            assertEquals(1, delete.executeUpdate());
-            Map<String, List<Map<String, Object>>> missing = activationRows(database);
-            assertThrows(IOException.class, () -> persistence.prepareDataFixes(fixer, false));
-            assertEquals(missing, activationRows(database));
-            assertEquals(2, ReSyncDataFixer.installedVersion(source).orElseThrow());
-            assertAssetTree(originalAssets, source.resolve("assets"));
-            try (PreparedStatement restore = connection.prepareStatement("INSERT INTO resource_create_aggregate_receipt ("
-                + String.join(", ", aggregate.keySet()) + ") VALUES (" + String.join(", ", Collections.nCopies(aggregate.size(), "?")) + ")")) {
-                int index = 1;
-                for (Object value : aggregate.values()) restore.setObject(index++, value);
-                assertEquals(1, restore.executeUpdate());
-            }
-        }
-        assertEquals(inconsistent, activationRows(database));
-        ReSyncDataFixer.Result fixed = persistence.prepareDataFixes(fixer, false);
-        assertTrue(fixed.changed());
-        assertEquals(inconsistent, activationRows(database));
-        assertEquals(expected, activationRows(fixed.activeRoot().resolve("runtime/resource-mutations.db")));
-        assertAssetTree(originalAssets, source.resolve("assets"));
-        assertAssetTree(originalAssets, fixed.activeRoot().resolve("assets"));
-        assertArrayEquals(original, Files.readAllBytes(fixed.activeRoot().resolve(relativeAsset)));
-        assertArrayEquals(successorBytes, Files.readAllBytes(fixed.activeRoot().resolve(relativeSuccessor)));
-        AggregateActivationV3.Report report = AggregateActivationV3.readReport(fixed.activeRoot().resolve(
-            ".migrations/" + AggregateActivationV3.REPORT_FILE));
-        assertEquals(2, report.items().size());
-        assertEquals("corrected", report.items().stream().filter(item -> item.mutationId().equals(mutation)).findFirst().orElseThrow().outcome());
-        assertEquals("receipt_corrected", report.items().stream().filter(item -> item.mutationId().equals(originalMutation)).findFirst().orElseThrow().outcome());
-        Path recoveredAssets = fixed.activeRoot().resolve("assets");
-        Path coordinatorState = recoveredAssets.resolve(".asset-coordinator/state.json");
-        byte[] validState = Files.readAllBytes(coordinatorState);
-        AssetTransactionCoordinator invalidated = AssetTransactionCoordinator.openEvidence(recoveredAssets, new Gson());
-        try {
-            Files.writeString(coordinatorState, "{}", StandardCharsets.UTF_8);
-            assertThrows(IOException.class, invalidated::close);
-        } finally {
-            Files.write(coordinatorState, validState);
-        }
-        assertAssetTree(originalAssets, recoveredAssets);
-        try (AssetTransactionCoordinator reopened = AssetTransactionCoordinator.openEvidence(recoveredAssets, new Gson())) {
-            assertEquals(committedSequence, reopened.committedSequence());
-        }
-        assertAssetTree(originalAssets, recoveredAssets);
-        assetsGate = new AssetPersistenceGate(fixed.activeRoot());
-        coordinator = AssetTransactionCoordinator.open(fixed.activeRoot().resolve("assets"), new Gson());
-        assertEquals(committedSequence, coordinator.committedSequence());
-        FlowStorage recoveredStorage = new FlowStorage(fixed.activeRoot().toFile(),
-            LegacyRuntimeActivationGate.runtime(fixed.activeRoot()), assetsGate, SERVER, coordinator);
-        FlowResourceRegistry recoveredRegistry = new FlowResourceRegistry();
-        registerProjectMetadata(recoveredRegistry, recoveredStorage);
-        FlowStorageCoreGraphResourceAuthority recoveredCore = new FlowStorageCoreGraphResourceAuthority(recoveredStorage, SERVER);
-        recoveredRegistry.bindCoreGraphResourceAuthority(recoveredCore);
-        for (int reopen = 0; reopen < 2; reopen++) {
-            try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(recoveredRegistry,
-                SERVER, fixed.activeRoot().resolve("runtime/resource-mutations.db"), recoveredCore,
-                ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(2L), recoveredRegistry)) {
-                ResourceDocument<Map<String, Object>> loaded = authority.load(resource);
-                assertCanonical(loaded, resource, 1L, mutation, ResourceActivationState.INACTIVE);
-                assertEquals(authored.checksum(), loaded.payloadHash());
-                ProtocolEnvelopeDispatchResult replay = mutate(authority, envelope(superseded, originalRequest, true, 2L));
-                assertTrue(replay.handled(), replay.message());
-                assertEquals(ProtocolEnvelope.Kind.ACK, replay.response().kind());
-                assertEquals(ProtocolEnvelope.Status.OK, replay.response().status());
-                assertEquals(originalResult, createResult(replay));
-                assertCanonical(createResult(replay).resource(), superseded, 1L, originalMutation, ResourceActivationState.INACTIVE);
-                assertEquals(successor, authority.load(superseded));
-                assertEquals(committedSequence, coordinator.committedSequence());
-                assertArrayEquals(successorBytes, Files.readAllBytes(fixed.activeRoot().resolve(relativeSuccessor)));
-            }
-        }
-        assetsGate.quiesce();
-        coordinator.close();
-        coordinator = null;
-        Map<String, String> settledAssets = assetTree(fixed.activeRoot().resolve("assets"));
-        ReSyncDataFixer.Result repeated = persistence.prepareDataFixes(fixer, false);
-        assertFalse(repeated.changed());
-        assertEquals(fixed.activeRoot(), repeated.activeRoot());
-        assertEquals(expected, activationRows(fixed.activeRoot().resolve("runtime/resource-mutations.db")));
-        assertAssetTree(settledAssets, fixed.activeRoot().resolve("assets"));
-        persistence.close();
-    }
-
-    private static Map<String, String> assetTree(Path root) throws IOException {
-        Map<String, String> tree = new LinkedHashMap<>();
-        try (var paths = Files.walk(root)) {
-            for (Path path : paths.sorted().toList()) {
-                String witness = null;
-                if (!Files.isDirectory(path)) {
-                    MessageDigest digest;
-                    try {
-                        digest = MessageDigest.getInstance("SHA-256");
-                    } catch (NoSuchAlgorithmException failure) {
-                        throw new IllegalStateException(failure);
-                    }
-                    long size = 0L;
-                    byte[] buffer = new byte[64 * 1024];
-                    try (var input = Files.newInputStream(path)) {
-                        int read;
-                        while ((read = input.read(buffer)) >= 0) {
-                            digest.update(buffer, 0, read);
-                            size += read;
-                        }
-                    }
-                    witness = size + ":" + HexFormat.of().formatHex(digest.digest());
-                }
-                tree.put(root.relativize(path).toString().replace('\\', '/'), witness);
-            }
-        }
-        return Collections.unmodifiableMap(tree);
-    }
-
-    private static void assertAssetTree(Map<String, String> expected, Path root) throws IOException {
-        assertEquals(expected, assetTree(root));
-    }
-
-    private static Map<String, List<Map<String, Object>>> activationRows(Path database) throws Exception {
-        Map<String, List<Map<String, Object>>> tables = new LinkedHashMap<>();
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database)) {
-            for (String table : List.of("resource_mutation_state", "resource_mutation_receipt", "resource_create_aggregate_receipt")) {
-                List<Map<String, Object>> rows = new ArrayList<>();
-                try (Statement statement = connection.createStatement(); var result = statement.executeQuery("SELECT * FROM " + table + " ORDER BY 1")) {
-                    while (result.next()) {
-                        Map<String, Object> row = new LinkedHashMap<>();
-                        for (int column = 1; column <= result.getMetaData().getColumnCount(); column++) {
-                            row.put(result.getMetaData().getColumnName(column), result.getObject(column));
-                        }
-                        rows.add(Collections.unmodifiableMap(row));
-                    }
-                }
-                tables.put(table, List.copyOf(rows));
-            }
-        }
-        return Map.copyOf(tables);
-    }
-
-    @Test
     void deletedGraphsRecreateWithNewLineageAndSurviveAuthorityReopen(@TempDir Path directory) {
         FlowStorage storage = storage(directory);
         FlowResourceRegistry registry = new FlowResourceRegistry();
@@ -526,8 +291,8 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
         registry.bindCoreGraphResourceAuthority(core);
         Map<ServerResourceLocator, UUID> recreated = new LinkedHashMap<>();
         Map<ServerResourceLocator, ProtocolEnvelope<Map<String, Object>>> requests = new LinkedHashMap<>();
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
-            registry, SERVER, directory.resolve("resource.db"), core, ProtocolResourceAuthorizer.serverGranted(),
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
+            registry, SERVER, directory.resolve("resource.json"), core, ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), registry)) {
             for (String type : List.of("command", "flow", "function")) {
                 ServerResourceLocator resource = resource(type, "recreated-" + type);
@@ -561,8 +326,8 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
             assertEquals(3L, transitions.stream().filter(transition -> !transition.deleted() && transition.revision() == 1L).count());
             assertEquals(3L, transitions.stream().filter(transition -> !transition.deleted() && transition.revision() == 3L).count());
         }
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
-            registry, SERVER, directory.resolve("resource.db"), core, ProtocolResourceAuthorizer.serverGranted(),
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
+            registry, SERVER, directory.resolve("resource.json"), core, ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), registry)) {
             for (Map.Entry<ServerResourceLocator, UUID> entry : recreated.entrySet()) {
                 assertCanonical(authority.load(entry.getKey()), entry.getKey(), 3L, entry.getValue(), ResourceActivationState.ACTIVE);
@@ -587,31 +352,30 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
             "Blueprints/Commands/Replacement/interrupted-recreation.json", 2);
         UUID mutation = UUID.randomUUID();
         ProtocolEnvelope<Map<String, Object>> request = create(resource, mutation, replacement, 3L);
-        Path database = directory.resolve("resource.db");
+        Path database = directory.resolve("resource.json");
         long committedSequence;
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
+        JsonObject before;
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
             registry, SERVER, database, core, ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry)) {
             assertTrue(mutate(authority, create(resource, UUID.randomUUID(), initial)).handled());
             assertTrue(mutate(authority, envelope(resource, new ResourceDeleteRequest(resource, 1L, UUID.randomUUID()))).handled());
-            try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-                 Statement statement = connection.createStatement()) {
-                statement.execute("""
-                    CREATE TRIGGER fail_recreation_commit BEFORE UPDATE ON resource_mutation_receipt
-                    WHEN NEW.status = 'APPLIED'
-                    BEGIN SELECT RAISE(ABORT, 'interrupted recreation authority commit'); END
-                    """);
-            }
-            ProtocolEnvelopeDispatchResult pending = mutate(authority, request);
-            assertEquals("RESOURCE_MUTATION_PENDING", pending.code());
-            assertEquals("PENDING", receiptStatus(directory, mutation));
+            before = readAuthority(database);
+            ProtocolEnvelopeDispatchResult committed = mutate(authority, request);
+            assertTrue(committed.handled(), committed.code() + ": " + committed.message());
             assertEquals(3L, storage.getCoreGraph("command", resource.id()).orElseThrow().envelope().assetRevision());
             committedSequence = coordinator.read(snapshot -> snapshot.rootSequence());
         }
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             Statement statement = connection.createStatement()) {
-            statement.execute("DROP TRIGGER fail_recreation_commit");
-        }
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
+        JsonObject interrupted = readAuthority(database);
+        JsonObject receipt = authorityRow(interrupted, "mutations", "mutationId", mutation.toString());
+        receipt.addProperty("status", "PENDING");
+        receipt.addProperty("sequence", 0L);
+        interrupted.add("states", before.get("states"));
+        interrupted.getAsJsonObject("transitions").remove(mutation.toString());
+        interrupted.getAsJsonArray("aggregatePublished").remove(new JsonPrimitive(mutation.toString()));
+        authorityRow(interrupted, "aggregates", "mutationId", mutation.toString()).remove("metadata");
+        writeAuthority(database, interrupted);
+        assertEquals("PENDING", receiptStatus(directory, mutation));
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
             registry, SERVER, database, core, ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry)) {
             assertEquals("APPLIED", receiptStatus(directory, mutation));
             assertCanonical(authority.load(resource), resource, 3L, mutation, ResourceActivationState.ACTIVE);
@@ -647,8 +411,8 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
         ServerResourceLocator origin = new ServerResourceLocator(ServerId.deterministic("shared-core-origin"), resource.key());
         UUID saved;
         UUID deleted;
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
-            directory.resolve("resource.db"), core, ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry)) {
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
+            directory.resolve("resource.json"), core, ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry)) {
             FlowResourceRegistry.NetworkCoreMutations mutations = authority.networkCoreMutations();
             for (long revision : List.of(9L, 10L)) {
                 GraphDocument graph = new GraphDocument(new CatalogVersion(1, 0), origin, revision, foreign, Set.of(),
@@ -675,8 +439,8 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
             assertEquals(3L, tombstone.revision());
             deleted = tombstone.mutationId();
         }
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
-            directory.resolve("resource.db"), core, ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry)) {
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
+            directory.resolve("resource.json"), core, ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry)) {
             assertTrue(authority.load(resource).deleted());
             assertEquals(deleted, authority.load(resource).mutationId());
             assertEquals("APPLIED", receiptStatus(directory, saved));
@@ -883,10 +647,16 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
                 ReSyncProtocolContract.RESOURCE_ACTIVATION_CAPABILITY)
             : Set.of(ContractRef.of(OWNER, CapabilityId.of("resources")),
                 ReSyncProtocolContract.RESOURCE_CREATE_PRESENTATION_CAPABILITY);
+        if (operation instanceof ResourceDuplicateRequest) {
+            capabilities = Set.of(ContractRef.of(OWNER, CapabilityId.of("resources")),
+                ReSyncProtocolContract.RESOURCE_CREATE_PRESENTATION_CAPABILITY, ResourceDuplicateRequest.COPY_CAPABILITY);
+        }
         long expectedRevision = activation ? ((ResourceActivateRequest) operation).expectedRevision()
-            : operation instanceof ResourceDeleteRequest delete ? delete.expectedRevision() : 0L;
+            : operation instanceof ResourceDeleteRequest delete ? delete.expectedRevision()
+            : operation instanceof ResourceDuplicateRequest duplicate ? duplicate.expectedRevision() : 0L;
         UUID mutationId = activation ? ((ResourceActivateRequest) operation).mutationId()
             : operation instanceof ResourceDeleteRequest delete ? delete.mutationId()
+            : operation instanceof ResourceDuplicateRequest duplicate ? duplicate.mutationId()
             : ((ResourceCreateRequest<?>) operation).mutationId();
         ContentHash payloadHash = operation instanceof ResourceCreateRequest<?> create ? create.payloadHash() : null;
         return new ProtocolEnvelope<>(ProtocolEnvelope.Kind.REQUEST, new CatalogVersion(1, activation ? 1 : 2),
@@ -898,7 +668,7 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
             new ProtocolBody.ResourceRequest(operation));
     }
 
-    private static ProtocolEnvelopeDispatchResult mutate(SqliteProtocolResourceMutationAuthority authority,
+    private static ProtocolEnvelopeDispatchResult mutate(FileProtocolResourceMutationAuthority authority,
                                                            ProtocolEnvelope<Map<String, Object>> request) {
         ConnectionInfo connection = new ConnectionInfo(null, new FrameSender() {
             @Override
@@ -924,15 +694,13 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
     }
 
     private static String receiptStatus(Path directory, UUID mutationId) {
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("resource.db"));
-             PreparedStatement receipt = connection.prepareStatement(
-                 "SELECT status FROM resource_mutation_receipt WHERE mutation_id = ?")) {
-            receipt.setString(1, mutationId.toString());
-            try (var result = receipt.executeQuery()) {
-                return result.next() ? result.getString(1) : "";
-            }
+        try {
+            return JsonParser.parseString(Files.readString(directory.resolve("resource.json"))).getAsJsonObject()
+                .getAsJsonArray("mutations").asList().stream().map(JsonElement::getAsJsonObject)
+                .filter(row -> mutationId.toString().equals(row.get("mutationId").getAsString()))
+                .map(row -> row.get("status").getAsString()).findFirst().orElse("");
         } catch (Exception exception) {
-            throw new IllegalStateException("Failed to read the Core aggregate mutation receipt", exception);
+            throw new IllegalStateException("Failed To Read The Core Aggregate Mutation Receipt", exception);
         }
     }
 
@@ -983,5 +751,23 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
 
     private static ServerResourceLocator resource(String type, String id) {
         return new ServerResourceLocator(SERVER, ContractRef.of(OWNER, ResourceTypeId.of(type)), id);
+    }
+
+    private static JsonObject readAuthority(Path file) throws Exception {
+        JsonObject document = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+        assertEquals(FileProtocolResourceMutationAuthority.SCHEMA, document.get("schema").getAsString());
+        assertEquals(2, document.get("version").getAsInt());
+        return document;
+    }
+
+    private static JsonObject authorityRow(JsonObject document, String collection, String field, String value) {
+        List<JsonObject> rows = document.getAsJsonArray(collection).asList().stream().map(JsonElement::getAsJsonObject)
+            .filter(row -> value.equals(row.get(field).getAsString())).toList();
+        assertEquals(1, rows.size());
+        return rows.getFirst();
+    }
+
+    private static void writeAuthority(Path file, JsonObject document) throws Exception {
+        AtomicFiles.write(file, document.toString().getBytes(StandardCharsets.UTF_8));
     }
 }

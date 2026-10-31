@@ -11,16 +11,12 @@ import restudio.flow.data.FlowSerializer;
 import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
 import restudio.resync.resources.AssetFileFormat;
 import restudio.resync.storage.AssetTransactionCoordinator;
-import restudio.resync.storage.StorageSafety;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -529,128 +525,11 @@ class FlowStorageDurabilityTest {
         }
         try {
             Path assets = tempDir.resolve("assets");
-            Path genesis = assets.resolve(".asset-coordinator").resolve("genesis.json");
-            coordinator = Files.isRegularFile(genesis)
-                ? AssetTransactionCoordinator.open(assets, new Gson())
-                : requiresAdoption(assets)
-                    ? AssetTransactionCoordinator.adoptExisting(assets, new Gson(), adoptionInventory(assets))
-                    : AssetTransactionCoordinator.open(assets, new Gson());
+            coordinator = AssetTransactionCoordinator.open(assets, new Gson());
             return coordinator;
         } catch (Exception exception) {
             throw new IllegalStateException("Failed to create the test asset coordinator", exception);
         }
-    }
-
-    private boolean requiresAdoption(Path assets) throws IOException {
-        return Files.isRegularFile(assets.resolve("project.json")) || !assetFiles(assets).isEmpty();
-    }
-
-    private List<Path> assetFiles(Path assets) throws IOException {
-        if (!Files.isDirectory(assets)) {
-            return List.of();
-        }
-        try (var paths = Files.walk(assets)) {
-            return paths.filter(Files::isRegularFile)
-                .filter(path -> !isCoordinatorPath(assets, path))
-                .sorted()
-                .toList();
-        }
-    }
-
-    private boolean isCoordinatorPath(Path assets, Path file) {
-        Path relative = assets.relativize(file);
-        if (relative.getNameCount() == 0 || relative.toString().equals("project.json")) {
-            return true;
-        }
-        return Set.of(".asset-coordinator", ".transactions", ".snapshots", ".quarantine", ".migrations")
-            .contains(relative.getName(0).toString());
-    }
-
-    private AssetTransactionCoordinator.AdoptionInventory adoptionInventory(Path assets) throws IOException {
-        Path projectFile = assets.resolve("project.json");
-        String project = Files.isRegularFile(projectFile) ? Files.readString(projectFile) : "{}";
-        List<AssetTransactionCoordinator.AdoptedAsset> adopted = new ArrayList<>();
-        Set<String> keys = new HashSet<>();
-        for (Path file : assetFiles(assets)) {
-            byte[] content = Files.readAllBytes(file);
-            Path relative = assets.relativize(file);
-            JsonObject object = parseAsset(content);
-            String id = object != null && object.has("id") && object.get("id").isJsonPrimitive()
-                ? object.get("id").getAsString()
-                : AssetFileFormat.idFromIdOnlyFileName(relative.getFileName().toString());
-            String type = assetType(relative, object);
-            String canonical = new AssetTransactionCoordinator.AssetKey(type, id).canonical();
-            if (!keys.add(canonical)) {
-                type = "legacy-duplicate:" + type;
-                id = relative.toString().replace('\\', '/');
-                keys.add(new AssetTransactionCoordinator.AssetKey(type, id).canonical());
-            }
-            String mutation = AssetFileFormat.readMutationId(file);
-            if (mutation.isBlank()) {
-                mutation = UUID.nameUUIDFromBytes(relative.toString().replace('\\', '/')
-                    .getBytes(StandardCharsets.UTF_8)).toString();
-            }
-            adopted.add(new AssetTransactionCoordinator.AdoptedAsset(
-                new AssetTransactionCoordinator.AssetKey(type, id), relative,
-                new AssetTransactionCoordinator.Live(AssetFileFormat.readRevision(file), StorageSafety.sha256(content)),
-                new AssetTransactionCoordinator.AssetMutationId(mutation), content, null));
-        }
-        List<AssetTransactionCoordinator.AdoptionEvidence> evidence = evidenceFiles(assets).stream().map(file -> {
-            try {
-                byte[] content = Files.readAllBytes(file);
-                return new AssetTransactionCoordinator.AdoptionEvidence(
-                    assets.relativize(file).toString().replace('\\', '/'), StorageSafety.sha256(content), content.length);
-            } catch (IOException exception) {
-                throw new IllegalStateException("Failed to bind asset adoption evidence", exception);
-            }
-        }).toList();
-        return new AssetTransactionCoordinator.AdoptionInventory(
-            "flow-storage-durability-test", project, adopted, List.of(), evidence);
-    }
-
-    private List<Path> evidenceFiles(Path assets) throws IOException {
-        if (!Files.isDirectory(assets)) {
-            return List.of();
-        }
-        try (var paths = Files.walk(assets)) {
-            return paths.filter(Files::isRegularFile)
-                .filter(path -> path.startsWith(assets.resolve(".tombstones"))
-                    || path.startsWith(assets.resolve(".quarantine"))
-                    || path.startsWith(assets.resolve(".migrations")))
-                .sorted()
-                .toList();
-        }
-    }
-
-    private JsonObject parseAsset(byte[] content) {
-        try {
-            var parsed = JsonParser.parseString(new String(content, StandardCharsets.UTF_8));
-            return parsed.isJsonObject() ? parsed.getAsJsonObject() : null;
-        } catch (RuntimeException ignored) {
-            return null;
-        }
-    }
-
-    private String assetType(Path relative, JsonObject object) {
-        if (relative.getNameCount() >= 3 && ".tombstones".equals(relative.getName(0).toString())) {
-            return "tombstone:" + relative.getName(1);
-        }
-        if (object != null && object.has(AssetFileFormat.RESOURCE_TYPE)
-            && object.get(AssetFileFormat.RESOURCE_TYPE).isJsonPrimitive()) {
-            return object.get(AssetFileFormat.RESOURCE_TYPE).getAsString();
-        }
-        if (object != null && object.has("function") && object.get("function").isJsonPrimitive()
-            && object.get("function").getAsBoolean()) {
-            return "function";
-        }
-        String path = relative.toString().replace('\\', '/');
-        if (path.startsWith("Blueprints/Functions/")) {
-            return "function";
-        }
-        if (path.startsWith("Blueprints/Commands/")) {
-            return "command";
-        }
-        return "flow";
     }
 
     private boolean hasProjectResource(String json, String type, String id) {

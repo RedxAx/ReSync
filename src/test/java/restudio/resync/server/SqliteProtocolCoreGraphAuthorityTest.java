@@ -1,6 +1,8 @@
 package restudio.resync.server;
-
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -22,13 +24,13 @@ import restudio.resync.flow.function.FunctionSourceDocument;
 import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.graph.GraphNode;
 import restudio.resync.flow.graph.OpaqueData;
-import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.CapabilityId;
+import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.NodeInstanceId;
-import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.OperationId;
+import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.ResourceTypeId;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
@@ -46,6 +48,7 @@ import restudio.resync.flow.protocol.ResourceDuplicateRequest;
 import restudio.resync.flow.protocol.ResourceOperation;
 import restudio.resync.flow.protocol.ResourceSaveRequest;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
+import restudio.resync.migration.AtomicFiles;
 import restudio.resync.modules.flow.CoreResourceMutationBus;
 import restudio.resync.modules.flow.CoreResourceMutationTransition;
 import restudio.resync.modules.flow.FlowResourceRegistry;
@@ -58,10 +61,8 @@ import restudio.resync.storage.AssetTransactionCoordinator;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.PreparedStatement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -115,7 +116,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
         registry.addCoreMutationListener(collaboration::add);
         registry.addCoreMutationListener(runtime::add);
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory, core)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory, core)) {
             ProtocolEnvelope<Map<String, Object>> create = create(resource, graph(resource, 1L), createMutation, boundary);
             ProtocolEnvelopeDispatchResult created = mutate(authority, create);
             assertTrue(created.handled(), created.code() + ": " + created.message());
@@ -166,31 +167,20 @@ class SqliteProtocolCoreGraphAuthorityTest {
         assertEquals(new String(boundary.encodeTombstone(resource, 3L, deleteMutation,
             graph(resource, 2L).checksum()), StandardCharsets.UTF_8), transitions.get(2).canonicalEnvelope());
 
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("resource.db"));
-             PreparedStatement state = connection.prepareStatement(
-                 "SELECT payload, asset_hash, core_payload_hash, core_payload_kind FROM resource_mutation_state WHERE resource = ?");
-             PreparedStatement receipt = connection.prepareStatement(
-                 "SELECT result_payload, result_asset_hash, result_core_payload_hash, transition_envelope, transition_hash, "
-                     + "transition_published FROM resource_mutation_receipt WHERE mutation_id = ?")) {
-            state.setString(1, resource.canonicalText());
-            try (var result = state.executeQuery()) {
-                assertTrue(result.next());
-                assertNull(result.getString(1));
-                assertTrue(result.getString(2) != null && !result.getString(2).isBlank());
-                assertTrue(result.getString(3) != null && !result.getString(3).isBlank());
-                assertTrue(result.getString(4) != null && !result.getString(4).isBlank());
-            }
-            receipt.setString(1, deleteMutation.toString());
-            try (var result = receipt.executeQuery()) {
-                assertTrue(result.next());
-                assertNull(result.getString(1));
-                assertTrue(result.getString(2) != null && !result.getString(2).isBlank());
-                assertTrue(result.getString(3) != null && !result.getString(3).isBlank());
-                assertNull(result.getString(4));
-                assertTrue(result.getString(5) != null && !result.getString(5).isBlank());
-                assertEquals(1, result.getInt(6));
-            }
+        JsonObject persisted = readAuthority(directory.resolve("resource.json"));
+        JsonObject state = authorityRow(persisted, "states", "resource", resource.canonicalText());
+        assertFalse(state.has("payload"));
+        for (String field : List.of("assetHash", "corePayloadHash", "corePayloadKind")) {
+            assertFalse(state.get(field).getAsString().isBlank());
         }
+        JsonObject receipt = authorityRow(persisted, "mutations", "mutationId", deleteMutation.toString());
+        assertFalse(receipt.has("resultPayload"));
+        assertFalse(receipt.get("resultAssetHash").getAsString().isBlank());
+        assertFalse(receipt.get("resultCorePayloadHash").getAsString().isBlank());
+        JsonObject proof = persisted.getAsJsonObject("transitions").getAsJsonObject(deleteMutation.toString());
+        assertFalse(proof.has("envelope"));
+        assertFalse(proof.get("hash").getAsString().isBlank());
+        assertTrue(proof.get("published").getAsBoolean());
     }
 
     @Test
@@ -210,7 +200,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
         List<CoreResourceMutationTransition> initial = new ArrayList<>();
         registry.addCoreMutationListener(initial::add);
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory, core)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory, core)) {
             assertEquals(true, authoring(authority, validation).get("valid"));
             assertNull(authority.load(resource));
             assertTrue(initial.isEmpty());
@@ -219,21 +209,16 @@ class SqliteProtocolCoreGraphAuthorityTest {
             assertEquals(1, initial.size());
             assertEquals("applied", authoring(authority, status).get("status"));
         }
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("resource.db"));
-             PreparedStatement crash = connection.prepareStatement("""
-                 UPDATE resource_mutation_receipt
-                 SET transition_published = 0, transition_envelope = ?
-                 WHERE mutation_id = ? AND status = 'APPLIED'
-                 """)) {
-            crash.setString(1, initial.getFirst().canonicalEnvelope());
-            crash.setString(2, mutationId.toString());
-            assertEquals(1, crash.executeUpdate());
-        }
+        JsonObject interrupted = readAuthority(directory.resolve("resource.json"));
+        JsonObject proof = interrupted.getAsJsonObject("transitions").getAsJsonObject(mutationId.toString());
+        proof.addProperty("published", false);
+        proof.addProperty("envelope", initial.getFirst().canonicalEnvelope());
+        writeAuthority(directory.resolve("resource.json"), interrupted);
 
         FlowResourceRegistry recoveredRegistry = new FlowResourceRegistry();
         List<CoreResourceMutationTransition> recovered = new ArrayList<>();
         recoveredRegistry.addCoreMutationListener(recovered::add);
-        try (SqliteProtocolResourceMutationAuthority authority = authority(recoveredRegistry, directory, core)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(recoveredRegistry, directory, core)) {
             assertEquals(1, recovered.size());
             Map<String, Object> settled = authoring(authority, status);
             assertEquals("applied", settled.get("status"));
@@ -250,7 +235,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
         FlowResourceRegistry repeatedRegistry = new FlowResourceRegistry();
         List<CoreResourceMutationTransition> repeated = new ArrayList<>();
         repeatedRegistry.addCoreMutationListener(repeated::add);
-        try (SqliteProtocolResourceMutationAuthority ignored = authority(repeatedRegistry, directory, core)) {
+        try (FileProtocolResourceMutationAuthority ignored = authority(repeatedRegistry, directory, core)) {
             assertTrue(repeated.isEmpty());
         }
     }
@@ -265,7 +250,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
         CoreGraphStorageBoundary boundary = new CoreGraphStorageBoundary();
         FunctionSourceDocument source = source(resource, 1L);
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory,
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory,
             new FlowStorageCoreGraphResourceAuthority(storage, SERVER))) {
             ProtocolEnvelopeDispatchResult result = mutate(authority, create(resource, source, mutationId, boundary));
             assertTrue(result.handled(), result.code() + ": " + result.message());
@@ -284,18 +269,26 @@ class SqliteProtocolCoreGraphAuthorityTest {
         CoreGraphResourceAuthority core = new FlowStorageCoreGraphResourceAuthority(storage, SERVER);
         ProtocolEnvelope<Map<String, Object>> request = create(resource,
             graph(resource, 1L, core.activeCatalogBinding().orElseThrow()), mutationId, boundary);
-        ThrowAfterSaveCoreAuthority failing = new ThrowAfterSaveCoreAuthority(core);
         List<CoreResourceMutationTransition> transitions = new ArrayList<>();
         registry.addCoreMutationListener(transitions::add);
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory, failing)) {
+        Path receipts = directory.resolve("assets/.store/mutations.jsonl");
+        Path savedReceipts = directory.resolve("receipts-before-failure");
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory, core)) {
+            if (Files.exists(receipts)) Files.move(receipts, savedReceipts);
+            Files.createDirectory(receipts);
             ProtocolEnvelopeDispatchResult pending = mutate(authority, request);
             assertFalse(pending.handled());
             assertEquals("RESOURCE_MUTATION_PENDING", pending.code());
+            assertEquals("PENDING", receiptStatus(directory, mutationId));
             assertTrue(transitions.isEmpty());
         }
+        assertTrue(Files.isRegularFile(directory.resolve("assets/.store/journal.json")));
+        Files.delete(receipts);
+        if (Files.exists(savedReceipts)) Files.move(savedReceipts, receipts);
+        coordinator.healthCheck();
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory,
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory,
             new FlowStorageCoreGraphResourceAuthority(storage, SERVER))) {
             ResourceDocument<Map<String, Object>> recovered = authority.load(resource);
             assertEquals(1L, recovered.revision());
@@ -305,16 +298,10 @@ class SqliteProtocolCoreGraphAuthorityTest {
         assertEquals(1, transitions.size());
         assertTransition(transitions.getFirst(), resource, 1L, mutationId, false, ResourceActivationState.ACTIVE);
 
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("resource.db"));
-             PreparedStatement receipt = connection.prepareStatement(
-                 "SELECT status, result_payload FROM resource_mutation_receipt WHERE mutation_id = ?")) {
-            receipt.setString(1, mutationId.toString());
-            try (var result = receipt.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals("APPLIED", result.getString(1));
-                assertNull(result.getString(2));
-            }
-        }
+        JsonObject receipt = authorityRow(readAuthority(directory.resolve("resource.json")),
+            "mutations", "mutationId", mutationId.toString());
+        assertEquals("APPLIED", receipt.get("status").getAsString());
+        assertFalse(receipt.has("resultPayload"));
     }
 
     @Test
@@ -329,13 +316,13 @@ class SqliteProtocolCoreGraphAuthorityTest {
         CoreGraphStorageBoundary boundary = new CoreGraphStorageBoundary();
         CoreGraphResourceAuthority core = new FlowStorageCoreGraphResourceAuthority(storage, SERVER);
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory, core)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory, core)) {
             assertTrue(mutate(authority, create(resource, graph(resource, 1L), createMutation, boundary)).handled());
         }
 
         CoreGraphMutationValidationException rejection = catalogValidationRejection();
         ProtocolEnvelope<Map<String, Object>> request = save(resource, graph(resource, 2L), 1L, saveMutation, boundary);
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory,
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory,
             new ThrowBeforeSaveCoreAuthority(core, rejection, true))) {
             ProtocolEnvelopeDispatchResult result = mutate(authority, request);
             assertFalse(result.handled());
@@ -364,10 +351,10 @@ class SqliteProtocolCoreGraphAuthorityTest {
         CoreGraphResourceAuthority core = new FlowStorageCoreGraphResourceAuthority(storage, SERVER);
         ProtocolEnvelope<Map<String, Object>> request = save(resource, graph(resource, 2L), 1L, saveMutation, boundary);
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory, core)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory, core)) {
             assertTrue(mutate(authority, create(resource, graph(resource, 1L), createMutation, boundary)).handled());
         }
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory,
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory,
             new ThrowBeforeSaveCoreAuthority(core, new IllegalStateException("Injected ambiguous pre-apply failure"), false))) {
             ProtocolEnvelopeDispatchResult pending = mutate(authority, request);
             assertFalse(pending.handled());
@@ -375,7 +362,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
             assertEquals("PENDING", receiptStatus(directory, saveMutation), pending.message());
         }
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory,
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory,
             new ThrowBeforeSaveCoreAuthority(core, catalogValidationRejection(), true))) {
             assertTrue(authority.durable());
             assertEquals("REJECTED", receiptStatus(directory, saveMutation));
@@ -411,7 +398,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
         UUID nextMutation = UUID.fromString("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
         ProtocolEnvelope<Map<String, Object>> next = activate(resource, 1L,
             ResourceActivationState.INACTIVE, nextMutation);
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory,
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory,
             new FlowStorageCoreGraphResourceAuthority(storage, SERVER))) {
             ProtocolEnvelopeDispatchResult result = mutate(authority, request);
             assertFalse(result.handled());
@@ -427,7 +414,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
         }
 
         reject.set(false);
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory,
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory,
             new FlowStorageCoreGraphResourceAuthority(storage, SERVER))) {
             assertEquals(1, secondConsumer.size());
             ProtocolEnvelopeDispatchResult replay = mutate(authority, request);
@@ -460,7 +447,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
         FlowStorageCoreGraphResourceAuthority core = new FlowStorageCoreGraphResourceAuthority(storage, SERVER);
         CoreGraphStorageBoundary boundary = new CoreGraphStorageBoundary();
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory, core)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory, core)) {
             ProtocolEnvelopeDispatchResult created = mutate(authority, create(source, graph(source, 1L), createMutation, boundary));
             assertTrue(created.handled(), created.code() + ": " + created.message());
 
@@ -489,7 +476,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
         UUID duplicateMutation = UUID.fromString("dddddddd-dddd-4ddd-8ddd-dddddddddddd");
         CoreGraphStorageBoundary boundary = new CoreGraphStorageBoundary();
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory,
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory,
             new FlowStorageCoreGraphResourceAuthority(storage, SERVER))) {
             ProtocolEnvelopeDispatchResult created = mutate(authority, create(source, source(source, 1L), createMutation, boundary));
             assertTrue(created.handled(), created.code() + ": " + created.message());
@@ -510,7 +497,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
         ProtocolEnvelope<Map<String, Object>> request = create(resource, graph(resource, 1L),
             UUID.fromString("66666666-6666-4666-8666-666666666666"), boundary);
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory,
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory,
             CoreGraphResourceAuthority.unavailable())) {
             ProtocolEnvelopeDispatchResult result = mutate(authority, request);
             assertFalse(result.handled());
@@ -528,9 +515,9 @@ class SqliteProtocolCoreGraphAuthorityTest {
         return new FlowStorage(directory.toFile(), LegacyRuntimeActivationGate.runtime(directory), assetsGate, SERVER, coordinator);
     }
 
-    private static SqliteProtocolResourceMutationAuthority authority(FlowResourceRegistry registry, Path directory,
+    private static FileProtocolResourceMutationAuthority authority(FlowResourceRegistry registry, Path directory,
                                                                       CoreGraphResourceAuthority core) {
-        return new SqliteProtocolResourceMutationAuthority(registry, SERVER, directory.resolve("resource.db"), core,
+        return new FileProtocolResourceMutationAuthority(registry, SERVER, directory.resolve("resource.json"), core,
             AuthorityEpoch.fixed(1L));
     }
 
@@ -638,7 +625,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
         };
     }
 
-    private static ProtocolEnvelopeDispatchResult mutate(SqliteProtocolResourceMutationAuthority authority,
+    private static ProtocolEnvelopeDispatchResult mutate(FileProtocolResourceMutationAuthority authority,
                                                           ProtocolEnvelope<Map<String, Object>> request) {
         ConnectionInfo connection = connection();
         Session session = new Session("core-session", "core-test", connection,
@@ -647,7 +634,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
             ((ProtocolBody.ResourceRequest) request.body()).operation());
     }
 
-    private static Map<String, Object> authoring(SqliteProtocolResourceMutationAuthority authority, ResourceAuthoringQuery query) {
+    private static Map<String, Object> authoring(FileProtocolResourceMutationAuthority authority, ResourceAuthoringQuery query) {
         ConnectionInfo connection = connection();
         connection.setNegotiatedFlowCapabilities(Set.of(ResourceAuthoringQuery.CAPABILITY.id().value()));
         Session session = new Session("core-session", "core-test", connection, new ClientIdentity("core-test", "2.1.0"));
@@ -695,13 +682,10 @@ class SqliteProtocolCoreGraphAuthorityTest {
     }
 
     private static String receiptStatus(Path directory, UUID mutationId) {
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("resource.db"));
-             PreparedStatement receipt = connection.prepareStatement(
-                 "SELECT status FROM resource_mutation_receipt WHERE mutation_id = ?")) {
-            receipt.setString(1, mutationId.toString());
-            try (var result = receipt.executeQuery()) {
-                return result.next() ? result.getString(1) : "";
-            }
+        try {
+            return readAuthority(directory.resolve("resource.json")).getAsJsonArray("mutations").asList().stream()
+                .map(JsonElement::getAsJsonObject).filter(row -> mutationId.toString().equals(row.get("mutationId").getAsString()))
+                .map(row -> row.get("status").getAsString()).findFirst().orElse("");
         } catch (Exception exception) {
             throw new IllegalStateException("Failed to read the Core mutation receipt", exception);
         }
@@ -739,60 +723,6 @@ class SqliteProtocolCoreGraphAuthorityTest {
     private record ResourceDocumentView(ServerResourceLocator resource, long revision, UUID mutationId,
                                         ContentHash payloadHash, boolean deleted, Map<String, Object> payload,
                                         ResourceActivationState activationState) {
-    }
-
-    private static final class ThrowAfterSaveCoreAuthority implements CoreGraphResourceAuthority {
-        private final CoreGraphResourceAuthority delegate;
-        private boolean failAfterSave = true;
-
-        private ThrowAfterSaveCoreAuthority(CoreGraphResourceAuthority delegate) {
-            this.delegate = delegate;
-        }
-
-        @Override
-        public boolean available() {
-            return delegate.available();
-        }
-
-        @Override
-        public Optional<CoreGraphStorageBoundary.Decoded> load(ServerResourceLocator resource) {
-            return delegate.load(resource);
-        }
-
-        @Override
-        public List<CoreGraphResourceAuthority.CoreGraphResourceState> list(String type) {
-            return delegate.list(type);
-        }
-
-        @Override
-        public Optional<CoreGraphResourceAuthority.CoreGraphResourceState> state(ServerResourceLocator resource) {
-            return delegate.state(resource);
-        }
-
-        @Override
-        public CoreGraphStorageBoundary.Decoded save(ServerResourceLocator resource, byte[] canonicalEnvelope,
-                                                       UUID mutationId, long expectedRevision, ContentHash payloadChecksum) {
-            CoreGraphStorageBoundary.Decoded saved = delegate.save(resource, canonicalEnvelope, mutationId,
-                expectedRevision, payloadChecksum);
-            if (failAfterSave) {
-                failAfterSave = false;
-                throw new IllegalStateException("Injected post-apply failure");
-            }
-            return saved;
-        }
-
-        @Override
-        public CoreGraphStorageBoundary.CoreGraphTombstone delete(ServerResourceLocator resource, UUID mutationId,
-                                                                    long expectedRevision, ContentHash payloadChecksum) {
-            return delegate.delete(resource, mutationId, expectedRevision, payloadChecksum);
-        }
-
-        @Override
-        public CoreGraphStorageBoundary.Decoded activate(ServerResourceLocator resource,
-                                                           ResourceActivationState activationState, UUID mutationId,
-                                                           long expectedRevision, ContentHash payloadChecksum) {
-            return delegate.activate(resource, activationState, mutationId, expectedRevision, payloadChecksum);
-        }
     }
 
     private static final class ThrowBeforeSaveCoreAuthority implements CoreGraphResourceAuthority {
@@ -849,5 +779,23 @@ class SqliteProtocolCoreGraphAuthorityTest {
                                                            long expectedRevision, ContentHash payloadChecksum) {
             return delegate.activate(resource, activationState, mutationId, expectedRevision, payloadChecksum);
         }
+    }
+
+    private static JsonObject readAuthority(Path file) throws Exception {
+        JsonObject document = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+        assertEquals(FileProtocolResourceMutationAuthority.SCHEMA, document.get("schema").getAsString());
+        assertEquals(2, document.get("version").getAsInt());
+        return document;
+    }
+
+    private static JsonObject authorityRow(JsonObject document, String collection, String field, String value) {
+        List<JsonObject> rows = document.getAsJsonArray(collection).asList().stream().map(JsonElement::getAsJsonObject)
+            .filter(row -> value.equals(row.get(field).getAsString())).toList();
+        assertEquals(1, rows.size());
+        return rows.getFirst();
+    }
+
+    private static void writeAuthority(Path file, JsonObject document) throws Exception {
+        AtomicFiles.write(file, document.toString().getBytes(StandardCharsets.UTF_8));
     }
 }

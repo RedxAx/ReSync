@@ -22,8 +22,7 @@ class PersistenceReadinessCertificateTest {
     @Test
     void publishesOnlyTheCurrentFullyReadyGeneration() throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("data"));
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(
-            dataRoot, temporary.resolve("coordination"), new MigrationFence());
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         try {
             coordinator.register(participant(dataRoot));
             coordinator.seal();
@@ -57,8 +56,7 @@ class PersistenceReadinessCertificateTest {
     @Test
     void rawReadinessCannotBypassCoordinatorValidationProof() throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("untrusted-readiness"));
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(
-            dataRoot, temporary.resolve("untrusted-coordination"), new MigrationFence());
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         try {
             coordinator.register(participant(dataRoot));
             coordinator.seal();
@@ -77,8 +75,7 @@ class PersistenceReadinessCertificateTest {
     void reusesCurrentValidationProofUntilAForcedHealthProbeInvalidatesIt() throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("memoized-readiness"));
         AtomicInteger healthChecks = new AtomicInteger();
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(
-            dataRoot, temporary.resolve("memoized-coordination"), new MigrationFence());
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         try {
             coordinator.register(participant(dataRoot, healthChecks));
             coordinator.seal();
@@ -107,8 +104,7 @@ class PersistenceReadinessCertificateTest {
     @Test
     void derivesScopedStartupReadinessWithoutReplacingTheGlobalFences() throws Exception {
         Path dataRoot = temporary.resolve("scoped-derived");
-        ReSyncPersistenceCoordinator coordinator = ReSyncPersistenceCoordinator.bootstrap(
-            dataRoot, temporary.resolve("scoped-derived-coordination"));
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         try {
             Path activeRoot = coordinator.prepareActiveRoot();
             AtomicInteger derivedHealthChecks = new AtomicInteger();

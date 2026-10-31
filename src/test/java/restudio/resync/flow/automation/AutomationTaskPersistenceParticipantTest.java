@@ -2,7 +2,6 @@ package restudio.resync.flow.automation;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.migration.PersistenceParticipantRegistry;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -11,7 +10,6 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
-import java.util.UUID;
 import java.util.concurrent.Executors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -151,90 +149,6 @@ class AutomationTaskPersistenceParticipantTest {
         assertEquals(sourceFile, participant.root());
         assertEquals(sourceContents, Files.readString(sourceFile));
         service.shutdown();
-    }
-
-    @Test
-    void ownsRecoverableJournalSidecarsWithoutClaimingSiblingFiles() throws Exception {
-        Path source = Files.createDirectories(temporaryDirectory.resolve("source-sidecars").resolve("runtime"));
-        Path journal = source.resolve("automation-tasks.json");
-        AutomationTaskService service = service(journal);
-        Path previous = source.resolve("automation-tasks.json.previous");
-        Path quarantineDirectory = Files.createDirectories(source.resolve(".quarantine").resolve("journals"));
-        Path currentCorrupt = quarantineDirectory.resolve("automation-tasks.json.corrupt");
-        Path currentCollision = quarantineDirectory.resolve("automation-tasks.json.corrupt.127");
-        Path previousCorrupt = quarantineDirectory.resolve("automation-tasks.json.previous.corrupt");
-        Path previousCollision = quarantineDirectory.resolve("automation-tasks.json.previous.corrupt.1");
-        Path atomicTemp = quarantineDirectory.resolve(".resync-" + UUID.randomUUID() + ".tmp");
-        Path atomicTempCollision = quarantineDirectory.resolve(".resync-" + UUID.randomUUID() + ".tmp.127");
-        Path atomicBackupTemp = quarantineDirectory.resolve(".resync-" + UUID.randomUUID() + ".backup.tmp");
-        Path nestedQuarantine = quarantineDirectory.resolve("nested").resolve(currentCorrupt.getFileName().toString());
-        Path malformedQuarantine = quarantineDirectory.resolve("automation-tasks.json.corrupt.128");
-        Path obsoleteQuarantine = quarantineDirectory.resolve("automation-tasks.json." + UUID.randomUUID() + ".corrupt");
-        Path foreignQuarantine = quarantineDirectory.resolve("flow-variables.json.corrupt");
-        Path sibling = source.resolve("resource-mutations.db");
-        Files.writeString(currentCorrupt, "current-corrupt");
-        Files.writeString(currentCollision, "current-collision");
-        Files.writeString(previousCorrupt, "previous-corrupt");
-        Files.writeString(previousCollision, "previous-collision");
-        Files.writeString(atomicTemp, "atomic-temp");
-        Files.writeString(atomicTempCollision, "atomic-temp-collision");
-        Files.writeString(atomicBackupTemp, "atomic-backup-temp");
-        AutomationTaskPersistenceParticipant participant = new AutomationTaskPersistenceParticipant(source.getParent(), service);
-        service.flushPersistence();
-        Files.writeString(malformedQuarantine, "malformed");
-        Files.writeString(obsoleteQuarantine, "obsolete");
-        Files.writeString(foreignQuarantine, "foreign");
-        Files.writeString(sibling, "sibling");
-        PersistenceParticipantRegistry participants = new PersistenceParticipantRegistry(source.getParent());
-        participants.register(participant);
-
-        assertEquals(participant.owner(), participants.ownerFor(source.getParent(), journal));
-        assertEquals(participant.owner(), participants.ownerFor(source.getParent(), previous));
-        assertEquals(participant.owner(), participants.ownerFor(source.getParent(), currentCorrupt));
-        assertEquals(participant.owner(), participants.ownerFor(source.getParent(), currentCollision));
-        assertEquals(participant.owner(), participants.ownerFor(source.getParent(), previousCorrupt));
-        assertEquals(participant.owner(), participants.ownerFor(source.getParent(), previousCollision));
-        assertEquals(participant.owner(), participants.ownerFor(source.getParent(), atomicTemp));
-        assertEquals(participant.owner(), participants.ownerFor(source.getParent(), atomicTempCollision));
-        assertEquals(participant.owner(), participants.ownerFor(source.getParent(), atomicBackupTemp));
-        assertThrows(IOException.class, () -> participants.ownerFor(source.getParent(), nestedQuarantine));
-        assertThrows(IOException.class, () -> participants.ownerFor(source.getParent(), malformedQuarantine));
-        assertThrows(IOException.class, () -> participants.ownerFor(source.getParent(), obsoleteQuarantine));
-        assertThrows(IOException.class, () -> participants.ownerFor(source.getParent(), foreignQuarantine));
-        assertThrows(IOException.class, () -> participants.ownerFor(source.getParent(), sibling));
-        assertThrows(IOException.class, participant::healthCheck);
-        Files.delete(malformedQuarantine);
-        assertThrows(IOException.class, participant::healthCheck);
-        Files.delete(obsoleteQuarantine);
-        participant.healthCheck();
-        service.shutdown();
-    }
-
-    @Test
-    void secondBootInventoryOwnsRecoverableJournalArtifacts() throws Exception {
-        Path source = Files.createDirectories(temporaryDirectory.resolve("second-boot").resolve("runtime"));
-        Path journal = source.resolve("automation-tasks.json");
-        AutomationTaskService firstBoot = service(journal);
-        firstBoot.startTimer(timer("persisted"), owner(), 60_000L, 0L);
-        firstBoot.flushPersistence();
-        firstBoot.shutdown();
-
-        Files.writeString(journal, "{corrupt");
-        AutomationTaskService secondBoot = service(journal);
-        AutomationTaskPersistenceParticipant participant = new AutomationTaskPersistenceParticipant(source.getParent(), secondBoot);
-        Path quarantine = source.resolve(".quarantine").resolve("journals");
-        Path recoveredArtifact;
-        try (var files = Files.list(quarantine)) {
-            recoveredArtifact = files.findFirst().orElseThrow();
-        }
-        PersistenceParticipantRegistry participants = new PersistenceParticipantRegistry(source.getParent());
-        participants.register(participant);
-
-        assertEquals(participant.owner(), participants.ownerFor(source.getParent(), journal));
-        assertEquals(participant.owner(), participants.ownerFor(source.getParent(), source.resolve("automation-tasks.json.previous")));
-        assertEquals("automation-tasks.json.corrupt", recoveredArtifact.getFileName().toString());
-        assertEquals(participant.owner(), participants.ownerFor(source.getParent(), recoveredArtifact));
-        secondBoot.shutdown();
     }
 
     private AutomationTaskService service(Path file) {

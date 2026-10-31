@@ -26,6 +26,7 @@ import restudio.resync.modules.FlowRuntimeModule;
 import restudio.resync.server.OptionCatalogCaptureExecutor;
 
 import java.io.IOException;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -63,7 +64,14 @@ class CommittedAssetInventoryTest {
             CountDownLatch release = new CountDownLatch(1);
             var writer = workers.submit(() -> {
                 synchronized (storage) {
-                    coordinator.withHealthCheckScope(() -> {
+                    var contextField = AssetTransactionCoordinator.class.getDeclaredField("context");
+                    contextField.setAccessible(true);
+                    Object context = contextField.get(coordinator);
+                    var lockField = context.getClass().getDeclaredField("lock");
+                    lockField.setAccessible(true);
+                    var lock = ((ReentrantReadWriteLock) lockField.get(context)).writeLock();
+                    lock.lock();
+                    try {
                         Files.readString(root.resolve("assets/project.json"));
                         writing.countDown();
                         try {
@@ -74,7 +82,9 @@ class CommittedAssetInventoryTest {
                             Thread.currentThread().interrupt();
                             throw new IOException("Persistence writer was interrupted", failure);
                         }
-                    });
+                    } finally {
+                        lock.unlock();
+                    }
                 }
                 return null;
             });
@@ -121,17 +131,31 @@ class CommittedAssetInventoryTest {
     }
 
     @Test
-    void coldAdmissionRejectsAssetBytesChangedOutsideTheCommittedInventoryOwner() throws Exception {
+    void coldAdmissionAdoptsExternalAssetEdits() throws Exception {
         Path file;
+        AssetTransactionCoordinator.AssetKey key = new AssetTransactionCoordinator.AssetKey("function", "guarded");
+        long revision;
+        long sequence;
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(root.resolve("assets"), new Gson())) {
             CanonicalProjectMetadataFixture.seed(coordinator);
             FlowStorage storage = storage(coordinator);
             storage.saveCoreGraph(function("guarded"), ResourceActivationState.ACTIVE, UUID.randomUUID(), 0L);
-            file = coordinator.committedSnapshot().path(new AssetTransactionCoordinator.AssetKey("function", "guarded"))
-                .orElseThrow();
+            AssetTransactionCoordinator.Snapshot snapshot = coordinator.committedSnapshot();
+            file = snapshot.path(key).orElseThrow();
+            revision = snapshot.state(key).orElseThrow().revision();
+            sequence = snapshot.rootSequence();
         }
-        Files.writeString(file, "{\"changed\":true}");
-        assertThrows(IOException.class, () -> AssetTransactionCoordinator.open(root.resolve("assets"), new Gson()));
+        String edited = "{\"changed\":true}";
+        Files.writeString(file, edited);
+        try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(root.resolve("assets"), new Gson())) {
+            AssetTransactionCoordinator.Snapshot adopted = coordinator.committedSnapshot();
+            AssetTransactionCoordinator.Live live = (AssetTransactionCoordinator.Live) adopted.state(key).orElseThrow();
+            assertEquals(revision + 1L, live.revision());
+            assertEquals(sequence + 1L, adopted.rootSequence());
+            assertEquals(StorageSafety.sha256(edited), live.hash());
+            assertEquals(file, adopted.path(key).orElseThrow());
+            assertEquals(edited, Files.readString(file));
+        }
     }
 
     private FlowStorage storage(AssetTransactionCoordinator coordinator) {

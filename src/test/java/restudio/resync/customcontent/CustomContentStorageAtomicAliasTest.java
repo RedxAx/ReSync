@@ -57,9 +57,8 @@ class CustomContentStorageAtomicAliasTest {
             """);
         AssetPersistenceGate gate = new AssetPersistenceGate(tempDir);
         String project = Files.readString(assets.resolve("project.json"));
-        AssetTransactionCoordinator.AdoptionInventory adoption = new AssetTransactionCoordinator.AdoptionInventory(
-            "custom-content-atomic-alias-test", project, List.of());
-        try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.adoptExisting(assets, new Gson(), adoption)) {
+
+        try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(assets, new Gson())) {
             CanonicalProjectMetadataFixture.seed(coordinator);
             CustomContentStorage storage = new CustomContentStorage(tempDir.toFile(), gate, coordinator);
             storage.save(malformedAlias("shared_flow"), ALIAS_MUTATION, 0L);

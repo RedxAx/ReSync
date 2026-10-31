@@ -10,7 +10,6 @@ import restudio.resync.flow.identity.CorrelationId;
 import restudio.resync.flow.identity.OperationId;
 import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.ProviderId;
-import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
 
@@ -131,7 +130,6 @@ class RuntimeBoundaryHealthObservationTest {
         assertThrows(IOException.class, fixture.receipts()::healthCheck);
         assertFalse(flag(fixture.health().snapshot(prepared), "receipts", "available"));
         assertFalse(flag(fixture.health().snapshot(fixture.health().prepare()), "receipts", "available"));
-
 
     }
 

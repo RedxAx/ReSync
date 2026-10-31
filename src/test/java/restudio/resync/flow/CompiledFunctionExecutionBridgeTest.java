@@ -49,7 +49,6 @@ import restudio.resync.flow.runtime.RuntimeExecutionContext;
 import restudio.resync.flow.runtime.RuntimePrincipal;
 import restudio.resync.flow.runtime.RuntimePrincipalAuthority;
 import restudio.resync.flow.runtime.RuntimeReceiptStore;
-import restudio.resync.flow.runtime.RuntimeResult;
 import restudio.resync.flow.runtime.RuntimeSemantics;
 
 import java.util.List;

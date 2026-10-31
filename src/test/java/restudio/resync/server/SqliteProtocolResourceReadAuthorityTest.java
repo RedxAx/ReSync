@@ -30,6 +30,7 @@ import restudio.resync.flow.protocol.ResourcePresentationIntent;
 import restudio.resync.flow.protocol.ResourceSaveRequest;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import restudio.resync.modules.flow.FlowResourceAdapter;
+import restudio.resync.modules.flow.FlowResourceCommitListener;
 import restudio.resync.modules.flow.FlowResourceMutationStamp;
 import restudio.resync.modules.flow.FlowResourceRegistry;
 import restudio.resync.protocol.FrameSender;
@@ -61,7 +62,7 @@ class SqliteProtocolResourceReadAuthorityTest {
         FlowResourceRegistry registry = registry(values);
         ServerResourceLocator resource = resource("durable-read");
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult created = mutate(authority, create(resource, "Draft"));
             assertTrue(created.handled(), created.code() + ": " + created.message());
             ProtocolEnvelopeDispatchResult saved = mutate(authority, save(resource, 1, "Updated"));
@@ -107,7 +108,7 @@ class SqliteProtocolResourceReadAuthorityTest {
             assertTrue(deleted.handled(), deleted.code() + ": " + deleted.message());
         }
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             FlowResourceProtocolEnvelopeHandler handler = new FlowResourceProtocolEnvelopeHandler(registry, SERVER, authority,
                 ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L));
             ProtocolBody.ResourceDocumentResponse tombstone = documentResponse(dispatch(handler, load(resource)));
@@ -118,12 +119,21 @@ class SqliteProtocolResourceReadAuthorityTest {
 
     private static FlowResourceRegistry registry(Map<String, JsonObject> values) {
         FlowResourceRegistry registry = new FlowResourceRegistry();
+        registry.setCommitListener(new FlowResourceCommitListener() {
+            @Override
+            public void saved(String type, String resourceId, String payload) {
+            }
+
+            @Override
+            public void deleted(String type, String resourceId) {
+            }
+        });
         registry.register(new FixtureAdapter(values));
         return registry;
     }
 
-    private static SqliteProtocolResourceMutationAuthority authority(FlowResourceRegistry registry, Path directory) {
-        return new SqliteProtocolResourceMutationAuthority(registry, SERVER, directory.resolve("resource.db"),
+    private static FileProtocolResourceMutationAuthority authority(FlowResourceRegistry registry, Path directory) {
+        return new FileProtocolResourceMutationAuthority(registry, SERVER, directory.resolve("resource.json"),
             CoreGraphResourceAuthority.unavailable(), AuthorityEpoch.fixed(1L));
     }
 
@@ -191,7 +201,7 @@ class SqliteProtocolResourceReadAuthorityTest {
         return null;
     }
 
-    private static ProtocolEnvelopeDispatchResult mutate(SqliteProtocolResourceMutationAuthority authority,
+    private static ProtocolEnvelopeDispatchResult mutate(FileProtocolResourceMutationAuthority authority,
                                                           ProtocolEnvelope<Map<String, Object>> request) {
         ConnectionInfo connection = connection();
         return authority.mutate(connection, session(connection), request, ((ProtocolBody.ResourceRequest) request.body()).operation());

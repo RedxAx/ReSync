@@ -42,8 +42,6 @@ import restudio.resync.flow.FlowRuntime;
 import restudio.resync.flow.TypeAdapterRegistry;
 import restudio.resync.flow.FlowValueCodecRegistry;
 import restudio.resync.flow.handler.generic.CustomFunctionCallHandler;
-import restudio.resync.flow.contract.EditorDiagnostic;
-import restudio.resync.flow.contract.EditorError;
 import restudio.resync.flow.FlowStorage;
 import restudio.resync.flow.GlobalTriggers;
 import restudio.resync.flow.FlowRegistry;
@@ -651,7 +649,7 @@ public class FlowModule implements Module {
             long persistedGeneration = persistedBinding != null ? persistedBinding.generation() : 1L;
             long generation = publicationGeneration > persistedGeneration
                 ? Math.addExact(publicationGeneration, 1L) : persistedGeneration;
-            CatalogCompilationResult preflight = preflightCatalog(contributions, generation, stagedRuntime);
+            CatalogCompilationResult preflight = preflightCatalog(contributions, generation, stagedRuntime, persistedBinding);
             if (!preflight.accepted()) {
                 throw new IllegalStateException(startupCatalogRejection("Flow catalog startup preflight was rejected", preflight.diagnostics()));
             }
@@ -1954,11 +1952,16 @@ public class FlowModule implements Module {
 
     private CatalogCompilationResult preflightCatalog(List<CatalogContribution> contributions, long generation,
                                                       RuntimeRegistrySnapshot runtimeSnapshot) {
+        return preflightCatalog(contributions, generation, runtimeSnapshot, null);
+    }
+
+    private CatalogCompilationResult preflightCatalog(List<CatalogContribution> contributions, long generation,
+                                                      RuntimeRegistrySnapshot runtimeSnapshot, CatalogBinding committed) {
         long started = TemporaryLifecycleDiagnostics.start();
         long compileWall = System.nanoTime();
         try {
             CatalogCompilationResult result = catalogCompilerFor(runtimeSnapshot)
-                .compile(contributions, generation, catalogStartupIndexDirectory());
+                .compile(contributions, generation, catalogStartupIndexDirectory(), committed);
             TemporaryLifecycleDiagnostics.event("catalog_compile", started,
                 Map.of("generation", generation, "count", contributions.size(),
                     "outcome", result.accepted() ? "complete" : "rejected", "diagnosticCount", result.diagnostics().size()));

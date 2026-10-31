@@ -28,6 +28,7 @@ import java.util.Set;
 import java.util.UUID;
 
 public final class CoreGraphAssetCodec {
+    public static final String ASSET_ID = "assetId";
     public static final String RESOURCE_TYPE = "resourceType";
     public static final String ASSET_FORMAT_VERSION = "assetFormatVersion";
     public static final String ASSET_REVISION = "assetRevision";
@@ -37,7 +38,8 @@ public final class CoreGraphAssetCodec {
     public static final String CORE_PAYLOAD_KIND = "corePayloadKind";
     public static final String CORE_PAYLOAD_VERSION = "corePayloadVersion";
     public static final int LEGACY_ASSET_FORMAT_VERSION = 3;
-    public static final int CURRENT_ASSET_FORMAT_VERSION = 4;
+    public static final int PREVIOUS_ASSET_FORMAT_VERSION = 4;
+    public static final int CURRENT_ASSET_FORMAT_VERSION = 5;
     public static final int CURRENT_CORE_PAYLOAD_VERSION = 1;
     public static final String GRAPH_DOCUMENT_KIND = "graph-document";
     public static final String FUNCTION_SOURCE_KIND = "function-source";
@@ -57,7 +59,7 @@ public final class CoreGraphAssetCodec {
     private static final Set<String> GRAPH_TYPES = Set.of("flow", "command", "function", "custom_content");
     private static final Set<String> GRAPH_DOCUMENT_TYPES = Set.of("flow", "command", "custom_content");
     private static final Set<String> ENVELOPE_FIELDS = Set.of(
-        RESOURCE_TYPE, ASSET_FORMAT_VERSION, ASSET_REVISION, ASSET_MUTATION_ID, ASSET_ACTIVATION_STATE, ASSET_HASH,
+        ASSET_ID, RESOURCE_TYPE, ASSET_FORMAT_VERSION, ASSET_REVISION, ASSET_MUTATION_ID, ASSET_ACTIVATION_STATE, ASSET_HASH,
         CORE_PAYLOAD_KIND, CORE_PAYLOAD_VERSION);
     private static final Set<String> LEGACY_ENVELOPE_FIELDS = Set.of(
         "contentHash", "formatVersion", "hash", "mutationId", "payloadHash", "payloadKind", "payloadVersion",
@@ -217,8 +219,9 @@ public final class CoreGraphAssetCodec {
             throw new IllegalArgumentException("Revision-skewed Core asset bytes are not canonical");
         }
         EnvelopeValues envelope = decodeEnvelope(object);
-        if (envelope.assetFormatVersion() != CURRENT_ASSET_FORMAT_VERSION) {
-            throw new IllegalArgumentException("Core revision repair requires asset format version 4");
+        if (envelope.assetFormatVersion() != PREVIOUS_ASSET_FORMAT_VERSION
+            && envelope.assetFormatVersion() != CURRENT_ASSET_FORMAT_VERSION) {
+            throw new IllegalArgumentException("Core revision repair requires asset format version 4 or 5");
         }
         JsonValue.JsonObject coreObject = coreObject(object);
         rejectCoreEnvelopeFields(coreObject, envelope.corePayloadKind());
@@ -431,11 +434,14 @@ public final class CoreGraphAssetCodec {
         rejectCoreEnvelopeFields(core, kind);
         validateAssetFormatVersion(assetFormatVersion);
         Map<String, JsonValue> known = new LinkedHashMap<>();
+        if (assetFormatVersion >= CURRENT_ASSET_FORMAT_VERSION) {
+            known.put(ASSET_ID, JsonValue.of(payloadId(core, kind)));
+        }
         known.put(RESOURCE_TYPE, JsonValue.of(metadata.resourceType()));
         known.put(ASSET_FORMAT_VERSION, JsonValue.of(assetFormatVersion));
         known.put(ASSET_REVISION, JsonValue.of(metadata.assetRevision()));
         known.put(ASSET_MUTATION_ID, JsonValue.of(metadata.assetMutationId()));
-        if (assetFormatVersion >= CURRENT_ASSET_FORMAT_VERSION) {
+        if (assetFormatVersion >= PREVIOUS_ASSET_FORMAT_VERSION) {
             known.put(ASSET_ACTIVATION_STATE, JsonValue.of(metadata.assetActivationState().wireName()));
         }
         known.put(CORE_PAYLOAD_KIND, JsonValue.of(kind));
@@ -467,12 +473,23 @@ public final class CoreGraphAssetCodec {
             throw new IllegalArgumentException("Unsupported Core payload kind: " + kind);
         }
         validatePayloadKindType(kind, resourceType);
+        if (assetFormatVersion >= CURRENT_ASSET_FORMAT_VERSION
+            && !text(object, ASSET_ID).equals(payloadId(coreObject(object), kind))) {
+            throw new IllegalArgumentException("Permanent asset ID differs from Core resource locator");
+        }
         Metadata metadata = new Metadata(resourceType, assetRevision, assetMutationId, activationState);
         return new EnvelopeValues(metadata, assetHash, kind, assetFormatVersion, payloadVersion);
     }
 
+    private static String payloadId(JsonValue.JsonObject core, String kind) {
+        JsonValue.JsonObject graph = FUNCTION_SOURCE_KIND.equals(kind)
+            ? CanonicalCodec.requireObject(core.value("graph")) : core;
+        return IdentityCodec.decodeLocator(graph.value("resource")).id();
+    }
+
     private static void validateAssetFormatVersion(int version) {
-        if (version != LEGACY_ASSET_FORMAT_VERSION && version != CURRENT_ASSET_FORMAT_VERSION) {
+        if (version != LEGACY_ASSET_FORMAT_VERSION && version != PREVIOUS_ASSET_FORMAT_VERSION
+            && version != CURRENT_ASSET_FORMAT_VERSION) {
             throw new IllegalArgumentException("Unsupported asset format version: " + version);
         }
     }
@@ -488,6 +505,12 @@ public final class CoreGraphAssetCodec {
 
     private static void rejectEnvelopeShape(JsonValue.JsonObject object, int assetFormatVersion) {
         Set<String> required = new LinkedHashSet<>(ENVELOPE_FIELDS);
+        if (assetFormatVersion < CURRENT_ASSET_FORMAT_VERSION) {
+            required.remove(ASSET_ID);
+            if (object.contains(ASSET_ID)) {
+                throw new IllegalArgumentException("Permanent asset ID requires asset format version 5");
+            }
+        }
         if (assetFormatVersion == LEGACY_ASSET_FORMAT_VERSION) {
             required.remove(ASSET_ACTIVATION_STATE);
             if (object.contains(ASSET_ACTIVATION_STATE)) {

@@ -1,5 +1,7 @@
 package restudio.resync.resources;
 
+import com.google.gson.JsonObject;
+
 import java.io.IOException;
 import java.nio.file.FileVisitOption;
 import java.nio.file.FileVisitResult;
@@ -20,9 +22,9 @@ import java.util.function.Consumer;
 public final class JsonAssetInventory {
     private static final int MAX_DEPTH = 64;
     private static final int MAX_ENTRIES = 100_000;
-    private static final Set<String> INTERNAL_ROOTS = Set.of(".transactions", ".snapshots", ".asset-coordinator",
+    private static final Set<String> INTERNAL_ROOTS = Set.of(".store", ".transactions", ".snapshots", ".asset-coordinator",
         ".mutation-intents", ".quarantine", ".durability", ".tombstones", ".migrations", "migration-backups");
-    private static final Set<String> COORDINATOR_ROOTS = Set.of(".transactions", ".snapshots", ".asset-coordinator",
+    private static final Set<String> COORDINATOR_ROOTS = Set.of(".store", ".transactions", ".snapshots", ".asset-coordinator",
         ".mutation-intents", ".quarantine", ".durability", ".migrations", "migration-backups");
 
     record Entry(Path path, String fileName, String type, String id, boolean internal) {
@@ -174,19 +176,14 @@ public final class JsonAssetInventory {
         if (internal || !fileName.endsWith(".json")) {
             return new Entry(normalized, fileName, "", "", internal);
         }
-        String declaredType = AssetFileFormat.readResourceType(normalized);
-        int separator = fileName.indexOf("__");
-        String type;
+        JsonObject object = AssetFileFormat.readObject(normalized);
+        String type = object != null && object.has(AssetFileFormat.RESOURCE_TYPE)
+            ? object.get(AssetFileFormat.RESOURCE_TYPE).getAsString() : "";
         String id;
-        if (!declaredType.isBlank()) {
-            type = declaredType;
-            id = fileName.substring(0, fileName.length() - 5);
-        } else if (separator > 0) {
-            type = fileName.substring(0, separator);
-            id = fileName.substring(separator + 2, fileName.length() - 5);
-        } else {
-            type = "";
-            id = AssetFileFormat.idFromIdOnlyFileName(fileName);
+        try {
+            id = object != null ? AssetFileFormat.contentId(object) : "";
+        } catch (RuntimeException invalid) {
+            throw new IOException("Invalid asset content identity: " + normalized, invalid);
         }
         if ("chat_channel".equals(type)) {
             type = "chat";

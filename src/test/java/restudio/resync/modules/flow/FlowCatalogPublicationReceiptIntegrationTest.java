@@ -12,10 +12,7 @@ import restudio.resync.flow.cache.CatalogPublicationReceiptStore;
 import restudio.resync.flow.catalog.CatalogSnapshot;
 import restudio.resync.flow.catalog.CatalogVersion;
 import restudio.resync.flow.identity.ServerId;
-import restudio.resync.migration.MigrationFence;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
-import restudio.resync.migration.Snapshot;
-import restudio.resync.migration.SnapshotMetadata;
 
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -141,47 +138,6 @@ class FlowCatalogPublicationReceiptIntegrationTest {
             assertTrue(baselineVisible.get());
         } finally {
             fixture.coordinator().close();
-        }
-    }
-
-    @Test
-    void registeredHandlerSnapshotRebindAndRestartRetainAllReceiptTransitions() throws Exception {
-        Fixture fixture = fixture("restart-source");
-        RecordingSender firstSender = new RecordingSender();
-        CatalogCachePublicationTransport firstTransport = transport();
-        Session session = new Session("session", "client", null);
-        FlowCatalogPublicationPacketHandler first = new FlowCatalogPublicationPacketHandler(firstSender, firstTransport,
-            fixture.store());
-
-        assertTrue(first.sendFull(session));
-        CatalogPublicationReceipt dispatched = first.publicationReceipt(session).orElseThrow();
-        assertTrue(first.acknowledgeClientReceipt(session, dispatched.publicationKey(), dispatched.revision()).accepted());
-        assertTrue(first.acknowledgeCacheApplication(session, dispatched.publicationKey(), dispatched.revision()).accepted());
-
-        Snapshot snapshot = fixture.coordinator().createSnapshot(temporary.resolve("restart-snapshot"), SnapshotMetadata.preflight());
-        assertTrue(snapshot.verified());
-        assertArrayEquals(Files.readAllBytes(fixture.store().root()),
-            Files.readAllBytes(snapshot.root().resolve(CatalogPublicationReceiptStore.FILE_NAME)));
-        fixture.coordinator().participants().quiesceAll();
-        fixture.coordinator().participants().rebindAll(snapshot.root());
-        fixture.coordinator().participants().resumeAll();
-        assertEquals(2L, fixture.store().generation());
-        fixture.coordinator().close();
-
-        CatalogPublicationReceiptStore restartedStore = new CatalogPublicationReceiptStore(snapshot.root(),
-            snapshot.root().resolve(CatalogPublicationReceiptStore.FILE_NAME));
-        ReSyncPersistenceCoordinator restartedCoordinator = new ReSyncPersistenceCoordinator(snapshot.root(),
-            temporary.resolve("restart-coordination"), new MigrationFence());
-        restartedCoordinator.register(restartedStore);
-        restartedCoordinator.seal();
-        FlowCatalogPublicationPacketHandler restarted = new FlowCatalogPublicationPacketHandler(new RecordingSender(),
-            transport(), restartedStore);
-
-        try {
-            restarted.resetSession(session);
-            assertTrue(restarted.publicationReceipt(session).orElseThrow().converged());
-        } finally {
-            restartedCoordinator.close();
         }
     }
 
@@ -615,8 +571,7 @@ class FlowCatalogPublicationReceiptIntegrationTest {
         Path dataRoot = Files.createDirectory(temporary.resolve(name));
         CatalogPublicationReceiptStore store = new CatalogPublicationReceiptStore(dataRoot,
             dataRoot.resolve(CatalogPublicationReceiptStore.FILE_NAME));
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot,
-            temporary.resolve(name + "-coordination"), new MigrationFence());
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         coordinator.register(store);
         coordinator.seal();
         return new Fixture(store, coordinator);

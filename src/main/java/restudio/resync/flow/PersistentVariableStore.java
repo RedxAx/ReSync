@@ -8,7 +8,6 @@ import restudio.resync.Log;
 import restudio.resync.ReSync;
 import restudio.resync.migration.CloseablePersistenceParticipant;
 import restudio.resync.migration.MigrationPaths;
-import restudio.resync.migration.ResolvedPersistenceOwnership;
 import restudio.resync.storage.RecoverableJsonStore;
 
 import java.io.IOException;
@@ -22,7 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
-public final class PersistentVariableStore implements CloseablePersistenceParticipant, ResolvedPersistenceOwnership {
+public final class PersistentVariableStore implements CloseablePersistenceParticipant {
     public static final String OWNER = "resync.flow-variables";
     public static final String FILE_NAME = "flow-variables.json";
     private static final String PREVIOUS_SUFFIX = ".previous";
@@ -148,7 +147,6 @@ public final class PersistentVariableStore implements CloseablePersistencePartic
         return ownsResolved(candidate);
     }
 
-    @Override
     public synchronized boolean ownsResolved(Path file) {
         Path candidate = file;
         Path journal = activeBinding.file();

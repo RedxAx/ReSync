@@ -194,13 +194,14 @@ class JsonAssetStoreTest {
         Path assets = tempDir.resolve("assets");
         try (AssetTransactionCoordinator coordinator = new AssetTransactionCoordinator(assets, GSON)) {
             try (JsonAssetStore<JsonObject> raw = new JsonAssetStore<>(assets, tempDir.resolve("legacy"), "gui", "GUIs",
-                json -> JsonParser.parseString(json).getAsJsonObject(), GSON::toJson,
+                json -> JsonParser.parseString(json).getAsJsonObject(), JsonObject::toString,
                 value -> value.get("id").getAsString(), null, LegacyRuntimeActivationGate.runtime(tempDir), coordinator,
                 () -> true)) {
                 JsonObject initial = new JsonObject();
                 initial.addProperty("id", "main");
                 initial.addProperty("name", "Initial");
                 initial.addProperty("unknown", "preserved");
+                initial.add("extra", JsonParser.parseString("{\"value\":null}"));
                 raw.save(initial, UUID.randomUUID(), 0L);
             }
             try (JsonAssetStore<TestResource> typed = new JsonAssetStore<>(assets, tempDir.resolve("legacy"), "gui", "GUIs",
@@ -215,6 +216,8 @@ class JsonAssetStoreTest {
                 JsonObject persisted = JsonParser.parseString(Files.readString(assets.resolve("GUIs/main.json"))).getAsJsonObject();
                 assertEquals("Updated", persisted.get("name").getAsString());
                 assertEquals("preserved", persisted.get("unknown").getAsString());
+                assertTrue(persisted.getAsJsonObject("extra").has("value"));
+                assertTrue(persisted.getAsJsonObject("extra").get("value").isJsonNull());
             }
         }
     }
@@ -480,7 +483,7 @@ class JsonAssetStoreTest {
         try (AssetTransactionCoordinator coordinator = new AssetTransactionCoordinator(assets, GSON)) {
             assertThrows(IllegalArgumentException.class, () -> store(tempDir.resolve("other"), coordinator));
             try (JsonAssetStore<TestResource> store = store(assets, coordinator)) {
-                Path reserved = assets.resolve(".asset-coordinator/state.json");
+                Path reserved = assets.resolve(".store/state.json");
                 assertTrue(Files.exists(reserved));
                 byte[] original = Files.readAllBytes(reserved);
                 assertThrows(IllegalStateException.class, () -> store.save(new TestResource("main", "Main"),

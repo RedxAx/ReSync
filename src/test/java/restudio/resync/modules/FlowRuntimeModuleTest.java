@@ -32,7 +32,6 @@ import restudio.resync.flow.runtime.RuntimeProviderDescriptor;
 import restudio.resync.flow.runtime.RuntimeSemantics;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
-import restudio.resync.migration.MigrationFence;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
 import restudio.resync.server.AuthorityEpoch;
 
@@ -385,8 +384,7 @@ class FlowRuntimeModuleTest {
             dataRoot.resolve(CatalogPublicationReceiptStore.FILE_NAME));
         CatalogPublicationReceiptStore alternate = new CatalogPublicationReceiptStore(dataRoot,
             dataRoot.resolve(CatalogPublicationReceiptStore.FILE_NAME));
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot,
-            dataRoot.resolveSibling(dataRoot.getFileName() + "-coordination"), new MigrationFence());
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         coordinator.register(registered);
 
         ModuleContext context = new ModuleContext(null, null, null, null, null, null, null,

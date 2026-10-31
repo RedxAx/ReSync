@@ -4,9 +4,6 @@ import restudio.resync.migration.AtomicFiles;
 import restudio.resync.migration.CloseablePersistenceParticipant;
 import restudio.resync.migration.MigrationException;
 import restudio.resync.migration.MigrationPaths;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceOwnershipProvider;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -33,7 +30,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
-public final class RegionPersistenceParticipant implements CloseablePersistenceParticipant, PersistenceOwnershipProvider {
+public final class RegionPersistenceParticipant implements CloseablePersistenceParticipant {
     public static final String OWNER = "resync.flow-regions";
     public static final String DIRECTORY = "flow-regions";
 
@@ -116,10 +113,6 @@ public final class RegionPersistenceParticipant implements CloseablePersistenceP
         return scopeRoot;
     }
 
-    @Override
-    public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-        return PersistenceOwnershipIndex.builder(context).subtreeRoot().build();
-    }
 
     @Override
     public boolean owns(Path file) {

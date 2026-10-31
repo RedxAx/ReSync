@@ -10,7 +10,6 @@ import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.OperationId;
 import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.ProviderId;
-import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
 

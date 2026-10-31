@@ -10,6 +10,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -100,10 +101,19 @@ class AssetTransactionCoordinatorCommittedViewTest {
             CountDownLatch writeLockHeld = new CountDownLatch(1);
             CountDownLatch releaseWriteLock = new CountDownLatch(1);
             Future<?> locked = executor.submit(() -> {
-                coordinator.withHealthCheckScope(() -> {
+                var contextField = AssetTransactionCoordinator.class.getDeclaredField("context");
+                contextField.setAccessible(true);
+                Object context = contextField.get(coordinator);
+                var lockField = context.getClass().getDeclaredField("lock");
+                lockField.setAccessible(true);
+                var lock = ((ReentrantReadWriteLock) lockField.get(context)).writeLock();
+                lock.lock();
+                try {
                     writeLockHeld.countDown();
                     await(releaseWriteLock);
-                });
+                } finally {
+                    lock.unlock();
+                }
                 return null;
             });
             assertTrue(writeLockHeld.await(5L, TimeUnit.SECONDS));

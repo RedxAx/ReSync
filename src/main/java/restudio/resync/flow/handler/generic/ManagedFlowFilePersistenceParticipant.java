@@ -3,15 +3,12 @@ package restudio.resync.flow.handler.generic;
 import restudio.resync.migration.CloseablePersistenceParticipant;
 import restudio.resync.migration.ManagedFlowFileStoreContract;
 import restudio.resync.migration.MigrationPaths;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceOwnershipProvider;
 
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Objects;
 
-public final class ManagedFlowFilePersistenceParticipant implements CloseablePersistenceParticipant, PersistenceOwnershipProvider {
+public final class ManagedFlowFilePersistenceParticipant implements CloseablePersistenceParticipant {
     public static final String OWNER = ManagedFlowFileStoreContract.OWNER;
     private final Path scopeRoot;
     private final ManagedFlowFileCapability capability;
@@ -40,10 +37,6 @@ public final class ManagedFlowFilePersistenceParticipant implements CloseablePer
         return scopeRoot;
     }
 
-    @Override
-    public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-        return PersistenceOwnershipIndex.builder(context).subtreeRoot().build();
-    }
 
     @Override
     public boolean owns(Path file) {

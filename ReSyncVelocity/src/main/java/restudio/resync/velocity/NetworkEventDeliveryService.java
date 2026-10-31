@@ -2,7 +2,7 @@ package restudio.resync.velocity;
 
 import restudio.resync.network.NetworkEvent;
 import restudio.resync.network.NetworkPayloads;
-import restudio.resync.network.SqliteNetworkHubStore;
+import restudio.resync.network.FileNetworkHubStore;
 
 import java.time.Instant;
 import java.util.HashMap;
@@ -15,7 +15,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
 
 final class NetworkEventDeliveryService {
-    private final SqliteNetworkHubStore store;
+    private final FileNetworkHubStore store;
     private final String networkId;
     private final int deliveryBatch;
     private final DeliveryTarget target;
@@ -23,7 +23,7 @@ final class NetworkEventDeliveryService {
     private final Map<DeliverySession, DeliveryState> states = new HashMap<>();
     private final Map<String, DeliveryState> queries = new HashMap<>();
 
-    NetworkEventDeliveryService(SqliteNetworkHubStore store, String networkId, int deliveryBatch, DeliveryTarget target) {
+    NetworkEventDeliveryService(FileNetworkHubStore store, String networkId, int deliveryBatch, DeliveryTarget target) {
         this.store = store;
         this.networkId = networkId;
         this.deliveryBatch = Math.clamp(deliveryBatch, 1, 1000);

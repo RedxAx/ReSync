@@ -2,7 +2,6 @@ package restudio.resync.flow.handler.generic;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.migration.PersistenceOwnershipContext;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -21,31 +20,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RegionPersistenceParticipantTest {
     private static final String CLIPBOARD = "{\"blockTypes\":[[[\"STONE\"]]],\"blockDataStrings\":[[[\"minecraft:stone\"]]],\"minX\":0,\"minY\":0,\"minZ\":0,\"sizeX\":1,\"sizeY\":1,\"sizeZ\":1}";
-
-    @Test
-    void ownsOnlyFlowRegionsAndUsesAtomicPersistence(@TempDir Path temporary) throws Exception {
-        RegionHandler handler = new RegionHandler();
-        RegionPersistenceParticipant participant = new RegionPersistenceParticipant(temporary, handler);
-        Path file = participant.resolve("nested/stone.json");
-
-        participant.save(file, CLIPBOARD).join();
-        participant.flush();
-        participant.healthCheck();
-
-        assertEquals("resync.flow-regions", participant.owner());
-        assertEquals(temporary.resolve("flow-regions").toAbsolutePath().normalize(), participant.root());
-        assertEquals(temporary.toAbsolutePath().normalize(), participant.rebindScope());
-        assertTrue(participant.owns(file));
-        assertTrue(participant.owns(participant.root()));
-        PersistenceOwnershipContext context = new PersistenceOwnershipContext(temporary, participant.root());
-        var ownership = participant.ownershipIndex(context);
-        assertTrue(ownership.owns(context.participantRootRelative()));
-        assertTrue(ownership.owns(context.relativeToSource(file)));
-        assertFalse(ownership.owns(RegionPersistenceParticipant.DIRECTORY + "-other/stone.json"));
-        assertEquals(CLIPBOARD, participant.load(file).join());
-
-        participant.close();
-    }
 
     @Test
     void quiesceClosesMutationAdmissionAndResumeReopensIt(@TempDir Path temporary) throws Exception {

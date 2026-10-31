@@ -348,14 +348,6 @@ public class StructureLibrary implements AutoCloseable {
 
     private AssetTransactionCoordinator open(Path root) throws IOException {
         Path normalized = MigrationPaths.requireDirectory(root, "structures root");
-        MigrationPaths.requireNoSymlinkTree(normalized);
-        if (!Files.exists(normalized.resolve(".asset-coordinator/genesis.json"), LinkOption.NOFOLLOW_LINKS)) {
-            try (var files = Files.walk(normalized)) {
-                if (files.anyMatch(path -> !path.equals(normalized))) {
-                    throw new IOException("Structure root has uncoordinated data; preserve it and start with a fresh root: " + normalized);
-                }
-            }
-        }
         return new AssetTransactionCoordinator(normalized, GSON);
     }
 

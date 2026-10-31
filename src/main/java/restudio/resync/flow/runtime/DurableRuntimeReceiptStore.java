@@ -10,9 +10,6 @@ import restudio.resync.flow.identity.OperationId;
 import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.ProviderId;
 import restudio.resync.migration.MigrationPaths;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceOwnershipProvider;
 import restudio.resync.migration.RebindablePersistenceParticipant;
 import restudio.resync.storage.StorageSafety;
 
@@ -56,7 +53,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 
 public final class DurableRuntimeReceiptStore
-    implements RuntimeReceiptStore, RebindablePersistenceParticipant, PersistenceOwnershipProvider {
+    implements RuntimeReceiptStore, RebindablePersistenceParticipant {
     public static final String OWNER = "resync.runtime.invocation";
     public static final String DIRECTORY = "runtime";
     public static final String FILE_NAME = "runtime-receipts.json";
@@ -213,18 +210,6 @@ public final class DurableRuntimeReceiptStore
         }
     }
 
-    @Override
-    public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-        Objects.requireNonNull(context, "context");
-        return PersistenceOwnershipIndex.builder(context)
-            .exactRoot()
-            .rootSiblingExact(context.participantRoot().getFileName().toString() + LOCK_SUFFIX)
-            .rootSiblingExact(QUARANTINE_CONTAINER)
-            .rootSiblingExact(QUARANTINE_DIRECTORY)
-            .rootSiblingAtomicTemp(ATOMIC_TEMP_SUFFIX)
-            .rootSiblingAtomicTemp(QUARANTINE_DIRECTORY, ATOMIC_TEMP_SUFFIX)
-            .build();
-    }
 
     @Override
     public Path rebindScope() {

@@ -3,9 +3,6 @@ package restudio.resync.permissions;
 import com.google.gson.JsonParser;
 import restudio.resync.migration.MigrationPaths;
 import restudio.resync.migration.AtomicFiles;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceOwnershipProvider;
 import restudio.resync.migration.RebindablePersistenceParticipant;
 import restudio.resync.storage.StorageSafety;
 
@@ -17,7 +14,7 @@ import java.nio.file.Path;
 import java.util.Objects;
 
 public final class LuckPermsOperationPersistenceParticipant
-    implements RebindablePersistenceParticipant, PersistenceOwnershipProvider {
+    implements RebindablePersistenceParticipant {
     public static final String OWNER = "resync.runtime.luckperms-operations";
     public static final String DIRECTORY = "runtime";
     public static final String FILE_NAME = "luckperms-operations.json";
@@ -37,7 +34,7 @@ public final class LuckPermsOperationPersistenceParticipant
         return new DormantJournal(scopeRoot);
     }
 
-    private static final class DormantJournal implements RebindablePersistenceParticipant, PersistenceOwnershipProvider {
+    private static final class DormantJournal implements RebindablePersistenceParticipant {
         private final Path scopeRoot;
         private Path file;
         private boolean quiesced;
@@ -63,10 +60,6 @@ public final class LuckPermsOperationPersistenceParticipant
             return scopeRoot;
         }
 
-        @Override
-        public synchronized PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-            return PersistenceOwnershipIndex.builder(context).exactRoot().build();
-        }
 
         @Override
         public synchronized void flush() throws IOException {
@@ -134,10 +127,6 @@ public final class LuckPermsOperationPersistenceParticipant
         return MigrationPaths.requirePath(service.persistenceRoot(), "LuckPerms operation journal");
     }
 
-    @Override
-    public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-        return PersistenceOwnershipIndex.builder(context).exactRoot().build();
-    }
 
     @Override
     public boolean owns(Path file) {

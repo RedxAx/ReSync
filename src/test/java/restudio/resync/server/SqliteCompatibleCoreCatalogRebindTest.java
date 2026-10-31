@@ -1,5 +1,7 @@
 package restudio.resync.server;
-
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import restudio.resync.flow.CoreGraphStorageBoundary;
@@ -26,10 +28,13 @@ import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
 import restudio.resync.flow.type.TypedValue;
+import restudio.resync.migration.AtomicFiles;
 import restudio.resync.modules.flow.FlowResourceRegistry;
+import restudio.resync.storage.StorageSafety;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.DriverManager;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -64,30 +69,24 @@ class SqliteCompatibleCoreCatalogRebindTest {
     @Test
     void settlesReceiptlessLiveCoreAlreadyOnTheFinalBinding(@TempDir Path root) throws Exception {
         for (String type : List.of("command", "flow", "function")) {
-            Path database = root.resolve(type).resolve("runtime/resource-mutations.db");
+            Path database = root.resolve(type).resolve("runtime/resource-mutations.json");
             ServerResourceLocator resource = resource(type);
             TestCoreAuthority core = new TestCoreAuthority(source(type), SOURCE, true);
-            try (SqliteProtocolResourceMutationAuthority authority = openDeferred(database, core)) {
+            try (FileProtocolResourceMutationAuthority authority = openDeferred(database, core)) {
                 authority.settleCatalogBinding(SOURCE);
                 assertTrue(authority.durable());
                 assertEquals(6L, authority.load(resource).revision());
                 assertEquals(SOURCE, CoreCatalogCompatibilityRebind.graph(core.current).catalogBinding());
             }
-            try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-                 var receipt = connection.prepareStatement("SELECT COUNT(*) FROM resource_mutation_receipt")) {
-                try (var result = receipt.executeQuery()) {
-                    assertTrue(result.next());
-                    assertEquals(0, result.getInt(1));
-                }
-            }
+            assertEquals(0, readAuthority(database).getAsJsonArray("mutations").size());
         }
     }
 
     private static void assertForwardRebindAndReplay(Path root, String type, boolean seedReceipt) throws Exception {
-        Path database = root.resolve("runtime/resource-mutations.db");
+        Path database = root.resolve("runtime/resource-mutations.json");
         ServerResourceLocator resource = resource(type);
         TestCoreAuthority core = new TestCoreAuthority(source(type), SOURCE, true);
-        try (SqliteProtocolResourceMutationAuthority authority = open(database, core)) {
+        try (FileProtocolResourceMutationAuthority authority = open(database, core)) {
             assertEquals(6L, authority.load(resource).revision());
         }
         if (seedReceipt) {
@@ -96,7 +95,7 @@ class SqliteCompatibleCoreCatalogRebindTest {
         core.active = TARGET;
 
         UUID rebindMutation;
-        try (SqliteProtocolResourceMutationAuthority authority = open(database, core)) {
+        try (FileProtocolResourceMutationAuthority authority = open(database, core)) {
             var loaded = authority.load(resource);
             assertEquals(7L, loaded.revision());
             assertEquals(7L, CoreCatalogCompatibilityRebind.graph(core.current).revision());
@@ -107,22 +106,15 @@ class SqliteCompatibleCoreCatalogRebindTest {
             rebindMutation = loaded.mutationId();
         }
 
-        try (SqliteProtocolResourceMutationAuthority authority = open(database, core)) {
+        try (FileProtocolResourceMutationAuthority authority = open(database, core)) {
             assertEquals(7L, authority.load(resource).revision());
             assertEquals(rebindMutation, authority.load(resource).mutationId());
         }
-        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             var receipt = connection.prepareStatement("SELECT COUNT(*), MIN(status), MAX(status) "
-                 + "FROM resource_mutation_receipt WHERE actor_id = ?")) {
-            receipt.setString(1, CoreCatalogCompatibilityRebind.PROOF_ACTOR);
-            try (var result = receipt.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals(1, result.getInt(1));
-                assertEquals("APPLIED", result.getString(2));
-                assertEquals("APPLIED", result.getString(3));
-            }
-        }
-        try (SqliteProtocolResourceMutationAuthority authority = openDeferred(database, core)) {
+        List<JsonObject> receipts = readAuthority(database).getAsJsonArray("mutations").asList().stream()
+            .map(JsonElement::getAsJsonObject).filter(row -> CoreCatalogCompatibilityRebind.PROOF_ACTOR.equals(row.get("actorId").getAsString())).toList();
+        assertEquals(1, receipts.size());
+        assertEquals("APPLIED", receipts.getFirst().get("status").getAsString());
+        try (FileProtocolResourceMutationAuthority authority = openDeferred(database, core)) {
             authority.settleCatalogBinding(TARGET);
             assertTrue(authority.durable());
             assertEquals(7L, authority.load(resource).revision());
@@ -132,7 +124,7 @@ class SqliteCompatibleCoreCatalogRebindTest {
 
     @Test
     void settlesLegacyResourceOwnersOnceAndPreservesTheReceiptOnReopen(@TempDir Path root) throws Exception {
-        Path database = root.resolve("runtime/resource-mutations.db");
+        Path database = root.resolve("runtime/resource-mutations.json");
         ServerResourceLocator resource = resource("command");
         ServerResourceLocator gui = new ServerResourceLocator(SERVER,
             ContractRef.of(OwnerId.of("builtin"), ResourceTypeId.of("gui")), "observatory", Map.of("future", true));
@@ -146,12 +138,12 @@ class SqliteCompatibleCoreCatalogRebindTest {
         CoreGraphStorageBoundary.Decoded source = boundary.decode(boundary.encode(graph,
             new CoreGraphStorageBoundary.AssetMetadata("command", 6L, SOURCE_MUTATION, ResourceActivationState.ACTIVE)), resource);
         TestCoreAuthority core = new TestCoreAuthority(source, SOURCE, true);
-        try (SqliteProtocolResourceMutationAuthority authority = open(database, core)) {
+        try (FileProtocolResourceMutationAuthority authority = open(database, core)) {
             assertEquals(6L, authority.load(resource).revision());
         }
         core.active = TARGET;
         UUID mutation;
-        try (SqliteProtocolResourceMutationAuthority authority = openDeferred(database, core)) {
+        try (FileProtocolResourceMutationAuthority authority = openDeferred(database, core)) {
             authority.settleCatalogBinding(TARGET);
             assertTrue(authority.durable());
             assertEquals(7L, authority.load(resource).revision());
@@ -162,7 +154,7 @@ class SqliteCompatibleCoreCatalogRebindTest {
             assertEquals(gui.id(), value.locator().id());
             assertEquals(gui.unknown(), value.locator().unknown());
         }
-        try (SqliteProtocolResourceMutationAuthority authority = openDeferred(database, core)) {
+        try (FileProtocolResourceMutationAuthority authority = openDeferred(database, core)) {
             authority.settleCatalogBinding(TARGET);
             assertTrue(authority.durable());
             assertEquals(7L, authority.load(resource).revision());
@@ -172,80 +164,73 @@ class SqliteCompatibleCoreCatalogRebindTest {
 
     @Test
     void leavesAValidatorRejectedHistoricalGraphUntouched(@TempDir Path root) throws Exception {
-        Path database = root.resolve("runtime/resource-mutations.db");
+        Path database = root.resolve("runtime/resource-mutations.json");
         ServerResourceLocator resource = resource("command");
         TestCoreAuthority core = new TestCoreAuthority(source("command"), SOURCE, true);
-        try (SqliteProtocolResourceMutationAuthority authority = open(database, core)) {
+        try (FileProtocolResourceMutationAuthority authority = open(database, core)) {
             authority.load(resource);
         }
         seedSourceReceipt(database, resource);
         core.active = TARGET;
         core.accept = false;
 
-        try (SqliteProtocolResourceMutationAuthority authority = open(database, core)) {
+        try (FileProtocolResourceMutationAuthority authority = open(database, core)) {
             assertEquals(6L, authority.load(resource).revision());
             assertEquals(SOURCE, CoreCatalogCompatibilityRebind.graph(core.current).catalogBinding());
         }
-        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             var receipt = connection.prepareStatement(
-                 "SELECT COUNT(*) FROM resource_mutation_receipt WHERE actor_id = ?")) {
-            receipt.setString(1, CoreCatalogCompatibilityRebind.PROOF_ACTOR);
-            try (var result = receipt.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals(0, result.getInt(1));
-            }
-        }
+        assertEquals(0L, readAuthority(database).getAsJsonArray("mutations").asList().stream()
+            .map(JsonElement::getAsJsonObject).filter(row -> CoreCatalogCompatibilityRebind.PROOF_ACTOR.equals(row.get("actorId").getAsString())).count());
     }
 
-    private static SqliteProtocolResourceMutationAuthority open(Path database, TestCoreAuthority core) {
-        return open(database, core, SqliteProtocolResourceMutationAuthority.CatalogStartup.IMMEDIATE);
+    private static FileProtocolResourceMutationAuthority open(Path database, TestCoreAuthority core) {
+        return open(database, core, FileProtocolResourceMutationAuthority.CatalogStartup.IMMEDIATE);
     }
 
-    private static SqliteProtocolResourceMutationAuthority openDeferred(Path database, TestCoreAuthority core) {
-        return open(database, core, SqliteProtocolResourceMutationAuthority.CatalogStartup.DEFERRED);
+    private static FileProtocolResourceMutationAuthority openDeferred(Path database, TestCoreAuthority core) {
+        return open(database, core, FileProtocolResourceMutationAuthority.CatalogStartup.DEFERRED);
     }
 
-    private static SqliteProtocolResourceMutationAuthority open(Path database, TestCoreAuthority core,
-                                                                SqliteProtocolResourceMutationAuthority.CatalogStartup startup) {
+    private static FileProtocolResourceMutationAuthority open(Path database, TestCoreAuthority core,
+                                                                FileProtocolResourceMutationAuthority.CatalogStartup startup) {
         FlowResourceRegistry registry = new FlowResourceRegistry();
         registry.addCoreMutationListener(ignored -> {
         });
-        return new SqliteProtocolResourceMutationAuthority(registry, SERVER, database, core,
-            ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry, null, startup);
+        return new FileProtocolResourceMutationAuthority(registry, SERVER, database, core, ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry, startup);
     }
 
     private static void seedSourceReceipt(Path database, ServerResourceLocator resource) throws Exception {
-        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             var state = connection.prepareStatement("SELECT * FROM resource_mutation_state WHERE resource = ?");
-             var receipt = connection.prepareStatement("""
-                 INSERT INTO resource_mutation_receipt(mutation_id, actor_id, fingerprint, operation,
-                     requested_resource, response_resource, source_resource, target_resource, expected_revision,
-                     precondition_hash, status, result_revision, result_mutation_id, result_hash, result_deleted,
-                     result_payload, target_activation_state, result_activation_state, precondition_asset_hash,
-                     precondition_core_payload_hash, precondition_core_payload_kind, result_asset_hash,
-                     result_core_payload_hash, result_core_payload_kind, transition_envelope, transition_hash,
-                     transition_published, sequence, error_code, error_message, created_at, updated_at)
-                 VALUES(?, 'fixture', 'fixture', 'SAVE', ?, ?, NULL, ?, ?, '', 'APPLIED', ?, ?, ?, 0, NULL,
-                     NULL, ?, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, 1, 1, '', '', 1, 1)
-                 """)) {
-            state.setString(1, resource.canonicalText());
-            try (var row = state.executeQuery()) {
-                assertTrue(row.next());
-                receipt.setString(1, SOURCE_MUTATION.toString());
-                receipt.setString(2, resource.canonicalText());
-                receipt.setString(3, resource.canonicalText());
-                receipt.setString(4, resource.canonicalText());
-                receipt.setLong(5, 5L);
-                receipt.setLong(6, row.getLong("revision"));
-                receipt.setString(7, SOURCE_MUTATION.toString());
-                receipt.setString(8, row.getString("payload_hash"));
-                receipt.setString(9, row.getString("activation_state"));
-                receipt.setString(10, row.getString("asset_hash"));
-                receipt.setString(11, row.getString("core_payload_hash"));
-                receipt.setString(12, row.getString("core_payload_kind"));
-                assertEquals(1, receipt.executeUpdate());
-            }
-        }
+        JsonObject document = readAuthority(database);
+        JsonObject state = authorityRow(document, "states", "resource", resource.canonicalText());
+        JsonObject receipt = new JsonObject();
+        receipt.addProperty("mutationId", SOURCE_MUTATION.toString());
+        receipt.addProperty("actorId", "fixture");
+        receipt.addProperty("fingerprint", StorageSafety.sha256("fixture"));
+        receipt.addProperty("operation", "SAVE");
+        receipt.addProperty("requestedResource", resource.canonicalText());
+        receipt.addProperty("responseResource", resource.canonicalText());
+        receipt.addProperty("targetResource", resource.canonicalText());
+        receipt.addProperty("expectedRevision", 5L);
+        receipt.addProperty("preconditionHash", "");
+        receipt.addProperty("status", "APPLIED");
+        receipt.addProperty("resultRevision", state.get("revision").getAsLong());
+        receipt.addProperty("resultMutationId", SOURCE_MUTATION.toString());
+        receipt.add("resultHash", state.get("payloadHash").deepCopy());
+        receipt.addProperty("resultDeleted", false);
+        receipt.add("resultActivationState", state.get("activationState").deepCopy());
+        receipt.add("resultAssetHash", state.get("assetHash").deepCopy());
+        receipt.add("resultCorePayloadHash", state.get("corePayloadHash").deepCopy());
+        receipt.add("resultCorePayloadKind", state.get("corePayloadKind").deepCopy());
+        receipt.addProperty("sequence", 1L);
+        receipt.addProperty("errorCode", "");
+        receipt.addProperty("errorMessage", "");
+        receipt.addProperty("createdAt", 1L);
+        receipt.addProperty("updatedAt", 1L);
+        document.getAsJsonArray("mutations").add(receipt);
+        document.addProperty("mutationSequence", 1L);
+        JsonObject transition = new JsonObject();
+        transition.addProperty("published", true);
+        document.getAsJsonObject("transitions").add(SOURCE_MUTATION.toString(), transition);
+        writeAuthority(database, document);
     }
 
     private static CoreGraphStorageBoundary.Decoded source(String type) {
@@ -346,5 +331,23 @@ class SqliteCompatibleCoreCatalogRebindTest {
                                                           long expectedRevision, ContentHash payloadChecksum) {
             throw new UnsupportedOperationException();
         }
+    }
+
+    private static JsonObject readAuthority(Path file) throws Exception {
+        JsonObject document = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+        assertEquals(FileProtocolResourceMutationAuthority.SCHEMA, document.get("schema").getAsString());
+        assertEquals(2, document.get("version").getAsInt());
+        return document;
+    }
+
+    private static JsonObject authorityRow(JsonObject document, String collection, String field, String value) {
+        List<JsonObject> rows = document.getAsJsonArray(collection).asList().stream().map(JsonElement::getAsJsonObject)
+            .filter(row -> value.equals(row.get(field).getAsString())).toList();
+        assertEquals(1, rows.size());
+        return rows.getFirst();
+    }
+
+    private static void writeAuthority(Path file, JsonObject document) throws Exception {
+        AtomicFiles.write(file, document.toString().getBytes(StandardCharsets.UTF_8));
     }
 }

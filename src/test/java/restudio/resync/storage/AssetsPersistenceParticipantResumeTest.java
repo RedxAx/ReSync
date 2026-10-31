@@ -12,10 +12,7 @@ import restudio.resync.customcontent.ItemAttributeSchemaService;
 import restudio.resync.customization.ReSyncJsonResourceStorage;
 import restudio.resync.flow.FlowStorage;
 import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
 import restudio.resync.resources.JsonAssetInventory;
-import restudio.resync.upgrade.AssetCoordinatorMigration;
 import restudio.resync.worldgen.WorldGenProjectStorage;
 
 import java.io.File;
@@ -126,19 +123,6 @@ class AssetsPersistenceParticipantResumeTest {
         assertEquals(List.of(false, false), jsonStorage.observedGateStates);
         assertEquals(List.of(false, false), customContentStorage.observedGateStates);
         assertEquals(List.of(false, false), worldGenStorage.observedGateStates);
-    }
-
-    @Test
-    void ownershipIndexIncludesTheSharedAssetsRootAndDescendants() throws Exception {
-        createFixture();
-
-        PersistenceOwnershipContext context = new PersistenceOwnershipContext(
-            participant.rebindScope(), participant.root());
-        PersistenceOwnershipIndex index = participant.ownershipIndex(context);
-
-        assertTrue(index.owns(context.relativeToSource(participant.root())));
-        assertTrue(index.owns(context.relativeToSource(participant.root().resolve("nested/file.json"))));
-        assertFalse(index.owns("other/file.json"));
     }
 
     @Test
@@ -407,12 +391,7 @@ class AssetsPersistenceParticipantResumeTest {
         jsonStorage = new RecordingJsonResourceStorage(plugin, runtime, gate, coordinator);
         customContentStorage = new RecordingCustomContentStorage(plugin, scope, gate, coordinator);
         worldGenStorage = new RecordingWorldGenProjectStorage(scope.toFile(), runtime, gate, coordinator);
-        AssetCoordinatorMigration.Result migration = new AssetCoordinatorMigration.Result(
-            scope.resolve("migration-artifact"), "0".repeat(64), "1".repeat(64),
-            new AssetTransactionCoordinator.AdoptionInventory("resume-test", "{}", List.of()), List.of());
-        participant = new AssetsPersistenceParticipant(scope, gate, coordinator, new Gson(), migration,
-            ignored -> { }, flowStorage, jsonStorage, customContentStorage, worldGenStorage, coordinatorFlush,
-            assetInventoryFactory);
+        participant = new AssetsPersistenceParticipant(scope, gate, coordinator, new Gson(), ignored -> { }, flowStorage, jsonStorage, customContentStorage, worldGenStorage, coordinatorFlush, assetInventoryFactory);
     }
 
     private static final class RecordingFlowStorage extends FlowStorage {

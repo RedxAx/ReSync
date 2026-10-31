@@ -54,8 +54,7 @@ class ProductionAuthorityBundleExporterTest {
     void rejectsAStartupProofFromAnotherPersistenceCoordinator() throws Exception {
         Fixture fixture = fixture();
         Path dataRoot = Files.createDirectory(temporary.resolve("foreign-proof-data"));
-        ReSyncPersistenceCoordinator foreign = new ReSyncPersistenceCoordinator(
-            dataRoot, temporary.resolve("foreign-proof-coordination"), new MigrationFence());
+        ReSyncPersistenceCoordinator foreign = new ReSyncPersistenceCoordinator(dataRoot, false);
         RebindablePersistenceParticipant participant = new RebindablePersistenceParticipant() {
             private Path root = dataRoot;
 
@@ -381,8 +380,7 @@ class ProductionAuthorityBundleExporterTest {
     private Fixture fixture(boolean withAuthorityParticipant) throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("data-" + UUID.randomUUID()));
         Path participantRoot = Files.createDirectory(dataRoot.resolve("participant"));
-        ReSyncPersistenceCoordinator persistence = new ReSyncPersistenceCoordinator(
-            dataRoot, temporary.resolve("coord-" + UUID.randomUUID()));
+        ReSyncPersistenceCoordinator persistence = new ReSyncPersistenceCoordinator(dataRoot, false);
         ServerId serverId = ServerId.deterministic("production-authority-bundle-test");
         ProductionAuthorityTestSigner signer = new ProductionAuthorityTestSigner(serverId, dataRoot);
         ProductionAuthorityBundlePersistenceParticipant authorityParticipant = withAuthorityParticipant

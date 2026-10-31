@@ -6,21 +6,18 @@ import org.bukkit.scheduler.BukkitTask;
 import org.java_websocket.WebSocket;
 import org.java_websocket.handshake.ClientHandshake;
 import restudio.resync.commands.ReSyncCommand;
+import restudio.resync.modules.PlayerNpcPacketModule;
 import restudio.resync.bridge.ReSyncPluginMessageBridge;
 import restudio.resync.network.paper.NetworkPathSynchronizer;
-import restudio.resync.network.paper.NetworkSettings;
 import restudio.resync.network.paper.NetworkPersistenceDrainController;
 import restudio.resync.network.paper.NetworkResourceSynchronizer;
-import restudio.resync.network.paper.PaperPlayerDataMutationAdmission;
 import restudio.resync.network.paper.ReSyncNetworkAgent;
 import restudio.resync.network.paper.state.NetworkPlayerStateConfig;
 import restudio.resync.network.paper.state.NetworkPlayerStateCoordinator;
-import restudio.resync.migration.FreshRootProvenance;
-import restudio.resync.migration.AggregateActivationV3;
-import restudio.resync.migration.LegacyInstallBoundary;
+import restudio.resync.migration.MigrationPaths;
+import restudio.resync.storage.ReSyncLayout;
 import restudio.resync.migration.ReSyncDataFixer;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
-import restudio.resync.migration.RewriteGraphsV2;
 import restudio.resync.selection.InteractiveSelectionManager;
 import restudio.resync.server.ReSyncServer;
 import restudio.resync.server.ConfigLoader;
@@ -29,13 +26,11 @@ import restudio.resync.server.ReSyncConfig;
 import restudio.resync.server.ReSyncWebSocketListener;
 import restudio.resync.server.ReSyncTlsIdentity;
 import restudio.resync.contract.diagnostic.DiagnosticCodeCatalogFiles;
-import restudio.resync.upgrade.AssetCoordinatorMigration;
 
 import java.io.IOException;
 import java.net.SocketException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
@@ -49,7 +44,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class ReSync extends JavaPlugin {
-    private static final ReSyncDataFixer DATA_FIXER = new ReSyncDataFixer(3, List.of(new RewriteGraphsV2(), new AggregateActivationV3()));
+    private static final ReSyncDataFixer DATA_FIXER = new ReSyncDataFixer(1, List.of());
     private static ReSync instance;
     private ReSyncWebSocketListener wsServer;
     private ReSyncTlsIdentity.Prepared tlsIdentity;
@@ -83,7 +78,19 @@ public class ReSync extends JavaPlugin {
     private InteractiveSelectionManager interactiveSelectionManager;
 
     @Override
+    public void onLoad() {
+        StartupWarmup.start(getClassLoader());
+        PlayerNpcPacketModule.warmup(this);
+    }
+
+    @Override
     public void onEnable() {
+        try (MigrationPaths.ResidentScope ignored = MigrationPaths.residentScope()) {
+            enable();
+        }
+    }
+
+    private void enable() {
         instance = this;
         lifecycleStopping = false;
         shutdownRequested = false;
@@ -99,55 +106,23 @@ public class ReSync extends JavaPlugin {
         JvmCanonicalDigests.install();
         DiagnosticCodeCatalogFiles.installConfiguredDefault();
 
-        Path originalDataRoot = getDataFolder().toPath().toAbsolutePath().normalize();
-        operatorDataRoot = originalDataRoot;
+        Path dataRoot = getDataFolder().toPath().toAbsolutePath().normalize();
+        operatorDataRoot = dataRoot;
         ReSyncPersistenceCoordinator persistence = null;
         ReSyncConfig config;
-        Path preparedDataRoot;
-        AssetCoordinatorMigration.Result assetMigration;
         long bootstrapStarted = System.nanoTime();
         try {
-            Path pluginRoot = originalDataRoot.getParent();
-            if (pluginRoot == null) {
-                throw new IOException("ReSync Data Root Has No Parent");
-            }
-            Path coordinationRoot = pluginRoot.resolve(".resync-coordination");
-            NetworkSettings.prepareBootstrap(originalDataRoot, coordinationRoot);
-            LegacyInstallBoundary.Result legacy = LegacyInstallBoundary.prepare(originalDataRoot, coordinationRoot);
-            if (legacy.archived()) {
-                Log.warn("Pre-rewrite ReSync data was archived at " + legacy.dataBackup() + ". ReSync will start with clean data.");
-            }
-            ReSyncPersistenceCoordinator.PreparedBootstrap prepared = ReSyncPersistenceCoordinator.bootstrapPrepared(
-                originalDataRoot, coordinationRoot);
-            persistence = prepared.coordinator();
-            preparedDataRoot = prepared.activeRoot();
-            long activationReady = System.nanoTime();
-            boolean freshBootstrap = persistence.freshBootstrap();
-            ReSyncDataFixer.Result dataFix;
-            if (freshBootstrap) {
-                FreshRootProvenance provenance = persistence.freshRootProvenance()
-                    .orElseThrow(() -> new IOException("Fresh ReSync Persistence Has No Provenance"));
-                assetMigration = AssetCoordinatorMigration.prepareEmptyUnconsumed(coordinationRoot, provenance);
-                dataFix = persistence.prepareDataFixes(DATA_FIXER, true);
-                provenance.consume(assetMigration.artifactHash());
-            } else {
-                dataFix = persistence.prepareDataFixes(DATA_FIXER, false);
-                assetMigration = prepareAssetMigration(persistence, dataFix.activeRoot());
-            }
-            preparedDataRoot = dataFix.activeRoot();
+            ReSyncLayout.prepare(dataRoot);
+            persistence = new ReSyncPersistenceCoordinator(dataRoot, !Files.exists(dataRoot.resolve("server-id")));
+            persistence.prepareActiveRoot();
+            ReSyncDataFixer.Result dataFix = DATA_FIXER.apply(dataRoot);
             if (dataFix.changed()) {
                 Log.info("ReSync data upgraded from version " + dataFix.sourceVersion() + " to " + dataFix.targetVersion()
                     + " using " + String.join(", ", dataFix.appliedFixes()));
             }
-            long assetMigrationReady = System.nanoTime();
-            config = ConfigLoader.load(preparedDataRoot);
-            long configReady = System.nanoTime();
-            Log.info("Persistence bootstrap completed in " + elapsedMillis(bootstrapStarted, configReady) + " ms"
-                + " [Activation " + elapsedMillis(bootstrapStarted, activationReady) + " ms"
-                + ", Asset Migration " + elapsedMillis(activationReady, assetMigrationReady) + " ms"
-                + ", Config " + elapsedMillis(assetMigrationReady, configReady) + " ms]");
-            Log.info("Active Data Folder: " + persistence.authorityEpochStore().boundRoot());
-            Log.info("Recovery Folder: " + persistence.coordinationRoot());
+            config = ConfigLoader.load(dataRoot);
+            Log.info("Persistence bootstrap completed in " + elapsedMillis(bootstrapStarted, System.nanoTime()) + " ms");
+            Log.info("Data Folder: " + dataRoot);
         } catch (IOException | RuntimeException exception) {
             closeBootstrap(persistence, exception);
             throw new IllegalStateException("ReSync Persistence Bootstrap Failed", exception);
@@ -162,10 +137,10 @@ public class ReSync extends JavaPlugin {
 
         try {
             if (config.getTls().isEnabled()) {
-                tlsIdentity = ReSyncTlsIdentity.prepare(preparedDataRoot, config.getTls());
+                tlsIdentity = ReSyncTlsIdentity.prepare(dataRoot, config.getTls());
                 Log.info("ReSync TLS identity ready with SPKI fingerprint " + tlsIdentity.metadata().spkiFingerprint());
             }
-            persistence.register(tlsIdentity == null ? ReSyncTlsIdentity.persistence(preparedDataRoot, config.getTls())
+            persistence.register(tlsIdentity == null ? ReSyncTlsIdentity.persistence(dataRoot, config.getTls())
                 : tlsIdentity.persistence());
         } catch (Exception exception) {
             closeBootstrap(persistence, exception);
@@ -174,9 +149,9 @@ public class ReSync extends JavaPlugin {
 
         boolean persistenceAdopted = false;
         try {
-            server = new ReSyncServer(this, config, persistence, preparedDataRoot, assetMigration);
+            server = new ReSyncServer(this, config, persistence, dataRoot);
             persistenceAdopted = true;
-            activeDataRoot = preparedDataRoot;
+            activeDataRoot = dataRoot;
             networkAgent = server.getNetworkAgent();
             networkResourceSynchronizer = server.getNetworkResourceSynchronizer();
             networkPathSynchronizers = server.getNetworkPathSynchronizers();
@@ -317,6 +292,7 @@ public class ReSync extends JavaPlugin {
     }
 
     private void closeBootstrap(ReSyncPersistenceCoordinator persistence, Throwable failure) {
+        PlayerNpcPacketModule.cancelWarmup(this);
         if (persistence == null) {
             return;
         }
@@ -329,16 +305,6 @@ public class ReSync extends JavaPlugin {
                 Log.error("ReSync persistence bootstrap cleanup failed: " + cleanupFailure.getMessage(), cleanupFailure);
             }
         }
-    }
-
-    private static AssetCoordinatorMigration.Result prepareAssetMigration(ReSyncPersistenceCoordinator persistence,
-                                                                          Path activeRoot) throws IOException {
-        Path coordinationRoot = persistence.coordinationRoot();
-        Path artifact = coordinationRoot.resolve(AssetCoordinatorMigration.ARTIFACT_RELATIVE_PATH).toAbsolutePath().normalize();
-        if (Files.exists(artifact, LinkOption.NOFOLLOW_LINKS)) {
-            return AssetCoordinatorMigration.load(coordinationRoot);
-        }
-        throw new IOException("Existing ReSync Persistence Requires A Verified Offline Migration Artifact");
     }
 
     private static long elapsedMillis(long started, long completed) {
@@ -367,6 +333,7 @@ public class ReSync extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        PlayerNpcPacketModule.cancelWarmup(this);
         shutdownRequested = true;
         boolean reloadReady;
         synchronized (networkLifecycleMonitor) {

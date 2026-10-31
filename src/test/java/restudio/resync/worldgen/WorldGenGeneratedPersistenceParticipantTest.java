@@ -5,15 +5,11 @@ import org.junit.jupiter.api.io.TempDir;
 import restudio.resync.migration.MigrationFence;
 import restudio.resync.migration.PersistenceShutdownStatus;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
-import restudio.resync.migration.Snapshot;
-import restudio.resync.migration.SnapshotMetadata;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.time.Instant;
-import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
@@ -75,8 +71,7 @@ class WorldGenGeneratedPersistenceParticipantTest {
             rebuilds.incrementAndGet();
             Files.writeString(root.resolve("rebuilt.txt"), "rebuilt");
         });
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(
-            dataRoot, temporary.resolve("coordinator-coordination"), new MigrationFence());
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         coordinator.register(participant);
 
         coordinator.seal();
@@ -226,31 +221,6 @@ class WorldGenGeneratedPersistenceParticipantTest {
         assertEquals("stale", Files.readString(staleReplacement));
         assertFalse(Files.exists(participant.root().resolve("rebuilt").resolve("pack.json")));
         participant.close();
-    }
-
-    @Test
-    void generatedBytesRemainLiveButAreNotRetainedInSnapshots() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("snapshot"));
-        WorldGenGeneratedPersistenceParticipant participant = participant(dataRoot, ignored -> {
-        });
-        Path generatedFile = participant.root().resolve("project").resolve("revision").resolve("pack.mcmeta");
-        Files.createDirectories(generatedFile.getParent());
-        Files.writeString(generatedFile, "generated");
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(
-            dataRoot, temporary.resolve("snapshot-coordination"), new MigrationFence());
-        coordinator.register(participant);
-        coordinator.seal();
-
-        Snapshot snapshot = coordinator.createSnapshot(
-            coordinator.snapshotRoot().resolve("generated-cache"),
-            new SnapshotMetadata(1, "generated-cache", Instant.EPOCH, "test", CATALOG_CHECKSUM, Map.of()));
-
-        assertTrue(snapshot.verified());
-        assertTrue(Files.isDirectory(snapshot.root().resolve(WorldGenGeneratedOutputPolicy.RELATIVE_ROOT)));
-        assertFalse(Files.exists(snapshot.root().resolve(WorldGenGeneratedOutputPolicy.RELATIVE_ROOT)
-            .resolve("project").resolve("revision").resolve("pack.mcmeta")));
-        assertEquals("generated", Files.readString(generatedFile));
-        coordinator.close();
     }
 
     @Test

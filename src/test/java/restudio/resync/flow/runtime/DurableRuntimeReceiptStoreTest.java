@@ -10,7 +10,6 @@ import restudio.resync.flow.identity.CorrelationId;
 import restudio.resync.flow.identity.OperationId;
 import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.ProviderId;
-import restudio.resync.migration.PersistenceOwnershipContext;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -146,27 +145,6 @@ class DurableRuntimeReceiptStoreTest {
         store.resume();
 
         assertTrue(store.available());
-    }
-
-    @Test
-    void ownershipIndexClaimsTheReceiptAndItsQuarantineEvidence(@TempDir Path temporary) {
-        DurableRuntimeReceiptStore store = new DurableRuntimeReceiptStore(temporary);
-        var index = store.ownershipIndex(new PersistenceOwnershipContext(temporary, store.root()));
-
-        assertTrue(index.owns("runtime/runtime-receipts.json"));
-        assertTrue(index.owns("runtime/runtime-receipts.json.lock"));
-        assertTrue(index.owns("runtime/runtime-receipts.json-00000000-0000-0000-0000-000000000000.tmp"));
-        assertTrue(index.owns("runtime/.quarantine"));
-        assertTrue(index.owns("runtime/.quarantine/runtime-receipt-temps"));
-        assertTrue(index.owns("runtime/.quarantine/runtime-receipt-temps/runtime-receipts.json-00000000-0000-0000-0000-000000000001.tmp"));
-        assertFalse(index.owns("runtime/.quarantine/other"));
-        assertFalse(index.owns("runtime/.quarantine/runtime-receipt-temps/nested"));
-        assertTrue(store.owns(store.root().getParent().resolve(DurableRuntimeReceiptStore.QUARANTINE_DIRECTORY)
-            .resolve("runtime-receipts.json-00000000-0000-0000-0000-000000000001.tmp")));
-        assertTrue(store.owns(store.root().getParent().resolve(".quarantine")));
-        assertTrue(store.owns(store.root().getParent().resolve(DurableRuntimeReceiptStore.FILE_NAME + ".lock")));
-        assertFalse(index.owns("runtime/runtime-receipts.json.tmp"));
-        assertFalse(index.owns("runtime/runtime-receipts.json/nested"));
     }
 
     @Test

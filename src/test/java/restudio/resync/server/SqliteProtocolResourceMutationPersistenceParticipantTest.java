@@ -17,16 +17,7 @@ import restudio.resync.flow.protocol.ProtocolBody;
 import restudio.resync.flow.protocol.ProtocolEnvelope;
 import restudio.resync.flow.protocol.ResourceOperation;
 import restudio.resync.flow.protocol.ResourceSubscribeRequest;
-import restudio.resync.migration.MigrationException;
-import restudio.resync.migration.MigrationPreflight;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceParticipant;
-import restudio.resync.migration.PersistenceParticipantRegistry;
 import restudio.resync.migration.ProductionPersistenceOwners;
-import restudio.resync.migration.PreflightResult;
-import restudio.resync.migration.SnapshotManifest;
-import restudio.resync.migration.SnapshotMetadata;
 import restudio.resync.modules.flow.FlowResourceRegistry;
 import restudio.resync.protocol.FrameSender;
 import restudio.resync.security.ClientIdentity;
@@ -34,9 +25,6 @@ import restudio.resync.security.ClientIdentity;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -47,7 +35,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class SqliteProtocolResourceMutationPersistenceParticipantTest {
+class FileProtocolResourceMutationPersistenceParticipantTest {
     private static final ServerId SERVER = new ServerId(UUID.fromString("11111111-1111-4111-8111-111111111111"));
     private static final ContractRef<ResourceTypeId> TYPE = ContractRef.of(new OwnerId("restudio.resync"), new ResourceTypeId("gui"));
 
@@ -55,13 +43,13 @@ class SqliteProtocolResourceMutationPersistenceParticipantTest {
     Path temporary;
 
     @Test
-    void fencesWritesFlushesAndRebindsTheDatabase() throws Exception {
+    void fencesWritesFlushesAndRejectsAnotherRoot() throws Exception {
         Path source = Files.createDirectories(Files.createDirectories(temporary.resolve("source")).resolve("runtime"));
         Path target = Files.createDirectories(Files.createDirectories(temporary.resolve("target")).resolve("runtime"));
-        SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
-            new FlowResourceRegistry(), SERVER, source.resolve("resource-mutations.db"), CoreGraphResourceAuthority.unavailable(),
+        FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
+            new FlowResourceRegistry(), SERVER, source.resolve("resource-mutations.json"), CoreGraphResourceAuthority.unavailable(),
             AuthorityEpoch.fixed(1L));
-        SqliteProtocolResourceMutationPersistenceParticipant participant = new SqliteProtocolResourceMutationPersistenceParticipant(source.getParent(), authority);
+        FileProtocolResourceMutationPersistenceParticipant participant = new FileProtocolResourceMutationPersistenceParticipant(source.getParent(), authority);
 
         participant.healthCheck();
         participant.flush();
@@ -74,11 +62,11 @@ class SqliteProtocolResourceMutationPersistenceParticipantTest {
         assertEquals("RESOURCE_MUTATION_QUIESCED", result.code());
         assertTrue(participant.root().toFile().isFile());
 
-        participant.rebind(target.getParent());
-        assertEquals(target.resolve("resource-mutations.db"), participant.root());
+        assertThrows(IOException.class, () -> participant.rebind(target.getParent()));
+        assertEquals(source.resolve("resource-mutations.json"), participant.root());
         participant.healthCheck();
         participant.resume();
-        assertEquals(SqliteProtocolResourceMutationPersistenceParticipant.OWNER, participant.owner());
+        assertEquals(FileProtocolResourceMutationPersistenceParticipant.OWNER, participant.owner());
         assertEquals(source.getParent(), participant.rebindScope());
         authority.close();
     }
@@ -87,16 +75,16 @@ class SqliteProtocolResourceMutationPersistenceParticipantTest {
     void failedRebindLeavesTheQuiescedSourceActive() throws Exception {
         Path source = Files.createDirectories(Files.createDirectories(temporary.resolve("source")).resolve("runtime"));
         Path target = Files.createDirectories(Files.createDirectories(temporary.resolve("target")).resolve("runtime"));
-        Path invalidDatabase = Files.createDirectory(target.resolve("resource-mutations.db"));
-        SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
-            new FlowResourceRegistry(), SERVER, source.resolve("resource-mutations.db"), CoreGraphResourceAuthority.unavailable(),
+        Path invalidDatabase = Files.createDirectory(target.resolve("resource-mutations.json"));
+        FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
+            new FlowResourceRegistry(), SERVER, source.resolve("resource-mutations.json"), CoreGraphResourceAuthority.unavailable(),
             AuthorityEpoch.fixed(1L));
-        SqliteProtocolResourceMutationPersistenceParticipant participant = new SqliteProtocolResourceMutationPersistenceParticipant(source.getParent(), authority);
+        FileProtocolResourceMutationPersistenceParticipant participant = new FileProtocolResourceMutationPersistenceParticipant(source.getParent(), authority);
 
         participant.quiesce();
         assertThrows(IOException.class, () -> participant.rebind(target.getParent()));
-        assertEquals(source.resolve("resource-mutations.db"), authority.databasePath());
-        assertEquals(source.resolve("resource-mutations.db"), participant.root());
+        assertEquals(source.resolve("resource-mutations.json"), authority.databasePath());
+        assertEquals(source.resolve("resource-mutations.json"), participant.root());
         assertTrue(Files.isDirectory(invalidDatabase));
         participant.resume();
         authority.close();
@@ -105,11 +93,11 @@ class SqliteProtocolResourceMutationPersistenceParticipantTest {
     @Test
     void closesMutationAdmissionBeforeTheDatabaseIsQuiesced() throws Exception {
         Path runtime = Files.createDirectories(temporary.resolve("source").resolve("runtime"));
-        SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
-            new FlowResourceRegistry(), SERVER, runtime.resolve("resource-mutations.db"), CoreGraphResourceAuthority.unavailable(),
+        FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
+            new FlowResourceRegistry(), SERVER, runtime.resolve("resource-mutations.json"), CoreGraphResourceAuthority.unavailable(),
             AuthorityEpoch.fixed(1L));
-        SqliteProtocolResourceMutationPersistenceParticipant participant =
-            new SqliteProtocolResourceMutationPersistenceParticipant(runtime.getParent(), authority);
+        FileProtocolResourceMutationPersistenceParticipant participant =
+            new FileProtocolResourceMutationPersistenceParticipant(runtime.getParent(), authority);
 
         authority.closeMutationAdmission();
         ProtocolEnvelope<Map<String, Object>> request = envelope(new ResourceSubscribeRequest(resource(), 0, true));
@@ -133,22 +121,18 @@ class SqliteProtocolResourceMutationPersistenceParticipantTest {
     void failedSchemaRebindLeavesTheQuiescedSourceActive() throws Exception {
         Path source = Files.createDirectories(temporary.resolve("source").resolve("runtime"));
         Path target = Files.createDirectories(temporary.resolve("target").resolve("runtime"));
-        Path candidate = target.resolve("resource-mutations.db");
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + candidate);
-             Statement statement = connection.createStatement()) {
-            statement.execute("CREATE TABLE resource_mutation_authority_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-            statement.execute("INSERT INTO resource_mutation_authority_meta(key, value) VALUES('schema', 'unsupported-schema')");
-        }
-        SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
-            new FlowResourceRegistry(), SERVER, source.resolve("resource-mutations.db"), CoreGraphResourceAuthority.unavailable(),
+        Path candidate = target.resolve("resource-mutations.json");
+        Files.writeString(candidate, "{\"schema\":\"unsupported-schema\"}");
+        FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
+            new FlowResourceRegistry(), SERVER, source.resolve("resource-mutations.json"), CoreGraphResourceAuthority.unavailable(),
             AuthorityEpoch.fixed(1L));
-        SqliteProtocolResourceMutationPersistenceParticipant participant =
-            new SqliteProtocolResourceMutationPersistenceParticipant(source.getParent(), authority);
+        FileProtocolResourceMutationPersistenceParticipant participant =
+            new FileProtocolResourceMutationPersistenceParticipant(source.getParent(), authority);
 
         participant.quiesce();
         assertThrows(IOException.class, () -> participant.rebind(target.getParent()));
-        assertEquals(source.resolve("resource-mutations.db"), authority.databasePath());
-        assertEquals(source.resolve("resource-mutations.db"), participant.root());
+        assertEquals(source.resolve("resource-mutations.json"), authority.databasePath());
+        assertEquals(source.resolve("resource-mutations.json"), participant.root());
         participant.resume();
         authority.close();
     }
@@ -156,106 +140,26 @@ class SqliteProtocolResourceMutationPersistenceParticipantTest {
     @Test
     void rejectsAnAuthorityOutsideTheRuntimeDatabase(@TempDir Path temporary) throws Exception {
         Path scope = Files.createDirectories(temporary.resolve("scope"));
-        Path database = Files.createDirectories(scope.resolve("other")).resolve("resource-mutations.db");
-        SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(new FlowResourceRegistry(), SERVER,
+        Path database = Files.createDirectories(scope.resolve("other")).resolve("resource-mutations.json");
+        FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(new FlowResourceRegistry(), SERVER,
             database, CoreGraphResourceAuthority.unavailable(), AuthorityEpoch.fixed(1L));
 
         assertThrows(IllegalArgumentException.class,
-            () -> new SqliteProtocolResourceMutationPersistenceParticipant(scope, authority));
+            () -> new FileProtocolResourceMutationPersistenceParticipant(scope, authority));
         authority.close();
     }
 
     @Test
     void declaresSharedAssetsAsItsResumeFoundation() throws Exception {
         Path runtime = Files.createDirectories(temporary.resolve("dependency").resolve("runtime"));
-        SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
-            new FlowResourceRegistry(), SERVER, runtime.resolve("resource-mutations.db"),
+        FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
+            new FlowResourceRegistry(), SERVER, runtime.resolve("resource-mutations.json"),
             CoreGraphResourceAuthority.unavailable(), AuthorityEpoch.fixed(1L));
-        SqliteProtocolResourceMutationPersistenceParticipant participant =
-            new SqliteProtocolResourceMutationPersistenceParticipant(runtime.getParent(), authority);
+        FileProtocolResourceMutationPersistenceParticipant participant =
+            new FileProtocolResourceMutationPersistenceParticipant(runtime.getParent(), authority);
 
         assertEquals(Set.of(ProductionPersistenceOwners.FLOW_ASSETS), participant.resumeDependencies());
         authority.close();
-    }
-
-    @Test
-    void ownsOnlyTheBoundedDatabaseFamilyAndIncludesWalSidecarsInSnapshots() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("data"));
-        Path runtime = Files.createDirectory(dataRoot.resolve("runtime"));
-        Path database = runtime.resolve("resource-mutations.db");
-        Path automationTasks = runtime.resolve("automation-tasks.json");
-        SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
-            new FlowResourceRegistry(), SERVER, database, CoreGraphResourceAuthority.unavailable(), AuthorityEpoch.fixed(1L));
-        SqliteProtocolResourceMutationPersistenceParticipant participant =
-            new SqliteProtocolResourceMutationPersistenceParticipant(dataRoot, authority);
-        participant.quiesce();
-        authority.close();
-
-        Path wal = database.resolveSibling("resource-mutations.db-wal");
-        Path shm = database.resolveSibling("resource-mutations.db-shm");
-        Files.writeString(wal, "wal-sidecar");
-        Files.writeString(shm, "shm-sidecar");
-        Files.writeString(automationTasks, "[]\n");
-
-        PersistenceOwnershipContext context = new PersistenceOwnershipContext(dataRoot, participant.root());
-        PersistenceOwnershipIndex index = participant.ownershipIndex(context);
-        assertEquals(participant.owns(database), index.owns(context.participantRootRelative()));
-        assertEquals(participant.owns(wal), index.owns(context.relativeToSource(wal)));
-        assertEquals(participant.owns(shm), index.owns(context.relativeToSource(shm)));
-        Path malformed = database.resolveSibling("resource-mutations.db-journal");
-        assertEquals(participant.owns(malformed), index.owns(context.relativeToSource(malformed)));
-
-        PersistenceParticipant automation = new PersistenceParticipant() {
-            @Override
-            public String owner() {
-                return "resync.jobs.automation-tasks";
-            }
-
-            @Override
-            public Path root() {
-                return automationTasks;
-            }
-        };
-        PersistenceParticipantRegistry participants = new PersistenceParticipantRegistry(dataRoot);
-        participants.register(participant);
-        participants.register(automation);
-
-        assertEquals(SqliteProtocolResourceMutationPersistenceParticipant.OWNER,
-            participants.ownerFor(dataRoot, wal));
-        assertEquals(SqliteProtocolResourceMutationPersistenceParticipant.OWNER,
-            participants.ownerFor(dataRoot, shm));
-        assertEquals("resync.jobs.automation-tasks", participants.ownerFor(dataRoot, automationTasks));
-
-        PreflightResult preflight = new MigrationPreflight().inspect(
-            dataRoot, temporary.resolve("staging"), participants, 0);
-        assertTrue(preflight.passed(), () -> preflight.checks().toString());
-
-        SnapshotManifest manifest = SnapshotManifest.scan(dataRoot, SnapshotMetadata.preflight(), participants);
-        assertEquals(SqliteProtocolResourceMutationPersistenceParticipant.OWNER,
-            manifest.entries().stream().filter(entry -> entry.relativePath().endsWith("resource-mutations.db-wal"))
-                .findFirst().orElseThrow().owner());
-        assertEquals(SqliteProtocolResourceMutationPersistenceParticipant.OWNER,
-            manifest.entries().stream().filter(entry -> entry.relativePath().endsWith("resource-mutations.db-shm"))
-                .findFirst().orElseThrow().owner());
-    }
-
-    @Test
-    void rejectsAnUnexpectedDatabaseSidecarInsteadOfClaimingTheRuntimeDirectory() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("data-unexpected-sidecar"));
-        Path runtime = Files.createDirectory(dataRoot.resolve("runtime"));
-        Path database = runtime.resolve("resource-mutations.db");
-        SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
-            new FlowResourceRegistry(), SERVER, database, CoreGraphResourceAuthority.unavailable(), AuthorityEpoch.fixed(1L));
-        SqliteProtocolResourceMutationPersistenceParticipant participant =
-            new SqliteProtocolResourceMutationPersistenceParticipant(dataRoot, authority);
-        participant.quiesce();
-        authority.close();
-        Files.writeString(database.resolveSibling("resource-mutations.db-journal"), "unexpected-sidecar");
-
-        PersistenceParticipantRegistry participants = new PersistenceParticipantRegistry(dataRoot);
-        participants.register(participant);
-
-        assertThrows(MigrationException.class, () -> participants.validateForRoot(dataRoot));
     }
 
     private static ServerResourceLocator resource() {

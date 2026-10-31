@@ -150,7 +150,7 @@ class FlowRuntimeCatalogSettlementTest {
         assertFalse(failed.contains("startupAdmissionFence.close()"));
         assertFalse(failed.contains("restoreDeferredStartupCallbacks()"));
         String server = Files.readString(Path.of("src/main/java/restudio/resync/server/ReSyncServer.java"));
-        assertTrue(server.contains("SqliteProtocolResourceMutationAuthority.CatalogStartup.DEFERRED"));
+        assertTrue(server.contains("FileProtocolResourceMutationAuthority.CatalogStartup.DEFERRED"));
         assertTrue(server.indexOf("flowRuntimeModule.bindCatalogSettlement(expected ->")
             < server.indexOf("flowRuntimeModule.completeStartupActivation(readinessProof)"));
         assertTrue(server.contains("ReplacementActivationRecord.exists(dataRoot)"));

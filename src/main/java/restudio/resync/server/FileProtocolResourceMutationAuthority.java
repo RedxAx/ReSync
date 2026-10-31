@@ -4,29 +4,35 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
+import com.google.gson.TypeAdapter;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
+import com.google.gson.stream.JsonWriter;
 import restudio.flow.data.FlowOperationResult;
-import restudio.resync.storage.AssetMutationEffect;
 import restudio.resync.Log;
+import restudio.resync.contract.identity.IdentityCodec;
 import restudio.resync.core.ConnectionInfo;
 import restudio.resync.core.Session;
-import restudio.resync.contract.identity.IdentityCodec;
 import restudio.resync.flow.CoreGraphStorageBoundary;
-import restudio.resync.flow.diagnostic.Diagnostic;
 import restudio.resync.flow.CoreGraphTransfer;
 import restudio.resync.flow.canonical.CanonicalJson;
-import restudio.resync.flow.canonical.CanonicalLimits;
+import restudio.resync.flow.diagnostic.Diagnostic;
 import restudio.resync.flow.function.FunctionLocator;
 import restudio.resync.flow.function.FunctionParameterContract;
 import restudio.resync.flow.function.FunctionRevision;
 import restudio.resync.flow.function.FunctionSignature;
 import restudio.resync.flow.function.FunctionSourceDocument;
-import restudio.resync.flow.graph.GraphDocument;
+import restudio.resync.flow.graph.CoreResourceCopies;
+import restudio.resync.flow.catalog.CatalogSnapshot;
 import restudio.resync.flow.graph.FunctionBinding;
 import restudio.resync.flow.graph.FunctionParameter;
-import restudio.resync.flow.identity.CatalogBinding;
+import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.identity.CapabilityId;
+import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.OperationId;
@@ -38,101 +44,96 @@ import restudio.resync.flow.protocol.CanonicalPayload;
 import restudio.resync.flow.protocol.ProtocolBody;
 import restudio.resync.flow.protocol.ProtocolEnvelope;
 import restudio.resync.flow.protocol.ProtocolRejectionCode;
-import restudio.resync.flow.protocol.ResourceCreateRequest;
+import restudio.resync.flow.protocol.ResourceActivateRequest;
+import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceAuthoringQuery;
+import restudio.resync.flow.protocol.ResourceCreateRequest;
 import restudio.resync.flow.protocol.ResourceCreateResult;
 import restudio.resync.flow.protocol.ResourceDeleteRequest;
 import restudio.resync.flow.protocol.ResourceDocument;
-import restudio.resync.flow.protocol.ResourceLoadRequest;
 import restudio.resync.flow.protocol.ResourceDuplicateRequest;
-import restudio.resync.flow.protocol.ResourceActivateRequest;
-import restudio.resync.flow.protocol.ResourceActivationState;
+import restudio.resync.flow.protocol.ResourceLoadRequest;
 import restudio.resync.flow.protocol.ResourceOperation;
 import restudio.resync.flow.protocol.ResourceOperationKind;
-import restudio.resync.flow.protocol.ResourceSaveRequest;
 import restudio.resync.flow.protocol.ResourcePresentationIntent;
+import restudio.resync.flow.protocol.ResourceSaveRequest;
 import restudio.resync.flow.resource.ResourcePayloadCodec;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
+import restudio.resync.migration.AtomicFiles;
 import restudio.resync.migration.MigrationPaths;
-import restudio.resync.migration.AggregateActivationV3;
-import restudio.resync.migration.ReSyncDataFix;
-import restudio.resync.migration.MigrationReportsPersistenceParticipant;
 import restudio.resync.modules.flow.CoreResourceMutationBus;
 import restudio.resync.modules.flow.CoreResourceMutationCheckpoint;
 import restudio.resync.modules.flow.CoreResourceMutationTransition;
 import restudio.resync.modules.flow.FlowResourceAdapter;
-import restudio.resync.modules.flow.FlowResourceMutationAdmission;
 import restudio.resync.modules.flow.FlowResourceKey;
+import restudio.resync.modules.flow.FlowResourceMutationAdmission;
 import restudio.resync.modules.flow.FlowResourceMutationContext;
 import restudio.resync.modules.flow.FlowResourceMutationLease;
 import restudio.resync.modules.flow.FlowResourceMutationStamp;
 import restudio.resync.modules.flow.FlowResourceRegistry;
-import restudio.resync.resources.ReSyncResourceCatalog;
-import restudio.resync.resources.AssetFileFormat;
-import restudio.resync.resources.JsonAssetStore;
 import restudio.resync.protocol.ReSyncProtocolContract;
-import restudio.resync.storage.StorageSafety;
-import restudio.resync.storage.AssetTransactionCoordinator;
+import restudio.resync.resources.AssetFileFormat;
+import restudio.resync.resources.ReSyncResourceCatalog;
+import restudio.resync.storage.AssetMutationEffect;
 import restudio.resync.storage.AssetProjectMetadata;
+import restudio.resync.storage.AssetTransactionCoordinator;
+import restudio.resync.storage.AssetTransactionCoordinator.AdoptionChange;
+import restudio.resync.storage.AssetTransactionCoordinator.AdoptionStamp;
+import restudio.resync.storage.AssetTransactionCoordinator.StartupAdoption;
+import restudio.resync.storage.StorageSafety;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.StringReader;
+import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.charset.CodingErrorAction;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.attribute.BasicFileAttributes;
-import java.nio.file.attribute.FileTime;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.sql.Statement;
+import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Properties;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
-public final class SqliteProtocolResourceMutationAuthority implements ProtocolResourceMutationAuthority, AutoCloseable {
-    static final String SCHEMA = "resource-mutation-authority-v9";
-    private static final String PRE_PUBLICATION_SCHEMA = "resource-mutation-authority-v8";
-    private static final String PRE_EVOLUTION_SCHEMA = "resource-mutation-authority-v7";
-    private static final String PREVIOUS_SCHEMA = "resource-mutation-authority-v6";
-    private static final String LEGACY_SCHEMA = "resource-mutation-authority-v5";
-    private static final String OLDEST_SCHEMA = "resource-mutation-authority-v4";
-    private static final String ANCIENT_SCHEMA = "resource-mutation-authority-v3";
-    private static final String EARLIEST_SCHEMA = "resource-mutation-authority-v2";
-    private static final String FIRST_SCHEMA = "resource-mutation-authority-v1";
+public final class FileProtocolResourceMutationAuthority implements ProtocolResourceMutationAuthority, AutoCloseable {
+    static final String SCHEMA = "resource-mutation-authority-v2";
+    private static final String EVOLUTION_PROOF_VERSION = "1";
     static final String LEGACY_ACTOR = "legacy-unattributed";
-    private static final String LEGACY_ADMIN_RECOVERY_ACTOR = "legacy-admin-recovery";
     private static final String CORE_REVISION_REPAIR_ACTOR = "core-revision-repair";
     private static final String NETWORK_ACTOR = "network-sync";
-    private static final String LEGACY_CORE_PAYLOAD_KIND = "legacy-flow-graph-v3";
+    private static final String STARTUP_ACTOR = "startup-adoption";
     static final String ACTOR_CONFLICT_CODE = ProtocolRejectionCode.RESOURCE_MUTATION_ACTOR_CONFLICT.legacyValue();
     private static final OwnerId PROTOCOL_OWNER = new OwnerId("restudio.resync");
     private static final Set<String> CORE_RESOURCE_TYPES = Set.of("flow", "function", "command");
     private static final String PROJECT_METADATA_TYPE = "project_metadata";
     private static final String PROJECT_METADATA_LINEAGE_TYPE = "project_metadata.lineage";
     private static final String PROJECT_METADATA_LINEAGE_ID = "project";
-    private static final int MAX_LEGACY_ADMIN_CHAIN = 4096;
-    private static final ContentHash UNAVAILABLE_CORE_HASH = new ContentHash("0".repeat(64));
     private static final Gson PRETTY_LINEAGE_GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final ContractRef<ResourceTypeId> DOCUMENT_TYPE = ContractRef.of(PROTOCOL_OWNER, new ResourceTypeId("resource.document"));
     private static final Set<String> SUPPORTED_CAPABILITIES = Set.of(
         "resources", "resource_revisions", "resource_events", "opaque_resources", "authorization", "asset_integrity",
-        "transaction_recovery", "deltas", "diagnostics", "resource_activation", "resource_create_presentation"
+        "transaction_recovery", "deltas", "diagnostics", "resource_activation", "resource_create_presentation", "resource_copy_identity"
     );
     private final FlowResourceRegistry registry;
     private final ServerId serverId;
@@ -140,13 +141,12 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     private final CoreGraphResourceAuthority coreAuthority;
     private final AuthorityEpoch authorityEpoch;
     private final AggregateResourceCreateStorage aggregateCreateStorage;
-    private final MigrationReportsPersistenceParticipant migrationReports;
-    private final CoreCatalogBindingMigration catalogMigration;
+    private final AssetTransactionCoordinator coordinator;
     private final Path scopeRoot;
     private final Path relativeDatabasePath;
     private Path activeScopeRoot;
     private Path databasePath;
-    private Connection connection;
+    private AuthorityFile storage;
     private final Gson gson = new Gson();
     private long genericRecoveryCursor;
     private final CoreGraphStorageBoundary coreBoundary = new CoreGraphStorageBoundary();
@@ -157,830 +157,85 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     private long coreValueBytes;
     private final Map<ServerResourceLocator, GenericPublication> genericPublications = new LinkedHashMap<>();
     private final Map<UUID, GenericPublication> genericReceipts = new LinkedHashMap<>();
+    private final Map<ServerResourceLocator, StatePayload> statePayloads = new LinkedHashMap<>();
+    private final Map<UUID, ReceiptPayload> receiptPayloads = new LinkedHashMap<>();
     private ProjectMetadataCache projectMetadataCache;
-    private MetadataState metadataState;
     private NetworkCoreCache networkCoreCache;
     private long networkGeneration;
     private boolean recoveryBlocked;
     private String recoveryReason = "";
     private boolean mutationAdmissionClosed;
     private boolean catalogRecoveryRequired;
+    private final Map<UUID, String> settledEvolutionProofs = new HashMap<>();
+    private final Map<UUID, String> unsavedEvolutionProofs = new HashMap<>();
+    private boolean settledEvolutionProofsLoaded;
     private boolean coreReadAuthorityReady;
     private boolean catalogSettlementPending;
     private PersistenceState persistenceState = PersistenceState.OPEN;
     private volatile boolean durableCapability;
 
-    public static AggregateActivationV3.Report fixAggregateActivation(ReSyncDataFix.Context context) throws IOException {
-        AggregateActivationV3.requireContext(context);
-        Path root = MigrationPaths.requireDirectory(context.root(), "aggregate activation stage");
-        Path database = root.resolve("runtime/resource-mutations.db");
-        MigrationPaths.requireNoSymlinkTraversal(root, database);
-        if (!Files.exists(database, LinkOption.NOFOLLOW_LINKS)) {
-            return new AggregateActivationV3.Report(List.of());
-        }
-        requireRegularDatabase(database);
-        ActivationBudget budget = new ActivationBudget();
-        budget.retain(AggregateActivationV3.MAX_REPORT_BYTES, "report", ".migrations/" + AggregateActivationV3.REPORT_FILE);
-        for (String suffix : List.of("-wal", "-shm")) {
-            Path sidecar = database.resolveSibling(database.getFileName() + suffix);
-            if (Files.exists(sidecar, LinkOption.NOFOLLOW_LINKS)) {
-                MigrationPaths.requireNoSymlinkTraversal(root, sidecar);
-                requireRegularDatabase(sidecar);
-            }
-        }
-        Path identity = root.resolve(ServerIdentityStore.FILE_NAME);
-        MigrationPaths.requireNoSymlinkTraversal(root, identity);
-        if (!Files.isRegularFile(identity, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("Aggregate activation stage has no existing server identity");
-        }
-        Map<String, ActivationIdentity> identityEvidence = activationIdentityEvidence(root, budget, null);
-        ServerId server = ServerIdentityStore.open(identity).serverId();
-        if (!identityEvidence.equals(activationIdentityEvidence(root, budget, identityEvidence))) {
-            throw new IOException("Aggregate activation correction cannot also recover server identity evidence");
-        }
-        SqliteProtocolResourceMutationAuthority staged = null;
-        Throwable primary = null;
-        try {
-            staged = new SqliteProtocolResourceMutationAuthority(new StagedActivation(root, server));
-            return staged.fixAggregateActivation(budget);
-        } catch (SQLException | RuntimeException failure) {
-            IOException wrapped = new IOException("Staged aggregate activation evidence could not be corrected", failure);
-            primary = wrapped;
-            throw wrapped;
-        } catch (IOException failure) {
-            primary = failure;
-            throw failure;
-        } catch (Error failure) {
-            primary = failure;
-            throw failure;
-        } finally {
-            if (staged != null) {
-                IOException cleanup = null;
-                try {
-                    if (!staged.connection.getAutoCommit()) staged.connection.rollback();
-                } catch (SQLException failure) {
-                    cleanup = new IOException("Staged aggregate activation rollback failed", failure);
-                }
-                try {
-                    staged.connection.close();
-                } catch (SQLException failure) {
-                    if (cleanup == null) cleanup = new IOException("Staged aggregate activation database close failed", failure);
-                    else cleanup.addSuppressed(failure);
-                }
-                if (cleanup != null) {
-                    if (primary == null) throw cleanup;
-                    primary.addSuppressed(cleanup);
-                }
-            }
-        }
-    }
-
-    private static Map<String, ActivationIdentity> activationIdentityEvidence(Path root, ActivationBudget budget,
-                                                                             Map<String, ActivationIdentity> previous) throws IOException {
-        Map<String, ActivationIdentity> evidence = new LinkedHashMap<>();
-        for (String name : ServerIdentityStore.ownedFileNames().stream().sorted().toList()) {
-            Path file = root.resolve(name);
-            MigrationPaths.requireNoSymlinkTraversal(root, file);
-            if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS) || Files.isDirectory(file, LinkOption.NOFOLLOW_LINKS)) continue;
-            int limit = CanonicalLimits.standard().inputBytes();
-            BasicFileAttributes before = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            long size = before.size();
-            if (!before.isRegularFile() || before.isSymbolicLink() || size > limit) {
-                throw new IOException("Aggregate activation server identity evidence exceeds its recovery bound");
-            }
-            ActivationIdentity expected = previous == null ? null : previous.get(name);
-            if (previous != null && (expected == null || !expected.sameFile(before))) {
-                throw new IOException("Aggregate activation server identity changed before readmission");
-            }
-            if (previous == null) budget.retain(size, "identity-before", root.relativize(file).toString());
-            try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-                byte[] bytes = input.readNBytes(Math.toIntExact(size) + 1);
-                if (bytes.length != size) throw new IOException("Aggregate activation server identity evidence changed during admission");
-                ActivationIdentity captured = new ActivationIdentity(size, before.lastModifiedTime(), before.creationTime(),
-                    Objects.toString(before.fileKey(), ""), StorageSafety.sha256(bytes));
-                if (!captured.sameFile(Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS))) {
-                    throw new IOException("Aggregate activation server identity changed during admission");
-                }
-                evidence.put(name, captured);
-            }
-        }
-        return Map.copyOf(evidence);
-    }
-
-    private SqliteProtocolResourceMutationAuthority(StagedActivation stage) throws SQLException, IOException {
-        registry = null;
-        serverId = stage.serverId();
-        authorizer = ProtocolResourceAuthorizer.denyAll();
-        coreAuthority = CoreGraphResourceAuthority.unavailable();
-        authorityEpoch = null;
-        aggregateCreateStorage = AggregateResourceCreateStorage.unavailable();
-        migrationReports = null;
-        catalogMigration = null;
-        scopeRoot = stage.root();
-        activeScopeRoot = scopeRoot;
-        relativeDatabasePath = Path.of("runtime", "resource-mutations.db");
-        databasePath = scopeRoot.resolve(relativeDatabasePath);
-        mutationAdmissionClosed = true;
-        catalogSettlementPending = true;
-        persistenceState = PersistenceState.QUIESCED;
-        connection = DriverManager.getConnection("jdbc:sqlite:" + databasePath, new Properties());
-        try {
-            configure();
-            if (!SCHEMA.equals(schemaValue()) && !PRE_PUBLICATION_SCHEMA.equals(schemaValue())) {
-                throw new IOException("Aggregate activation correction requires the existing resource mutation schema");
-            }
-        } catch (SQLException | IOException | RuntimeException | Error failure) {
-            try {
-                connection.close();
-            } catch (SQLException closeFailure) {
-                failure.addSuppressed(closeFailure);
-            }
-            throw failure;
-        }
-    }
-
-    private AggregateActivationV3.Report fixAggregateActivation(ActivationBudget budget) throws SQLException, IOException {
-        connection.setAutoCommit(false);
-        for (String table : List.of("resource_mutation_state", "resource_mutation_receipt", "resource_create_aggregate_receipt")) {
-            List<String> columns = new ArrayList<>();
-            try (Statement statement = connection.createStatement(); ResultSet result = statement.executeQuery("PRAGMA table_info(" + table + ")")) {
-                while (result.next()) {
-                    String column = result.getString("name");
-                    if (!column.matches("[a-z_]+") || columns.size() >= 64) {
-                        throw new IOException("Aggregate activation database columns are invalid");
-                    }
-                    columns.add("COALESCE(length(CAST(" + column + " AS BLOB)), 0)");
-                }
-            }
-            if (columns.isEmpty()) throw new IOException("Aggregate activation database table is missing");
-            String size = String.join(" + ", columns);
-            try (Statement statement = connection.createStatement(); ResultSet result = statement.executeQuery(
-                "SELECT COUNT(*), COALESCE(SUM(row_bytes), 0), COALESCE(MAX(row_bytes), 0) FROM (SELECT "
-                    + size + " AS row_bytes FROM " + table + " LIMIT " + (AggregateActivationV3.MAX_ITEMS + 1) + ")")) {
-                if (!result.next() || result.getLong(1) > AggregateActivationV3.MAX_ITEMS
-                    || result.getLong(3) > CanonicalLimits.standard().inputBytes()) {
-                    throw new IOException("Aggregate activation database evidence exceeds its recovery bound");
-                }
-                budget.retain(result.getLong(2), "sql", table);
-            }
-        }
-        List<MutationRow> rows = new ArrayList<>();
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT r.* FROM resource_mutation_receipt r
-            WHERE r.status = 'APPLIED' AND r.operation = 'CREATE'
-            ORDER BY r.response_resource, r.sequence, r.mutation_id LIMIT ?
-            """)) {
-            statement.setInt(1, AggregateActivationV3.MAX_ITEMS + 1);
-            try (ResultSet result = statement.executeQuery()) {
-                while (result.next()) {
-                    MutationRow row = readMutation(result);
-                    if (isCoreResource(locator(row.responseResource()))) rows.add(row);
-                }
-            }
-        }
-        if (rows.size() > AggregateActivationV3.MAX_ITEMS) throw new IOException("Aggregate activation inventory exceeds its recovery bound");
-        List<AggregateActivationV3.Item> items = new ArrayList<>();
-        List<ActivationCorrection> corrections = new ArrayList<>();
-        List<State> currentStates = new ArrayList<>();
-        try (Statement statement = connection.createStatement(); ResultSet result = statement.executeQuery(
-            "SELECT * FROM resource_mutation_state ORDER BY resource")) {
-            while (result.next()) {
-                ServerResourceLocator resource = locator(result.getString("resource"));
-                if (isCoreResource(resource)) currentStates.add(readState(result, resource));
-            }
-        }
-        if (!rows.isEmpty() || !currentStates.isEmpty()) {
-            Path assets = scopeRoot.resolve("assets");
-            preflightActivationAssets(assets);
-            try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.openEvidence(assets, gson,
-                AggregateActivationV3.MAX_BYTES - budget.retained)) {
-                AssetTransactionCoordinator.Snapshot snapshot = coordinator.committedSnapshot();
-                Map<ServerResourceLocator, ActivationSource> baselines = new LinkedHashMap<>();
-                Map<UUID, ActivationSource> sources = new LinkedHashMap<>();
-                Map<ServerResourceLocator, State> heads = new LinkedHashMap<>();
-                List<ActivationSource> superseded = new ArrayList<>();
-                for (MutationRow row : rows) {
-                    ServerResourceLocator resource = locator(row.responseResource());
-                    AggregateReceipt aggregate = aggregateReceipt(row.mutationId());
-                    if (aggregate == null) {
-                        requireStandaloneActivationCreate(coordinator, row);
-                        continue;
-                    }
-                    Map<String, Object> rawReceipt = activationRow("resource_mutation_receipt", "mutation_id", row.mutationId().toString());
-                    if (!row.actorId().equals(rawReceipt.get("actor_id")) || row.resultPayload() == null) {
-                        throw new IOException("Aggregate activation receipt has no exact original actor or envelope");
-                    }
-                    CoreState original = coreState(coreBoundary.decode(CanonicalJson.canonicalBytes(corePayload(row.resultPayload())), resource));
-                    if (aggregate.metadata() == null || row.resultActivationState() == null) {
-                        throw new IOException("Aggregate activation original receipt is incomplete");
-                    }
-                    Map<String, Object> rawAggregate = activationRow("resource_create_aggregate_receipt", "mutation_id", row.mutationId().toString());
-                    if (!(rawAggregate.get("published") instanceof Number published) || published.longValue() < 0L || published.longValue() > 1L
-                        || !(rawAggregate.get("sort_order") instanceof Number order) || order.longValue() != aggregate.presentation().sortOrder()
-                        || !row.mutationId().toString().equals(rawAggregate.get("metadata_mutation_id"))) {
-                        throw new IOException("Aggregate activation original aggregate receipt is not canonical");
-                    }
-                    CanonicalJson.parse(aggregate.metadata().payload());
-                    boolean mismatch = row.resultActivationState() != original.activationState();
-                    if (mismatch && !("active".equals(rawReceipt.get("result_activation_state"))
-                        && original.activationState() == ResourceActivationState.INACTIVE
-                        && activationState(original.payload(), ResourceActivationState.ACTIVE) == ResourceActivationState.ACTIVE)) {
-                        throw new IOException("Aggregate activation receipt discrepancy is not the supported conversion defect");
-                    }
-                    if (!Objects.equals(rawReceipt.get("result_activation_state"), row.resultActivationState().wireName())
-                        || !validAggregateSource(original, activationReceipt(row, original.activationState()))) {
-                        throw new IOException("Aggregate activation receipt does not prove its original Core result");
-                    }
-                    AssetTransactionCoordinator.MutationView committed = requireActivationWitness(coordinator, row, original);
-                    ActivationSource source = new ActivationSource(row, original, committed, aggregate.presentation());
-                    sources.put(row.mutationId(), source);
-                    baselines.merge(resource, source, (before, after) -> before.committed().result().rootSequence()
-                        <= after.committed().result().rootSequence() ? before : after);
-                    State current = state(resource);
-                    AssetTransactionCoordinator.AssetKey key = new AssetTransactionCoordinator.AssetKey(resource.resourceType().value(), resource.id());
-                    if (current != null && current.revision() == original.revision() && current.mutationId().equals(original.mutationId())) {
-                        Map<String, Object> rawState = activationRow("resource_mutation_state", "resource", resource.canonicalText());
-                        State projected = activationState(current, original.activationState());
-                        if (!sameCoreState(projected, corePersistedState(original))
-                            || current.activationState() != original.activationState() && !(mismatch
-                                && "active".equals(rawState.get("activation_state")))) {
-                            throw new IOException("Aggregate activation head differs beyond the supported conversion defect");
-                        }
-                        if (!Objects.equals(rawState.get("activation_state"), current.activationState().wireName())
-                            || mismatch != (current.activationState() != original.activationState())) {
-                            throw new IOException("Aggregate activation metadata is only partially consistent");
-                        }
-                        if (!Objects.equals(snapshot.state(key).orElse(null), committed.result().states().get(key))
-                            || !snapshot.mutationId(key).filter(original.mutationId()::equals).isPresent()) {
-                            throw new IOException("Aggregate activation head differs from committed coordinator lineage");
-                        }
-                        CoreState physical = activationCurrent(coordinator, snapshot, resource);
-                        if (!sameCoreState(original, physical)) throw new IOException("Aggregate activation current bytes differ from the original envelope");
-                        heads.put(resource, projected);
-                        if (mismatch) corrections.add(new ActivationCorrection(rawState, rawReceipt));
-                        items.add(activationItem(row, mismatch ? "corrected" : "unchanged"));
-                    } else {
-                        if (current == null || current.revision() <= original.revision()) {
-                            throw new IOException("Aggregate activation original head has no proven successor");
-                        }
-                        superseded.add(source);
-                    }
-                }
-                if (!superseded.isEmpty()) {
-                    requireActivationSuccessors(coordinator, snapshot, baselines, sources, heads);
-                    for (ActivationSource source : superseded) {
-                        boolean mismatch = source.row().resultActivationState() != source.original().activationState();
-                        if (mismatch) corrections.add(new ActivationCorrection(null,
-                            activationRow("resource_mutation_receipt", "mutation_id", source.row().mutationId().toString())));
-                        items.add(activationItem(source.row(), mismatch ? "receipt_corrected" : "superseded"));
-                    }
-                }
-                for (State current : currentStates) {
-                    AssetTransactionCoordinator.AssetKey key = new AssetTransactionCoordinator.AssetKey(current.resource().resourceType().value(), current.resource().id());
-                    if (current.deleted()) {
-                        if (!(snapshot.state(key).orElse(null) instanceof AssetTransactionCoordinator.Deleted deleted)
-                            || deleted.revision() != current.revision()
-                            || !snapshot.mutationId(key).filter(current.mutationId()::equals).isPresent()) {
-                            throw new IOException("Aggregate activation deleted metadata has no exact coordinator head");
-                        }
-                    } else if (!sameCoreState(heads.getOrDefault(current.resource(), current),
-                        corePersistedState(activationCurrent(coordinator, snapshot, current.resource())))) {
-                        throw new IOException("Aggregate activation Core metadata discrepancy has no complete correction proof");
-                    }
-                }
-                if (coordinator.committedSequence() != snapshot.rootSequence()) {
-                    throw new IOException("Aggregate activation coordinator advanced during staging");
-                }
-            }
-        }
-        AggregateActivationV3.Report report = new AggregateActivationV3.Report(items);
-        for (ActivationCorrection correction : corrections) {
-            if (correction.state() != null) updateActivationColumn("resource_mutation_state", "activation_state", correction.state());
-            updateActivationColumn("resource_mutation_receipt", "result_activation_state", correction.receipt());
-        }
-        connection.commit();
-        connection.setAutoCommit(true);
-        try (Statement statement = connection.createStatement(); ResultSet result = statement.executeQuery("PRAGMA wal_checkpoint(FULL)")) {
-            if (!result.next() || result.getInt(1) != 0 || result.getInt(2) != result.getInt(3)) {
-                throw new IOException("Aggregate activation database checkpoint did not complete");
-            }
-        }
-        StorageSafety.forceDirectory(databasePath.getParent());
-        for (AggregateActivationV3.Item item : report.items()) {
-            if (item.outcome().equals("corrected") || item.outcome().equals("receipt_corrected")) {
-                Log.warn("Reconciled inconsistent activation to inactive for " + item.resource()
-                    + " at revision " + item.revision() + ". Original mutation " + item.mutationId() + " was preserved.");
-            }
-        }
-        return report;
-    }
-
-    private void preflightActivationAssets(Path assets) throws IOException {
-        MigrationPaths.requireDirectory(assets, "aggregate activation assets");
-        MigrationPaths.requireNoSymlinkTraversal(scopeRoot, assets);
-        try (var paths = Files.walk(assets)) {
-            var iterator = paths.iterator();
-            int count = 0;
-            while (iterator.hasNext()) {
-                Path path = iterator.next();
-                if (++count > AggregateActivationV3.MAX_ITEMS * 32) throw new IOException("Aggregate activation evidence inventory exceeds its recovery bound");
-                if (Files.isSymbolicLink(path)) throw new IOException("Aggregate activation evidence contains a symbolic link");
-                if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) continue;
-                if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Aggregate activation evidence is not a regular file");
-            }
-        }
-    }
-
-    private void requireStandaloneActivationCreate(AssetTransactionCoordinator coordinator, MutationRow row) throws IOException, SQLException {
-        CoreTransitionProof proof = coreTransitionProof(row.mutationId());
-        if (row.resultPayload() != null || proof == null || proof.hash() == null || row.sequence() < 1L) {
-            throw new IOException("Core create receipt is missing its aggregate or standalone transition proof");
-        }
-        AssetTransactionCoordinator.MutationView committed = coordinator.mutation(row.mutationId())
-            .orElseThrow(() -> new IOException("Standalone Core create has no original transaction"));
-        ServerResourceLocator resource = locator(row.responseResource());
-        AssetTransactionCoordinator.AssetKey key = new AssetTransactionCoordinator.AssetKey(resource.resourceType().value(), resource.id());
-        List<JsonObject> intents = committed.intent().getAsJsonArray("assets").asList().stream()
-            .filter(JsonElement::isJsonObject).map(JsonElement::getAsJsonObject)
-            .filter(asset -> key.type().equals(string(asset, "type")) && key.id().equals(string(asset, "id"))).toList();
-        if (intents.size() != 1 || !(committed.result().states().get(key) instanceof AssetTransactionCoordinator.Live live)) {
-            throw new IOException("Standalone Core create has no exact primary result");
-        }
-        JsonObject intent = intents.getFirst();
-        byte[] bytes = coordinator.inspectMutation(row.mutationId())
-            .orElseThrow(() -> new IOException("Standalone Core create has no committed byte witness"))
-            .stagedWrites().get(string(intent, "path"));
-        if (bytes == null || !live.hash().equals(StorageSafety.sha256(bytes))) {
-            throw new IOException("Standalone Core create bytes differ from committed history");
-        }
-        CoreState original = coreState(coreBoundary.decode(bytes, resource));
-        if (original.revision() != live.revision() || !matchesCoreOutcome(original, row)) {
-            throw new IOException("Standalone Core create receipt differs from its original Core envelope");
-        }
-        JsonObject expected = intent.getAsJsonObject("expected");
-        long revision = expected.get("revision").getAsBigDecimal().longValueExact();
-        String kind = string(expected, "kind");
-        if (!"WRITE".equals(string(intent, "operation")) || revision != original.revision() - 1L
-            || !("MISSING".equals(kind) && revision == 0L || "DELETED".equals(kind) && revision > 0L)) {
-            throw new IOException("Standalone Core create has no exact create precondition");
-        }
-        CoreState previous = requireActivationPrecondition(coordinator, row, key, expected, revision);
-        requireActivationRequest(row, previous, original);
-    }
-
-    private void requireActivationRequest(MutationRow row, CoreState previous, CoreState result) throws IOException {
-        Map<String, Object> raw;
-        try {
-            raw = activationRow("resource_mutation_receipt", "mutation_id", row.mutationId().toString());
-        } catch (SQLException failure) {
-            throw new IOException("Historical Core request could not be read", failure);
-        }
-        if (!row.actorId().equals(raw.get("actor_id")) || !row.requestedResource().equals(row.responseResource())
-            || !row.responseResource().equals(row.targetResource()) || row.sourceResource() != null
-            || !Set.of("CREATE", "SAVE", "ACTIVATE", "DELETE").contains(row.operation())) {
-            throw new IOException("Historical Core request has unsupported or ambiguous authority");
-        }
-        AggregateReceipt aggregate = aggregateReceipt(row.mutationId());
-        if (row.sequence() < 1L || aggregate == null && (row.resultPayload() != null
-            || !validCoreCatalogRebindTransition(CoreCatalogBindingMigration.TARGET, row,
-                uncheckedCoreTransitionProof(row.mutationId()), result))
-            || aggregate != null && !validAggregateSource(result, row)) {
-            throw new IOException("Historical Core receipt has no exact operation result proof");
-        }
-        boolean payloadRequest = row.operation().equals("CREATE") || row.operation().equals("SAVE");
-        if (payloadRequest && result.deleted() || !row.operation().equals("ACTIVATE") && row.targetActivationState() != null
-            || row.operation().equals("ACTIVATE") && (row.targetActivationState() == null || result.activationState() != row.targetActivationState())) {
-            throw new IOException("Historical Core request operation does not match its result");
-        }
-        Command command = new Command(row.operation(), locator(row.requestedResource()), null, result.resource(), row.mutationId(),
-            row.expectedRevision(), payloadRequest ? result.payload() : null,
-            payloadRequest ? new ContentHash(result.protocolHash()) : null, row.targetActivationState(),
-            aggregate == null ? null : aggregate.presentation());
-        if (!row.fingerprint().equals(fingerprint(command, row.actorId()))) {
-            throw new IOException("Historical Core request fingerprint differs from its committed operation");
-        }
-        validateStoredCorePrecondition(command, row, previous == null ? null : coreState(corePersistedState(previous)));
-        if (row.operation().equals("ACTIVATE") && (previous == null || previous.decoded() == null
-            || !sameCoreState(result, coreState(projectCoreActivation(result.resource(), previous, row.targetActivationState(),
-                row.mutationId(), result.revision()))))) {
-            throw new IOException("Historical Core activation does not preserve its predecessor graph");
-        }
-        if (row.operation().equals("DELETE") && (previous == null
-            || !sameCoreState(result, coreDeletePending(command, previous).desired()))) {
-            throw new IOException("Historical Core deletion does not preserve its predecessor hashes");
-        }
-    }
-
-    private AssetTransactionCoordinator.MutationView requireActivationWitness(AssetTransactionCoordinator coordinator,
-                                                                              MutationRow row, CoreState original) throws IOException {
-        AggregateReceipt aggregate = aggregateReceipt(row.mutationId());
-        CanonicalJson.parse(aggregate.metadata().payload());
-        AssetTransactionCoordinator.MutationView committed = coordinator.mutation(row.mutationId())
-            .orElseThrow(() -> new IOException("Aggregate activation original transaction is missing"));
-        AssetTransactionCoordinator.AssetKey key = new AssetTransactionCoordinator.AssetKey(original.resource().resourceType().value(), original.resource().id());
-        AssetTransactionCoordinator.AssetKey lineage = new AssetTransactionCoordinator.AssetKey(PROJECT_METADATA_LINEAGE_TYPE, PROJECT_METADATA_LINEAGE_ID);
-        if (!(committed.result().states().get(key) instanceof AssetTransactionCoordinator.Live primary)
-            || primary.revision() != original.revision()
-            || !(committed.result().states().get(lineage) instanceof AssetTransactionCoordinator.Live metadata)
-            || !matchesProjectMetadataLineageHash(metadata.hash(), aggregate.metadata().revision(), row.mutationId(), aggregate.metadata().payloadHash())
-            || !canonicalInput(canonical(committed.projectAfter().canonicalJson())).equals(aggregate.metadata().payload())
-            || !committed.result().project().hash().equals(committed.projectAfter().hash())) {
-            throw new IOException("Aggregate activation original transaction results differ from its receipt");
-        }
-        Map<String, byte[]> writes = coordinator.inspectMutation(row.mutationId())
-            .orElseThrow(() -> new IOException("Aggregate activation original transaction bytes are missing")).stagedWrites();
-        JsonObject primaryIntent = null;
-        Set<AssetTransactionCoordinator.AssetKey> keys = new LinkedHashSet<>();
-        for (JsonElement element : committed.intent().getAsJsonArray("assets")) {
-            JsonObject asset = element.getAsJsonObject();
-            AssetTransactionCoordinator.AssetKey assetKey = new AssetTransactionCoordinator.AssetKey(string(asset, "type"), string(asset, "id"));
-            if (!keys.add(assetKey)) throw new IOException("Aggregate activation original transaction repeats an asset");
-            if (assetKey.equals(key)) primaryIntent = asset;
-            if (committed.result().states().get(assetKey) instanceof AssetTransactionCoordinator.Live live) {
-                byte[] bytes = writes.get(string(asset, "path"));
-                if (bytes == null || !live.hash().equals(StorageSafety.sha256(bytes))) {
-                    throw new IOException("Aggregate activation staged transaction bytes differ from their result");
-                }
-                CanonicalJson.parse(bytes);
-            } else if (!(committed.result().states().get(assetKey) instanceof AssetTransactionCoordinator.Deleted)
-                || !assetKey.equals(new AssetTransactionCoordinator.AssetKey(key.type() + ".tombstone", key.id()))) {
-                throw new IOException("Aggregate activation original transaction includes an unrelated result");
-            }
-            if (!assetKey.equals(key) && !assetKey.equals(lineage)
-                && !assetKey.equals(new AssetTransactionCoordinator.AssetKey(key.type() + ".tombstone", key.id()))) {
-                throw new IOException("Aggregate activation original transaction includes an unrelated asset");
-            }
-        }
-        if (primaryIntent == null || !keys.equals(committed.result().states().keySet())) {
-            throw new IOException("Aggregate activation original asset inventory differs from its result");
-        }
-        JsonObject expected = primaryIntent.getAsJsonObject("expected");
-        String expectedKind = string(expected, "kind");
-        long expectedRevision = expected.get("revision").getAsBigDecimal().longValueExact();
-        if (!"WRITE".equals(string(primaryIntent, "operation")) || expectedRevision != original.revision() - 1L
-            || !("MISSING".equals(expectedKind) && expectedRevision == 0L || "DELETED".equals(expectedKind))) {
-            throw new IOException("Aggregate activation original transaction is not an exact create");
-        }
-        requireActivationPrecondition(coordinator, row, key, expected, expectedRevision);
-        String relative = string(primaryIntent, "path");
-        Path path = coordinator.canonicalRoot().resolve(relative).normalize();
-        if (!path.startsWith(coordinator.canonicalRoot()) || !coordinator.canonicalRoot().relativize(path).toString().replace('\\', '/').equals(relative)
-            || !aggregate.presentation().path().equals(relative)
-            || !aggregate.presentation().equals(canonicalCreatePresentation(original.resource(), aggregate.presentation()))) {
-            throw new IOException("Aggregate activation original presentation path differs from its transaction");
-        }
-        byte[] bytes = writes.get(relative);
-        if (bytes == null || !primary.hash().equals(StorageSafety.sha256(bytes))
-            || !sameCoreState(original, coreState(coreBoundary.decode(bytes, original.resource())))) {
-            throw new IOException("Aggregate activation original Core bytes differ from its receipt envelope");
-        }
-        JsonArray resources = committed.projectAfter().document().getAsJsonArray("resources");
-        List<JsonObject> presentations = resources.asList().stream().filter(JsonElement::isJsonObject).map(JsonElement::getAsJsonObject)
-            .filter(value -> key.type().equals(string(value, "type")) && key.id().equals(string(value, "id"))).toList();
-        if (presentations.size() != 1 || !aggregate.presentation().displayName().equals(string(presentations.getFirst(), "displayName"))
-            || !relative.equals(string(presentations.getFirst(), "path"))
-            || presentations.getFirst().get("sortOrder").getAsBigDecimal().intValueExact() != aggregate.presentation().sortOrder()) {
-            throw new IOException("Aggregate activation original presentation differs from committed project metadata");
-        }
-        return committed;
-    }
-
-    private CoreState requireActivationPrecondition(AssetTransactionCoordinator coordinator, MutationRow row,
-                                               AssetTransactionCoordinator.AssetKey key, JsonObject expected,
-                                               long expectedRevision) throws IOException {
-        if (expectedRevision == 0L) {
-            if (!"".equals(string(expected, "hash")) || !row.preconditionHash().isEmpty()) {
-                throw new IOException("Aggregate activation initial create has a nonempty precondition");
-            }
-            return null;
-        }
-        List<MutationRow> predecessors = new ArrayList<>();
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT * FROM resource_mutation_receipt
-            WHERE response_resource = ? AND result_revision = ? AND status = 'APPLIED' LIMIT 2
-            """)) {
-            statement.setString(1, row.responseResource());
-            statement.setLong(2, expectedRevision);
-            try (ResultSet result = statement.executeQuery()) {
-                while (result.next()) predecessors.add(readMutation(result));
-            }
-        } catch (SQLException failure) {
-            throw new IOException("Aggregate activation predecessor receipt could not be read", failure);
-        }
-        if (predecessors.size() != 1) throw new IOException("Aggregate activation create has no unique predecessor receipt");
-        MutationRow before = predecessors.getFirst();
-        AssetTransactionCoordinator.MutationView committed = coordinator.mutation(before.mutationId())
-            .orElseThrow(() -> new IOException("Aggregate activation predecessor transaction is missing"));
-        if (!before.resultDeleted() || !"DELETE".equals(before.operation())
-            || !before.mutationId().toString().equals(before.resultMutationId())
-            || !before.resultHash().equals(row.preconditionHash())
-            || !(committed.result().states().get(key) instanceof AssetTransactionCoordinator.Deleted deleted)
-            || deleted.revision() != expectedRevision || !deleted.hash().equals(string(expected, "hash"))
-            || !deleted.hash().equals(StorageSafety.sha256("deleted\n" + key.canonical() + "\n" + expectedRevision + "\n" + before.mutationId()))) {
-            throw new IOException("Aggregate activation create does not preserve its exact tombstone precondition");
-        }
-        Map<String, byte[]> writes = coordinator.inspectMutation(before.mutationId())
-            .orElseThrow(() -> new IOException("Aggregate activation predecessor bytes are missing")).stagedWrites();
-        AssetTransactionCoordinator.AssetKey tombstoneKey = new AssetTransactionCoordinator.AssetKey(key.type() + ".tombstone", key.id());
-        for (JsonElement element : committed.intent().getAsJsonArray("assets")) {
-            JsonObject asset = element.getAsJsonObject();
-            if (!tombstoneKey.type().equals(string(asset, "type")) || !tombstoneKey.id().equals(string(asset, "id"))) continue;
-            byte[] bytes = writes.get(string(asset, "path"));
-            if (bytes == null || !(committed.result().states().get(tombstoneKey) instanceof AssetTransactionCoordinator.Live live)
-                || !live.hash().equals(StorageSafety.sha256(bytes))) break;
-            CoreGraphStorageBoundary.CoreGraphTombstone tombstone = coreBoundary.decodeTombstone(bytes, locator(row.responseResource()));
-            if (tombstone.revision() == expectedRevision && tombstone.mutationId().equals(before.mutationId())
-                && tombstone.priorPayloadHash().canonicalText().equals(before.resultCorePayloadHash())) {
-                return new CoreState(locator(row.responseResource()), before.resultRevision(), before.mutationId(),
-                    before.resultHash(), before.resultAssetHash(), before.resultCorePayloadHash(), before.resultCorePayloadKind(), true, null, null, null);
-            }
-            break;
-        }
-        throw new IOException("Aggregate activation predecessor has no exact committed Core tombstone");
-    }
-
-    private void requireActivationSuccessors(AssetTransactionCoordinator coordinator, AssetTransactionCoordinator.Snapshot snapshot,
-                                             Map<ServerResourceLocator, ActivationSource> baselines,
-                                             Map<UUID, ActivationSource> sources,
-                                             Map<ServerResourceLocator, State> projectedHeads) throws SQLException, IOException {
-        ActivationSource first = baselines.values().stream().min(Comparator.comparingLong(value -> value.committed().result().rootSequence())).orElseThrow();
-        List<CoordinatedResourceHistory.Entry> history = CoordinatedResourceHistory.read(coordinator, first.committed(), snapshot,
-            type -> CORE_RESOURCE_TYPES.contains(type) || Set.of("gui", "scoreboard", "tab", "custom_content").contains(type),
-            (mutation, key, path) -> {
-                ActivationSource source = sources.get(mutation.mutationId());
-                if (source == null) return null;
-                if (!source.original().resource().resourceType().value().equals(key.type())
-                    || !source.original().resource().id().equals(key.id()) || !source.presentation().path().equals(path)
-                    || !source.committed().intentHash().equals(mutation.intentHash())
-                    || !source.committed().result().equals(mutation.result())
-                    || !source.committed().projectAfter().document().equals(mutation.projectAfter().document())) {
-                    throw new IOException("Aggregate activation history differs from admitted original create evidence");
-                }
-                return source.presentation();
-            });
-        Map<ServerResourceLocator, CoreState> proven = new LinkedHashMap<>();
-        baselines.forEach((resource, baseline) -> proven.put(resource, baseline.original()));
-        for (CoordinatedResourceHistory.Entry entry : history) {
-            ServerResourceLocator resource = new ServerResourceLocator(serverId,
-                ContractRef.of(PROTOCOL_OWNER, ResourceTypeId.of(entry.key().type())), entry.key().id());
-            ActivationSource baseline = baselines.get(resource);
-            if (baseline == null || entry.mutation().result().rootSequence() <= baseline.committed().result().rootSequence()) continue;
-            CoreState previous = proven.get(resource);
-            CoreState next;
-            if (entry.result() instanceof AssetTransactionCoordinator.Deleted) {
-                CoreGraphStorageBoundary.CoreGraphTombstone tombstone = coreBoundary.decodeTombstone(
-                    CanonicalJson.canonicalBytes(CanonicalJson.parse(gson.toJson(entry.primaryPayload()))), resource);
-                if (!tombstone.priorPayloadHash().canonicalText().equals(previous.corePayloadHash())
-                    || tombstone.revision() != entry.result().revision() || !tombstone.mutationId().equals(entry.mutation().mutationId())) {
-                    throw new IOException("Aggregate activation successor tombstone does not preserve its predecessor");
-                }
-                next = new CoreState(resource, tombstone.revision(), tombstone.mutationId(), previous.protocolHash(),
-                    previous.assetHash(), previous.corePayloadHash(), previous.corePayloadKind(), true, null, null, null);
-            } else {
-                next = coreState(coreBoundary.decode(CanonicalJson.canonicalBytes(CanonicalJson.parse(gson.toJson(entry.primaryPayload()))), resource));
-            }
-            MutationRow receipt = mutation(entry.mutation().mutationId());
-            if (next.revision() != previous.revision() + 1L || next.revision() != entry.result().revision()
-                || receipt == null || receipt.status() != Status.APPLIED
-                || !next.mutationId().equals(entry.mutation().mutationId())
-                || !next.mutationId().toString().equals(receipt.resultMutationId())
-                || !(entry.operation().equals(receipt.operation()) || entry.operation().equals("SAVE")
-                    && Set.of("ACTIVATE", "DUPLICATE").contains(receipt.operation()))) {
-                throw new IOException("Aggregate activation successor has no exact applied receipt");
-            }
-            Map<String, Object> rawReceipt = activationRow("resource_mutation_receipt", "mutation_id", receipt.mutationId().toString());
-            if (!receipt.actorId().equals(rawReceipt.get("actor_id"))
-                || !Objects.equals(rawReceipt.get("result_activation_state"), receipt.resultActivationState() == null
-                    ? null : receipt.resultActivationState().wireName())
-                || !(rawReceipt.get("result_deleted") instanceof Number deleted) || deleted.longValue() != (next.deleted() ? 1L : 0L)) {
-                throw new IOException("Aggregate activation successor receipt has an invalid scalar identity");
-            }
-            MutationRow projected = receipt;
-            if (receipt.resultActivationState() != next.activationState()) {
-                if (next.deleted() || next.activationState() != ResourceActivationState.INACTIVE
-                    || receipt.resultActivationState() != ResourceActivationState.ACTIVE
-                    || activationState(next.payload(), ResourceActivationState.ACTIVE) != ResourceActivationState.ACTIVE
-                    || !validAggregateSource(next, activationReceipt(receipt, next.activationState()))) {
-                    throw new IOException("Aggregate activation successor receipt has an unexplained discrepancy");
-                }
-                projected = activationReceipt(receipt, next.activationState());
-            }
-            if (!matchesCoreOutcome(next, projected)) throw new IOException("Aggregate activation successor differs from durable receipt metadata");
-            requireActivationRequest(projected, previous, next);
-            proven.put(resource, next);
-        }
-        for (Map.Entry<ServerResourceLocator, CoreState> entry : proven.entrySet()) {
-            Map<String, Object> rawState = activationRow("resource_mutation_state", "resource", entry.getKey().canonicalText());
-            if (!(rawState.get("deleted") instanceof Number deleted) || deleted.longValue() != (entry.getValue().deleted() ? 1L : 0L)) {
-                throw new IOException("Aggregate activation successor head has an invalid deletion state");
-            }
-            State current = projectedHeads.getOrDefault(entry.getKey(), state(entry.getKey()));
-            if (!sameCoreState(current, corePersistedState(entry.getValue()))) {
-                throw new IOException("Aggregate activation successor history does not reach the exact SQL head");
-            }
-            if (!entry.getValue().deleted() && !sameCoreState(entry.getValue(), activationCurrent(coordinator, snapshot, entry.getKey()))) {
-                throw new IOException("Aggregate activation successor bytes differ from the proven history");
-            }
-        }
-    }
-
-    private CoreState activationCurrent(AssetTransactionCoordinator coordinator, AssetTransactionCoordinator.Snapshot snapshot,
-                                        ServerResourceLocator resource) throws IOException {
-        AssetTransactionCoordinator.AssetKey key = new AssetTransactionCoordinator.AssetKey(resource.resourceType().value(), resource.id());
-        if (snapshot.path(key).isEmpty()) throw new IOException("Aggregate activation current asset path is missing");
-        byte[] bytes = coordinator.evidenceAsset(key);
-        if (!(snapshot.state(key).orElse(null) instanceof AssetTransactionCoordinator.Live live)
-            || !live.hash().equals(StorageSafety.sha256(bytes))) throw new IOException("Aggregate activation current asset is not committed");
-        CanonicalJson.parse(bytes);
-        CoreState current = coreState(coreBoundary.decode(bytes, resource));
-        if (!snapshot.mutationId(key).filter(current.mutationId()::equals).isPresent()) throw new IOException("Aggregate activation current mutation lineage differs");
-        return current;
-    }
-
-    private Map<String, Object> activationRow(String table, String column, String key) throws SQLException, IOException {
-        try (PreparedStatement statement = connection.prepareStatement("SELECT * FROM " + table + " WHERE " + column + " = ?")) {
-            statement.setString(1, key);
-            try (ResultSet result = statement.executeQuery()) {
-                if (!result.next()) throw new IOException("Aggregate activation durable row is missing");
-                Map<String, Object> values = new LinkedHashMap<>();
-                for (int index = 1; index <= result.getMetaData().getColumnCount(); index++) {
-                    Object value = result.getObject(index);
-                    if (value != null && !(value instanceof String) && !(value instanceof Integer) && !(value instanceof Long)) {
-                        throw new IOException("Aggregate activation durable row has an invalid scalar representation");
-                    }
-                    values.put(result.getMetaData().getColumnName(index), value);
-                }
-                return Collections.unmodifiableMap(values);
-            }
-        }
-    }
-
-    private void updateActivationColumn(String table, String column, Map<String, Object> original) throws SQLException, IOException {
-        List<String> predicates = original.keySet().stream().map(name -> name + " IS ?").toList();
-        try (PreparedStatement statement = connection.prepareStatement("UPDATE " + table + " SET " + column + " = ? WHERE " + String.join(" AND ", predicates))) {
-            statement.setString(1, ResourceActivationState.INACTIVE.wireName());
-            int index = 2;
-            for (Object value : original.values()) statement.setObject(index++, value);
-            if (statement.executeUpdate() != 1) throw new IOException("Aggregate activation original row changed before correction");
-        }
-    }
-
-    private State activationState(State state, ResourceActivationState activation) {
-        return new State(state.resource(), state.revision(), state.mutationId(), state.payloadHash(), state.deleted(),
-            state.payload(), activation, state.assetHash(), state.corePayloadHash(), state.corePayloadKind());
-    }
-
-    private MutationRow activationReceipt(MutationRow row, ResourceActivationState activation) {
-        return new MutationRow(row.mutationId(), row.actorId(), row.fingerprint(), row.operation(), row.requestedResource(),
-            row.responseResource(), row.sourceResource(), row.targetResource(), row.targetActivationState(), row.expectedRevision(),
-            row.preconditionHash(), row.status(), row.resultRevision(), row.resultMutationId(), row.resultHash(), row.resultDeleted(),
-            activation, row.resultPayload(), row.sequence(), row.errorCode(), row.errorMessage(), row.createdAt(), row.updatedAt(),
-            row.preconditionAssetHash(), row.preconditionCorePayloadHash(), row.preconditionCorePayloadKind(), row.resultAssetHash(),
-            row.resultCorePayloadHash(), row.resultCorePayloadKind());
-    }
-
-    private AggregateActivationV3.Item activationItem(MutationRow row, String outcome) {
-        return new AggregateActivationV3.Item(row.responseResource(), row.mutationId(), row.resultRevision(), row.resultHash(),
-            row.resultAssetHash(), row.resultCorePayloadHash(), outcome);
-    }
-
-    private record StagedActivation(Path root, ServerId serverId) {
-    }
-
-    private record ActivationIdentity(long size, FileTime modified, FileTime created, String fileKey, String hash) {
-        private boolean sameFile(BasicFileAttributes attributes) {
-            return attributes.isRegularFile() && !attributes.isSymbolicLink() && size == attributes.size()
-                && modified.equals(attributes.lastModifiedTime()) && created.equals(attributes.creationTime())
-                && fileKey.equals(Objects.toString(attributes.fileKey(), ""));
-        }
-    }
-
-    private record ActivationSource(MutationRow row, CoreState original, AssetTransactionCoordinator.MutationView committed,
-                                    ResourcePresentationIntent presentation) {
-    }
-
-    private record ActivationCorrection(Map<String, Object> state, Map<String, Object> receipt) {
-    }
-
-    private static final class ActivationBudget {
-        private static final Set<String> SOURCE_PARTS = Set.of(".migrations", AggregateActivationV3.REPORT_FILE,
-            "runtime", "resource-mutations.db", "resource-mutations.db-wal", "resource-mutations.db-shm",
-            ServerIdentityStore.FILE_NAME, "assets", ".transactions", ".snapshots", ".asset-coordinator", "bindings",
-            "project.json", "state.json", "genesis.json", "root.lock", "journal.json", "history-checkpoint.json",
-            "history-evidence-index-v1.json", "resource_mutation_state", "resource_mutation_receipt", "resource_create_aggregate_receipt");
-        private long retained;
-
-        private void retain(long bytes, String phase, String source) throws IOException {
-            if (bytes < 0L || bytes > AggregateActivationV3.MAX_BYTES - retained) {
-                throw new IOException("Aggregate activation evidence exceeds its recovery byte bound [phase=" + phase
-                    + ", source=" + sourceLabel(source) + ", usedBytes=" + retained + ", nextBytes=" + bytes
-                    + ", limitBytes=" + AggregateActivationV3.MAX_BYTES + "]");
-            }
-            retained += bytes;
-        }
-
-        private String sourceLabel(String source) {
-            int limit = 240;
-            String bounded = source.substring(0, Math.min(source.length(), limit)).replace('\\', '/');
-            StringBuilder label = new StringBuilder();
-            for (String part : bounded.split("/")) {
-                String safe = SOURCE_PARTS.contains(part) || part.matches("content-[0-9]{1,6}\\.(json|bin)") ? part : "<entry>";
-                if (label.length() + safe.length() + 1 > limit - 4) {
-                    label.append("/...");
-                    return label.toString();
-                }
-                if (!label.isEmpty()) label.append('/');
-                label.append(safe);
-            }
-            if (source.length() > limit) label.append("/...");
-            return label.toString();
-        }
-    }
-
-    public SqliteProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath) {
+    public FileProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath) {
         this(registry, serverId, databasePath, CoreGraphResourceAuthority.unavailable(),
             ProtocolResourceAuthorizer.serverGranted(), requireExplicitAuthorityEpoch());
     }
 
-    public SqliteProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
+    public FileProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
                                                    ProtocolResourceAuthorizer authorizer) {
         this(registry, serverId, databasePath, CoreGraphResourceAuthority.unavailable(), authorizer, requireExplicitAuthorityEpoch());
     }
 
-    public SqliteProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
+    public FileProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
                                                    CoreGraphResourceAuthority coreAuthority) {
         this(registry, serverId, databasePath, coreAuthority, ProtocolResourceAuthorizer.serverGranted(), requireExplicitAuthorityEpoch());
     }
 
-    public SqliteProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
+    public FileProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
                                                    CoreGraphResourceAuthority coreAuthority,
                                                    ProtocolResourceAuthorizer authorizer) {
         this(registry, serverId, databasePath, coreAuthority, authorizer, requireExplicitAuthorityEpoch());
     }
 
-    public SqliteProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
+    public FileProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
                                                    CoreGraphResourceAuthority coreAuthority, AuthorityEpoch authorityEpoch) {
         this(registry, serverId, databasePath, coreAuthority, ProtocolResourceAuthorizer.serverGranted(), authorityEpoch);
     }
 
-    public SqliteProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
+    public FileProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
                                                    CoreGraphResourceAuthority coreAuthority,
                                                    ProtocolResourceAuthorizer authorizer, AuthorityEpoch authorityEpoch) {
         this(registry, serverId, databasePath, coreAuthority, authorizer, authorityEpoch,
             AggregateResourceCreateStorage.unavailable());
     }
 
-    public SqliteProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
+    public FileProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
                                                    CoreGraphResourceAuthority coreAuthority,
                                                    ProtocolResourceAuthorizer authorizer, AuthorityEpoch authorityEpoch,
                                                    AggregateResourceCreateStorage aggregateCreateStorage) {
-        this(registry, serverId, databasePath, coreAuthority, authorizer, authorityEpoch, aggregateCreateStorage, null);
-    }
-
-    public SqliteProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
-                                                   CoreGraphResourceAuthority coreAuthority,
-                                                   ProtocolResourceAuthorizer authorizer, AuthorityEpoch authorityEpoch,
-                                                   AggregateResourceCreateStorage aggregateCreateStorage,
-                                                   MigrationReportsPersistenceParticipant migrationReports) {
         this(registry, serverId, databasePath, coreAuthority, authorizer, authorityEpoch, aggregateCreateStorage,
-            migrationReports, CoreCatalogBindingMigration.load());
+            CatalogStartup.IMMEDIATE);
     }
 
-    public SqliteProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
+    public FileProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
                                                    CoreGraphResourceAuthority coreAuthority,
                                                    ProtocolResourceAuthorizer authorizer, AuthorityEpoch authorityEpoch,
                                                    AggregateResourceCreateStorage aggregateCreateStorage,
-                                                   MigrationReportsPersistenceParticipant migrationReports,
                                                    CatalogStartup catalogStartup) {
         this(registry, serverId, databasePath, coreAuthority, authorizer, authorityEpoch, aggregateCreateStorage,
-            migrationReports, CoreCatalogBindingMigration.load(), catalogStartup);
+            catalogStartup, null);
     }
 
-    SqliteProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
-                                            CoreGraphResourceAuthority coreAuthority,
-                                            ProtocolResourceAuthorizer authorizer, AuthorityEpoch authorityEpoch,
-                                            AggregateResourceCreateStorage aggregateCreateStorage,
-                                            MigrationReportsPersistenceParticipant migrationReports,
-                                            CoreCatalogBindingMigration catalogMigration) {
-        this(registry, serverId, databasePath, coreAuthority, authorizer, authorityEpoch, aggregateCreateStorage,
-            migrationReports, catalogMigration, CatalogStartup.IMMEDIATE);
-    }
-
-    private SqliteProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
-                                                     CoreGraphResourceAuthority coreAuthority,
-                                                     ProtocolResourceAuthorizer authorizer, AuthorityEpoch authorityEpoch,
-                                                     AggregateResourceCreateStorage aggregateCreateStorage,
-                                                     MigrationReportsPersistenceParticipant migrationReports,
-                                                     CoreCatalogBindingMigration catalogMigration,
-                                                     CatalogStartup catalogStartup) {
+    public FileProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
+                                                   CoreGraphResourceAuthority coreAuthority,
+                                                   ProtocolResourceAuthorizer authorizer, AuthorityEpoch authorityEpoch,
+                                                   AggregateResourceCreateStorage aggregateCreateStorage,
+                                                   CatalogStartup catalogStartup,
+                                                   AssetTransactionCoordinator coordinator) {
         this.registry = Objects.requireNonNull(registry, "Resource registry is required");
         this.serverId = Objects.requireNonNull(serverId, "Server ID is required");
         this.coreAuthority = coreAuthority == null ? CoreGraphResourceAuthority.unavailable() : coreAuthority;
         this.authorizer = ProtocolResourceAuthorizer.require(authorizer);
         this.aggregateCreateStorage = Objects.requireNonNull(aggregateCreateStorage, "Aggregate create storage is required");
-        this.migrationReports = migrationReports;
-        this.catalogMigration = Objects.requireNonNull(catalogMigration,
-            "Core catalog binding migration is required");
+        this.coordinator = coordinator;
         this.catalogSettlementPending = Objects.requireNonNull(catalogStartup, "Catalog startup mode is required")
             == CatalogStartup.DEFERRED;
         AuthorityEpoch boundAuthorityEpoch = Objects.requireNonNull(authorityEpoch, "Authority epoch is required");
@@ -991,7 +246,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         this.databasePath = requireDatabasePath(databasePath);
         Path parent = this.databasePath.getParent();
         if (parent == null || parent.getParent() == null) {
-            throw new IllegalArgumentException("Resource mutation database must be below a persistence scope root");
+            throw new IllegalArgumentException("Resource mutation authority must be below a persistence scope root");
         }
         this.scopeRoot = MigrationPaths.requirePath(parent.getParent(), "scopeRoot");
         this.relativeDatabasePath = scopeRoot.relativize(this.databasePath);
@@ -999,12 +254,12 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         try {
             Path databaseParent = this.databasePath.getParent();
             Files.createDirectories(databaseParent);
-            MigrationPaths.requireDirectory(databaseParent, "resource mutation database root");
+            MigrationPaths.requireDirectory(databaseParent, "resource mutation authority root");
             MigrationPaths.requireNoSymlinkTraversal(scopeRoot, this.databasePath);
-            this.connection = DriverManager.getConnection("jdbc:sqlite:" + this.databasePath, new Properties());
-            configure();
-            migrate();
+            this.storage = new AuthorityFile(this.databasePath);
+            reconcileStartupAdoptions(coordinator);
             restoreCommittedCoreTransitionHighWater();
+            recoverStartupPublications();
             recoverCommittedAggregateCreates();
             if (!recoveryBlocked) {
                 Set<ServerResourceLocator> blockedTransitions = recoverCommittedCoreTransitions();
@@ -1012,7 +267,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 recoverCommittedCoreTransitions();
             }
             if (!recoveryBlocked) {
-                migrateCoreCatalogBindings();
+
                 recoverCoreRevisionSkews();
                 reconcileProjectMetadataState();
                 if (!catalogSettlementPending) {
@@ -1023,12 +278,12 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             coreReadAuthorityReady = !catalogSettlementPending && !recoveryBlocked && establishCoreReadAuthority();
             publishDurability();
         } catch (Exception exception) {
-            closeQuietly(connection);
+            closeQuietly(storage);
             throw new IllegalStateException("Failed To Initialize Durable Resource Mutation Authority", exception);
         }
     }
 
-    public SqliteProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
+    public FileProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
                                                    ProtocolResourceAuthorizer authorizer,
                                                    CoreGraphResourceAuthority coreAuthority) {
         this(registry, serverId, databasePath, coreAuthority, authorizer, requireExplicitAuthorityEpoch());
@@ -1076,29 +331,29 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         requireCoreReadable();
         long epoch = authorityEpoch.current();
         if (networkCoreCache != null && networkCoreCache.epoch() == epoch
-            && networkCoreCache.connection() == connection && networkCoreCache.generation() == networkGeneration) {
+            && networkCoreCache.storage() == storage && networkCoreCache.generation() == networkGeneration) {
             return networkCoreCache.mutations();
         }
-        Connection boundConnection = connection;
+        AuthorityFile boundStorage = storage;
         long generation = networkGeneration;
         FlowResourceRegistry.NetworkCoreMutations mutations = new FlowResourceRegistry.NetworkCoreMutations() {
             @Override
             public void save(ServerResourceLocator resource, CoreGraphStorageBoundary.Decoded source) {
-                saveNetworkCore(resource, source, epoch, boundConnection, generation);
+                saveNetworkCore(resource, source, epoch, boundStorage, generation);
             }
 
             @Override
             public void delete(ServerResourceLocator resource) {
-                deleteNetworkCore(resource, epoch, boundConnection, generation);
+                deleteNetworkCore(resource, epoch, boundStorage, generation);
             }
         };
-        networkCoreCache = new NetworkCoreCache(epoch, boundConnection, generation, mutations);
+        networkCoreCache = new NetworkCoreCache(epoch, boundStorage, generation, mutations);
         return mutations;
     }
 
     private synchronized void saveNetworkCore(ServerResourceLocator resource, CoreGraphStorageBoundary.Decoded source,
-                                               long epoch, Connection boundConnection, long generation) {
-        requireNetworkCore(resource, epoch, boundConnection, generation);
+                                               long epoch, AuthorityFile boundStorage, long generation) {
+        requireNetworkCore(resource, epoch, boundStorage, generation);
         Objects.requireNonNull(source, "Shared Core graph is required");
         CoreState current = synchronizeCore(resource);
         if (current != null && !current.deleted()
@@ -1117,8 +372,8 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         mutateNetworkCore(resource, operation, revision, mutationId, payload.checksum(), epoch);
     }
 
-    private synchronized void deleteNetworkCore(ServerResourceLocator resource, long epoch, Connection boundConnection, long generation) {
-        requireNetworkCore(resource, epoch, boundConnection, generation);
+    private synchronized void deleteNetworkCore(ServerResourceLocator resource, long epoch, AuthorityFile boundStorage, long generation) {
+        requireNetworkCore(resource, epoch, boundStorage, generation);
         CoreState current = synchronizeCore(resource);
         if (current == null || current.deleted()) {
             return;
@@ -1128,11 +383,11 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         mutateNetworkCore(resource, operation, current.revision(), mutationId, null, epoch);
     }
 
-    private void requireNetworkCore(ServerResourceLocator resource, long epoch, Connection boundConnection, long generation) {
+    private void requireNetworkCore(ServerResourceLocator resource, long epoch, AuthorityFile boundStorage, long generation) {
         requireReadable();
         requireCoreReadable();
         if (mutationAdmissionClosed || !authorityEpoch.acceptsTyped(epoch)
-            || connection != boundConnection || networkGeneration != generation
+            || storage != boundStorage || networkGeneration != generation
             || resource == null || !serverId.equals(resource.serverId()) || !isCoreResource(resource)) {
             throw new IllegalStateException("Shared Core resource authority is unavailable or changed");
         }
@@ -1195,6 +450,9 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         }
         try {
             Command command = command(envelope, operation);
+            if (!command.copies().isEmpty() && !isCoreResource(command.responseResource())) {
+                return rejectUnsupported(ResourceOperationKind.DUPLICATE);
+            }
             if (command.presentation() != null && !aggregateCreateStorage.available(command.responseResource())) {
                 return unavailable(ProtocolRejectionCode.RESOURCE_DURABILITY_UNAVAILABLE,
                     "Aggregate resource create storage is unavailable");
@@ -1213,7 +471,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                     return unavailable(ProtocolRejectionCode.RESOURCE_MUTATION_PENDING,
                         "An earlier Core resource transition is awaiting delivery");
                 }
-            } catch (SQLException | RuntimeException exception) {
+            } catch (StorageFailure | RuntimeException exception) {
                 blockRecovery("Committed Core resource transition recovery failed: " + exception.getMessage());
                 return unavailable(ProtocolRejectionCode.RESOURCE_RECOVERY_BLOCKED,
                     "Resource mutation recovery is blocked");
@@ -1299,14 +557,21 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                     synchronize(projectMetadataResource());
                 }
                 State requestedState = isCoreResource(command.resource()) ? coreStateOrNull(command.resource()) : synchronize(command.resource());
-                State sourceState = command.source() == null ? null : synchronize(command.source());
+                State sourceState = command.source() == null ? null : resourceState(command.source());
                 State targetState = command.target() == null || command.target().equals(command.resource())
                     ? requestedState : isCoreResource(command.target()) ? coreStateOrNull(command.target())
                     : synchronize(command.target());
                 String preconditionHash = preconditionHash(command, requestedState, sourceState, targetState);
                 Command appliedCommand = normalizeAggregateCoreCreate(command, requestedState);
                 Outcome outcome = outcome(appliedCommand, requestedState, sourceState, targetState);
-                TemporaryLifecycleDiagnostics.event("sqlite_mutation_state", TemporaryLifecycleDiagnostics.start(),
+                if (appliedCommand.presentation() != null && "DUPLICATE".equals(appliedCommand.operationName())
+                    && outcome.status() == Status.PENDING) {
+                    appliedCommand = new Command(appliedCommand.operationName(), appliedCommand.resource(), appliedCommand.source(),
+                        appliedCommand.responseResource(), appliedCommand.mutationId(), appliedCommand.expectedRevision(),
+                        outcome.resultPayload(), outcome.resultHash(), appliedCommand.activationState(), appliedCommand.presentation(),
+                        appliedCommand.copies());
+                }
+                TemporaryLifecycleDiagnostics.event("resource_mutation_state", TemporaryLifecycleDiagnostics.start(),
                     TemporaryLifecycleDiagnostics.with(diagnosticIdentity, "operation", command.operationName(),
                         "storedState", requestedState == null ? "missing" : "present", "validated", true,
                         "outcome", outcome.status()));
@@ -1315,7 +580,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 }
                 if (outcome.status() != Status.PENDING) {
                     MutationRow terminal = insertTerminal(appliedCommand, clientId, requestFingerprint, preconditionHash, outcome);
-                    TemporaryLifecycleDiagnostics.event("sqlite_mutation_terminal", 0L,
+                    TemporaryLifecycleDiagnostics.event("resource_mutation_terminal", 0L,
                         TemporaryLifecycleDiagnostics.with(diagnosticIdentity, "operation", command.operationName(),
                             "outcome", terminal.status(), "receiptPersisted", true,
                             "responsePrepared", true, "resultRevision", terminal.resultRevision()));
@@ -1330,14 +595,14 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                         verifyPostApplyPrecondition(appliedCommand, pending);
                         MutationRow committed = commitAggregateApplied(pending, aggregate);
                         cacheProjectMetadataAfterCommit(aggregate.projectMetadata());
-                        TemporaryLifecycleDiagnostics.event("sqlite_mutation_commit", 0L,
+                        TemporaryLifecycleDiagnostics.event("resource_mutation_commit", 0L,
                             TemporaryLifecycleDiagnostics.with(diagnosticIdentity, "operation", command.operationName(),
                                 "outcome", "committed", "durableCommitted", true, "receiptPersisted", true,
                                 "responsePrepared", true, "resultRevision", committed.resultRevision()));
                         return storedResponse(envelope, command.kind(), committed);
                     } catch (AggregateResourceCreateStorage.PreCommitRejection rejection) {
                         MutationRow rejected = finishRejected(pending, rejection.errorCode(), rejection.getMessage());
-                        TemporaryLifecycleDiagnostics.event("sqlite_mutation_terminal", 0L,
+                        TemporaryLifecycleDiagnostics.event("resource_mutation_terminal", 0L,
                             TemporaryLifecycleDiagnostics.with(diagnosticIdentity, "operation", command.operationName(),
                                 "outcome", rejected.status(), "receiptPersisted", true,
                                 "responsePrepared", true, "resultRevision", rejected.resultRevision()));
@@ -1376,7 +641,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                         outcome.resultDeleted());
                     verifyPostApplyPrecondition(command, pending);
                     MutationRow committed = commitApplied(pending, after);
-                    TemporaryLifecycleDiagnostics.event("sqlite_mutation_commit", 0L,
+                    TemporaryLifecycleDiagnostics.event("resource_mutation_commit", 0L,
                         TemporaryLifecycleDiagnostics.with(diagnosticIdentity, "operation", command.operationName(),
                             "outcome", "committed", "durableCommitted", true, "receiptPersisted", true,
                             "responsePrepared", true, "resultRevision", committed.resultRevision()));
@@ -1429,7 +694,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             || !query.equals(ResourceAuthoringQuery.decode(body))
             || !serverId.equals(envelope.serverId()) || !authorityEpoch.acceptsTyped(envelope.authorityEpoch())
             || query.kind() != ResourceAuthoringQuery.Kind.RESOLVE && !ownsType(query.resource().type())
-            || persistenceState != PersistenceState.OPEN || connection == null
+            || persistenceState != PersistenceState.OPEN || storage == null
             || !authorizer.authorize(connectionInfo, session, envelope, new ResourceLoadRequest(query.resource()))) {
             throw new SecurityException("Resource authoring authority is unavailable");
         }
@@ -1467,7 +732,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                         ? "Durable mutation recovery or publication is pending. Reconnect and query this mutation again"
                         : row.errorMessage() == null ? "" : boundedAuthoringText(row.errorMessage()));
                 }
-            } catch (SQLException failure) {
+            } catch (StorageFailure failure) {
                 throw new IllegalStateException("The durable mutation receipt could not be read", failure);
             }
             return Map.copyOf(result);
@@ -1581,7 +846,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
 
     private MutationRow resolveUnadmitted(ConnectionInfo connectionInfo, Session session,
                                           ProtocolEnvelope<Map<String, Object>> envelope,
-                                          ResourceAuthoringQuery query, String actor) throws SQLException {
+                                          ResourceAuthoringQuery query, String actor) throws StorageFailure {
         ResourceAuthoringQuery.Resolution resolution = Objects.requireNonNull(query.resolution());
         if (!actor.equals(resolution.clientId()) || !serverId.equals(resolution.catalogKey().serverId())
             || !validProjectMetadataLocator(query.resource()) || resolution.source() != null
@@ -1591,9 +856,9 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             throw new SecurityException("Original mutation authority is unavailable");
         }
         String proof = CanonicalJson.canonicalize(query.body().values());
-        if (!connection.getAutoCommit()) throw new IllegalStateException("Mutation receipt transaction is already active");
+        if (!storage.idle()) throw new IllegalStateException("Mutation receipt transaction is already active");
         try {
-            connection.setAutoCommit(false);
+            storage.begin();
             MutationRow previous = mutation(query.mutationId());
             if (previous != null) {
                 if (!sameReplayActor(previous.actorId(), resolution.clientId())
@@ -1605,7 +870,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                         && (!resolution.fingerprint().canonicalText().equals(previous.fingerprint()) || !proof.equals(previous.preconditionHash()))) {
                     throw new SecurityException("Original mutation identity differs");
                 }
-                connection.commit();
+                storage.commit();
                 return previous;
             }
             if (mutationAdmissionClosed || recoveryBlocked || catalogSettlementPending || persistenceState != PersistenceState.OPEN
@@ -1625,13 +890,13 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 || !actor.equals(ProtocolRequestAuthority.trustedClientId(connectionInfo, session))) {
                 throw new IllegalStateException("Mutation receipt authority changed");
             }
-            connection.commit();
+            storage.commit();
             return rejected;
-        } catch (SQLException | RuntimeException failure) {
+        } catch (StorageFailure | RuntimeException failure) {
             rollback();
             throw failure;
         } finally {
-            resetAutoCommit();
+            endTransaction();
         }
     }
 
@@ -1680,12 +945,12 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
 
     @Override
     public synchronized boolean authoritativeReads() {
-        if (catalogSettlementPending || recoveryBlocked || persistenceState != PersistenceState.OPEN || connection == null) {
+        if (catalogSettlementPending || recoveryBlocked || persistenceState != PersistenceState.OPEN || storage == null) {
             return false;
         }
         try {
-            return !connection.isClosed() && connection.isValid(1);
-        } catch (SQLException exception) {
+            return !storage.isClosed() && storage.available();
+        } catch (StorageFailure exception) {
             return false;
         }
     }
@@ -1821,13 +1086,15 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         }
         invalidateNetworkCore();
         projectMetadataCache = null;
-        metadataState = null;
+
         corePublications.clear();
         coreValues.clear();
         coreValueBytes = 0L;
         genericPublications.clear();
         genericReceipts.clear();
-        if (connection == null) {
+        statePayloads.clear();
+        receiptPayloads.clear();
+        if (storage == null) {
             persistenceState = PersistenceState.CLOSED;
             publishDurability();
             return;
@@ -1839,8 +1106,8 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             failure = exception instanceof RuntimeException runtime ? runtime : new IllegalStateException(exception);
         }
         try {
-            connection.close();
-        } catch (SQLException exception) {
+            storage.close();
+        } catch (StorageFailure exception) {
             if (failure == null) {
                 failure = new IllegalStateException("Failed To Close Durable Resource Mutation Authority", exception);
             } else {
@@ -1858,18 +1125,15 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     }
 
     synchronized void flushPersistence() throws IOException {
-        requireConnection();
+        requireStorage();
         try {
-            if (!connection.getAutoCommit()) {
-                connection.commit();
+            if (!storage.idle()) {
+                throw new IOException("Resource mutation transaction is still active");
             }
-            try (Statement statement = connection.createStatement()) {
-                statement.execute("PRAGMA wal_checkpoint(FULL)");
-            }
+            AtomicFiles.force(databasePath);
             StorageSafety.forceDirectory(databasePath.getParent());
-        } catch (SQLException exception) {
-            rollback();
-            throw new IOException("Failed To Flush Resource Mutation Database", exception);
+        } catch (StorageFailure exception) {
+            throw new IOException("Failed To Flush Resource Mutation Authority", exception);
         }
     }
 
@@ -1912,7 +1176,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 if (recoveryBlocked) {
                     throw new IOException("Resource mutation recovery is blocked: " + recoveryReason);
                 }
-                migrateCoreCatalogBindings();
+
                 if (!catalogSettlementPending) {
                     migrateCompatibleCoreCatalogBindings();
                     evolveCoreCatalogBindings();
@@ -1920,14 +1184,14 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 recoverCoreRevisionSkews();
                 reconcileProjectMetadataState();
                 recoverCommittedCoreTransitions();
-                requireCompletedCoreCatalogRebindProof();
+
                 catalogRecoveryRequired = false;
-            } catch (SQLException | IOException | RuntimeException exception) {
+            } catch (StorageFailure | IOException | RuntimeException exception) {
                 throw new IOException("Resource mutation catalog recovery after rebind failed", exception);
             }
         }
         healthCheckPersistence();
-        requireCompletedCoreCatalogRebindProof();
+
         coreReadAuthorityReady = !catalogSettlementPending && establishCoreReadAuthority();
         if (!catalogSettlementPending && !coreReadAuthorityReady && coreAuthority.available()) {
             throw new IOException("Core resource authority is not ready");
@@ -1938,117 +1202,25 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
 
     synchronized void rebindPersistence(Path activeRoot) throws IOException {
         if (persistenceState != PersistenceState.QUIESCED) {
-            throw new IOException("Resource mutation authority must be quiesced before rebind");
+            throw new IOException("Resource Mutation Authority Must Be Paused Before Binding");
         }
-        Path candidateScope = MigrationPaths.requireDirectory(activeRoot, "activeRoot");
-        Path candidateDatabase = candidateScope.resolve(relativeDatabasePath).toAbsolutePath().normalize();
-        if (!candidateDatabase.startsWith(candidateScope) || candidateDatabase.equals(candidateScope)) {
-            throw new IOException("Resource mutation rebind escaped active root");
+        Path root = MigrationPaths.requireDirectory(activeRoot, "dataRoot");
+        if (!scopeRoot.equals(root)) {
+            throw new IOException("Resource Mutation Authority Uses A Fixed Data Folder");
         }
-        Path candidateParent = candidateDatabase.getParent();
-        if (candidateParent == null) {
-            throw new IOException("Resource mutation rebind has no database root");
-        }
-        MigrationPaths.requireDirectory(candidateParent, "resource mutation database root");
-        MigrationPaths.requireNoSymlinkTraversal(candidateScope, candidateDatabase);
-        requireRegularDatabase(candidateDatabase);
-
-        Connection previousConnection = connection;
-        invalidateNetworkCore();
-        projectMetadataCache = null;
-        metadataState = null;
-        corePublications.clear();
-        coreValues.clear();
-        coreValueBytes = 0L;
-        genericPublications.clear();
-        genericReceipts.clear();
-        Path previousDatabase = databasePath;
-        Path previousScope = activeScopeRoot;
-        boolean previousRecoveryBlocked = recoveryBlocked;
-        String previousRecoveryReason = recoveryReason;
-        boolean previousCatalogRecoveryRequired = catalogRecoveryRequired;
-        boolean previousCoreReadAuthorityReady = coreReadAuthorityReady;
-        Connection candidateConnection = null;
-        try {
-            candidateConnection = DriverManager.getConnection("jdbc:sqlite:" + candidateDatabase, new Properties());
-            connection = candidateConnection;
-            databasePath = candidateDatabase;
-            activeScopeRoot = candidateScope;
-            recoveryBlocked = false;
-            publishDurability();
-            recoveryReason = "";
-            configure();
-            migrate();
-            catalogRecoveryRequired = true;
-            coreReadAuthorityReady = false;
-            healthCheckPersistence();
-            previousConnection.close();
-        } catch (Exception exception) {
-            closeQuietly(candidateConnection);
-            connection = previousConnection;
-            databasePath = previousDatabase;
-            activeScopeRoot = previousScope;
-            recoveryBlocked = previousRecoveryBlocked;
-            publishDurability();
-            recoveryReason = previousRecoveryReason;
-            catalogRecoveryRequired = previousCatalogRecoveryRequired;
-            coreReadAuthorityReady = previousCoreReadAuthorityReady;
-            if (exception instanceof IOException ioException) {
-                throw ioException;
-            }
-            String reason = exception.getMessage() == null || exception.getMessage().isBlank()
-                ? exception.getClass().getSimpleName() : exception.getMessage();
-            throw new IOException("Failed To Rebind Resource Mutation Database: " + reason, exception);
-        }
+        healthCheckPersistence();
     }
 
     synchronized void healthCheckPersistence() throws IOException {
-        requireConnection();
-        Path parent = databasePath.getParent();
-        if (parent == null) {
-            throw new IOException("Resource mutation database has no parent");
-        }
-        MigrationPaths.requireDirectory(parent, "resource mutation database root");
+        requireStorage();
+        MigrationPaths.requireDirectory(databasePath.getParent(), "resource mutation authority root");
         MigrationPaths.requireNoSymlinkTraversal(activeScopeRoot, databasePath);
-        requireRegularDatabase(databasePath);
+        requireRegularFile(databasePath);
+        if (!Files.isRegularFile(databasePath, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Resource mutation authority file is missing");
+        }
         if (recoveryBlocked) {
             throw new IOException("Resource mutation recovery is blocked: " + recoveryReason);
-        }
-        try {
-            if (!connection.isValid(2)) {
-                throw new IOException("Resource mutation database connection is invalid");
-            }
-            try (PreparedStatement statement = connection.prepareStatement("SELECT value FROM resource_mutation_authority_meta WHERE key = 'schema'")) {
-                try (ResultSet result = statement.executeQuery()) {
-                    if (!result.next() || !SCHEMA.equals(result.getString(1))) {
-                        throw new IOException("Resource mutation database schema is invalid");
-                    }
-                }
-            }
-            try (Statement statement = connection.createStatement(); ResultSet result = statement.executeQuery("PRAGMA quick_check")) {
-                if (!result.next() || !"ok".equalsIgnoreCase(result.getString(1))) {
-                    throw new IOException("Resource mutation database integrity check failed");
-                }
-            }
-            if (persistenceState != PersistenceState.QUIESCED) {
-                requireCompletedCoreCatalogRebindProof();
-            }
-        } catch (SQLException exception) {
-            throw new IOException("Failed To Check Resource Mutation Database", exception);
-        }
-    }
-
-    private void requireCompletedCoreCatalogRebindProof() throws IOException {
-        if (!catalogRebindReportsAvailable(migrationReports)) {
-            return;
-        }
-        CoreCatalogBindingMigration migration = catalogMigration;
-        try {
-            if (coreAuthority.acceptsCatalogRebind(migration) && !completedCoreCatalogRebind(migration)) {
-                throw new IOException("Core catalog rebind is not complete");
-            }
-        } catch (SQLException exception) {
-            throw new IOException("Failed To Verify Core Catalog Rebind Proof", exception);
         }
     }
 
@@ -2060,16 +1232,16 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         return scopeRoot;
     }
 
-    private void requireConnection() throws IOException {
-        if (connection == null || persistenceState == PersistenceState.CLOSED) {
+    private void requireStorage() throws IOException {
+        if (storage == null || persistenceState == PersistenceState.CLOSED) {
             throw new IOException("Resource mutation authority is closed");
         }
         try {
-            if (connection.isClosed()) {
-                throw new IOException("Resource mutation database connection is closed");
+            if (!storage.available()) {
+                throw new IOException("Resource mutation authority storage is closed");
             }
-        } catch (SQLException exception) {
-            throw new IOException("Failed To Inspect Resource Mutation Database Connection", exception);
+        } catch (StorageFailure exception) {
+            throw new IOException("Failed To Inspect Resource Mutation Authority", exception);
         }
     }
 
@@ -2084,15 +1256,15 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             throw new IllegalStateException(persistenceState == PersistenceState.CLOSED
                 ? "Resource mutation authority is closed" : "Resource mutation authority is quiesced");
         }
-        if (connection == null) {
+        if (storage == null) {
             throw new IllegalStateException("Resource mutation authority is unavailable");
         }
         try {
-            if (connection.isClosed() || !connection.isValid(1)) {
-                throw new IllegalStateException("Resource mutation database connection is unavailable");
+            if (storage.isClosed() || !storage.available()) {
+                throw new IllegalStateException("Resource mutation authority storage is unavailable");
             }
-        } catch (SQLException exception) {
-            throw new IllegalStateException("Failed To Check Resource Mutation Database Connection", exception);
+        } catch (StorageFailure exception) {
+            throw new IllegalStateException("Failed To Check Resource Mutation Authority", exception);
         }
     }
 
@@ -2103,43 +1275,14 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     }
 
     private boolean establishCoreReadAuthority() throws IOException {
-        if (!coreAuthority.available()) {
-            return false;
-        }
-        CoreCatalogBindingMigration migration = catalogMigration;
-        if (!coreAuthority.acceptsCatalogRebind(migration)) {
-            return true;
-        }
-        if (catalogRebindReportsAvailable(migrationReports)) {
-            requireCompletedCoreCatalogRebindProof();
-            return true;
-        }
-        try {
-            try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT status FROM core_catalog_rebind_run WHERE migration_id = ?")) {
-                statement.setString(1, CoreCatalogBindingMigration.ID);
-                try (ResultSet result = statement.executeQuery()) {
-                    if (result.next()) {
-                        return false;
-                    }
-                }
-            }
-        } catch (SQLException exception) {
-            throw new IOException("Failed To Verify Core Read Authority", exception);
-        }
-        for (ServerResourceLocator resource : migration.resources(serverId)) {
-            CoreGraphResourceAuthority.CoreGraphResourceState state = coreAuthority.state(resource).orElse(null);
-            if (state != null && !state.deleted() && migration.eligible(resource, state.envelope())) {
-                return false;
-            }
-        }
-        return true;
+        requireStorage();
+        return coreAuthority.available();
     }
 
     public synchronized void settleCatalogBinding(CatalogBinding expected) {
         Objects.requireNonNull(expected, "Final catalog binding is required");
         try {
-            requireConnection();
+            requireStorage();
             if (recoveryBlocked || persistenceState != PersistenceState.OPEN
                 || !expected.equals(coreAuthority.activeCatalogBinding().orElse(null))) {
                 throw new IllegalStateException("Final catalog authority is unavailable or changed");
@@ -2157,17 +1300,15 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             if (recoveryBlocked) {
                 throw new IllegalStateException("Final catalog recovery is blocked");
             }
+            if (!storage.read().startupPending.isEmpty()) {
+                throw new IllegalStateException("Startup adoption publication is awaiting retry before catalog settlement");
+            }
             migrateCompatibleCoreCatalogBindings();
             evolveCoreCatalogBindings();
             Set<ServerResourceLocator> storedResources = new LinkedHashSet<>();
-            try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT resource FROM resource_mutation_state WHERE deleted = 0 AND core_payload_kind IS NOT NULL");
-                 ResultSet result = statement.executeQuery()) {
-                while (result.next()) {
-                    ServerResourceLocator resource = locator(result.getString("resource"));
-                    if (isCoreResource(resource)) {
-                        storedResources.add(resource);
-                    }
+            for (State state : storage.read().states.values()) {
+                if (!state.deleted() && state.corePayloadKind() != null && isCoreResource(state.resource())) {
+                    storedResources.add(state.resource());
                 }
             }
             for (String type : CORE_RESOURCE_TYPES.stream().sorted().toList()) {
@@ -2205,7 +1346,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             coreReadAuthorityReady = true;
             catalogSettlementPending = false;
             publishDurability();
-        } catch (SQLException | IOException failure) {
+        } catch (StorageFailure | IOException failure) {
             throw new IllegalStateException("Failed To Settle Final Core Catalog Authority", failure);
         }
     }
@@ -2218,421 +1359,407 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     private static Path requireDatabasePath(Path databasePath) {
         Path normalized = MigrationPaths.requirePath(databasePath, "databasePath");
         if (normalized.getFileName() == null || normalized.getParent() == null) {
-            throw new IllegalArgumentException("Resource mutation database path must have a parent and file name");
+            throw new IllegalArgumentException("Resource mutation authority path must have a parent and file name");
         }
-        return normalized;
+        String name = normalized.getFileName().toString();
+        if (!name.endsWith(".json")) {
+            for (Path legacy : List.of(normalized, normalized.resolveSibling(name + "-wal"), normalized.resolveSibling(name + "-shm"))) {
+                if (Files.exists(legacy, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IllegalStateException("Legacy resource mutation database requires explicit offline recovery. "
+                        + "Recover pending mutations and undelivered publications before opening the JSON authority. Existing files were preserved: " + legacy);
+                }
+            }
+        }
+        return name.endsWith(".json") ? normalized : normalized.resolveSibling(
+            name.endsWith(".db") ? name.substring(0, name.length() - 3) + ".json" : name + ".json");
     }
 
-    private static void requireRegularDatabase(Path databasePath) throws IOException {
+    private static void requireRegularFile(Path databasePath) throws IOException {
         if (Files.exists(databasePath, LinkOption.NOFOLLOW_LINKS)
             && (Files.isSymbolicLink(databasePath) || !Files.isRegularFile(databasePath, LinkOption.NOFOLLOW_LINKS))) {
-            throw new IOException("Resource mutation database must be a regular non-symbolic-link file: " + databasePath);
+            throw new IOException("Resource mutation authority must be a regular non-symbolic-link file: " + databasePath);
         }
     }
 
-    private static void closeQuietly(Connection connection) {
-        if (connection == null) {
+    private static void closeQuietly(AuthorityFile storage) {
+        if (storage == null) {
             return;
         }
         try {
-            connection.close();
-        } catch (SQLException ignored) {
+            storage.close();
+        } catch (StorageFailure ignored) {
         }
     }
 
-    private void configure() throws SQLException {
-        try (Statement statement = connection.createStatement()) {
-            statement.execute("PRAGMA foreign_keys = ON");
-            statement.execute("PRAGMA journal_mode = WAL");
-            statement.execute("PRAGMA synchronous = FULL");
-            statement.execute("PRAGMA busy_timeout = 5000");
+    private void reconcileStartupAdoptions(AssetTransactionCoordinator coordinator) throws IOException, StorageFailure {
+        if (coordinator == null) return;
+        long generation = coordinator.committedSequence();
+        long epoch = authorityEpoch.current();
+        List<StartupAdoption> proofs = coordinator.startupAdoptions();
+        Map<ServerResourceLocator, List<AdoptionStep>> chains = new LinkedHashMap<>();
+        long previousSequence = 0L;
+        for (StartupAdoption proof : proofs) {
+            if (proof.rootSequence() <= previousSequence || proof.rootSequence() > generation) {
+                throw new IOException("Startup adoption proof sequence is invalid");
+            }
+            previousSequence = proof.rootSequence();
+            for (Map.Entry<AssetTransactionCoordinator.AssetKey, AdoptionChange> entry : proof.assets().entrySet()) {
+                String type = entry.getKey().type();
+                if (!CORE_RESOURCE_TYPES.contains(type) && registry.get(type) == null) continue;
+                ServerResourceLocator resource = canonicalResource(new ServerResourceLocator(serverId,
+                    ContractRef.of(PROTOCOL_OWNER, new ResourceTypeId(type)), entry.getKey().id()));
+                chains.computeIfAbsent(resource, ignored -> new ArrayList<>())
+                    .add(new AdoptionStep(proof.rootSequence(), entry.getValue()));
+            }
         }
-    }
-
-    private void migrate() throws SQLException {
-        boolean autoCommit = connection.getAutoCommit();
+        Map<ServerResourceLocator, StartupPlan> plans = new LinkedHashMap<>();
+        Map<UUID, MutationRow> applied = new LinkedHashMap<>();
+        for (Map.Entry<ServerResourceLocator, List<AdoptionStep>> entry : chains.entrySet()) {
+            ServerResourceLocator resource = entry.getKey();
+            State before = state(resource);
+            State current = startupCurrent(resource, before);
+            if (current == null || sameResourceState(before, current)) continue;
+            List<AdoptionStep> chain = entry.getValue();
+            AdoptionStamp finalStamp = chain.getLast().change().after();
+            if (!matchesAdoption(current, finalStamp)) continue;
+            if (!isProjectMetadata(resource)) {
+                AssetTransactionCoordinator.CommittedAsset asset = coordinator.committedAsset(
+                    new AssetTransactionCoordinator.AssetKey(resource.resourceType().value(), resource.id())).orElse(null);
+                if (asset == null || !asset.state().equals(finalStamp.state()) || !asset.mutationId().equals(finalStamp.mutationId())) {
+                    throw new IOException("Startup adoption proof no longer matches the asset authority");
+                }
+            }
+            int start = chain.size() - 1;
+            while (start > 0 && !matchesAdoption(before, chain.get(start).change().before())
+                && chain.get(start - 1).change().after().equals(chain.get(start).change().before())) start--;
+            if (!matchesAdoption(before, chain.get(start).change().before())) {
+                MutationRow pending = startupAppliedPending(resource, before, chain.get(start).change().before());
+                if (pending == null && before != null) {
+                    throw new IOException("Startup adoption does not extend the saved protocol resource head: " + resource.canonicalText());
+                }
+                if (pending != null) applied.put(pending.mutationId(), pending);
+            }
+            for (int index = start + 1; index < chain.size(); index++) {
+                if (!chain.get(index - 1).change().after().equals(chain.get(index).change().before())) {
+                    throw new IOException("Startup adoption resource chain is incomplete");
+                }
+            }
+            CoreResourceMutationTransition transition = isCoreResource(resource)
+                ? startupCoreTransition(current) : null;
+            plans.put(resource, new StartupPlan(before, current, List.copyOf(chain.subList(start, chain.size())), transition));
+        }
+        if (coordinator.committedSequence() != generation || authorityEpoch.current() != epoch) {
+            throw new IOException("Startup adoption authority changed during admission");
+        }
+        if (plans.isEmpty()) return;
+        Map<UUID, AggregateReceipt> aggregateProofs = new LinkedHashMap<>();
+        for (MutationRow row : applied.values()) {
+            AssetTransactionCoordinator.MutationView receipt = coordinator.mutation(row.mutationId())
+                .orElseThrow(() -> new IOException("An applied pending mutation requires its original coordinator receipt"));
+            StartupPlan primary = plans.get(locator(row.responseResource()));
+            ServerResourceLocator resource = locator(row.responseResource());
+            AssetTransactionCoordinator.AssetKey key = new AssetTransactionCoordinator.AssetKey(resource.resourceType().value(), resource.id());
+            AssetTransactionCoordinator.ExpectedState original = receipt.result().states().get(key);
+            if (primary == null) {
+                AssetTransactionCoordinator.CommittedAsset current = coordinator.committedAsset(key).orElse(null);
+                if (current == null || !current.state().equals(original)
+                    || !row.mutationId().equals(current.mutationId().uuid().orElse(null))
+                    || !sameResourceState(startupPendingState(row), startupCurrent(resource, state(resource)))) {
+                    throw new IOException("Pending mutation application is not proven by the coordinator receipt");
+                }
+            } else if (!primary.chain().getFirst().change().before().state().equals(original)) {
+                throw new IOException("Pending mutation application is not proven by the coordinator receipt");
+            }
+            StartupPlan metadataProof = plans.get(projectMetadataResource());
+            if (metadataProof != null) {
+                AdoptionStamp stamp = metadataProof.chain().getFirst().change().before();
+                if (stamp.mutationId() != null && row.mutationId().equals(stamp.mutationId().uuid().orElse(null))) {
+                    CanonicalPayload<Map<String, Object>> originalMetadata = canonicalMutationPayload(projectMetadataResource(),
+                        payload(gson.fromJson(receipt.projectAfter().serializedJson(), Map.class)));
+                    if (!originalMetadata.checksum().canonicalText().equals(stamp.payloadHash())) {
+                        throw new IOException("Pending metadata outcome differs from its coordinator receipt");
+                    }
+                }
+            }
+            AggregateReceipt aggregate = aggregateReceipt(row.mutationId());
+            if (aggregate != null) {
+                StartupPlan metadata = plans.get(projectMetadataResource());
+                State actualMetadata = metadata == null ? startupCurrent(projectMetadataResource(), state(projectMetadataResource())) : null;
+                AdoptionStamp stamp = metadata == null ? null : metadata.chain().getFirst().change().before();
+                CanonicalPayload<Map<String, Object>> payload = canonicalMutationPayload(projectMetadataResource(),
+                    payload(gson.fromJson(receipt.projectAfter().serializedJson(), Map.class)));
+                long revision = stamp == null ? actualMetadata == null ? 0L : actualMetadata.revision() : stamp.state().revision();
+                UUID mutationId = stamp == null ? actualMetadata == null ? null : actualMetadata.mutationId()
+                    : stamp.mutationId() == null ? null : stamp.mutationId().uuid().orElse(null);
+                String hash = stamp == null ? actualMetadata == null ? null : actualMetadata.payloadHash() : stamp.payloadHash();
+                if (revision < 1L || !row.mutationId().equals(mutationId) || !payload.checksum().canonicalText().equals(hash)) {
+                    throw new IOException("Pending aggregate metadata application is not proven by startup adoption");
+                }
+                State originalMetadata = new State(projectMetadataResource(), revision, row.mutationId(), hash,
+                    false, canonicalInput(payload), ResourceActivationState.ACTIVE);
+                aggregateProofs.put(row.mutationId(), new AggregateReceipt(row.mutationId(), aggregate.presentation(),
+                    projectMetadataResource(), originalMetadata));
+            }
+        }
+        storage.begin();
         try {
-            connection.setAutoCommit(false);
-            try (Statement statement = connection.createStatement()) {
-                statement.execute("""
-                    CREATE TABLE IF NOT EXISTS resource_mutation_authority_meta(
-                        key TEXT PRIMARY KEY,
-                        value TEXT NOT NULL
-                    )
-                    """);
-                statement.execute("""
-                    CREATE TABLE IF NOT EXISTS resource_mutation_state(
-                        resource TEXT PRIMARY KEY,
-                        revision INTEGER NOT NULL,
-                        mutation_id TEXT NOT NULL,
-                        payload_hash TEXT NOT NULL,
-                        deleted INTEGER NOT NULL,
-                        payload TEXT,
-                        activation_state TEXT NOT NULL DEFAULT 'active',
-                        asset_hash TEXT,
-                        core_payload_hash TEXT,
-                        core_payload_kind TEXT,
-                        updated_at INTEGER NOT NULL
-                    )
-                    """);
-                statement.execute("""
-                    CREATE TABLE IF NOT EXISTS resource_mutation_receipt(
-                        mutation_id TEXT PRIMARY KEY,
-                        actor_id TEXT NOT NULL,
-                        fingerprint TEXT NOT NULL,
-                        operation TEXT NOT NULL,
-                        requested_resource TEXT NOT NULL,
-                        response_resource TEXT NOT NULL,
-                        source_resource TEXT,
-                        target_resource TEXT,
-                        expected_revision INTEGER NOT NULL,
-                        precondition_hash TEXT NOT NULL,
-                        status TEXT NOT NULL,
-                        result_revision INTEGER NOT NULL,
-                        result_mutation_id TEXT NOT NULL,
-                        result_hash TEXT NOT NULL,
-                        result_deleted INTEGER NOT NULL,
-                        result_payload TEXT,
-                        target_activation_state TEXT,
-                        result_activation_state TEXT,
-                        precondition_asset_hash TEXT,
-                        precondition_core_payload_hash TEXT,
-                        precondition_core_payload_kind TEXT,
-                        result_asset_hash TEXT,
-                        result_core_payload_hash TEXT,
-                        result_core_payload_kind TEXT,
-                        transition_envelope TEXT,
-                        transition_hash TEXT,
-                        transition_published INTEGER NOT NULL DEFAULT 0,
-                        generic_published INTEGER NOT NULL DEFAULT 1,
-                        sequence INTEGER NOT NULL,
-                        error_code TEXT NOT NULL,
-                        error_message TEXT NOT NULL,
-                        created_at INTEGER NOT NULL,
-                        updated_at INTEGER NOT NULL
-                    )
-                    """);
-                statement.execute("""
-                    CREATE TABLE IF NOT EXISTS resource_create_aggregate_receipt(
-                        mutation_id TEXT PRIMARY KEY,
-                        display_name TEXT NOT NULL,
-                        resource_path TEXT NOT NULL,
-                        sort_order INTEGER NOT NULL,
-                        metadata_resource TEXT NOT NULL,
-                        metadata_revision INTEGER,
-                        metadata_mutation_id TEXT,
-                        metadata_hash TEXT,
-                        metadata_payload TEXT,
-                        published INTEGER NOT NULL DEFAULT 0,
-                        FOREIGN KEY(mutation_id) REFERENCES resource_mutation_receipt(mutation_id)
-                    )
-                    """);
-                String previousSchema = schemaValue();
-                if (previousSchema != null && !SCHEMA.equals(previousSchema) && !PRE_PUBLICATION_SCHEMA.equals(previousSchema)
-                    && !PRE_EVOLUTION_SCHEMA.equals(previousSchema)
-                    && !PREVIOUS_SCHEMA.equals(previousSchema)
-                    && !LEGACY_SCHEMA.equals(previousSchema) && !OLDEST_SCHEMA.equals(previousSchema)
-                    && !ANCIENT_SCHEMA.equals(previousSchema) && !EARLIEST_SCHEMA.equals(previousSchema)
-                    && !FIRST_SCHEMA.equals(previousSchema)) {
-                    throw new SQLException("Unsupported resource mutation database schema: " + previousSchema);
-                }
-                ensureReceiptActorColumn(statement);
-                ensureStateActivationColumn(statement);
-                ensureReceiptActivationColumns(statement);
-                ensureStateCoreColumns(statement);
-                ensureReceiptCoreColumns(statement);
-                ensureTransitionPublicationColumn(statement);
-                ensureAggregatePublicationColumn(statement);
-                ensureGenericPublicationColumn(statement, previousSchema);
-                statement.execute("""
-                    CREATE TABLE IF NOT EXISTS core_catalog_rebind_run(
-                        migration_id TEXT PRIMARY KEY,
-                        manifest_hash TEXT NOT NULL,
-                        source_binding TEXT NOT NULL,
-                        target_binding TEXT NOT NULL,
-                        plan_hash TEXT NOT NULL,
-                        status TEXT NOT NULL,
-                        report_hash TEXT,
-                        created_at INTEGER NOT NULL,
-                        updated_at INTEGER NOT NULL
-                    )
-                    """);
-                statement.execute("""
-                    CREATE TABLE IF NOT EXISTS core_catalog_rebind_item(
-                        migration_id TEXT NOT NULL,
-                        resource TEXT NOT NULL,
-                        ordinal INTEGER NOT NULL,
-                        source_revision INTEGER NOT NULL,
-                        source_mutation_id TEXT NOT NULL,
-                        source_asset_hash TEXT NOT NULL,
-                        source_core_hash TEXT NOT NULL,
-                        source_payload_kind TEXT NOT NULL,
-                        source_envelope TEXT NOT NULL,
-                        mutation_id TEXT NOT NULL UNIQUE,
-                        status TEXT NOT NULL,
-                        diagnostic TEXT NOT NULL,
-                        result_revision INTEGER,
-                        result_asset_hash TEXT,
-                        PRIMARY KEY(migration_id, resource),
-                        FOREIGN KEY(migration_id) REFERENCES core_catalog_rebind_run(migration_id)
-                    )
-                    """);
-                statement.execute("""
-                    CREATE TABLE IF NOT EXISTS core_catalog_evolution_receipt(
-                        mutation_id TEXT PRIMARY KEY,
-                        registration_hash TEXT NOT NULL,
-                        source_envelope TEXT NOT NULL,
-                        target_binding TEXT NOT NULL,
-                        result_asset_hash TEXT NOT NULL,
-                        proof_hash TEXT NOT NULL,
-                        FOREIGN KEY(mutation_id) REFERENCES resource_mutation_receipt(mutation_id)
-                    )
-                    """);
-                statement.execute("""
-                    CREATE INDEX IF NOT EXISTS resource_mutation_transition_outbox
-                    ON resource_mutation_receipt(transition_published, status, sequence)
-                    """);
-                statement.execute("""
-                    CREATE INDEX IF NOT EXISTS resource_mutation_generic_outbox
-                    ON resource_mutation_receipt(generic_published, status, sequence)
-                    """);
-                if (!SCHEMA.equals(previousSchema) && !PRE_PUBLICATION_SCHEMA.equals(previousSchema)) {
-                    migrateActivationStateValues();
-                }
-                String actorMigration = SCHEMA.equals(previousSchema) || PRE_PUBLICATION_SCHEMA.equals(previousSchema)
-                    || PRE_EVOLUTION_SCHEMA.equals(previousSchema)
-                    || PREVIOUS_SCHEMA.equals(previousSchema)
-                    || LEGACY_SCHEMA.equals(previousSchema) || OLDEST_SCHEMA.equals(previousSchema)
-                    ? "UPDATE resource_mutation_receipt SET actor_id = ? WHERE actor_id IS NULL OR TRIM(actor_id) = ''"
-                    : "UPDATE resource_mutation_receipt SET actor_id = ?";
-                try (PreparedStatement update = connection.prepareStatement(actorMigration)) {
-                    update.setString(1, LEGACY_ACTOR);
-                    update.executeUpdate();
+            for (MutationRow row : List.copyOf(storage.read().pending)) {
+                boolean affected = mutationKeys(command(row)).stream().anyMatch(key -> plans.keySet().stream()
+                    .anyMatch(resource -> resource.resourceType().value().equals(key.type()) && resource.id().equals(key.id())));
+                if (!affected) continue;
+                if (applied.containsKey(row.mutationId())) {
+                    long sequence = Math.addExact(storage.read().mutationSequence, 1L);
+                    writeMutation(startupTerminal(row, Status.APPLIED, sequence, "", ""), true);
+                    AggregateReceipt aggregate = aggregateProofs.get(row.mutationId());
+                    if (aggregate != null) {
+                        writeAggregateReceipt(aggregate);
+                        if (!plans.containsKey(projectMetadataResource())) writeState(aggregate.metadata());
+                    }
+                    if (!plans.containsKey(locator(row.responseResource()))) writeState(startupPendingState(row));
+                    if (isCoreResource(locator(row.responseResource()))) {
+                        State original = startupPendingState(row);
+                        CoreState core = original.deleted() ? coreState(original)
+                            : coreState(coreBoundary.decodeText(row.resultPayload(), original.resource()));
+                        writeCoreTransitionOutbox(row.mutationId(), coreTransition(core, row.actorId()));
+                    } else {
+                        storage.update(candidate -> candidate.genericPending.add(row.mutationId()));
+                    }
+                } else {
+                    writeMutation(startupTerminal(row, Status.REJECTED, 0L,
+                        ProtocolRejectionCode.RESOURCE_REVISION_CONFLICT.legacyValue(),
+                        "Resource Changed At Startup. Reload Before Retrying"), true);
                 }
             }
-            migrateLegacyCustomContentPresentationPaths();
-            try (PreparedStatement schema = connection.prepareStatement(
-                "INSERT OR REPLACE INTO resource_mutation_authority_meta(key, value) VALUES('schema', ?)")) {
-                schema.setString(1, SCHEMA);
-                schema.executeUpdate();
+            for (Map.Entry<ServerResourceLocator, StartupPlan> entry : plans.entrySet()) {
+                StartupPlan plan = entry.getValue();
+                AuthorityState candidate = storage.read();
+                Set<UUID> covered = new LinkedHashSet<>();
+                StartupSettlement previous = candidate.startup.get(entry.getKey());
+                if (previous != null) covered.addAll(previous.covered());
+                for (MutationRow row : candidate.mutations.values()) {
+                    if (row.status() == Status.APPLIED && row.sequence() > 0L
+                        && entry.getKey().canonicalText().equals(row.responseResource())
+                        && row.resultRevision() <= plan.chain().getFirst().change().before().state().revision()) covered.add(row.mutationId());
+                }
+                long sequence = Math.addExact(candidate.mutationSequence, 1L);
+                CoreTransitionProof publication = plan.transition() == null ? null : new CoreTransitionProof(
+                    plan.transition().canonicalEnvelope(), plan.transition().checkpoint().canonicalEnvelopeHash().canonicalText(), false);
+                StartupSettlement settlement = new StartupSettlement(plan.before(), plan.after(), sequence,
+                    plan.chain().getLast().rootSequence(), Set.copyOf(covered), publication, false);
+                writeState(plan.after());
+                storage.update(value -> {
+                    value.startup.put(entry.getKey(), settlement);
+                    value.mutationSequence = sequence;
+                });
             }
-            connection.commit();
-        } catch (SQLException exception) {
+            if (coordinator.committedSequence() != generation || authorityEpoch.current() != epoch) {
+                throw new IOException("Startup adoption authority changed before commit");
+            }
+            storage.commit();
+        } catch (IOException | StorageFailure | RuntimeException failure) {
             rollback();
-            throw exception;
+            throw failure;
         } finally {
-            if (autoCommit) {
-                connection.setAutoCommit(true);
-            }
+            endTransaction();
         }
     }
 
-    private void ensureReceiptActorColumn(Statement statement) throws SQLException {
-        boolean present = false;
-        try (ResultSet columns = statement.executeQuery("PRAGMA table_info(resource_mutation_receipt)")) {
-            while (columns.next()) {
-                if ("actor_id".equalsIgnoreCase(columns.getString("name"))) {
-                    present = true;
-                    break;
+    private boolean matchesAdoption(State state, AdoptionStamp stamp) {
+        if (state == null) return stamp.state() instanceof AssetTransactionCoordinator.Missing;
+        return !(stamp.state() instanceof AssetTransactionCoordinator.Missing) && stamp.mutationId() != null
+            && state.revision() == stamp.state().revision() && state.mutationId().equals(stamp.mutationId().uuid().orElse(null))
+            && state.deleted() == (stamp.state() instanceof AssetTransactionCoordinator.Deleted)
+            && Objects.equals(isCoreResource(state.resource()) ? state.corePayloadHash() : state.payloadHash(), stamp.payloadHash());
+    }
+
+    private State startupCurrent(ServerResourceLocator resource, State previous) {
+        if (isCoreResource(resource)) {
+            CoreGraphResourceAuthority.CoreGraphResourceState current = coreAuthority.state(resource).orElse(null);
+            if (current == null) {
+                if (coordinator == null) return null;
+                AssetTransactionCoordinator.CommittedAsset asset = coordinator.committedAsset(
+                    new AssetTransactionCoordinator.AssetKey(resource.resourceType().value(), resource.id())).orElse(null);
+                if (asset == null || !(asset.state() instanceof AssetTransactionCoordinator.Deleted)) return null;
+                try {
+                    CoreGraphStorageBoundary.CoreGraphTombstone tombstone = coreBoundary.decodeTombstone(coordinator.evidenceAsset(
+                        new AssetTransactionCoordinator.AssetKey(resource.resourceType().value() + ".tombstone", resource.id())), resource);
+                    if (tombstone.revision() != asset.state().revision()
+                        || !tombstone.mutationId().equals(asset.mutationId().uuid().orElse(null))) {
+                        throw new IllegalStateException("Adopted Core tombstone differs from its coordinator stamp");
+                    }
+                    return startupDeleted(resource, tombstone.revision(), tombstone.mutationId(),
+                        tombstone.priorPayloadHash().canonicalText(), previous);
+                } catch (IOException failure) {
+                    throw new IllegalStateException("Adopted Core tombstone is unavailable", failure);
                 }
             }
+            if (!current.deleted()) return corePersistedState(coreState(current.envelope()));
+            return startupDeleted(resource, current.revision(), current.mutationId(), current.corePayloadChecksum().canonicalText(), previous);
         }
-        if (!present) {
-            statement.execute("ALTER TABLE resource_mutation_receipt ADD COLUMN actor_id TEXT NOT NULL DEFAULT '" + LEGACY_ACTOR + "'");
-        }
+        FlowResourceAdapter<Object> adapter = adapter(resource);
+        FlowResourceMutationStamp stamp = readStamp(resource, adapter);
+        if (stamp == null) return null;
+        if (stamp.deleted()) return new State(resource, stamp.revision(), stamp.mutationId(), stamp.payloadHash(), true, null, null);
+        Object value = adapter.get(resource.id());
+        if (value == null) throw new IllegalStateException("Adopted resource payload is unavailable");
+        CanonicalPayload<Map<String, Object>> payload = canonical(adapter.serialize(value));
+        verifyStamp(resource, stamp, stamp.revision(), stamp.mutationId(), payload.checksum(), false);
+        return new State(resource, stamp.revision(), stamp.mutationId(), stamp.payloadHash(), false, canonicalInput(payload),
+            activationState(payload.value(), ResourceActivationState.ACTIVE));
     }
 
-    private void ensureStateActivationColumn(Statement statement) throws SQLException {
-        if (!hasColumn(statement, "resource_mutation_state", "activation_state")) {
-            statement.execute("ALTER TABLE resource_mutation_state ADD COLUMN activation_state TEXT NOT NULL DEFAULT 'active'");
-        }
+    private State startupDeleted(ServerResourceLocator resource, long revision, UUID mutationId, String hash, State previous) {
+        return new State(resource, revision, mutationId, previous == null ? hash : previous.payloadHash(), true, null, null,
+            previous == null ? hash : previous.assetHash(), hash, previous == null
+                ? "function".equals(resource.resourceType().value()) ? "function-source" : "graph-document" : previous.corePayloadKind());
     }
 
-    private void ensureReceiptActivationColumns(Statement statement) throws SQLException {
-        if (!hasColumn(statement, "resource_mutation_receipt", "target_activation_state")) {
-            statement.execute("ALTER TABLE resource_mutation_receipt ADD COLUMN target_activation_state TEXT");
-        }
-        if (!hasColumn(statement, "resource_mutation_receipt", "result_activation_state")) {
-            statement.execute("ALTER TABLE resource_mutation_receipt ADD COLUMN result_activation_state TEXT");
-        }
-    }
-
-    private void ensureStateCoreColumns(Statement statement) throws SQLException {
-        if (!hasColumn(statement, "resource_mutation_state", "asset_hash")) {
-            statement.execute("ALTER TABLE resource_mutation_state ADD COLUMN asset_hash TEXT");
-        }
-        if (!hasColumn(statement, "resource_mutation_state", "core_payload_hash")) {
-            statement.execute("ALTER TABLE resource_mutation_state ADD COLUMN core_payload_hash TEXT");
-        }
-        if (!hasColumn(statement, "resource_mutation_state", "core_payload_kind")) {
-            statement.execute("ALTER TABLE resource_mutation_state ADD COLUMN core_payload_kind TEXT");
-        }
-    }
-
-    private void ensureReceiptCoreColumns(Statement statement) throws SQLException {
-        if (!hasColumn(statement, "resource_mutation_receipt", "precondition_asset_hash")) {
-            statement.execute("ALTER TABLE resource_mutation_receipt ADD COLUMN precondition_asset_hash TEXT");
-        }
-        if (!hasColumn(statement, "resource_mutation_receipt", "precondition_core_payload_hash")) {
-            statement.execute("ALTER TABLE resource_mutation_receipt ADD COLUMN precondition_core_payload_hash TEXT");
-        }
-        if (!hasColumn(statement, "resource_mutation_receipt", "precondition_core_payload_kind")) {
-            statement.execute("ALTER TABLE resource_mutation_receipt ADD COLUMN precondition_core_payload_kind TEXT");
-        }
-        if (!hasColumn(statement, "resource_mutation_receipt", "result_asset_hash")) {
-            statement.execute("ALTER TABLE resource_mutation_receipt ADD COLUMN result_asset_hash TEXT");
-        }
-        if (!hasColumn(statement, "resource_mutation_receipt", "result_core_payload_hash")) {
-            statement.execute("ALTER TABLE resource_mutation_receipt ADD COLUMN result_core_payload_hash TEXT");
-        }
-        if (!hasColumn(statement, "resource_mutation_receipt", "result_core_payload_kind")) {
-            statement.execute("ALTER TABLE resource_mutation_receipt ADD COLUMN result_core_payload_kind TEXT");
-        }
-    }
-
-    private void ensureTransitionPublicationColumn(Statement statement) throws SQLException {
-        boolean migrated = false;
-        if (!hasColumn(statement, "resource_mutation_receipt", "transition_envelope")) {
-            statement.execute("ALTER TABLE resource_mutation_receipt ADD COLUMN transition_envelope TEXT");
-            migrated = true;
-        }
-        if (!hasColumn(statement, "resource_mutation_receipt", "transition_hash")) {
-            statement.execute("ALTER TABLE resource_mutation_receipt ADD COLUMN transition_hash TEXT");
-            migrated = true;
-        }
-        if (!hasColumn(statement, "resource_mutation_receipt", "transition_published")) {
-            statement.execute("ALTER TABLE resource_mutation_receipt ADD COLUMN transition_published INTEGER NOT NULL DEFAULT 0");
-            migrated = true;
-        }
-        if (migrated) {
-            statement.execute("UPDATE resource_mutation_receipt SET transition_published = 1 WHERE status = 'APPLIED'");
-        }
-    }
-
-    private void ensureAggregatePublicationColumn(Statement statement) throws SQLException {
-        if (!hasColumn(statement, "resource_create_aggregate_receipt", "published")) {
-            statement.execute("ALTER TABLE resource_create_aggregate_receipt ADD COLUMN published INTEGER NOT NULL DEFAULT 0");
-        }
-    }
-
-    private void ensureGenericPublicationColumn(Statement statement, String previousSchema) throws SQLException {
-        if (SCHEMA.equals(previousSchema)) {
-            if (!hasColumn(statement, "resource_mutation_receipt", "generic_published")) {
-                throw new SQLException("Resource publication schema is incomplete");
+    private MutationRow startupAppliedPending(ServerResourceLocator resource, State before, AdoptionStamp stamp) throws StorageFailure {
+        for (MutationRow row : storage.read().pending) {
+            if (isProjectMetadata(resource) && stamp.mutationId() != null
+                && row.mutationId().equals(stamp.mutationId().uuid().orElse(null))
+                && startupBaseline(row, state(locator(row.responseResource())))
+                && (before == null ? stamp.state().revision() >= 1L : stamp.state().revision() == Math.addExact(before.revision(), 1L))) {
+                return row;
             }
-            return;
+            if (!resource.canonicalText().equals(row.responseResource()) || !startupBaseline(row, before)) continue;
+            State result = startupPendingState(row);
+            if (matchesAdoption(result, stamp)) return row;
         }
-        if (!hasColumn(statement, "resource_mutation_receipt", "generic_published")) {
-            statement.execute("ALTER TABLE resource_mutation_receipt ADD COLUMN generic_published INTEGER NOT NULL DEFAULT 1");
-        }
-        statement.execute("UPDATE resource_mutation_receipt SET generic_published = 1");
+        return null;
     }
 
-    private boolean hasColumn(Statement statement, String table, String column) throws SQLException {
-        try (ResultSet columns = statement.executeQuery("PRAGMA table_info(" + table + ")")) {
-            while (columns.next()) {
-                if (column.equalsIgnoreCase(columns.getString("name"))) {
-                    return true;
-                }
-            }
+    private boolean startupBaseline(MutationRow row, State before) {
+        if ("CREATE".equals(row.operation())) return (before == null || before.deleted()) && row.expectedRevision() == 0L
+            && Objects.equals(row.preconditionHash(), currentHash(before));
+        if ("DUPLICATE".equals(row.operation())) {
+            State source = row.sourceResource() == null ? null : state(locator(row.sourceResource()));
+            return before == null && source != null && !source.deleted() && source.revision() == row.expectedRevision()
+                && Objects.equals(source.payloadHash(), row.preconditionHash());
         }
-        return false;
+        return before != null && !before.deleted() && before.revision() == row.expectedRevision()
+            && Objects.equals(before.payloadHash(), row.preconditionHash())
+            && (!isCoreResource(before.resource()) || Objects.equals(before.assetHash(), row.preconditionAssetHash())
+                && Objects.equals(before.corePayloadHash(), row.preconditionCorePayloadHash())
+                && Objects.equals(before.corePayloadKind(), row.preconditionCorePayloadKind()));
     }
 
-    private void migrateActivationStateValues() throws SQLException {
-        try (PreparedStatement read = connection.prepareStatement(
-            "SELECT resource, deleted, payload, activation_state FROM resource_mutation_state WHERE deleted = 0 AND payload IS NOT NULL");
-             ResultSet result = read.executeQuery();
-             PreparedStatement update = connection.prepareStatement(
-                 "UPDATE resource_mutation_state SET activation_state = ? WHERE resource = ?")) {
-            while (result.next()) {
-                String migratedState = activationState(result.getString("payload"), ResourceActivationState.ACTIVE).wireName();
-                if (migratedState.equalsIgnoreCase(result.getString("activation_state"))) {
-                    continue;
+    private State startupPendingState(MutationRow row) {
+        ServerResourceLocator resource = locator(row.responseResource());
+        State result = new State(resource, row.resultRevision(), UUID.fromString(row.resultMutationId()), row.resultHash(),
+            row.resultDeleted(), isCoreResource(resource) ? null : row.resultPayload(), row.resultActivationState(),
+            row.resultAssetHash(), row.resultCorePayloadHash(), row.resultCorePayloadKind());
+        if (!row.resultDeleted()) {
+            if (isCoreResource(resource)) {
+                State decoded = corePersistedState(coreState(coreBoundary.decodeText(row.resultPayload(), resource)));
+                if (row.resultAssetHash() == null && aggregateReceipt(row.mutationId()) != null) {
+                    if (!matchesOutcome(decoded, row)) throw new IllegalStateException("Pending aggregate Core adoption result differs from its receipt");
+                    return decoded;
                 }
-                update.setString(1, migratedState);
-                update.setString(2, result.getString("resource"));
-                update.addBatch();
+                if (!sameCoreState(result, decoded)) throw new IllegalStateException("Pending Core adoption result differs from its receipt");
+            } else statePayload(result);
+        }
+        return result;
+    }
+
+    private MutationRow startupTerminal(MutationRow row, Status status, long sequence, String code, String message) {
+        State result = status == Status.APPLIED ? startupPendingState(row) : null;
+        return new MutationRow(row.mutationId(), row.actorId(), row.fingerprint(), row.operation(), row.requestedResource(),
+            row.responseResource(), row.sourceResource(), row.targetResource(), row.targetActivationState(), row.expectedRevision(),
+            row.preconditionHash(), status, row.resultRevision(), row.resultMutationId(), row.resultHash(), row.resultDeleted(),
+            row.resultActivationState(), row.resultPayload(), sequence, code, message, row.createdAt(), Instant.now().toEpochMilli(),
+            row.preconditionAssetHash(), row.preconditionCorePayloadHash(), row.preconditionCorePayloadKind(),
+            result == null ? row.resultAssetHash() : result.assetHash(), result == null ? row.resultCorePayloadHash() : result.corePayloadHash(), result == null ? row.resultCorePayloadKind() : result.corePayloadKind());
+    }
+
+    private CoreResourceMutationTransition startupCoreTransition(State state) {
+        return startupCoreTransition(state, STARTUP_ACTOR);
+    }
+
+    private CoreResourceMutationTransition startupCoreTransition(State state, String actor) {
+        if (state.deleted()) return coreTransition(coreState(state), actor);
+        CoreState current = coreState(coreBoundary.decodeText(state.payload() == null
+            ? new String(coreBoundary.encode(coreAuthority.load(state.resource()).orElseThrow()), StandardCharsets.UTF_8)
+            : state.payload(), state.resource()));
+        if (!sameCoreState(state, corePersistedState(current))) {
+            throw new IllegalStateException("Adopted Core publication differs from its committed state");
+        }
+        return coreTransition(current, actor);
+    }
+
+    private boolean recoverStartupPublications() throws StorageFailure {
+        for (StartupSettlement settlement : List.copyOf(storage.read().startupPending.values())) {
+            if (!publishStartup(settlement)) return false;
+        }
+        return true;
+    }
+
+    private boolean publishStartup(StartupSettlement settlement) {
+        try {
+            State after = settlement.after();
+            State current = state(after.resource());
+            if (!sameResourceState(after, current)) throw new IllegalStateException("Adopted publication has no current authoritative head");
+            long epoch = authorityEpoch.current();
+            State verified = startupCurrent(after.resource(), after);
+            if (!sameResourceState(after, verified)) throw new IllegalStateException("Adopted publication no longer matches live authority");
+            CoreTransitionProof proof = settlement.transition();
+            if (proof == null) publishGenericState(after);
+            else {
+                CoreResourceMutationTransition transition = new CoreResourceMutationTransition(after.resource(), after.revision(),
+                    after.mutationId(), after.deleted(), after.activationState(), STARTUP_ACTOR, proof.envelope());
+                if (!transition.checkpoint().canonicalEnvelopeHash().canonicalText().equals(proof.hash())) {
+                    throw new IllegalStateException("Adopted Core publication proof is invalid");
+                }
+                CoreResourceMutationBus.Publication result = registry.publishCommittedCoreMutation(transition);
+                if (result != CoreResourceMutationBus.Publication.PUBLISHED && result != CoreResourceMutationBus.Publication.REPLAY) return false;
             }
-            update.executeBatch();
+            if (!isProjectMetadata(after.resource()) && adapter(projectMetadataResource()) != null) {
+                State metadata = state(projectMetadataResource());
+                if (metadata != null) publishGenericState(metadata);
+            }
+            if (epoch != authorityEpoch.current() || !sameResourceState(after, state(after.resource()))) {
+                throw new IllegalStateException("Adopted publication authority changed");
+            }
+            storage.update(candidate -> candidate.startup.put(after.resource(), new StartupSettlement(settlement.before(), after,
+                settlement.sequence(), settlement.rootSequence(), settlement.covered(), proof == null ? null
+                    : new CoreTransitionProof(null, proof.hash(), true), true)));
+            return true;
+        } catch (RuntimeException | StorageFailure failure) {
+            Log.warn("Startup adoption publication is awaiting retry: " + failure.getMessage());
+            return false;
         }
     }
 
-    private void migrateLegacyCustomContentPresentationPaths() throws SQLException {
-        List<MutationRow> pending = new ArrayList<>();
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT r.* FROM resource_mutation_receipt r
-            JOIN resource_create_aggregate_receipt a ON a.mutation_id = r.mutation_id
-            WHERE r.status = 'PENDING' AND r.operation = 'CREATE' AND a.metadata_revision IS NULL
-            ORDER BY r.created_at, r.mutation_id
-            """); ResultSet result = statement.executeQuery()) {
-            while (result.next()) {
-                pending.add(readMutation(result));
-            }
-        }
-        try (PreparedStatement presentationUpdate = connection.prepareStatement("""
-                 UPDATE resource_create_aggregate_receipt SET resource_path = ?
-                 WHERE mutation_id = ? AND resource_path = ? AND metadata_revision IS NULL
-                 """);
-             PreparedStatement fingerprintUpdate = connection.prepareStatement("""
-                 UPDATE resource_mutation_receipt SET fingerprint = ?
-                 WHERE mutation_id = ? AND status = 'PENDING' AND fingerprint = ?
-                 """)) {
-            for (MutationRow row : pending) {
-                Command command = command(row);
-                ResourcePresentationIntent migrated = canonicalCreatePresentation(command.responseResource(),
-                    command.presentation());
-                if (migrated == null || migrated.equals(command.presentation())) {
-                    continue;
-                }
-                String originalFingerprint = fingerprint(command, row.actorId());
-                Command migratedCommand = new Command(command.operationName(), command.resource(), command.source(),
-                    command.responseResource(), command.mutationId(), command.expectedRevision(), command.payload(),
-                    command.payloadHash(), command.activationState(), migrated);
-                String migratedFingerprint = fingerprint(migratedCommand, row.actorId());
-                if (!originalFingerprint.equals(row.fingerprint()) && !migratedFingerprint.equals(row.fingerprint())) {
-                    throw new SQLException("Legacy custom content presentation receipt fingerprint is invalid: "
-                        + row.mutationId());
-                }
-                presentationUpdate.setString(1, migrated.path());
-                presentationUpdate.setString(2, row.mutationId().toString());
-                presentationUpdate.setString(3, command.presentation().path());
-                if (presentationUpdate.executeUpdate() != 1) {
-                    throw new SQLException("Legacy custom content presentation receipt was not migrated: "
-                        + row.mutationId());
-                }
-                fingerprintUpdate.setString(1, migratedFingerprint);
-                fingerprintUpdate.setString(2, row.mutationId().toString());
-                fingerprintUpdate.setString(3, row.fingerprint());
-                if (fingerprintUpdate.executeUpdate() != 1) {
-                    throw new SQLException("Legacy custom content mutation fingerprint was not migrated: "
-                        + row.mutationId());
-                }
-            }
+    private boolean startupSettled(UUID mutationId) throws StorageFailure {
+        return storage.read().settledStartup.contains(mutationId);
+    }
+
+    private boolean startupCoreSource(CoreState state) {
+        if (state == null) return false;
+        try {
+            StartupSettlement settlement = storage.read().startup.get(state.resource());
+            return settlement != null && sameCoreState(corePersistedState(state), settlement.after());
+        } catch (StorageFailure failure) {
+            throw new IllegalStateException("Startup adoption source is unavailable", failure);
         }
     }
 
-    private String schemaValue() throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(
-            "SELECT value FROM resource_mutation_authority_meta WHERE key = 'schema'")) {
-            try (ResultSet result = statement.executeQuery()) {
-                return result.next() ? result.getString(1) : null;
-            }
-        }
+    private record AdoptionStep(long rootSequence, AdoptionChange change) {
     }
 
-    private void recoverPending(Set<ServerResourceLocator> blockedTransitions) throws SQLException {
+    private record StartupPlan(State before, State after, List<AdoptionStep> chain, CoreResourceMutationTransition transition) {
+    }
+
+    private record StartupSettlement(State before, State after, long sequence, long rootSequence,
+                                     Set<UUID> covered, CoreTransitionProof transition, boolean published) {
+    }
+
+    private void recoverPending(Set<ServerResourceLocator> blockedTransitions) throws StorageFailure {
         if (recoveryBlocked) {
             return;
         }
         long started = TemporaryLifecycleDiagnostics.start();
-        List<MutationRow> pending = new ArrayList<>();
-        try (PreparedStatement statement = connection.prepareStatement("SELECT * FROM resource_mutation_receipt WHERE status = 'PENDING' ORDER BY rowid");
-             ResultSet result = statement.executeQuery()) {
-            while (result.next()) {
-                pending.add(readMutation(result));
-            }
-        }
+        List<MutationRow> pending = storage.read().pending;
         int recovered = 0;
         int skipped = 0;
         for (MutationRow row : pending) {
@@ -2712,63 +1839,8 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         }
     }
 
-    private void migrateCoreCatalogBindings() throws SQLException, IOException {
-        if (!coreAuthority.available() || recoveryBlocked || !catalogRebindReportsAvailable(migrationReports)) {
-            return;
-        }
-        CoreCatalogBindingMigration migration = catalogMigration;
-        if (!coreAuthority.acceptsCatalogRebind(migration) || completedCoreCatalogRebind(migration)) {
-            return;
-        }
-        List<CoreCatalogRebindItem> items = loadCoreCatalogRebindItems();
-        if (items.isEmpty()) {
-            items = planCoreCatalogRebind(migration);
-            persistCoreCatalogRebindPlan(migration, items);
-        } else {
-            requireCoreCatalogRebindRun(migration, items);
-        }
-        for (CoreCatalogRebindItem item : items) {
-            if (!"PLANNED".equals(item.status())) {
-                continue;
-            }
-            MutationRow receipt = mutation(item.mutationId());
-            if (receipt != null) {
-                if (receipt.status() != Status.APPLIED || !CoreCatalogBindingMigration.ACTOR.equals(receipt.actorId())) {
-                    blockCoreCatalogRebind("Frozen incident receipt is not the expected applied migration receipt");
-                    throw new IllegalStateException("Core catalog rebind receipt is not durably applied: " + item.resource());
-                }
-                markCoreCatalogRebindApplied(item, receipt);
-                continue;
-            }
-            CoreGraphStorageBoundary.Decoded source = coreBoundary.decodeText(item.sourceEnvelope(), item.resource());
-            CoreState before = synchronizeCore(item.resource());
-            requireCoreCatalogRebindSource(item, source, before, migration);
-            CoreGraphStorageBoundary.Decoded candidate = migration.project(source, item.mutationId());
-            coreAuthority.validateCatalogBinding(item.resource(), candidate);
-            Map<String, Object> payload = corePayload(candidate);
-            ContentHash payloadHash = payloadCodec.canonicalize(payload).checksum();
-            Command command = new Command("SAVE", item.resource(), null, item.resource(), item.mutationId(),
-                source.envelope().assetRevision(), payload, payloadHash,
-                source.envelope().assetActivationState(), null);
-            CoreOutcome outcome = corePending(command, before, coreState(candidate));
-            String fingerprint = coreCatalogRebindFingerprint(migration, item);
-            MutationRow pending = insertCorePending(command, CoreCatalogBindingMigration.ACTOR, fingerprint, outcome);
-            CoreGraphResourceAuthority.CoreCatalogRebindResult rebound = coreAuthority.rebindCatalog(item.resource(),
-                new CoreGraphResourceAuthority.CoreCatalogRebindSource(source), item.mutationId(), migration)
-                .orElseThrow(() -> new IllegalStateException("Core catalog rebind source changed: " + item.resource()));
-            CoreState after = coreState(rebound.rebound());
-            verifyCorePostApply(command, outcome, after);
-            MutationRow committed = commitCoreApplied(pending, after);
-            markCoreCatalogRebindApplied(item, committed);
-        }
-        completeCoreCatalogRebind(migration, loadCoreCatalogRebindItems());
-    }
-
-    static boolean catalogRebindReportsAvailable(MigrationReportsPersistenceParticipant reports) {
-        return reports != null && reports.isAdmitted();
-    }
-
-    private void migrateCompatibleCoreCatalogBindings() throws SQLException {
+    private void migrateCompatibleCoreCatalogBindings() throws StorageFailure {
+        if (!storage.read().startupPending.isEmpty()) return;
         if (!coreAuthority.available() || recoveryBlocked) {
             return;
         }
@@ -2888,7 +1960,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     }
 
     public static final class CatalogProjection implements CoreGraphResourceAuthority.CatalogProjection, AutoCloseable {
-        private final SqliteProtocolResourceMutationAuthority owner;
+        private final FileProtocolResourceMutationAuthority owner;
         private final ServerResourceLocator resource;
         private final UUID mutationId;
         private final long expectedRevision;
@@ -2899,7 +1971,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         private final String candidate;
         private volatile boolean open = true;
 
-        private CatalogProjection(SqliteProtocolResourceMutationAuthority owner,
+        private CatalogProjection(FileProtocolResourceMutationAuthority owner,
                 CoreGraphStorageBoundary.Decoded source, CoreGraphStorageBoundary.Decoded candidate) {
             this.owner = owner;
             this.resource = CoreCatalogCompatibilityRebind.graph(candidate).resource();
@@ -2915,7 +1987,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         @Override
         public void requireCurrent(CoreGraphResourceAuthority authority, ServerResourceLocator resource,
                 CoreGraphStorageBoundary.Decoded candidate, UUID mutationId, long expectedRevision, ContentHash checksum) {
-            if (!open || authority != owner.coreAuthority || owner.connection == null || owner.recoveryBlocked
+            if (!open || authority != owner.coreAuthority || owner.storage == null || owner.recoveryBlocked
                 || owner.persistenceState != PersistenceState.OPEN || owner.mutationAdmissionClosed
                 || epoch != owner.authorityEpoch.current() || !this.resource.equals(resource)
                 || !this.mutationId.equals(mutationId) || this.expectedRevision != expectedRevision
@@ -2981,7 +2053,8 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         }
     }
 
-    private void evolveCoreCatalogBindings() throws SQLException {
+    private void evolveCoreCatalogBindings() throws StorageFailure {
+        if (!storage.read().startupPending.isEmpty()) return;
         if (!coreAuthority.available() || recoveryBlocked) {
             return;
         }
@@ -3065,14 +2138,14 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             rejected.resultAssetHash(), rejected.resultCorePayloadHash(), rejected.resultCorePayloadKind());
         verifyEvolutionReceipt(pending, true);
         try {
-            connection.setAutoCommit(false);
+            storage.begin();
             writeMutation(pending, true);
-            connection.commit();
-        } catch (SQLException | RuntimeException failure) {
+            storage.commit();
+        } catch (StorageFailure | RuntimeException failure) {
             rollback();
             throw new IllegalStateException("Failed To Reopen A Proven Core Catalog Evolution", failure);
         } finally {
-            resetAutoCommit();
+            endTransaction();
         }
     }
 
@@ -3091,27 +2164,21 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         String evidenceHash = evolutionEvidenceHash(command.mutationId(), registrationHash, envelope,
             target.canonicalText(), resultHash);
         try {
-            connection.setAutoCommit(false);
+            storage.begin();
             MutationRow pending = insertCorePending(command, actor, fingerprint, outcome);
-            try (PreparedStatement statement = connection.prepareStatement("""
-                INSERT INTO core_catalog_evolution_receipt(mutation_id, registration_hash, source_envelope,
-                    target_binding, result_asset_hash, proof_hash) VALUES(?, ?, ?, ?, ?, ?)
-                """)) {
-                statement.setString(1, command.mutationId().toString());
-                statement.setString(2, registrationHash);
-                statement.setString(3, envelope);
-                statement.setString(4, target.canonicalText());
-                statement.setString(5, resultHash);
-                statement.setString(6, evidenceHash);
-                statement.executeUpdate();
-            }
-            connection.commit();
+            storage.update(candidateState -> {
+                if (candidateState.evolutions.putIfAbsent(command.mutationId(), new EvolutionReceipt(registrationHash,
+                    envelope, target.canonicalText(), resultHash, evidenceHash)) != null) {
+                    throw new IllegalStateException("Core catalog evolution proof already exists");
+                }
+            });
+            storage.commit();
             return pending;
-        } catch (SQLException | RuntimeException failure) {
+        } catch (StorageFailure | RuntimeException failure) {
             rollback();
             throw new IllegalStateException("Failed To Persist Core Catalog Evolution Proof", failure);
         } finally {
-            resetAutoCommit();
+            endTransaction();
         }
     }
 
@@ -3123,9 +2190,46 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             }
             return null;
         }
+        String stamp = !requireActive && row.status() == Status.APPLIED ? evolutionProofStamp(row, evidence) : null;
+        if (stamp != null && stamp.equals(settledEvolutionProofs.get(row.mutationId()))) {
+            return evidence;
+        }
+        proveEvolutionReceipt(row, evidence, requireActive);
+        if (stamp != null) {
+            settledEvolutionProofs.put(row.mutationId(), stamp);
+            unsavedEvolutionProofs.put(row.mutationId(), stamp);
+        }
+        return evidence;
+    }
+
+    private String evolutionProofStamp(MutationRow row, EvolutionReceipt evidence) {
+        if (!evolutionEvidenceHash(row.mutationId(), evidence.registrationHash(), evidence.sourceEnvelope(),
+            evidence.targetBinding(), evidence.resultAssetHash()).equals(evidence.proofHash())) {
+            return null;
+        }
+        return StorageSafety.sha256(String.join("\n", EVOLUTION_PROOF_VERSION, evidence.proofHash(), row.fingerprint(),
+            row.requestedResource(), row.responseResource(), row.preconditionHash(), row.resultHash(), row.resultAssetHash(),
+            row.resultCorePayloadHash(), Long.toString(row.expectedRevision()), Long.toString(row.sequence()),
+            Long.toString(row.resultRevision())));
+    }
+
+    private void loadSettledEvolutionProofs() throws StorageFailure {
+        if (!settledEvolutionProofsLoaded) {
+            settledEvolutionProofs.putAll(storage.read().proofs);
+            settledEvolutionProofsLoaded = true;
+        }
+    }
+
+    private void saveSettledEvolutionProofs() throws StorageFailure {
+        if (unsavedEvolutionProofs.isEmpty() || !storage.idle()) return;
+        storage.update(candidate -> candidate.proofs.putAll(unsavedEvolutionProofs));
+        unsavedEvolutionProofs.clear();
+    }
+
+    private void proveEvolutionReceipt(MutationRow row, EvolutionReceipt evidence, boolean requireActive) {
         if (CoreCatalogCompatibilityRebind.registered(evidence.registrationHash())) {
             verifyCompatibleCatalogProjection(row, evidence, requireActive, new LinkedHashSet<>());
-            return evidence;
+            return;
         }
         CoreCatalogEvolution evolution = CoreCatalogEvolution.registered(evidence.registrationHash());
         ServerResourceLocator resource = locator(row.responseResource());
@@ -3178,7 +2282,6 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             }
             coreAuthority.validateCatalogBinding(resource, projected);
         }
-        return evidence;
     }
 
     private CoreGraphStorageBoundary.Decoded verifyCompatibleCatalogProjection(MutationRow row, EvolutionReceipt evidence,
@@ -3309,62 +2412,44 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     }
 
     private MutationRow compatibleCatalogHead(ServerResourceLocator resource, long sequence) {
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT * FROM resource_mutation_receipt WHERE response_resource = ? AND status = 'APPLIED'
-                AND sequence > 0 AND sequence < ? ORDER BY sequence DESC LIMIT 1
-            """)) {
-            statement.setString(1, resource.canonicalText());
-            statement.setLong(2, sequence);
-            try (ResultSet result = statement.executeQuery()) {
-                return result.next() ? readMutation(result) : null;
-            }
-        } catch (SQLException failure) {
+        try {
+            return storage.read().mutations.values().stream()
+                .filter(row -> resource.canonicalText().equals(row.responseResource()) && row.status() == Status.APPLIED
+                    && row.sequence() > 0L && row.sequence() < sequence)
+                .max(Comparator.comparingLong(MutationRow::sequence)).orElse(null);
+        } catch (StorageFailure failure) {
             throw new IllegalStateException("Failed To Read Historical Function Catalog Head", failure);
         }
     }
 
     private List<MutationRow> compatibleCatalogChain(ServerResourceLocator resource, long sourceRevision,
             long targetRevision, long sequence) {
-        List<MutationRow> receipts = new ArrayList<>();
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT * FROM resource_mutation_receipt WHERE response_resource = ? AND status = 'APPLIED'
-                AND result_revision > ? AND result_revision <= ? AND sequence > 0 AND sequence < ?
-            ORDER BY result_revision, sequence
-            """)) {
-            statement.setString(1, resource.canonicalText());
-            statement.setLong(2, sourceRevision);
-            statement.setLong(3, targetRevision);
-            statement.setLong(4, sequence == 0L ? Long.MAX_VALUE : sequence);
+        try {
+            List<MutationRow> receipts = storage.read().mutations.values().stream()
+                .filter(row -> resource.canonicalText().equals(row.responseResource()) && row.status() == Status.APPLIED
+                    && row.resultRevision() > sourceRevision && row.resultRevision() <= targetRevision
+                    && row.sequence() > 0L && row.sequence() < (sequence == 0L ? Long.MAX_VALUE : sequence))
+                .sorted(Comparator.comparingLong(MutationRow::resultRevision).thenComparingLong(MutationRow::sequence)).toList();
             long expectedRevision = Math.addExact(sourceRevision, 1L);
-            try (ResultSet result = statement.executeQuery()) {
-                while (result.next()) {
-                    MutationRow row = readMutation(result);
-                    if (row.resultRevision() != expectedRevision || row.expectedRevision() != expectedRevision - 1L) {
-                        throw new IllegalStateException("Function Catalog Receipt History Has A Gap Or Collision");
-                    }
-                    expectedRevision = Math.addExact(expectedRevision, 1L);
-                    receipts.add(row);
+            for (MutationRow row : receipts) {
+                if (row.resultRevision() != expectedRevision || row.expectedRevision() != expectedRevision - 1L) {
+                    throw new IllegalStateException("Function Catalog Receipt History Has A Gap Or Collision");
                 }
+                expectedRevision = Math.addExact(expectedRevision, 1L);
             }
             if (expectedRevision != Math.addExact(targetRevision, 1L)) {
                 throw new IllegalStateException("Function Catalog Receipt History Is Incomplete");
             }
-            return List.copyOf(receipts);
-        } catch (SQLException failure) {
+            return receipts;
+        } catch (StorageFailure failure) {
             throw new IllegalStateException("Failed To Read Function Catalog Receipt History", failure);
         }
     }
 
     private EvolutionReceipt evolutionReceipt(UUID mutationId) {
-        try (PreparedStatement statement = connection.prepareStatement(
-            "SELECT * FROM core_catalog_evolution_receipt WHERE mutation_id = ?")) {
-            statement.setString(1, mutationId.toString());
-            try (ResultSet result = statement.executeQuery()) {
-                return result.next() ? new EvolutionReceipt(result.getString("registration_hash"),
-                    result.getString("source_envelope"), result.getString("target_binding"),
-                    result.getString("result_asset_hash"), result.getString("proof_hash")) : null;
-            }
-        } catch (SQLException failure) {
+        try {
+            return storage.read().evolutions.get(mutationId);
+        } catch (StorageFailure failure) {
             throw new IllegalStateException("Failed To Read Core Catalog Evolution Proof", failure);
         }
     }
@@ -3378,18 +2463,25 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     }
 
     private boolean publishedCoreReceipt(MutationRow row) {
+        if (row != null) {
+            try {
+                if (startupSettled(row.mutationId())) return true;
+            } catch (StorageFailure failure) {
+                throw new IllegalStateException("Startup publication settlement is unavailable", failure);
+            }
+        }
         CoreTransitionProof proof = row == null ? null : uncheckedCoreTransitionProof(row.mutationId());
         return proof != null && proof.published() && proof.envelope() == null
             && proof.hash() != null && !proof.hash().isBlank();
     }
 
     private boolean provenCoreCatalogSource(CoreState source, MutationRow row) {
-        return validEvolutionSourceReceipt(source, row) || historicalLiveCoreCatalogSource(source, row);
+        return startupCoreSource(source) || validEvolutionSourceReceipt(source, row) || historicalLiveCoreCatalogSource(source, row);
     }
 
     private boolean compatibleCoreCatalogSource(CoreState source, MutationRow row) {
-        return row == null ? historicalLiveCoreCatalogSource(source, row)
-            : compatibleCoreCatalogSourceReceipt(source, row);
+        return startupCoreSource(source) || (row == null ? historicalLiveCoreCatalogSource(source, row)
+            : compatibleCoreCatalogSourceReceipt(source, row));
     }
 
     private boolean historicalLiveCoreCatalogSource(CoreState source, MutationRow row) {
@@ -3410,11 +2502,12 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     }
 
     private boolean validAggregateEvolutionSource(CoreState source, MutationRow row) {
-        return "CREATE".equals(row.operation()) && aggregateReceipt(row.mutationId()) != null
+        return ("CREATE".equals(row.operation()) || "DUPLICATE".equals(row.operation())) && aggregateReceipt(row.mutationId()) != null
             && aggregatePublished(row.mutationId()) && validAggregateSource(source, row);
     }
 
     private boolean validAggregateSource(CoreState source, MutationRow row) {
+        if (row != null && "DUPLICATE".equals(row.operation())) return validAggregateDuplicate(source, row);
         if (!compatibleCoreCatalogSourceReceipt(source, row)) {
             return false;
         }
@@ -3434,7 +2527,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             || !projectMetadataResource().equals(aggregate.metadataResource())
             || transition == null
             || (transition.hash() == null ? transition.published() || transition.envelope() != null
-                : !validCoreCatalogRebindTransition(CoreCatalogBindingMigration.graph(source.decoded()).catalogBinding(),
+                : !validCoreCatalogRebindTransition(CoreCatalogCompatibilityRebind.graph(source.decoded()).catalogBinding(),
                     row, transition, source))) {
             return false;
         }
@@ -3449,21 +2542,30 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             && row.fingerprint().equals(fingerprint(command(row), row.actorId()));
     }
 
-    private void recoverCommittedAggregateCreates() throws SQLException {
+    private boolean validAggregateDuplicate(CoreState source, MutationRow row) {
+        AggregateReceipt aggregate = aggregateReceipt(row.mutationId());
+        if (!compatibleCoreCatalogSourceReceipt(source, row) || row.expectedRevision() < 1L || row.resultRevision() != 1L
+            || row.sourceResource() == null || row.sourceResource().equals(row.responseResource())
+            || !row.requestedResource().equals(row.responseResource()) || !row.responseResource().equals(row.targetResource())
+            || row.targetActivationState() != null || row.resultPayload() == null || aggregate == null || aggregate.metadata() == null
+            || !row.preconditionHash().matches("[0-9a-f]{64}")) return false;
+        CoreState retained = coreState(coreBoundary.decodeText(row.resultPayload(), source.resource()));
+        CanonicalPayload<Map<String, Object>> metadata = statePayload(aggregate.metadata());
+        return sameCoreState(source, retained) && payloadCodec.canonicalInput(corePayload(retained.decoded())).equals(row.resultPayload())
+            && metadata.checksum().canonicalText().equals(aggregate.metadata().payloadHash())
+            && row.fingerprint().equals(fingerprint(command(row), row.actorId()))
+            && validCoreCatalogRebindTransition(CoreCatalogCompatibilityRebind.graph(source.decoded()).catalogBinding(),
+                row, uncheckedCoreTransitionProof(row.mutationId()), source);
+    }
+
+    private void recoverCommittedAggregateCreates() throws StorageFailure {
         if (recoveryBlocked || !coreAuthority.available()) {
             return;
         }
-        List<MutationRow> unpublished = new ArrayList<>();
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT r.* FROM resource_mutation_receipt r
-            JOIN resource_create_aggregate_receipt a ON a.mutation_id = r.mutation_id
-            WHERE r.status = 'APPLIED' AND a.published = 0 AND r.result_core_payload_kind IS NOT NULL
-            ORDER BY r.sequence
-            """); ResultSet result = statement.executeQuery()) {
-            while (result.next()) {
-                unpublished.add(readMutation(result));
-            }
-        }
+        AuthorityState admitted = storage.read();
+        List<MutationRow> unpublished = admitted.aggregateOutbox.values().stream()
+            .filter(row -> !admitted.startupPending.containsKey(locator(row.responseResource())))
+            .filter(row -> row.resultCorePayloadKind() != null).toList();
         for (MutationRow row : unpublished) {
             try {
                 ServerResourceLocator resource = locator(row.responseResource());
@@ -3487,7 +2589,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     private CoreTransitionProof uncheckedCoreTransitionProof(UUID mutationId) {
         try {
             return coreTransitionProof(mutationId);
-        } catch (SQLException failure) {
+        } catch (StorageFailure failure) {
             throw new IllegalStateException("Failed To Read Core Transition Proof", failure);
         }
     }
@@ -3515,239 +2617,6 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             graph.resource().canonicalText(), Long.toString(source.envelope().assetRevision()),
             source.envelope().assetMutationId(), source.envelope().assetHash().canonicalText(),
             graph.catalogBinding().canonicalText(), target.canonicalText(), mutationId.toString()));
-    }
-
-    private boolean completedCoreCatalogRebind(CoreCatalogBindingMigration migration) throws SQLException, IOException {
-        try (PreparedStatement statement = connection.prepareStatement(
-            "SELECT manifest_hash, source_binding, target_binding, plan_hash, status, report_hash "
-                + "FROM core_catalog_rebind_run WHERE migration_id = ?")) {
-            statement.setString(1, CoreCatalogBindingMigration.ID);
-            try (ResultSet result = statement.executeQuery()) {
-                if (!result.next() || !"COMPLETE".equals(result.getString("status"))) {
-                    return false;
-                }
-                if (!migration.manifestHash().canonicalText().equals(result.getString("manifest_hash"))
-                    || !migration.source().canonicalText().equals(result.getString("source_binding"))
-                    || !migration.target().canonicalText().equals(result.getString("target_binding"))
-                    || result.getString("report_hash") == null) {
-                    throw new IllegalStateException("Completed Core catalog rebind identity is invalid");
-                }
-                List<CoreCatalogRebindItem> items = loadCoreCatalogRebindItems();
-                requireExactCoreCatalogRebindItems(migration, items);
-                String planHash = migration.planHash(coreCatalogRebindPlan(migration, items)).canonicalText();
-                if (!planHash.equals(result.getString("plan_hash"))) {
-                    throw new IllegalStateException("Completed Core catalog rebind plan hash is invalid");
-                }
-                for (CoreCatalogRebindItem item : items) {
-                    requireCompletedCoreCatalogRebindItem(migration, item);
-                }
-                String expectedReport = coreCatalogRebindReport(migration, items, planHash);
-                String storedReport = Objects.requireNonNull(migrationReports,
-                    "Core catalog rebind report authority is required").readCatalogRebindReport();
-                if (!expectedReport.equals(storedReport)
-                    || !StorageSafety.sha256(storedReport).equals(result.getString("report_hash"))) {
-                    throw new IllegalStateException("Completed Core catalog rebind report proof is invalid");
-                }
-                return true;
-            }
-        }
-    }
-
-    private void requireCompletedCoreCatalogRebindItem(CoreCatalogBindingMigration migration,
-                                                       CoreCatalogRebindItem item) throws SQLException {
-        CoreCatalogBindingMigration.Incident incident = migration.incident(item.resource());
-        if (!"APPLIED".equals(item.status()) || item.resultRevision() == null || item.resultAssetHash() == null) {
-            throw new IllegalStateException("Completed Core catalog rebind contains a non-applied item");
-        }
-        if (incident == null || incident.revision() != item.sourceRevision()
-            || !incident.mutationId().equals(item.sourceMutationId())
-            || !incident.assetHash().equals(item.sourceAssetHash())) {
-            throw new IllegalStateException("Completed Core catalog rebind source item is not frozen");
-        }
-        CoreGraphStorageBoundary.Decoded source = coreBoundary.decodeText(item.sourceEnvelope(), item.resource());
-        ContentHash sourceCoreHash = source.graphDocument() != null
-            ? source.graphDocument().checksum() : source.functionSourceDocument().checksum();
-        ContentHash sourceProtocolHash = payloadCodec.canonicalize(corePayload(source)).checksum();
-        CoreState expectedResult = coreState(migration.project(source, item.mutationId()));
-        CoreTransitionProof transitionProof = coreTransitionProof(item.mutationId());
-        if (!migration.eligible(item.resource(), source) || !sourceCoreHash.equals(item.sourceCoreHash())
-            || item.resultRevision() != Math.addExact(item.sourceRevision(), 1L)) {
-            throw new IllegalStateException("Completed Core catalog rebind source envelope proof is invalid");
-        }
-        MutationRow receipt = mutation(item.mutationId());
-        if (receipt == null || receipt.status() != Status.APPLIED
-            || !CoreCatalogBindingMigration.ACTOR.equals(receipt.actorId()) || !"SAVE".equals(receipt.operation())
-            || !coreCatalogRebindFingerprint(migration, item).equals(receipt.fingerprint())
-            || !item.resource().canonicalText().equals(receipt.requestedResource())
-            || !item.resource().canonicalText().equals(receipt.responseResource())
-            || receipt.sourceResource() != null
-            || !item.resource().canonicalText().equals(receipt.targetResource())
-            || receipt.targetActivationState() != source.envelope().assetActivationState()
-            || receipt.expectedRevision() != item.sourceRevision()
-            || !sourceProtocolHash.canonicalText().equals(receipt.preconditionHash())
-            || !Objects.equals(item.sourceAssetHash().canonicalText(), receipt.preconditionAssetHash())
-            || !Objects.equals(item.sourceCoreHash().canonicalText(), receipt.preconditionCorePayloadHash())
-            || !Objects.equals(item.sourcePayloadKind(), receipt.preconditionCorePayloadKind())
-            || receipt.resultRevision() != item.resultRevision()
-            || !item.mutationId().toString().equals(receipt.resultMutationId()) || receipt.resultDeleted()
-            || receipt.resultPayload() != null || receipt.sequence() < 1L
-            || !item.resultAssetHash().canonicalText().equals(expectedResult.assetHash())
-            || !matchesCoreOutcome(expectedResult, receipt)
-            || !validCoreCatalogRebindTransition(migration, receipt, transitionProof, expectedResult)) {
-            throw new IllegalStateException("Completed Core catalog rebind receipt linkage is invalid: "
-                + item.resource());
-        }
-        requireCompletedCoreCatalogRebindHead(migration, item, receipt);
-    }
-
-    private void requireCompletedCoreCatalogRebindHead(CoreCatalogBindingMigration migration,
-                                                       CoreCatalogRebindItem item,
-                                                       MutationRow migrationReceipt) throws SQLException {
-        CoreState current = synchronizeCore(item.resource());
-        if (current == null || current.revision() < item.resultRevision()) {
-            throw invalidCompletedCoreCatalogRebindHead(item);
-        }
-        MutationRow previous = migrationReceipt;
-        CatalogBinding expectedBinding = migration.target();
-        long expectedRevision = Math.addExact(item.resultRevision(), 1L);
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT * FROM resource_mutation_receipt
-            WHERE response_resource = ? AND status = 'APPLIED' AND result_revision > ? AND result_revision <= ?
-                AND result_mutation_id = mutation_id
-            ORDER BY result_revision, sequence, created_at, mutation_id
-            """)) {
-            statement.setString(1, item.resource().canonicalText());
-            statement.setLong(2, item.resultRevision());
-            statement.setLong(3, current.revision());
-            try (ResultSet result = statement.executeQuery()) {
-                while (result.next()) {
-                    MutationRow descendant = readMutation(result);
-                    CoreTransitionProof transitionProof = readCoreTransitionProof(result);
-                    CatalogBinding descendantBinding = coreCatalogDescendantBinding(item.resource(), previous,
-                        descendant, expectedBinding);
-                    if (descendant.resultRevision() != expectedRevision
-                        || !validCoreCatalogRebindDescendant(descendantBinding, item.resource(), previous, descendant,
-                        transitionProof, !expectedBinding.equals(descendantBinding))) {
-                        throw invalidCompletedCoreCatalogRebindHead(item);
-                    }
-                    previous = descendant;
-                    expectedBinding = descendantBinding;
-                    expectedRevision = Math.addExact(expectedRevision, 1L);
-                }
-            }
-        }
-        if (expectedRevision != Math.addExact(current.revision(), 1L) || !matchesCoreOutcome(current, previous)
-            || !current.deleted() && !expectedBinding.equals(
-            CoreCatalogBindingMigration.graph(current.decoded()).catalogBinding())
-            || !("CREATE".equals(previous.operation()) && aggregateReceipt(previous.mutationId()) != null
-                ? validAggregateSource(current, previous)
-                : validCoreCatalogRebindTransition(expectedBinding, previous, coreTransitionProof(previous.mutationId()), current))) {
-            throw invalidCompletedCoreCatalogRebindHead(item);
-        }
-    }
-
-    private CatalogBinding coreCatalogDescendantBinding(ServerResourceLocator resource, MutationRow previous,
-                                                         MutationRow descendant, CatalogBinding expected) {
-        EvolutionReceipt evolution = verifyEvolutionReceipt(descendant, false);
-        if (evolution != null) {
-            CoreGraphStorageBoundary.Decoded source = coreBoundary.decodeText(evolution.sourceEnvelope(), resource);
-            if (!expected.equals(CoreCatalogCompatibilityRebind.graph(source).catalogBinding())
-                || !previous.mutationId().toString().equals(source.envelope().assetMutationId())) {
-                throw new IllegalStateException("Core catalog evolution does not extend the preceding binding");
-            }
-            return CatalogBinding.parseCanonicalText(evolution.targetBinding());
-        }
-        if (!CoreCatalogCompatibilityRebind.ACTOR.equals(descendant.actorId())) {
-            return expected;
-        }
-        List<CatalogBinding> bindings = CoreCatalogEvolution.load().sources().stream().sorted().toList();
-        CatalogBinding source = bindings.getFirst();
-        CatalogBinding target = bindings.getLast();
-        String seed = String.join("\n", resource.canonicalText(), Long.toString(previous.resultRevision()),
-            previous.resultMutationId(), previous.resultAssetHash(), source.canonicalText(), target.canonicalText());
-        UUID mutationId = IdentityCodec.deterministicUuid(CoreCatalogCompatibilityRebind.ID, seed);
-        String fingerprint = StorageSafety.sha256(String.join("\n", CoreCatalogCompatibilityRebind.ID, seed,
-            mutationId.toString()));
-        CoreTransitionProof transition = uncheckedCoreTransitionProof(descendant.mutationId());
-        if (source.generation() != 54L || target.generation() != 55L || !source.equals(expected)
-            || !source.catalogChecksum().equals(target.catalogChecksum())
-            || !"SAVE".equals(descendant.operation()) || descendant.status() != Status.APPLIED
-            || !mutationId.equals(descendant.mutationId()) || !fingerprint.equals(descendant.fingerprint())
-            || !publishedCoreReceipt(descendant)
-            || !validCoreCatalogRebindTransition(target, descendant, transition, null)) {
-            throw new IllegalStateException("Core catalog compatibility receipt binding proof is invalid");
-        }
-        return target;
-    }
-
-    private boolean validCoreCatalogRebindDescendant(CatalogBinding target,
-                                                       ServerResourceLocator resource, MutationRow previous,
-                                                       MutationRow descendant, CoreTransitionProof transitionProof,
-                                                       boolean bindingChanged) {
-        String resourceText = resource.canonicalText();
-        if ("CREATE".equals(descendant.operation())) {
-            if (!previous.resultDeleted() || descendant.sequence() <= previous.sequence()
-                || descendant.expectedRevision() != 0L || descendant.resultRevision() != resultRevision(previous.resultRevision())
-                || descendant.resultDeleted() || descendant.resultActivationState() == null
-                || !descendant.mutationId().toString().equals(descendant.resultMutationId())
-                || !resourceText.equals(descendant.requestedResource()) || !resourceText.equals(descendant.responseResource())
-                || descendant.sourceResource() != null || !resourceText.equals(descendant.targetResource())
-                || !Objects.equals(previous.resultHash(), descendant.preconditionHash())) {
-                return false;
-            }
-            if (aggregateReceipt(descendant.mutationId()) != null) {
-                if (descendant.resultPayload() == null) {
-                    return false;
-                }
-                CoreState recreated = coreState(coreBoundary.decode(
-                    CanonicalJson.canonicalBytes(corePayload(descendant.resultPayload())), resource));
-                return target.equals(CoreCatalogBindingMigration.graph(recreated.decoded()).catalogBinding())
-                    && validAggregateSource(recreated, descendant);
-            }
-            return Objects.equals(previous.resultAssetHash(), descendant.preconditionAssetHash())
-                && Objects.equals(previous.resultCorePayloadHash(), descendant.preconditionCorePayloadHash())
-                && Objects.equals(previous.resultCorePayloadKind(), descendant.preconditionCorePayloadKind())
-                && validCoreCatalogRebindTransition(target, descendant, transitionProof, null);
-        }
-        boolean supportedOperation = "SAVE".equals(descendant.operation())
-            || "ACTIVATE".equals(descendant.operation()) || "DELETE".equals(descendant.operation());
-        return supportedOperation && descendant.sequence() > previous.sequence() && !previous.resultDeleted()
-            && descendant.expectedRevision() == previous.resultRevision()
-            && descendant.mutationId().toString().equals(descendant.resultMutationId())
-            && resourceText.equals(descendant.requestedResource()) && resourceText.equals(descendant.responseResource())
-            && descendant.sourceResource() == null && resourceText.equals(descendant.targetResource())
-            && Objects.equals(previous.resultHash(), descendant.preconditionHash())
-            && Objects.equals(previous.resultAssetHash(), descendant.preconditionAssetHash())
-            && Objects.equals(previous.resultCorePayloadHash(), descendant.preconditionCorePayloadHash())
-            && Objects.equals(previous.resultCorePayloadKind(), descendant.preconditionCorePayloadKind())
-            && descendant.resultHash() != null && !descendant.resultHash().isBlank()
-            && descendant.resultAssetHash() != null && !descendant.resultAssetHash().isBlank()
-            && descendant.resultCorePayloadHash() != null && !descendant.resultCorePayloadHash().isBlank()
-            && descendant.resultCorePayloadKind() != null && !descendant.resultCorePayloadKind().isBlank()
-            && descendant.resultPayload() == null
-            && ("DELETE".equals(descendant.operation()) == descendant.resultDeleted())
-            && ("ACTIVATE".equals(descendant.operation())
-            ? descendant.targetActivationState() == descendant.resultActivationState()
-                && descendant.targetActivationState() != previous.resultActivationState()
-            : bindingChanged && "SAVE".equals(descendant.operation())
-                ? descendant.targetActivationState() == previous.resultActivationState()
-                    && descendant.resultActivationState() == previous.resultActivationState()
-                : descendant.targetActivationState() == null)
-            && (!"SAVE".equals(descendant.operation())
-                || descendant.resultActivationState() == previous.resultActivationState())
-            && (descendant.resultDeleted() ? descendant.resultActivationState() == null
-            : descendant.resultActivationState() != null)
-            && (!descendant.resultDeleted()
-            || Objects.equals(previous.resultHash(), descendant.resultHash())
-                && Objects.equals(previous.resultAssetHash(), descendant.resultAssetHash())
-                && Objects.equals(previous.resultCorePayloadHash(), descendant.resultCorePayloadHash())
-                && Objects.equals(previous.resultCorePayloadKind(), descendant.resultCorePayloadKind()))
-            && validCoreCatalogRebindTransition(target, descendant, transitionProof, null);
-    }
-
-    private boolean validCoreCatalogRebindTransition(CoreCatalogBindingMigration migration, MutationRow row,
-                                                       CoreTransitionProof proof, CoreState exactState) {
-        return validCoreCatalogRebindTransition(migration.target(), row, proof, exactState);
     }
 
     private boolean validCoreCatalogRebindTransition(CatalogBinding target, MutationRow row,
@@ -3779,7 +2648,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 CoreResourceMutationTransition transition = storedCoreTransition(stored);
                 CoreState state = coreState(coreBoundary.decodeText(transition.canonicalEnvelope(), transition.locator()));
                 return matchesCoreOutcome(state, row) && target.equals(
-                    CoreCatalogBindingMigration.graph(state.decoded()).catalogBinding());
+                    CoreCatalogCompatibilityRebind.graph(state.decoded()).catalogBinding());
             }
             return validPublishedLiveReceiptAuthority(row, proof);
         } catch (RuntimeException invalid) {
@@ -3793,310 +2662,21 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             && proof.envelope() == null;
     }
 
-    private CoreTransitionProof coreTransitionProof(UUID mutationId) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT transition_envelope, transition_hash, transition_published
-            FROM resource_mutation_receipt WHERE mutation_id = ?
-            """)) {
-            statement.setString(1, mutationId.toString());
-            try (ResultSet result = statement.executeQuery()) {
-                return result.next() ? readCoreTransitionProof(result) : null;
-            }
-        }
+    private CoreTransitionProof coreTransitionProof(UUID mutationId) throws StorageFailure {
+        AuthorityState admitted = storage.read();
+        return admitted.mutations.containsKey(mutationId)
+            ? admitted.transitions.getOrDefault(mutationId, new CoreTransitionProof(null, null, false)) : null;
     }
 
-    private CoreTransitionProof readCoreTransitionProof(ResultSet result) throws SQLException {
-        return new CoreTransitionProof(result.getString("transition_envelope"), result.getString("transition_hash"),
-            result.getInt("transition_published") != 0);
-    }
-
-    private IllegalStateException invalidCompletedCoreCatalogRebindHead(CoreCatalogRebindItem item) {
-        return new IllegalStateException("Completed Core catalog rebind state linkage is invalid: " + item.resource());
-    }
-
-    private List<CoreCatalogRebindItem> planCoreCatalogRebind(CoreCatalogBindingMigration migration) {
-        List<CoreCatalogRebindItem> items = new ArrayList<>();
-        for (ServerResourceLocator resource : migration.resources(serverId)) {
-            CoreCatalogBindingMigration.Incident incident = Objects.requireNonNull(migration.incident(resource));
-            UUID mutationId = migration.mutationId(resource, incident);
-            CoreGraphResourceAuthority.CoreGraphResourceState state = coreAuthority.state(resource).orElse(null);
-            if (state == null || state.deleted() || !migration.eligible(resource, state.envelope())) {
-                String diagnostic = state == null || state.deleted()
-                    ? "Frozen incident asset is unavailable"
-                    : "Frozen incident asset identity changed";
-                items.add(new CoreCatalogRebindItem(resource, incident.revision(), incident.mutationId(),
-                    incident.assetHash(), UNAVAILABLE_CORE_HASH, "unavailable", "{}", mutationId, "REJECTED",
-                    diagnostic, null, null));
-                continue;
-            }
-            CoreGraphStorageBoundary.Decoded source = state.envelope();
-            String status = "PLANNED";
-            String diagnostic = "";
-            try {
-                coreAuthority.validateCatalogBinding(resource, migration.project(source, mutationId));
-            } catch (RuntimeException rejection) {
-                status = "REJECTED";
-                diagnostic = safeMessage(rejection);
-            }
-            items.add(new CoreCatalogRebindItem(resource, source.envelope().assetRevision(),
-                UUID.fromString(source.envelope().assetMutationId()), source.envelope().assetHash(),
-                state.corePayloadChecksum(), source.corePayloadKind(),
-                new String(coreBoundary.encode(source), StandardCharsets.UTF_8), mutationId, status, diagnostic,
-                null, null));
-        }
-        return items.stream().sorted(Comparator.comparing(item -> item.resource().canonicalText())).toList();
-    }
-
-    private void persistCoreCatalogRebindPlan(CoreCatalogBindingMigration migration,
-                                               List<CoreCatalogRebindItem> items) throws SQLException {
-        String canonicalPlan = coreCatalogRebindPlan(migration, items);
-        String planHash = migration.planHash(canonicalPlan).canonicalText();
-        long now = Instant.now().toEpochMilli();
-        connection.setAutoCommit(false);
-        try (PreparedStatement run = connection.prepareStatement("""
-            INSERT INTO core_catalog_rebind_run(migration_id, manifest_hash, source_binding, target_binding,
-                plan_hash, status, report_hash, created_at, updated_at) VALUES(?, ?, ?, ?, ?, 'RUNNING', NULL, ?, ?)
-            """); PreparedStatement item = connection.prepareStatement("""
-            INSERT INTO core_catalog_rebind_item(migration_id, resource, ordinal, source_revision,
-                source_mutation_id, source_asset_hash, source_core_hash, source_payload_kind, source_envelope,
-                mutation_id, status, diagnostic, result_revision, result_asset_hash)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
-            """)) {
-            run.setString(1, CoreCatalogBindingMigration.ID);
-            run.setString(2, migration.manifestHash().canonicalText());
-            run.setString(3, migration.source().canonicalText());
-            run.setString(4, migration.target().canonicalText());
-            run.setString(5, planHash);
-            run.setLong(6, now);
-            run.setLong(7, now);
-            run.executeUpdate();
-            for (int index = 0; index < items.size(); index++) {
-                CoreCatalogRebindItem value = items.get(index);
-                item.setString(1, CoreCatalogBindingMigration.ID);
-                item.setString(2, value.resource().canonicalText());
-                item.setInt(3, index);
-                item.setLong(4, value.sourceRevision());
-                item.setString(5, value.sourceMutationId().toString());
-                item.setString(6, value.sourceAssetHash().canonicalText());
-                item.setString(7, value.sourceCoreHash().canonicalText());
-                item.setString(8, value.sourcePayloadKind());
-                item.setString(9, value.sourceEnvelope());
-                item.setString(10, value.mutationId().toString());
-                item.setString(11, value.status());
-                item.setString(12, value.diagnostic());
-                item.addBatch();
-            }
-            item.executeBatch();
-            connection.commit();
-        } catch (SQLException exception) {
-            rollback();
-            throw exception;
-        } finally {
-            resetAutoCommit();
-        }
-    }
-
-    private List<CoreCatalogRebindItem> loadCoreCatalogRebindItems() throws SQLException {
-        List<CoreCatalogRebindItem> items = new ArrayList<>();
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT * FROM core_catalog_rebind_item WHERE migration_id = ? ORDER BY ordinal
-            """)) {
-            statement.setString(1, CoreCatalogBindingMigration.ID);
-            try (ResultSet result = statement.executeQuery()) {
-                while (result.next()) {
-                    Long resultRevision = result.getObject("result_revision") == null ? null
-                        : result.getLong("result_revision");
-                    String resultAssetHash = result.getString("result_asset_hash");
-                    items.add(new CoreCatalogRebindItem(locator(result.getString("resource")),
-                        result.getLong("source_revision"), UUID.fromString(result.getString("source_mutation_id")),
-                        new ContentHash(result.getString("source_asset_hash")),
-                        new ContentHash(result.getString("source_core_hash")), result.getString("source_payload_kind"),
-                        result.getString("source_envelope"), UUID.fromString(result.getString("mutation_id")),
-                        result.getString("status"), result.getString("diagnostic"), resultRevision,
-                        resultAssetHash == null ? null : new ContentHash(resultAssetHash)));
-                }
-            }
-        }
-        return List.copyOf(items);
-    }
-
-    private void requireCoreCatalogRebindRun(CoreCatalogBindingMigration migration,
-                                             List<CoreCatalogRebindItem> items) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT manifest_hash, source_binding, target_binding, plan_hash, status
-            FROM core_catalog_rebind_run WHERE migration_id = ?
-            """)) {
-            statement.setString(1, CoreCatalogBindingMigration.ID);
-            try (ResultSet result = statement.executeQuery()) {
-                if (!result.next() || !migration.manifestHash().canonicalText().equals(result.getString(1))
-                    || !migration.source().canonicalText().equals(result.getString(2))
-                    || !migration.target().canonicalText().equals(result.getString(3))
-                    || !migration.planHash(coreCatalogRebindPlan(migration, items)).canonicalText().equals(result.getString(4))) {
-                    throw new IllegalStateException("Core catalog rebind durable plan identity is invalid");
-                }
-                if ("BLOCKED".equals(result.getString(5))) {
-                    blockRecovery("Core catalog rebind is durably blocked");
-                    throw new IllegalStateException("Core catalog rebind is durably blocked");
-                }
-                if (!"RUNNING".equals(result.getString(5))) {
-                    throw new IllegalStateException("Core catalog rebind run status is invalid");
-                }
-            }
-        }
-    }
-
-    private String coreCatalogRebindPlan(CoreCatalogBindingMigration migration, List<CoreCatalogRebindItem> items) {
-        List<Map<String, Object>> values = items.stream().map(item -> Map.<String, Object>of(
-            "resource", item.resource().canonicalText(), "sourceRevision", item.sourceRevision(),
-            "sourceMutationId", item.sourceMutationId().toString(),
-            "sourceAssetHash", item.sourceAssetHash().canonicalText(),
-            "sourceCoreHash", item.sourceCoreHash().canonicalText(), "sourcePayloadKind", item.sourcePayloadKind(),
-            "mutationId", item.mutationId().toString(), "admission", item.initialStatus())).toList();
-        return CanonicalJson.canonicalize(Map.of("format", CoreCatalogBindingMigration.ID,
-            "manifestHash", migration.manifestHash().canonicalText(), "items", values));
-    }
-
-    private String coreCatalogRebindFingerprint(CoreCatalogBindingMigration migration, CoreCatalogRebindItem item) {
-        return StorageSafety.sha256(String.join("\n", CoreCatalogBindingMigration.ID,
-            migration.manifestHash().canonicalText(), item.resource().canonicalText(),
-            Long.toString(item.sourceRevision()), item.sourceMutationId().toString(),
-            item.sourceAssetHash().canonicalText(), item.mutationId().toString()));
-    }
-
-    private void requireCoreCatalogRebindSource(CoreCatalogRebindItem item,
-                                                CoreGraphStorageBoundary.Decoded source,
-                                                CoreState current,
-                                                CoreCatalogBindingMigration migration) {
-        if (!migration.eligible(item.resource(), source) || current == null || current.deleted()
-            || current.revision() != item.sourceRevision() || !current.mutationId().equals(item.sourceMutationId())
-            || !current.assetHash().equals(item.sourceAssetHash().canonicalText())
-            || !current.corePayloadHash().equals(item.sourceCoreHash().canonicalText())
-            || !current.corePayloadKind().equals(item.sourcePayloadKind())) {
-            throw new IllegalStateException("Core catalog rebind source proof changed: " + item.resource());
-        }
-    }
-
-    private void markCoreCatalogRebindApplied(CoreCatalogRebindItem item, MutationRow receipt) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement("""
-            UPDATE core_catalog_rebind_item SET status = 'APPLIED', diagnostic = '', result_revision = ?,
-                result_asset_hash = ? WHERE migration_id = ? AND resource = ? AND status = 'PLANNED'
-            """)) {
-            statement.setLong(1, receipt.resultRevision());
-            statement.setString(2, receipt.resultAssetHash());
-            statement.setString(3, CoreCatalogBindingMigration.ID);
-            statement.setString(4, item.resource().canonicalText());
-            if (statement.executeUpdate() != 1) {
-                throw new SQLException("Core catalog rebind item was not marked applied");
-            }
-        }
-    }
-
-    private void completeCoreCatalogRebind(CoreCatalogBindingMigration migration,
-                                           List<CoreCatalogRebindItem> items) throws SQLException, IOException {
-        requireExactCoreCatalogRebindItems(migration, items);
-        if (items.stream().anyMatch(item -> !"APPLIED".equals(item.status()))) {
-            blockCoreCatalogRebind("One or more frozen incident assets were not applied");
-            throw new IllegalStateException("Core catalog rebind is blocked by a non-applied incident asset");
-        }
-        try {
-            for (CoreCatalogRebindItem item : items) {
-                requireCompletedCoreCatalogRebindItem(migration, item);
-            }
-        } catch (RuntimeException invalidProof) {
-            blockCoreCatalogRebind("One or more frozen incident assets do not have exact applied proof");
-            throw invalidProof;
-        }
-        String planHash = migration.planHash(coreCatalogRebindPlan(migration, items)).canonicalText();
-        String report = coreCatalogRebindReport(migration, items, planHash);
-        MigrationReportsPersistenceParticipant reports = Objects.requireNonNull(migrationReports,
-            "Core catalog rebind report authority is required");
-        if (!reports.isAdmitted()) {
-            throw new IOException("Core catalog rebind report authority is not admitted");
-        }
-        reports.writeCatalogRebindRecoveryReport(report);
-        String durableReport = reports.readCatalogRebindReport();
-        if (!report.equals(durableReport)) {
-            throw new IOException("Core catalog rebind durable report does not match the completed proof");
-        }
-        try (PreparedStatement statement = connection.prepareStatement("""
-            UPDATE core_catalog_rebind_run SET status = 'COMPLETE', report_hash = ?, updated_at = ?
-            WHERE migration_id = ? AND status = 'RUNNING'
-            """)) {
-            statement.setString(1, StorageSafety.sha256(durableReport));
-            statement.setLong(2, Instant.now().toEpochMilli());
-            statement.setString(3, CoreCatalogBindingMigration.ID);
-            if (statement.executeUpdate() != 1) {
-                throw new SQLException("Core catalog rebind run was not completed");
-            }
-        }
-    }
-
-    private String coreCatalogRebindReport(CoreCatalogBindingMigration migration,
-                                           List<CoreCatalogRebindItem> items, String planHash) {
-        List<Map<String, Object>> results = items.stream().map(item -> {
-            LinkedHashMap<String, Object> value = new LinkedHashMap<>();
-            value.put("resource", item.resource().canonicalText());
-            value.put("sourceRevision", item.sourceRevision());
-            value.put("mutationId", item.mutationId().toString());
-            value.put("status", item.status());
-            if (!item.diagnostic().isBlank()) {
-                value.put("diagnostic", item.diagnostic());
-            }
-            if (item.resultRevision() != null) {
-                value.put("resultRevision", item.resultRevision());
-                value.put("resultAssetHash", item.resultAssetHash().canonicalText());
-            }
-            return Map.copyOf(value);
-        }).toList();
-        return CanonicalJson.canonicalize(Map.of("format", "core-catalog-binding-rebind-report-v1",
-            "migrationId", CoreCatalogBindingMigration.ID, "manifestHash", migration.manifestHash().canonicalText(),
-            "planHash", planHash, "sourceBinding", migration.source().canonicalText(),
-            "targetBinding", migration.target().canonicalText(), "items", results));
-    }
-
-    private void requireExactCoreCatalogRebindItems(CoreCatalogBindingMigration migration,
-                                                    List<CoreCatalogRebindItem> items) {
-        List<String> expected = migration.resources(serverId).stream()
-            .map(ServerResourceLocator::canonicalText).sorted().toList();
-        List<String> actual = items.stream().map(item -> item.resource().canonicalText()).sorted().toList();
-        if (!expected.equals(actual)) {
-            throw new IllegalStateException("Core catalog rebind item set does not match the frozen incidents");
-        }
-    }
-
-    private void blockCoreCatalogRebind(String reason) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement("""
-            UPDATE core_catalog_rebind_run SET status = 'BLOCKED', report_hash = NULL, updated_at = ?
-            WHERE migration_id = ? AND status = 'RUNNING'
-            """)) {
-            statement.setLong(1, Instant.now().toEpochMilli());
-            statement.setString(2, CoreCatalogBindingMigration.ID);
-            if (statement.executeUpdate() != 1) {
-                throw new SQLException("Core catalog rebind run was not durably blocked: " + reason);
-            }
-        }
-        blockRecovery(reason);
-    }
-
-    private void recoverCoreRevisionSkews() throws SQLException, IOException {
+    private void recoverCoreRevisionSkews() throws StorageFailure, IOException {
         if (!coreAuthority.available() || recoveryBlocked) {
             return;
         }
         long started = TemporaryLifecycleDiagnostics.start();
-        List<State> states = new ArrayList<>();
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT * FROM resource_mutation_state
-            WHERE deleted = 0 AND payload IS NULL AND asset_hash IS NOT NULL
-                AND core_payload_hash IS NOT NULL AND core_payload_kind IS NOT NULL
-            ORDER BY resource
-            """); ResultSet result = statement.executeQuery()) {
-            while (result.next()) {
-                ServerResourceLocator resource = locator(result.getString("resource"));
-                if (isCoreResource(resource)) {
-                    states.add(readState(result, resource));
-                }
-            }
-        }
+        List<State> states = storage.read().states.values().stream()
+            .filter(state -> !state.deleted() && state.payload() == null && state.assetHash() != null
+                && state.corePayloadHash() != null && state.corePayloadKind() != null && isCoreResource(state.resource()))
+            .sorted(Comparator.comparing(state -> state.resource().canonicalText())).toList();
         int repaired = 0;
         for (State source : states) {
             CoreState coordinated = null;
@@ -4142,7 +2722,21 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 "repairedCount", repaired));
     }
 
-    private boolean recoverInactiveActivation(State source, CoreState coordinated) throws SQLException, IOException {
+    private State activationState(State state, ResourceActivationState activation) {
+        return new State(state.resource(), state.revision(), state.mutationId(), state.payloadHash(), state.deleted(),
+            state.payload(), activation, state.assetHash(), state.corePayloadHash(), state.corePayloadKind());
+    }
+
+    private MutationRow activationReceipt(MutationRow row, ResourceActivationState activation) {
+        return new MutationRow(row.mutationId(), row.actorId(), row.fingerprint(), row.operation(), row.requestedResource(),
+            row.responseResource(), row.sourceResource(), row.targetResource(), row.targetActivationState(), row.expectedRevision(),
+            row.preconditionHash(), row.status(), row.resultRevision(), row.resultMutationId(), row.resultHash(), row.resultDeleted(),
+            activation, row.resultPayload(), row.sequence(), row.errorCode(), row.errorMessage(), row.createdAt(), row.updatedAt(),
+            row.preconditionAssetHash(), row.preconditionCorePayloadHash(), row.preconditionCorePayloadKind(), row.resultAssetHash(),
+            row.resultCorePayloadHash(), row.resultCorePayloadKind());
+    }
+
+    private boolean recoverInactiveActivation(State source, CoreState coordinated) throws StorageFailure, IOException {
         if (coordinated == null || coordinated.activationState() != ResourceActivationState.INACTIVE
             || source.activationState() != ResourceActivationState.ACTIVE
             || !sameCoreState(activationState(source, ResourceActivationState.INACTIVE), corePersistedState(coordinated))) {
@@ -4153,36 +2747,33 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         if (!validAggregateSource(coordinated, activationReceipt(receipt, ResourceActivationState.INACTIVE))) {
             return false;
         }
-        if (!connection.getAutoCommit()) {
-            throw new SQLException("Inactive activation reconciliation requires its own transaction");
+        if (!storage.idle()) {
+            throw new StorageFailure("Inactive activation reconciliation requires its own transaction");
         }
-        connection.setAutoCommit(false);
+        storage.begin();
         Throwable primary = null;
         try {
             if (!sameCoreState(source, state(source.resource()))) {
                 throw new IOException("Activation metadata changed before reconciliation");
             }
-            Map<String, Object> stateRow = activationRow("resource_mutation_state", "resource", source.resource().canonicalText());
-            Map<String, Object> receiptRow = activationRow("resource_mutation_receipt", "mutation_id", source.mutationId().toString());
-            if (!ResourceActivationState.ACTIVE.wireName().equals(stateRow.get("activation_state"))
-                || !ResourceActivationState.ACTIVE.wireName().equals(receiptRow.get("result_activation_state"))) {
+            if (!receipt.equals(mutation(source.mutationId()))) {
                 throw new IOException("Activation evidence changed before reconciliation");
             }
-            updateActivationColumn("resource_mutation_state", "activation_state", stateRow);
-            updateActivationColumn("resource_mutation_receipt", "result_activation_state", receiptRow);
-            connection.commit();
-        } catch (SQLException | IOException | RuntimeException | Error failure) {
+            writeState(activationState(source, ResourceActivationState.INACTIVE));
+            writeMutation(activationReceipt(receipt, ResourceActivationState.INACTIVE), true);
+            storage.commit();
+        } catch (StorageFailure | IOException | RuntimeException | Error failure) {
             primary = failure;
             try {
-                connection.rollback();
-            } catch (SQLException cleanup) {
+                storage.rollback();
+            } catch (StorageFailure cleanup) {
                 failure.addSuppressed(cleanup);
             }
             throw failure;
         } finally {
             try {
-                connection.setAutoCommit(true);
-            } catch (SQLException cleanup) {
+                storage.end();
+            } catch (StorageFailure cleanup) {
                 if (primary == null) throw cleanup;
                 primary.addSuppressed(cleanup);
             }
@@ -4224,7 +2815,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         }
     }
 
-    private void commitCoreRevisionRepair(State source, CoreState repaired, UUID repairMutationId) throws SQLException {
+    private void commitCoreRevisionRepair(State source, CoreState repaired, UUID repairMutationId) throws StorageFailure {
         State current = state(source.resource());
         if (!sameCoreState(source, current)) {
             throw new IllegalStateException("Core revision repair source changed before receipt commit");
@@ -4240,25 +2831,17 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             repaired.activationState(), null, nextSequence(), "", "", now, now, source.assetHash(),
             source.corePayloadHash(), source.corePayloadKind(), repaired.assetHash(), repaired.corePayloadHash(),
             repaired.corePayloadKind());
-        connection.setAutoCommit(false);
+        storage.begin();
         try {
             writeState(corePersistedState(repaired));
             writeMutation(row, false);
-            try (PreparedStatement marker = connection.prepareStatement("""
-                UPDATE resource_mutation_receipt SET transition_published = 1
-                WHERE mutation_id = ? AND status = 'APPLIED'
-                """)) {
-                marker.setString(1, repairMutationId.toString());
-                if (marker.executeUpdate() != 1) {
-                    throw new SQLException("Core revision repair receipt marker was not updated");
-                }
-            }
-            connection.commit();
-        } catch (SQLException exception) {
+            storage.update(candidate -> candidate.transitions.put(repairMutationId, new CoreTransitionProof(null, null, true)));
+            storage.commit();
+        } catch (StorageFailure exception) {
             rollback();
             throw exception;
         } finally {
-            resetAutoCommit();
+            endTransaction();
         }
     }
 
@@ -4273,21 +2856,17 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             && Objects.equals(first.payload(), second.payload());
     }
 
-    private Set<ServerResourceLocator> recoverCommittedCoreTransitions() throws SQLException {
+    private Set<ServerResourceLocator> recoverCommittedCoreTransitions() throws StorageFailure {
         long started = TemporaryLifecycleDiagnostics.start();
         List<StoredCoreTransition> unpublished = new ArrayList<>();
         Set<ServerResourceLocator> blocked = new LinkedHashSet<>();
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT * FROM resource_mutation_receipt
-            WHERE status = 'APPLIED' AND transition_published = 0 AND sequence > 0
-                AND result_asset_hash IS NOT NULL AND result_core_payload_hash IS NOT NULL
-                AND transition_envelope IS NOT NULL AND transition_hash IS NOT NULL
-            ORDER BY sequence, created_at, mutation_id
-            """); ResultSet result = statement.executeQuery()) {
-            while (result.next()) {
-                unpublished.add(new StoredCoreTransition(readMutation(result), result.getString("transition_envelope"),
-                    new ContentHash(result.getString("transition_hash"))));
-            }
+        recoverStartupPublications();
+        AuthorityState admitted = storage.read();
+        blocked.addAll(admitted.startupPending.keySet());
+        for (MutationRow row : admitted.coreOutbox.values()) {
+            if (blocked.contains(locator(row.responseResource()))) continue;
+            CoreTransitionProof proof = admitted.transitions.get(row.mutationId());
+            unpublished.add(new StoredCoreTransition(row, proof.envelope(), new ContentHash(proof.hash())));
         }
         for (StoredCoreTransition stored : unpublished) {
             ServerResourceLocator resource = locator(stored.row().responseResource());
@@ -4316,26 +2895,28 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         return result;
     }
 
-    private void restoreCommittedCoreTransitionHighWater() throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT *
-            FROM resource_mutation_receipt
-            WHERE status = 'APPLIED' AND transition_published = 1 AND sequence > 0
-                AND transition_hash IS NOT NULL
-            ORDER BY sequence, created_at, mutation_id
-            """); ResultSet result = statement.executeQuery()) {
-            while (result.next()) {
-                verifyEvolutionReceipt(readMutation(result), false);
-                boolean deleted = result.getInt("result_deleted") != 0;
-                CoreResourceMutationCheckpoint checkpoint = new CoreResourceMutationCheckpoint(
-                    locator(result.getString("response_resource")), result.getLong("result_revision"),
-                    UUID.fromString(result.getString("result_mutation_id")), deleted,
-                    deleted ? null : parseActivationState(result.getString("result_activation_state")),
-                    normalizeActor(result.getString("actor_id")),
-                    new ContentHash(result.getString("transition_hash")));
-                registry.restoreCoreMutationHighWater(checkpoint);
-            }
+    private void restoreCommittedCoreTransitionHighWater() throws StorageFailure {
+        loadSettledEvolutionProofs();
+        AuthorityState admitted = storage.read();
+        for (MutationRow row : orderedMutations(admitted)) {
+            CoreTransitionProof proof = admitted.transitions.get(row.mutationId());
+            if (row.status() != Status.APPLIED || row.sequence() < 1L || proof == null || !proof.published() || proof.hash() == null) continue;
+            StartupSettlement adoption = admitted.startup.get(locator(row.responseResource()));
+            if (adoption != null && row.sequence() < adoption.sequence() && row.resultRevision() <= adoption.after().revision()) continue;
+            verifyEvolutionReceipt(row, false);
+            CoreResourceMutationCheckpoint checkpoint = new CoreResourceMutationCheckpoint(locator(row.responseResource()),
+                row.resultRevision(), UUID.fromString(row.resultMutationId()), row.resultDeleted(),
+                row.resultDeleted() ? null : row.resultActivationState(), normalizeActor(row.actorId()), new ContentHash(proof.hash()));
+            registry.restoreCoreMutationHighWater(checkpoint);
         }
+        for (StartupSettlement settlement : admitted.startup.values()) {
+            CoreTransitionProof proof = settlement.transition();
+            if (!settlement.published() || proof == null) continue;
+            State after = settlement.after();
+            registry.restoreCoreMutationHighWater(new CoreResourceMutationCheckpoint(after.resource(), after.revision(),
+                after.mutationId(), after.deleted(), after.activationState(), STARTUP_ACTOR, new ContentHash(proof.hash())));
+        }
+        saveSettledEvolutionProofs();
     }
 
     private CoreResourceMutationTransition storedCoreTransition(StoredCoreTransition stored) {
@@ -4375,7 +2956,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 row.resultRevision(), row.mutationId(), row.resultDeleted(), row.resultActivationState(),
                 normalizeActor(row.actorId()), row.resultHash(), row.resultAssetHash(), row.resultCorePayloadHash(),
                 row.resultCorePayloadKind(), envelopeHash);
-        } catch (SQLException failure) {
+        } catch (StorageFailure failure) {
             throw new IllegalStateException("Failed To Read Committed Core Publication Identity", failure);
         }
     }
@@ -4406,7 +2987,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 if (aggregateReceipt(current.mutationId()) != null) publishAggregateCommitted(current);
             }
             return current;
-        } catch (SQLException | RuntimeException failure) {
+        } catch (StorageFailure | RuntimeException failure) {
             Log.error("Original resource mutation remains available for recovery: " + row.mutationId(), failure);
             MutationRow current = mutation(row.mutationId());
             return current == null ? row : current;
@@ -4581,14 +3162,35 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         }
         CoreGraphStorageBoundary.AssetMetadata metadata = new CoreGraphStorageBoundary.AssetMetadata(
             command.responseResource().resourceType().value(), 1L, command.mutationId(), activation);
+        CoreResourceCopies.Callables callables = null;
+        CatalogBinding copyBinding = decoded.graphDocument() != null ? decoded.graphDocument().catalogBinding()
+            : decoded.functionSourceDocument().graph().catalogBinding();
+        if (command.copies().keySet().stream().anyMatch(resource -> "function".equals(resource.resourceType().value()))) {
+            CatalogSnapshot catalog = coreAuthority.activeCopyCatalog().orElseThrow(() ->
+                new IllegalStateException("Copy Requires The Current Callable Catalog"));
+            copyBinding = new CatalogBinding(catalog.generation(), catalog.contentChecksum(), catalog.bindingManifestHash());
+            Map<ServerResourceLocator, Long> revisions = new LinkedHashMap<>();
+            for (ServerResourceLocator target : command.copies().values()) {
+                if ("function".equals(target.resourceType().value())) {
+                    coreAuthority.state(target).filter(state -> state.envelope() != null)
+                        .ifPresent(state -> revisions.put(target, state.revision()));
+                }
+            }
+            callables = CoreResourceCopies.callables(copyBinding, catalog.canonicalContent(), revisions);
+        }
         CoreGraphStorageBoundary.Decoded duplicated;
         if (decoded.graphDocument() != null) {
-            GraphDocument graph = rebaseGraphResource(decoded.graphDocument(), command.responseResource(), 1L);
+            GraphDocument graph = command.copies().isEmpty()
+                ? rebaseGraphResource(decoded.graphDocument(), command.responseResource(), 1L)
+                : CoreResourceCopies.graph(decoded.graphDocument(), command.responseResource(), 1L,
+                    copyBinding, command.copies(), callables);
             duplicated = coreBoundary.decode(coreBoundary.encode(graph, metadata, command.responseResource()),
                 command.responseResource());
         } else {
-            FunctionSourceDocument function = rebaseFunctionResource(decoded.functionSourceDocument(),
-                command.responseResource(), 1L);
+            FunctionSourceDocument function = command.copies().isEmpty()
+                ? rebaseFunctionResource(decoded.functionSourceDocument(), command.responseResource(), 1L)
+                : CoreResourceCopies.function(decoded.functionSourceDocument(), command.responseResource(), 1L,
+                    copyBinding, command.copies(), callables);
             duplicated = coreBoundary.decode(coreBoundary.encode(function, metadata, command.responseResource()),
                 command.responseResource());
         }
@@ -4755,10 +3357,6 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         if (!coreAuthority.available()) {
             throw new IllegalStateException("Core graph resource authority is unavailable");
         }
-        if (legacyAdminRecoveryRow(row)) {
-            recoverLegacyAdminCore(row);
-            return;
-        }
         verifyEvolutionReceipt(row, true);
         Command command = command(row);
         CoreState precondition = validateStoredCorePrecondition(command, row);
@@ -4795,7 +3393,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                                                        CoreGraphMutationValidationException rejection) {
         MutationRow rejected = finishRejected(pending, ProtocolRejectionCode.RESOURCE_OPERATION_FAILED.legacyValue(),
             rejection.actionableMessage());
-        TemporaryLifecycleDiagnostics.event("sqlite_mutation_terminal", 0L,
+        TemporaryLifecycleDiagnostics.event("resource_mutation_terminal", 0L,
             TemporaryLifecycleDiagnostics.with(diagnosticIdentity(pending), "operation", pending.operation(),
                 "outcome", rejected.status(), "receiptPersisted", true, "responsePrepared", true,
                 "resultRevision", rejected.resultRevision(), "failure", rejection.getClass().getSimpleName()));
@@ -5079,7 +3677,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         long now = Instant.now().toEpochMilli();
         MutationRow row = coreRow(command, actorId, fingerprint, outcome, Status.PENDING,
             outcome.payload() == null ? null : payloadCodec.canonicalInput(outcome.payload()), 0L, "", "", now, now);
-        writeMutation(row, false);
+        writeMutation(row, false, command);
         TemporaryLifecycleDiagnostics.event("mutation_receipt_commit", started,
             TemporaryLifecycleDiagnostics.with(diagnosticIdentity(command, null, null), "receiptStatus", row.status(),
                 "resultRevision", row.resultRevision(), "core", true));
@@ -5091,7 +3689,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         long now = Instant.now().toEpochMilli();
         MutationRow row = coreRow(command, actorId, fingerprint, outcome, outcome.status(), null, 0L,
             errorCode(outcome.status()), errorMessage(outcome.status()), now, now);
-        writeMutation(row, false);
+        writeMutation(row, false, command);
         TemporaryLifecycleDiagnostics.event("mutation_receipt_commit", started,
             TemporaryLifecycleDiagnostics.with(diagnosticIdentity(command, null, null), "receiptStatus", row.status(),
                 "resultRevision", row.resultRevision(), "core", true));
@@ -5128,25 +3726,25 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             pending.preconditionCorePayloadHash(), pending.preconditionCorePayloadKind(), state.assetHash(),
             state.corePayloadHash(), state.corePayloadKind());
         try {
-            connection.setAutoCommit(false);
+            storage.begin();
             writeState(corePersistedState(state));
             if (coupledProjectMetadata != null) {
                 writeState(coupledProjectMetadata);
             }
             writeMutation(row, true);
             writeCoreTransitionOutbox(row.mutationId(), transition);
-            connection.commit();
+            storage.commit();
             TemporaryLifecycleDiagnostics.event("storage_metadata_commit", started,
                 TemporaryLifecycleDiagnostics.with(diagnosticIdentity(row), "outcome", "committed", "core", true,
                     "metadataCoupled", coupledProjectMetadata != null, "sequence", sequence));
-        } catch (SQLException exception) {
+        } catch (StorageFailure exception) {
             rollback();
             TemporaryLifecycleDiagnostics.event("storage_metadata_commit", started,
                 TemporaryLifecycleDiagnostics.with(diagnosticIdentity(row), "outcome", "failed", "core", true,
                     "failure", exception.getClass().getSimpleName()));
             throw new IllegalStateException("Failed To Commit Core Graph Mutation", exception);
         } finally {
-            resetAutoCommit();
+            endTransaction();
         }
         retainCoreTransition(row, transition);
         publishCoreTransition(row, transition, false);
@@ -5174,19 +3772,18 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                     "transitionPublished", false, "receiptPersisted", false, "recovery", recovery));
             return publication;
         }
-        try (PreparedStatement statement = connection.prepareStatement("""
-            UPDATE resource_mutation_receipt SET transition_published = 1, transition_envelope = NULL
-            WHERE mutation_id = ? AND status = 'APPLIED' AND transition_published = 0
-            """)) {
-            statement.setString(1, row.mutationId().toString());
-            int updated = statement.executeUpdate();
-            if (updated != 1) {
-                throw new SQLException("Committed Core resource transition marker was not updated");
-            }
+        try {
+            storage.update(candidate -> {
+                CoreTransitionProof proof = candidate.transitions.get(row.mutationId());
+                if (candidate.mutations.get(row.mutationId()).status() != Status.APPLIED || proof == null || proof.published()) {
+                    throw new IllegalStateException("Committed Core resource transition marker was not updated");
+                }
+                candidate.transitions.put(row.mutationId(), new CoreTransitionProof(null, proof.hash(), true));
+            });
             TemporaryLifecycleDiagnostics.event("mutation_receipt_publication", started,
                 TemporaryLifecycleDiagnostics.with(diagnosticIdentity(row), "outcome", "marked",
                     "transitionPublished", true, "receiptPersisted", true, "recovery", recovery));
-        } catch (SQLException exception) {
+        } catch (StorageFailure exception) {
             if (recovery) {
                 throw new IllegalStateException("Failed To Mark Recovered Core Resource Transition", exception);
             }
@@ -5232,19 +3829,15 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         return CoreCatalogCompatibilityRebind.PROOF_ACTOR.equals(row.actorId());
     }
 
-    private void writeCoreTransitionOutbox(UUID mutationId, CoreResourceMutationTransition transition) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement("""
-            UPDATE resource_mutation_receipt
-            SET transition_envelope = ?, transition_hash = ?, transition_published = 0
-            WHERE mutation_id = ? AND status = 'APPLIED'
-            """)) {
-            statement.setString(1, transition.canonicalEnvelope());
-            statement.setString(2, transition.checkpoint().canonicalEnvelopeHash().canonicalText());
-            statement.setString(3, mutationId.toString());
-            if (statement.executeUpdate() != 1) {
-                throw new SQLException("Core resource transition outbox was not written");
+    private void writeCoreTransitionOutbox(UUID mutationId, CoreResourceMutationTransition transition) throws StorageFailure {
+        storage.update(candidate -> {
+            MutationRow row = candidate.mutations.get(mutationId);
+            if (row == null || row.status() != Status.APPLIED) {
+                throw new IllegalStateException("Core resource transition outbox has no applied receipt");
             }
-        }
+            candidate.transitions.put(mutationId, new CoreTransitionProof(transition.canonicalEnvelope(),
+                transition.checkpoint().canonicalEnvelopeHash().canonicalText(), false));
+        });
     }
 
     private CoreResourceMutationTransition coreTransition(CoreState state, String author) {
@@ -5393,21 +3986,21 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
 
     private void verifyExternalPrecondition(Command command, MutationRow row, State precondition) {
         if ("CREATE".equals(command.operationName()) && precondition != null) {
-            if (!sameState(synchronize(command.responseResource()), precondition)) {
+            if (!sameState(resourceState(command.responseResource()), precondition)) {
                 throw new IllegalStateException("The deleted create target changed while a durable mutation was pending");
             }
         } else if ("CREATE".equals(command.operationName()) || "DUPLICATE".equals(command.operationName())) {
-            if (synchronize(command.responseResource()) != null) {
+            if (resourceState(command.responseResource()) != null) {
                 throw new IllegalStateException("The mutation target changed while a durable mutation was pending");
             }
         } else {
-            State current = synchronize(command.responseResource());
+            State current = resourceState(command.responseResource());
             if (!sameState(current, precondition)) {
                 throw new IllegalStateException("The resource changed while a durable mutation was pending");
             }
         }
         if ("DUPLICATE".equals(command.operationName())) {
-            State source = synchronize(command.source());
+            State source = resourceState(command.source());
             if (!sameState(source, precondition)) {
                 throw new IllegalStateException("The duplicate source changed while a durable mutation was pending");
             }
@@ -5431,7 +4024,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     private void verifyPostApplyPrecondition(Command command, MutationRow row) {
         State precondition = validateStoredPrecondition(command, row);
         if ("DUPLICATE".equals(command.operationName())) {
-            State source = synchronize(command.source());
+            State source = resourceState(command.source());
             if (!sameState(source, precondition)) {
                 throw new IllegalStateException("The duplicate source changed during the mutation");
             }
@@ -5469,7 +4062,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             ServerResourceLocator source = canonicalResource(duplicate.source());
             ServerResourceLocator target = canonicalResource(duplicate.target());
             return new Command("DUPLICATE", target, source, target, duplicate.mutationId(), duplicate.expectedRevision(),
-                null, null, null, null);
+                null, null, null, canonicalCreatePresentation(target, duplicate.presentation()), duplicate.copies());
         }
         if (operation instanceof ResourceActivateRequest activate) {
             ServerResourceLocator resource = canonicalResource(activate.resource());
@@ -5501,6 +4094,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         String folder = path;
         if (path.toLowerCase(Locale.ROOT).endsWith(".json")) {
             int separator = path.lastIndexOf('/');
+            fileName = path.substring(separator + 1);
             folder = separator < 0 ? "" : path.substring(0, separator);
         }
         String root = managed.defaultFolder();
@@ -5533,7 +4127,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             locator(row.responseResource()), row.mutationId(), row.expectedRevision(),
             row.resultPayload() == null ? null : payload(gson.fromJson(row.resultPayload(), Map.class)),
             row.resultHash() == null || row.resultHash().isBlank() ? null : new ContentHash(row.resultHash()), row.targetActivationState(),
-            aggregate == null ? null : aggregate.presentation());
+            aggregate == null ? null : aggregate.presentation(), mutationCopies(row.mutationId()));
     }
 
     private Map<String, Object> payload(Object value) {
@@ -5554,7 +4148,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     }
 
     private Map<String, Object> payload(State state) {
-        return state == null || state.payload() == null ? null : payload(gson.fromJson(state.payload(), Map.class));
+        return state == null || state.payload() == null ? null : statePayload(state).value();
     }
 
     private ResourceActivationState activationState(String serialized, ResourceActivationState fallback) {
@@ -5641,6 +4235,11 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     }
 
     private Outcome pendingDuplicate(Command command) {
+        if (isCoreResource(command.source())) {
+            CoreState source = synchronizeCore(command.source());
+            CoreState target = duplicateCoreState(command, source);
+            return pending(command, target.payload(), false, target.revision(), new ContentHash(target.protocolHash()), target.activationState());
+        }
         FlowResourceAdapter<Object> adapter = adapter(command.source());
         if (adapter == null) {
             throw new IllegalStateException("Resource adapter is unavailable: " + command.source().resourceType().value());
@@ -5679,10 +4278,14 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         values.put("source", command.source() == null ? "" : command.source().canonicalText());
         values.put("targetActivationState", command.activationState() == null ? "" : command.activationState().wireName());
         values.put("expectedRevision", command.expectedRevision());
-        values.put("payload", command.payload() == null ? "" : payloadCodec.canonicalInput(command.payload()));
+        values.put("payload", "DUPLICATE".equals(command.operationName()) || command.payload() == null
+            ? "" : payloadCodec.canonicalInput(command.payload()));
         values.put("presentation", command.presentation() == null ? Map.of() : Map.of(
             "displayName", command.presentation().displayName(), "path", command.presentation().path(),
             "sortOrder", command.presentation().sortOrder()));
+        if (!command.copies().isEmpty()) values.put("copies", command.copies().entrySet().stream()
+            .sorted(Map.Entry.comparingByKey()).map(entry -> Map.of("source", entry.getKey().canonicalText(),
+                "target", entry.getValue().canonicalText())).toList());
         return CanonicalJson.sha256(ResourcePayloadCodec.MUTATION_FINGERPRINT_HASH_DOMAIN, values);
     }
 
@@ -5691,28 +4294,29 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         long started = TemporaryLifecycleDiagnostics.start();
         long now = Instant.now().toEpochMilli();
         MutationRow row = new MutationRow(command.mutationId(), actorId, fingerprint, command.operationName(),
-            command.resource().canonicalText(), command.responseResource().canonicalText(), null,
-            command.responseResource().canonicalText(), null, 0L, preconditionHash == null ? "" : preconditionHash,
+            command.resource().canonicalText(), command.responseResource().canonicalText(),
+            command.source() == null ? null : command.source().canonicalText(),
+            command.responseResource().canonicalText(), null, command.expectedRevision(), preconditionHash == null ? "" : preconditionHash,
             Status.PENDING, outcome.resultRevision(), command.mutationId().toString(),
             outcome.resultHash().canonicalText(), false, outcome.resultActivationState(),
             payloadCodec.canonicalInput(outcome.resultPayload()), 0L, "", "", now, now);
         try {
-            connection.setAutoCommit(false);
-            writeMutation(row, false);
+            storage.begin();
+            writeMutation(row, false, command);
             writeAggregateReceipt(new AggregateReceipt(command.mutationId(), command.presentation(),
                 projectMetadataResource(), null));
-            connection.commit();
+            storage.commit();
             TemporaryLifecycleDiagnostics.event("aggregate_create_receipt", started,
                 TemporaryLifecycleDiagnostics.with(diagnosticIdentity(command, null, null), "outcome", "pending"));
             return row;
-        } catch (SQLException exception) {
+        } catch (StorageFailure exception) {
             rollback();
             throw new IllegalStateException("Failed To Persist Aggregate Resource Create Receipt", exception);
         } catch (RuntimeException exception) {
             rollback();
             throw exception;
         } finally {
-            resetAutoCommit();
+            endTransaction();
         }
     }
 
@@ -5826,7 +4430,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         AggregateReceipt receipt = new AggregateReceipt(row.mutationId(), pendingReceipt.presentation(),
             aggregate.projectMetadata().resource(), aggregate.projectMetadata());
         try {
-            connection.setAutoCommit(false);
+            storage.begin();
             writeState(primary);
             writeState(aggregate.projectMetadata());
             writeMutation(row, true);
@@ -5834,7 +4438,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             if (transition != null) {
                 writeCoreTransitionOutbox(row.mutationId(), transition);
             }
-            connection.commit();
+            storage.commit();
             if (transition != null) {
                 retainCoreTransition(row, transition);
             }
@@ -5842,14 +4446,14 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 TemporaryLifecycleDiagnostics.with(diagnosticIdentity(row), "outcome", "committed", "sequence", sequence,
                     "primaryRevision", primary.revision(), "metadataRevision", aggregate.projectMetadata().revision()));
             return row;
-        } catch (SQLException exception) {
+        } catch (StorageFailure exception) {
             rollback();
             throw new IllegalStateException("Failed To Commit Aggregate Resource Create", exception);
         } catch (RuntimeException exception) {
             rollback();
             throw exception;
         } finally {
-            resetAutoCommit();
+            endTransaction();
         }
     }
 
@@ -5862,7 +4466,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             preconditionHash == null ? "" : preconditionHash,
             Status.PENDING, outcome.resultRevision(), command.mutationId().toString(), outcome.resultHash() == null ? "" : outcome.resultHash().canonicalText(), outcome.resultDeleted(),
             outcome.resultActivationState(), outcome.resultPayload() == null ? null : payloadCodec.canonicalInput(outcome.resultPayload()), 0, "", "", now, now);
-        writeMutation(row, false);
+        writeMutation(row, false, command);
         TemporaryLifecycleDiagnostics.event("mutation_receipt_commit", started,
             TemporaryLifecycleDiagnostics.with(diagnosticIdentity(command, null, null), "receiptStatus", row.status(),
                 "resultRevision", row.resultRevision(), "core", false));
@@ -5880,7 +4484,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             outcome.resultHash() == null ? "" : outcome.resultHash().canonicalText(), outcome.resultDeleted(),
             outcome.resultActivationState(), outcome.resultPayload() == null ? null : payloadCodec.canonicalInput(outcome.resultPayload()), 0,
             errorCode(outcome.status()), errorMessage(outcome.status()), now, now);
-        writeMutation(row, false);
+        writeMutation(row, false, command);
         TemporaryLifecycleDiagnostics.event("mutation_receipt_commit", started,
             TemporaryLifecycleDiagnostics.with(diagnosticIdentity(command, null, null), "receiptStatus", row.status(),
                 "resultRevision", row.resultRevision(), "core", false));
@@ -5888,102 +4492,49 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     }
 
     private void writeMutation(MutationRow row, boolean update) {
+        writeMutation(row, update, null);
+    }
+
+    private void writeMutation(MutationRow row, boolean update, Command command) {
         try {
-            if (!update) {
-                try (PreparedStatement statement = connection.prepareStatement("""
-                    INSERT INTO resource_mutation_receipt(mutation_id, actor_id, fingerprint, operation, requested_resource, response_resource,
-                        source_resource, target_resource, target_activation_state, expected_revision, precondition_hash, status,
-                        result_revision, result_mutation_id, result_hash, result_deleted, result_activation_state, result_payload,
-                        precondition_asset_hash, precondition_core_payload_hash, precondition_core_payload_kind,
-                        result_asset_hash, result_core_payload_hash, result_core_payload_kind,
-                        sequence, error_code, error_message, created_at, updated_at)
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """)) {
-                    bindMutation(statement, row);
-                    statement.executeUpdate();
+            storage.update(candidate -> {
+                if (candidate.mutations.containsKey(row.mutationId()) != update) {
+                    throw new IllegalStateException(update ? "Resource mutation receipt is missing" : "Resource mutation ID is already registered");
                 }
-                return;
-            }
-            try (PreparedStatement statement = connection.prepareStatement("""
-                UPDATE resource_mutation_receipt SET status = ?, result_revision = ?, result_mutation_id = ?, result_hash = ?,
-                    result_deleted = ?, result_activation_state = ?, result_payload = ?, sequence = ?, error_code = ?, error_message = ?,
-                    precondition_asset_hash = ?, precondition_core_payload_hash = ?, precondition_core_payload_kind = ?,
-                    result_asset_hash = ?, result_core_payload_hash = ?, result_core_payload_kind = ?,
-                    updated_at = ? WHERE mutation_id = ?
-                """)) {
-                statement.setString(1, row.status().name());
-                statement.setLong(2, row.resultRevision());
-                statement.setString(3, row.resultMutationId());
-                statement.setString(4, row.resultHash());
-                statement.setInt(5, row.resultDeleted() ? 1 : 0);
-                statement.setString(6, row.resultActivationState() == null ? null : row.resultActivationState().wireName());
-                statement.setString(7, row.resultPayload());
-                statement.setLong(8, row.sequence());
-                statement.setString(9, row.errorCode());
-                statement.setString(10, row.errorMessage());
-                statement.setString(11, row.preconditionAssetHash());
-                statement.setString(12, row.preconditionCorePayloadHash());
-                statement.setString(13, row.preconditionCorePayloadKind());
-                statement.setString(14, row.resultAssetHash());
-                statement.setString(15, row.resultCorePayloadHash());
-                statement.setString(16, row.resultCorePayloadKind());
-                statement.setLong(17, row.updatedAt());
-                statement.setString(18, row.mutationId().toString());
-                statement.executeUpdate();
-            }
-        } catch (SQLException exception) {
+                candidate.mutations.put(row.mutationId(), row);
+                if (command != null && !command.copies().isEmpty()) candidate.copies.put(row.mutationId(), command.copies());
+                candidate.mutationResources.computeIfAbsent(row.mutationId(), ignored -> locator(row.responseResource()));
+                candidate.mutationSequence = Math.max(candidate.mutationSequence, row.sequence());
+            });
+        } catch (StorageFailure exception) {
             throw new IllegalStateException("Failed To Persist Resource Mutation Receipt", exception);
         }
     }
 
+    private Map<ServerResourceLocator, ServerResourceLocator> mutationCopies(UUID mutationId) {
+        try {
+            return storage.read().copies.getOrDefault(mutationId, Map.of());
+        } catch (StorageFailure failure) {
+            throw new IllegalStateException("Copied resource identities are unavailable", failure);
+        }
+    }
+
     private AggregateReceipt aggregateReceipt(UUID mutationId) {
-        try (PreparedStatement statement = connection.prepareStatement(
-            "SELECT * FROM resource_create_aggregate_receipt WHERE mutation_id = ?")) {
-            statement.setString(1, mutationId.toString());
-            try (ResultSet result = statement.executeQuery()) {
-                if (!result.next()) {
-                    return null;
-                }
-                ResourcePresentationIntent presentation = new ResourcePresentationIntent(result.getString("display_name"),
-                    result.getString("resource_path"), result.getInt("sort_order"));
-                State metadata = result.getString("metadata_revision") == null ? null : new State(
-                    locator(result.getString("metadata_resource")), result.getLong("metadata_revision"),
-                    UUID.fromString(result.getString("metadata_mutation_id")), result.getString("metadata_hash"), false,
-                    result.getString("metadata_payload"), ResourceActivationState.ACTIVE);
-                return new AggregateReceipt(mutationId, presentation, locator(result.getString("metadata_resource")), metadata);
-            }
-        } catch (SQLException exception) {
+        try {
+            return storage.read().aggregates.get(mutationId);
+        } catch (StorageFailure exception) {
             throw new IllegalStateException("Failed To Read Aggregate Resource Create Receipt", exception);
         }
     }
 
-    private void writeAggregateReceipt(AggregateReceipt receipt) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement("""
-            INSERT INTO resource_create_aggregate_receipt(mutation_id, display_name, resource_path, sort_order,
-                metadata_resource, metadata_revision, metadata_mutation_id, metadata_hash, metadata_payload)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(mutation_id) DO UPDATE SET metadata_resource = excluded.metadata_resource,
-                metadata_revision = excluded.metadata_revision, metadata_mutation_id = excluded.metadata_mutation_id,
-                metadata_hash = excluded.metadata_hash, metadata_payload = excluded.metadata_payload
-            """)) {
-            statement.setString(1, receipt.mutationId().toString());
-            statement.setString(2, receipt.presentation().displayName());
-            statement.setString(3, receipt.presentation().path());
-            statement.setInt(4, receipt.presentation().sortOrder());
-            statement.setString(5, receipt.metadataResource().canonicalText());
-            if (receipt.metadata() == null) {
-                statement.setObject(6, null);
-                statement.setObject(7, null);
-                statement.setObject(8, null);
-                statement.setObject(9, null);
-            } else {
-                statement.setLong(6, receipt.metadata().revision());
-                statement.setString(7, receipt.metadata().mutationId().toString());
-                statement.setString(8, receipt.metadata().payloadHash());
-                statement.setString(9, receipt.metadata().payload());
+    private void writeAggregateReceipt(AggregateReceipt receipt) throws StorageFailure {
+        storage.update(candidate -> {
+            AggregateReceipt previous = candidate.aggregates.get(receipt.mutationId());
+            if (previous != null && !previous.presentation().equals(receipt.presentation())) {
+                throw new IllegalStateException("Aggregate resource presentation intent changed");
             }
-            statement.executeUpdate();
-        }
+            candidate.aggregates.put(receipt.mutationId(), receipt);
+        });
     }
 
     private ServerResourceLocator projectMetadataResource() {
@@ -5999,15 +4550,15 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             rejection.legacyValue(), message == null || message.isBlank() ? rejection.legacyValue() : message,
             pending.createdAt(), Instant.now().toEpochMilli());
         try {
-            connection.setAutoCommit(false);
+            storage.begin();
             writeMutation(row, true);
-            connection.commit();
+            storage.commit();
             return row;
-        } catch (SQLException exception) {
+        } catch (StorageFailure exception) {
             rollback();
             throw new IllegalStateException("Failed To Persist Resource Mutation Failure", exception);
         } finally {
-            resetAutoCommit();
+            endTransaction();
         }
     }
 
@@ -6026,15 +4577,15 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             errorCode(outcome.status()), errorMessage(outcome.status()), pending.createdAt(),
             Instant.now().toEpochMilli());
         try {
-            connection.setAutoCommit(false);
+            storage.begin();
             writeMutation(row, true);
-            connection.commit();
+            storage.commit();
             return row;
-        } catch (SQLException exception) {
+        } catch (StorageFailure exception) {
             rollback();
             throw new IllegalStateException("Failed To Persist Resource Mutation Terminal State", exception);
         } finally {
-            resetAutoCommit();
+            endTransaction();
         }
     }
 
@@ -6047,20 +4598,14 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             state.revision(), state.mutationId().toString(), state.payloadHash(), state.deleted(), state.activationState(), state.payload(), sequence, "", "",
             pending.createdAt(), Instant.now().toEpochMilli());
         try {
-            connection.setAutoCommit(false);
+            storage.begin();
             writeState(state);
             if (coupledProjectMetadata != null) {
                 writeState(coupledProjectMetadata);
             }
             writeMutation(row, true);
-            try (PreparedStatement publication = connection.prepareStatement(
-                "UPDATE resource_mutation_receipt SET generic_published = 0 WHERE mutation_id = ? AND status = 'APPLIED'")) {
-                publication.setString(1, row.mutationId().toString());
-                if (publication.executeUpdate() != 1) {
-                    throw new SQLException("Committed resource publication marker was not written");
-                }
-            }
-            connection.commit();
+            storage.update(candidate -> candidate.genericPending.add(row.mutationId()));
+            storage.commit();
             coupledProjectMetadataRepairs.remove(pending.mutationId());
             retainGenericPublication(state);
             if (coupledProjectMetadata != null) {
@@ -6070,105 +4615,47 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                 TemporaryLifecycleDiagnostics.with(diagnosticIdentity(row), "outcome", "committed", "core", false,
                     "metadataCoupled", coupledProjectMetadata != null, "sequence", sequence));
             return row;
-        } catch (SQLException exception) {
+        } catch (StorageFailure exception) {
             rollback();
             TemporaryLifecycleDiagnostics.event("storage_metadata_commit", started,
                 TemporaryLifecycleDiagnostics.with(diagnosticIdentity(row), "outcome", "failed", "core", false,
                     "failure", exception.getClass().getSimpleName()));
             throw new IllegalStateException("Failed To Commit Resource Mutation", exception);
         } finally {
-            resetAutoCommit();
+            endTransaction();
         }
     }
 
     private long nextSequence() {
-        try (PreparedStatement statement = connection.prepareStatement("SELECT COALESCE(MAX(sequence), 0) + 1 FROM resource_mutation_receipt");
-             ResultSet result = statement.executeQuery()) {
-            return result.next() ? result.getLong(1) : 1;
-        } catch (SQLException exception) {
+        try {
+            return Math.addExact(storage.read().mutationSequence, 1L);
+        } catch (StorageFailure exception) {
             throw new IllegalStateException("Failed To Allocate Resource Mutation Sequence", exception);
         }
     }
 
-    private void writeState(State state) throws SQLException {
-        corePublications.remove(state.resource());
-        genericPublications.remove(state.resource());
-        if (isProjectMetadata(state.resource())) {
-            projectMetadataCache = null;
-            metadataState = null;
-        }
-        try (PreparedStatement statement = connection.prepareStatement("""
-            INSERT INTO resource_mutation_state(resource, revision, mutation_id, payload_hash, deleted, payload, activation_state,
-                asset_hash, core_payload_hash, core_payload_kind, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(resource) DO UPDATE SET revision = excluded.revision, mutation_id = excluded.mutation_id,
-                payload_hash = excluded.payload_hash, deleted = excluded.deleted, payload = excluded.payload,
-                activation_state = excluded.activation_state, asset_hash = excluded.asset_hash,
-                core_payload_hash = excluded.core_payload_hash, core_payload_kind = excluded.core_payload_kind,
-                updated_at = excluded.updated_at
-            """)) {
-            statement.setString(1, state.resource().canonicalText());
-            statement.setLong(2, state.revision());
-            statement.setString(3, state.mutationId().toString());
-            statement.setString(4, state.payloadHash());
-            statement.setInt(5, state.deleted() ? 1 : 0);
-            statement.setString(6, state.payload());
-            statement.setString(7, state.activationState() == null ? ResourceActivationState.ACTIVE.wireName() : state.activationState().wireName());
-            statement.setString(8, state.assetHash());
-            statement.setString(9, state.corePayloadHash());
-            statement.setString(10, state.corePayloadKind());
-            statement.setLong(11, Instant.now().toEpochMilli());
-            statement.executeUpdate();
-        }
+    private void writeState(State state) throws StorageFailure {
+        storage.update(candidate -> candidate.states.put(state.resource(), state));
     }
 
     private MutationRow mutation(UUID mutationId) {
-        try (PreparedStatement statement = connection.prepareStatement("SELECT * FROM resource_mutation_receipt WHERE mutation_id = ?")) {
-            statement.setString(1, mutationId.toString());
-            try (ResultSet result = statement.executeQuery()) {
-                return result.next() ? readMutation(result) : null;
-            }
-        } catch (SQLException exception) {
+        try {
+            return storage.read().mutations.get(mutationId);
+        } catch (StorageFailure exception) {
             throw new IllegalStateException("Failed To Read Resource Mutation Receipt", exception);
         }
     }
 
     private State state(ServerResourceLocator resource) {
-        if (resource == null) {
-            return null;
-        }
         try {
-            boolean resident = isProjectMetadata(resource) && connection.getAutoCommit();
-            long version = resident ? dataVersion() : 0L;
-            MetadataState cached = metadataState;
-            if (resident && cached != null && cached.connection() == connection && cached.version() == version
-                && cached.resource().equals(resource)) {
-                return cached.state();
-            }
-            State state;
-            try (PreparedStatement statement = connection.prepareStatement("SELECT * FROM resource_mutation_state WHERE resource = ?")) {
-                statement.setString(1, resource.canonicalText());
-                try (ResultSet result = statement.executeQuery()) {
-                    state = result.next() ? readState(result, resource) : null;
-                }
-            }
-            if (resident) {
-                metadataState = dataVersion() == version ? new MetadataState(connection, version, resource, state) : null;
-            }
-            return state;
-        } catch (SQLException exception) {
-            metadataState = null;
+            return resource == null ? null : storage.read().states.get(resource);
+        } catch (StorageFailure exception) {
             throw new IllegalStateException("Failed To Read Resource Mutation State", exception);
         }
     }
 
-    private long dataVersion() throws SQLException {
-        try (Statement statement = connection.createStatement(); ResultSet result = statement.executeQuery("PRAGMA main.data_version")) {
-            if (!result.next()) {
-                throw new SQLException("Resource database change version is unavailable");
-            }
-            return result.getLong(1);
-        }
+    private long dataVersion() throws StorageFailure {
+        return storage.read().sequence;
     }
 
     private State synchronize(ServerResourceLocator resource) {
@@ -6214,6 +4701,10 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         return persisted;
     }
 
+    private State resourceState(ServerResourceLocator resource) {
+        return isCoreResource(resource) ? coreStateOrNull(resource) : synchronize(resource);
+    }
+
     private State coreStateOrNull(ServerResourceLocator resource) {
         CoreState current = synchronizeCore(resource);
         return current == null ? null : corePersistedState(current);
@@ -6255,10 +4746,6 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         if (recovered != null) {
             persistReconciledProjectMetadata(recovered);
             return recovered;
-        }
-        State imported = recoverLegacyAdminProjectMetadataChain(persisted, current);
-        if (imported != null) {
-            return imported;
         }
         requireForwardProjectMetadataState(persisted, current);
         persistReconciledProjectMetadata(current);
@@ -6328,10 +4815,6 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             if (recovered != null) {
                 return recovered;
             }
-            State imported = recoverLegacyAdminProjectMetadataChain(state(resource), repaired);
-            if (imported != null) {
-                return imported;
-            }
             requireProjectMetadataAdvanceReceipt(repaired);
             return repaired;
         }
@@ -6370,14 +4853,14 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
 
     private void persistReconciledProjectMetadata(State current) {
         try {
-            connection.setAutoCommit(false);
+            storage.begin();
             writeState(current);
-            connection.commit();
-        } catch (SQLException exception) {
+            storage.commit();
+        } catch (StorageFailure exception) {
             rollback();
             throw new IllegalStateException("Failed To Reconcile Project Metadata State", exception);
         } finally {
-            resetAutoCommit();
+            endTransaction();
         }
     }
 
@@ -6423,260 +4906,6 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             canonicalInput(canonical), activationState(canonical.value(), ResourceActivationState.ACTIVE));
     }
 
-    private State recoverLegacyAdminProjectMetadataChain(State persisted, State current) {
-        if (persisted == null || current == null || persisted.deleted() || current.deleted()
-            || current.revision() <= persisted.revision() || hasPendingMutation(persisted.resource())
-            || mutation(current.mutationId()) != null) {
-            return rejectLegacyAdminRecovery("admission", current == null ? null : current.mutationId(), -1L);
-        }
-        long gap = current.revision() - persisted.revision();
-        if (gap < 1L || gap > MAX_LEGACY_ADMIN_CHAIN) {
-            return rejectLegacyAdminRecovery("revision_gap", current.mutationId(), gap);
-        }
-        Path assetsRoot = activeScopeRoot.resolve("assets").toAbsolutePath().normalize();
-        Path bindingRoot = assetsRoot.resolve(".asset-coordinator").resolve("bindings");
-        if (!Files.isDirectory(bindingRoot, LinkOption.NOFOLLOW_LINKS)) {
-            return rejectLegacyAdminRecovery("binding_inventory", current.mutationId(), -1L);
-        }
-        try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(assetsRoot, gson)) {
-            AssetTransactionCoordinator.Snapshot snapshot = coordinator.read(Function.identity());
-            AssetTransactionCoordinator.AssetKey lineageKey = new AssetTransactionCoordinator.AssetKey(
-                PROJECT_METADATA_LINEAGE_TYPE, PROJECT_METADATA_LINEAGE_ID);
-            UUID currentLineage = snapshot.mutationValue(lineageKey).flatMap(SqliteProtocolResourceMutationAuthority::uuid).orElse(null);
-            if (!current.mutationId().equals(currentLineage)) {
-                return rejectLegacyAdminRecovery("current_lineage", current.mutationId(), snapshot.rootSequence());
-            }
-            AssetTransactionCoordinator.MutationView baseline = coordinator.mutation(persisted.mutationId()).orElse(null);
-            if (baseline == null || baseline.result().project().revision() >= snapshot.project().revision()) {
-                return rejectLegacyAdminRecovery("baseline", persisted.mutationId(), snapshot.rootSequence());
-            }
-            LegacyAdminChain chain = legacyAdminChain(coordinator, baseline, snapshot, lineageKey, persisted, current);
-            if (chain == null) {
-                return rejectLegacyAdminRecovery("chain", current.mutationId(), snapshot.rootSequence());
-            }
-            legacyAdminRecoveryEvent("validated", current.mutationId(), snapshot.rootSequence(),
-                "transitionCount", chain.transitions().size());
-            importLegacyAdminChain(chain, current, coordinator, snapshot.rootSequence());
-            if (!recoverCommittedCoreTransitions().isEmpty()) {
-                throw new IllegalStateException("Recovered legacy Core resource transition could not be published");
-            }
-            legacyAdminRecoveryEvent("imported", current.mutationId(), snapshot.rootSequence(),
-                "transitionCount", chain.transitions().size());
-            return current;
-        } catch (IOException | SQLException exception) {
-            throw new IllegalStateException("Failed To Recover Committed Resource History For " + serverId.canonicalText()
-                + " From Revision " + persisted.revision() + " To " + current.revision() + ": " + exception.getMessage(), exception);
-        }
-    }
-
-    private LegacyAdminChain legacyAdminChain(AssetTransactionCoordinator coordinator,
-                                               AssetTransactionCoordinator.MutationView baseline,
-                                               AssetTransactionCoordinator.Snapshot snapshot,
-                                               AssetTransactionCoordinator.AssetKey lineageKey,
-                                               State persisted, State current) throws IOException {
-        AssetTransactionCoordinator.ExpectedState previousLineage = baseline.result().states().get(lineageKey);
-        if (!(previousLineage instanceof AssetTransactionCoordinator.Live baselineLineage)
-            || !matchesProjectMetadataLineageHash(baselineLineage.hash(), persisted.revision(), persisted.mutationId(),
-            persisted.payloadHash())) {
-            return rejectLegacyAdminRecovery("baseline_lineage", persisted.mutationId(), baseline.result().rootSequence());
-        }
-        List<CoordinatedResourceHistory.Entry> history = CoordinatedResourceHistory.read(coordinator, baseline, snapshot,
-            type -> CORE_RESOURCE_TYPES.contains(type) || !type.contains(":") && adapter(new ServerResourceLocator(serverId,
-                ContractRef.of(PROTOCOL_OWNER, new ResourceTypeId(type)), "recovery")) != null);
-        List<LegacyAdminTransition> transitions = new ArrayList<>();
-        Map<ServerResourceLocator, State> states = new LinkedHashMap<>();
-        Map<ServerResourceLocator, State> observed = new LinkedHashMap<>();
-        long revision = persisted.revision();
-        UUID metadataMutation = persisted.mutationId();
-        String survivingCoreType = null;
-        for (CoordinatedResourceHistory.Entry entry : history) {
-            AssetTransactionCoordinator.MutationView mutation = entry.mutation();
-            ServerResourceLocator resource = new ServerResourceLocator(serverId,
-                ContractRef.of(PROTOCOL_OWNER, new ResourceTypeId(entry.key().type())), entry.key().id());
-            if (hasPendingMutation(resource)) {
-                throw new IOException("Resource recovery is owned by a pending mutation: " + resource.canonicalText());
-            }
-            State historical = recoveredResourceState(entry, resource);
-            State previous = states.get(resource);
-            if (previous == null) {
-                previous = state(resource);
-                if (previous != null && previous.revision() != entry.expected().revision()) {
-                    if (previous.revision() < historical.revision()) {
-                        throw new IOException("Resource recovery baseline differs from durable resource state: " + resource.canonicalText());
-                    }
-                    observed.put(resource, previous);
-                    previous = null;
-                }
-            }
-            MutationRow existing = mutation(mutation.mutationId());
-            String precondition = previous == null ? existing == null ? "" : existing.preconditionHash() : previous.payloadHash();
-            if (historical.deleted()) {
-                if (previous != null && !previous.payloadHash().equals(historical.payloadHash())) {
-                    throw new IOException("Resource recovery tombstone differs from its prior payload: " + resource.canonicalText());
-                }
-                precondition = historical.payloadHash();
-            }
-            states.put(resource, historical);
-            if (entry.metadataChanged()) {
-                revision = Math.addExact(revision, 1L);
-                metadataMutation = mutation.mutationId();
-                JsonObject metadata = mutation.projectAfter().document();
-                String supplied = string(metadata, "serverId");
-                if (supplied != null && !"project".equals(supplied) && !serverId.canonicalText().equals(supplied)) {
-                    throw new IOException("Resource recovery project belongs to another server");
-                }
-                metadata.addProperty("serverId", serverId.canonicalText());
-                String hash = canonical(gson.toJson(metadata)).checksum().canonicalText();
-                AssetTransactionCoordinator.ExpectedState result = mutation.result().states().get(lineageKey);
-                JsonObject lineageAsset = mutation.intent().getAsJsonArray("assets").asList().stream()
-                    .filter(JsonElement::isJsonObject).map(JsonElement::getAsJsonObject)
-                    .filter(asset -> lineageKey.type().equals(string(asset, "type")) && lineageKey.id().equals(string(asset, "id")))
-                    .findFirst().orElse(null);
-                if (!(previousLineage instanceof AssetTransactionCoordinator.Live before)
-                    || !(result instanceof AssetTransactionCoordinator.Live after) || lineageAsset == null
-                    || after.revision() != Math.addExact(before.revision(), 1L)
-                    || !exactLineageAsset(lineageAsset, before, after, after.hash())
-                    || !matchesProjectMetadataLineageHash(after.hash(), revision, metadataMutation, hash)) {
-                    throw new IOException("Resource recovery project lineage is not exact at sequence " + mutation.result().rootSequence());
-                }
-                previousLineage = result;
-            }
-            if (isCoreResource(resource) && !historical.deleted()) {
-                survivingCoreType = resource.resourceType().value();
-            }
-            transitions.add(new LegacyAdminTransition(mutation, resource, entry.operation(), entry.expected().revision(),
-                entry.result(), historical, precondition, isCoreResource(resource)
-                    && LEGACY_CORE_PAYLOAD_KIND.equals(historical.corePayloadKind())));
-        }
-        for (Map.Entry<ServerResourceLocator, State> entry : observed.entrySet()) {
-            State observation = entry.getValue();
-            LegacyAdminTransition transition = transitions.stream()
-                .filter(value -> value.resource().equals(entry.getKey())
-                    && sameResourceState(observation, value.historical())
-                    && Objects.equals(observation.assetHash(), value.historical().assetHash())
-                    && Objects.equals(observation.corePayloadHash(), value.historical().corePayloadHash())
-                    && Objects.equals(observation.corePayloadKind(), value.historical().corePayloadKind()))
-                .findFirst().orElse(null);
-            if (transition == null) {
-                throw new IOException("Persisted resource observation is absent from committed recovery history: "
-                    + entry.getKey().canonicalText() + " at revision " + observation.revision()
-                    + " mutation " + observation.mutationId());
-            }
-            MutationRow receipt = mutation(observation.mutationId());
-            if (receipt != null && !exactRecoveredReceipt(receipt, transition)) {
-                throw new IOException("Persisted resource observation conflicts with its durable receipt: "
-                    + entry.getKey().canonicalText() + " mutation " + observation.mutationId());
-            }
-        }
-        if (transitions.isEmpty() || revision != current.revision() || !metadataMutation.equals(current.mutationId())
-            || !previousLineage.equals(snapshot.state(lineageKey).orElse(null))) {
-            return rejectLegacyAdminRecovery("chain_summary", current.mutationId(), snapshot.rootSequence());
-        }
-        JsonObject metadata = snapshot.metadata().document();
-        metadata.addProperty("serverId", serverId.canonicalText());
-        if (!canonical(gson.toJson(metadata)).checksum().canonicalText().equals(current.payloadHash())) {
-            return rejectLegacyAdminRecovery("canonical_metadata", current.mutationId(), snapshot.rootSequence());
-        }
-        return new LegacyAdminChain(List.copyOf(transitions), survivingCoreType, persisted);
-    }
-
-    private State recoveredResourceState(CoordinatedResourceHistory.Entry entry, ServerResourceLocator resource) throws IOException {
-        JsonObject primary = entry.primaryPayload();
-        UUID mutationId = entry.mutation().mutationId();
-        long revision = entry.result().revision();
-        if (isCoreResource(resource)) {
-            if (entry.result() instanceof AssetTransactionCoordinator.Deleted) {
-                throw new IOException("Unreceipted Core deletion requires its existing durable recovery owner");
-            }
-            if (primary.has(CoreGraphStorageBoundary.CORE_PAYLOAD_KIND)) {
-                State state = corePersistedState(coreState(coreBoundary.decodeText(gson.toJson(primary), resource)));
-                if (state.revision() != revision || !state.mutationId().equals(mutationId)) {
-                    throw new IOException("Recovered Core payload identity differs from committed history");
-                }
-                return state;
-            }
-            if (!resource.id().equals(string(primary, "id"))
-                || !resource.resourceType().value().equals(string(primary, AssetFileFormat.RESOURCE_TYPE))
-                || rawGraphNumber(primary, AssetFileFormat.FORMAT_VERSION) != AssetFileFormat.CURRENT_FORMAT_VERSION
-                || rawGraphNumber(primary, AssetFileFormat.REVISION) != revision
-                || rawGraphNumber(primary, "resourceRevision") != revision
-                || !mutationId.toString().equals(string(primary, AssetFileFormat.MUTATION_ID))
-                || !mutationId.toString().equals(string(primary, "resourceMutationId"))
-                || !primary.has("function") || !primary.get("function").isJsonPrimitive()
-                || !primary.get("function").getAsJsonPrimitive().isBoolean()
-                || primary.get("function").getAsBoolean() != "function".equals(resource.resourceType().value())
-                || !primary.has("enabled") || !primary.get("enabled").isJsonPrimitive()
-                || !primary.get("enabled").getAsJsonPrimitive().isBoolean()
-                || !primary.has("nodes") || !primary.get("nodes").isJsonObject()
-                || !primary.has("connections") || !primary.get("connections").isJsonArray()
-                || !primary.has("localVariables") || !primary.get("localVariables").isJsonArray()
-                || !AssetFileFormat.verify(primary)) {
-                throw new IOException("Recovered raw graph identity differs from committed history: " + resource.canonicalText());
-            }
-            String payloadHash = string(primary, AssetFileFormat.CONTENT_HASH);
-            if (payloadHash == null || !payloadHash.matches("[0-9a-f]{64}")) {
-                throw new IOException("Recovered raw graph has no exact content hash: " + resource.canonicalText());
-            }
-            return legacyCoreState(new CoreGraphResourceAuthority.LegacyCoreRecoverySource(resource, revision,
-                mutationId, new ContentHash(entry.result().hash()), new ContentHash(payloadHash), LEGACY_CORE_PAYLOAD_KIND));
-        }
-        if (entry.result() instanceof AssetTransactionCoordinator.Deleted) {
-            String hash = string(primary, "payloadHash");
-            if (hash == null) {
-                throw new IOException("Recovered resource tombstone has no prior payload hash");
-            }
-            new ContentHash(hash);
-            return new State(resource, revision, mutationId, hash, true, null, null);
-        }
-        if (!resource.resourceType().value().equals(string(primary, AssetFileFormat.RESOURCE_TYPE))
-            || AssetFileFormat.revisionOf(primary) != revision
-            || !mutationId.toString().equals(string(primary, AssetFileFormat.MUTATION_ID)) || !AssetFileFormat.verify(primary)) {
-            throw new IOException("Recovered resource payload identity differs from committed history");
-        }
-        FlowResourceAdapter<Object> resourceAdapter = adapter(resource);
-        Object value = resourceAdapter.deserialize(gson.toJson(JsonAssetStore.logicalPayload(primary)));
-        if (value == null || !resource.id().equals(resourceAdapter.id(value))) {
-            throw new IOException("Recovered resource payload has a different typed identity");
-        }
-        CanonicalPayload<Map<String, Object>> payload = canonical(resourceAdapter.serialize(value));
-        return new State(resource, revision, mutationId, payload.checksum().canonicalText(), false,
-            canonicalInput(payload), activationState(payload.value(), ResourceActivationState.ACTIVE));
-    }
-
-    private long rawGraphNumber(JsonObject payload, String field) throws IOException {
-        JsonElement value = payload.get(field);
-        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) {
-            throw new IOException("Recovered raw graph has an invalid " + field);
-        }
-        try {
-            return value.getAsBigDecimal().longValueExact();
-        } catch (ArithmeticException exception) {
-            throw new IOException("Recovered raw graph has an inexact " + field, exception);
-        }
-    }
-
-    private <T> T rejectLegacyAdminRecovery(String reason, UUID mutationId, long sequence) {
-        legacyAdminRecoveryEvent("rejected", mutationId, sequence, "reason", reason);
-        return null;
-    }
-
-    private void legacyAdminRecoveryEvent(String outcome, UUID mutationId, long sequence, Object... values) {
-        List<Object> fields = new ArrayList<>();
-        fields.add("outcome");
-        fields.add(outcome);
-        if (sequence >= 0L) {
-            fields.add("sequence");
-            fields.add(sequence);
-        }
-        if (values != null) {
-            fields.addAll(List.of(values));
-        }
-        TemporaryLifecycleDiagnostics.event("legacy_admin_recovery", 0L,
-            TemporaryLifecycleDiagnostics.with(TemporaryLifecycleDiagnostics.identity(serverId,
-                PROJECT_METADATA_TYPE + ':' + serverId.canonicalText(), mutationId, null, null, null,
-                authorityEpoch, null), fields.toArray()));
-    }
-
     private boolean exactLineageAsset(JsonObject asset, AssetTransactionCoordinator.Live expected,
                                       AssetTransactionCoordinator.Live result, String payloadHash) {
         if (!"WRITE".equals(string(asset, "operation")) || !payloadHash.equals(string(asset, "payloadHash"))
@@ -6687,247 +4916,6 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         return "LIVE".equals(string(value, "kind")) && value.has("revision")
             && value.get("revision").getAsLong() == expected.revision()
             && expected.hash().equals(string(value, "hash")) && result.hash().equals(payloadHash);
-    }
-
-    private void importLegacyAdminChain(LegacyAdminChain chain, State current, AssetTransactionCoordinator coordinator,
-                                       long sequence) throws SQLException {
-        Map<UUID, LegacyAdminImport> imports = new LinkedHashMap<>();
-        Map<String, LegacyAdminTransition> terminal = new LinkedHashMap<>();
-        for (LegacyAdminTransition transition : chain.transitions()) {
-            terminal.put(transition.resource().canonicalText(), transition);
-        }
-        for (LegacyAdminTransition transition : terminal.values()) {
-            CoreResourceMutationTransition coreTransition = null;
-            State state;
-            boolean preserveRaw = false;
-            if (transition.raw()) {
-                ServerResourceLocator resource = transition.resource();
-                boolean disposable = "flow".equals(resource.resourceType().value())
-                    && resource.id().startsWith("codex_runtime_probe_") && transition.result().revision() == 1L
-                    && legacyAdminRecoveryProfile(chain);
-                CoreGraphResourceAuthority.LegacyCoreRecoverySource source = disposable
-                    ? coreAuthority.legacyRecoverySource(resource, transition.mutation().mutationId(),
-                        transition.result().revision(), new ContentHash(transition.result().hash())).orElse(null)
-                    : coreAuthority.coordinatedRawGraphSource(resource).orElse(null);
-                state = source == null ? null : legacyCoreState(source);
-                preserveRaw = !disposable;
-                if (preserveRaw) {
-                    requireRawRecoveryUnowned(resource);
-                }
-            } else if (isCoreResource(transition.resource())) {
-                AssetTransactionCoordinator.ExpectedState result = transition.result();
-                CoreState core = synchronizeCore(transition.resource());
-                if (core != null && result instanceof AssetTransactionCoordinator.Live live
-                    && live.revision() == core.revision()
-                    && live.hash().equals(StorageSafety.sha256(coreBoundary.encode(core.decoded())))) {
-                    state = corePersistedState(core);
-                    coreTransition = coreTransition(core, LEGACY_ACTOR);
-                } else {
-                    state = null;
-                }
-            } else {
-                state = currentState(transition.resource());
-            }
-            if (exactLegacyTerminalState(transition, state)) {
-                imports.put(transition.mutation().mutationId(), new LegacyAdminImport(transition, state, coreTransition, preserveRaw));
-            }
-        }
-        if (imports.size() != terminal.size()) {
-            throw new IllegalStateException("Recovered resource history does not match current typed authority");
-        }
-        for (LegacyAdminTransition transition : chain.transitions()) {
-            MutationRow receipt = mutation(transition.mutation().mutationId());
-            if (receipt != null && !exactRecoveredReceipt(receipt, transition)) {
-                throw new IllegalStateException("Recovered resource history conflicts with an existing durable receipt");
-            }
-        }
-        LegacyAdminImport coreImport = imports.values().stream()
-            .filter(value -> !value.preserveRaw() && LEGACY_CORE_PAYLOAD_KIND.equals(value.state().corePayloadKind()))
-            .findFirst().orElse(null);
-        boolean recoverLegacyCore = coreImport != null;
-        if (recoverLegacyCore && (imports.values().stream()
-            .filter(value -> !value.preserveRaw() && LEGACY_CORE_PAYLOAD_KIND.equals(value.state().corePayloadKind())).count() != 1L
-            || !legacyAdminRecoveryProfile(chain))) {
-            throw new IllegalStateException("Legacy admin Core recovery does not match the disposable probe profile");
-        }
-        MutationRow pendingRecovery = recoverLegacyCore
-            ? legacyAdminRecoveryPending(coreImport.state(), legacyAdminRecoveryMutationId(chain, current, coreImport)) : null;
-        coordinator.read(snapshot -> {
-            if (snapshot.rootSequence() != sequence) {
-                throw new IllegalStateException("Committed resource history advanced before recovery settlement");
-            }
-            try {
-                connection.setAutoCommit(false);
-                if (!sameResourceState(state(current.resource()), chain.baseline())) {
-                    throw new IllegalStateException("Legacy admin resource recovery baseline changed during admission");
-                }
-                for (LegacyAdminTransition transition : chain.transitions()) {
-                    if (hasPendingMutation(transition.resource())) {
-                        throw new IllegalStateException("Resource recovery is owned by a pending mutation: "
-                            + transition.resource().canonicalText());
-                    }
-                    MutationRow receipt = mutation(transition.mutation().mutationId());
-                    if (receipt != null && !exactRecoveredReceipt(receipt, transition)) {
-                        throw new IllegalStateException("Recovered resource history conflicts with an existing durable receipt");
-                    }
-                    if (receipt == null) {
-                        writeMutation(legacyAdminReceipt(transition), false);
-                    }
-                }
-                for (LegacyAdminImport value : imports.values()) {
-                    if (value.preserveRaw()) {
-                        requireRawRecoveryUnowned(value.state().resource());
-                    } else {
-                        writeState(value.state());
-                    }
-                    if (value.coreTransition() != null && mutation(value.transition().mutation().mutationId()).actorId().equals(LEGACY_ACTOR)) {
-                        writeCoreTransitionOutbox(value.transition().mutation().mutationId(), value.coreTransition());
-                    }
-                }
-                writeState(current);
-                if (pendingRecovery != null) {
-                    writeMutation(pendingRecovery, false);
-                }
-                connection.commit();
-            } catch (RuntimeException | SQLException exception) {
-                rollback();
-                throw new IllegalStateException("Failed To Settle Committed Resource History", exception);
-            } finally {
-                resetAutoCommit();
-            }
-            return null;
-        });
-        if (pendingRecovery != null) {
-            recoverLegacyAdminCore(pendingRecovery);
-        }
-    }
-
-    private void requireRawRecoveryUnowned(ServerResourceLocator resource) throws SQLException {
-        if (state(resource) != null || hasPendingMutation(resource)) {
-            throw new IllegalStateException("Raw graph recovery conflicts with durable resource ownership: " + resource.canonicalText());
-        }
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT 1 FROM resource_mutation_receipt
-            WHERE response_resource = ? AND (transition_envelope IS NOT NULL OR transition_hash IS NOT NULL)
-            LIMIT 1
-            """)) {
-            statement.setString(1, resource.canonicalText());
-            try (ResultSet result = statement.executeQuery()) {
-                if (result.next()) {
-                    throw new IllegalStateException("Raw graph recovery conflicts with a Core publication: " + resource.canonicalText());
-                }
-            }
-        }
-    }
-
-    private State legacyCoreState(CoreGraphResourceAuthority.LegacyCoreRecoverySource source) {
-        return new State(source.resource(), source.revision(), source.mutationId(),
-            source.payloadHash().canonicalText(), false, null, ResourceActivationState.ACTIVE,
-            source.assetHash().canonicalText(), source.payloadHash().canonicalText(), source.payloadKind());
-    }
-
-    private boolean legacyAdminRecoveryProfile(LegacyAdminChain chain) {
-        List<String> expected = List.of(
-            ReSyncResourceCatalog.TEXT_TEMPLATE + ":CREATE",
-            ReSyncResourceCatalog.SCOREBOARD + ":CREATE",
-            ReSyncResourceCatalog.MOTD_PROFILE + ":CREATE",
-            "flow:CREATE",
-            ReSyncResourceCatalog.SCOREBOARD + ":DELETE",
-            ReSyncResourceCatalog.MOTD_PROFILE + ":DELETE",
-            ReSyncResourceCatalog.TEXT_TEMPLATE + ":DELETE");
-        List<String> actual = chain.transitions().stream().filter(transition -> {
-            MutationRow receipt = mutation(transition.mutation().mutationId());
-            return receipt == null || LEGACY_ACTOR.equals(receipt.actorId());
-        }).map(transition ->
-            transition.resource().resourceType().value() + ':' + transition.operation()).toList();
-        return "flow".equals(chain.survivingCoreType()) && actual.equals(expected);
-    }
-
-    private UUID legacyAdminRecoveryMutationId(LegacyAdminChain chain, State current, LegacyAdminImport coreImport) {
-        StringBuilder seed = new StringBuilder("restudio.resync/legacy-admin-core-recovery-v1\n")
-            .append(serverId.canonicalText()).append('\n')
-            .append(chain.baseline().revision()).append('\n')
-            .append(chain.baseline().mutationId()).append('\n')
-            .append(chain.baseline().payloadHash()).append('\n')
-            .append(current.revision()).append('\n')
-            .append(current.mutationId()).append('\n')
-            .append(current.payloadHash()).append('\n')
-            .append(coreImport.state().resource().canonicalText()).append('\n')
-            .append(coreImport.state().assetHash()).append('\n');
-        for (LegacyAdminTransition transition : chain.transitions()) {
-            seed.append(transition.mutation().result().rootSequence()).append(':')
-                .append(transition.mutation().mutationId()).append(':')
-                .append(transition.mutation().intentHash()).append('\n');
-        }
-        return IdentityCodec.deterministicUuid("legacy-admin-core-recovery-v1", seed.toString());
-    }
-
-    private MutationRow legacyAdminRecoveryPending(State source, UUID recoveryMutationId) {
-        long now = Instant.now().toEpochMilli();
-        String fingerprint = StorageSafety.sha256("legacy-admin-core-recovery-v1\n" + source.resource().canonicalText()
-            + '\n' + source.revision() + '\n' + source.mutationId() + '\n' + source.assetHash() + '\n'
-            + source.corePayloadHash() + '\n' + recoveryMutationId);
-        return new MutationRow(recoveryMutationId, LEGACY_ADMIN_RECOVERY_ACTOR, fingerprint, "DELETE",
-            source.resource().canonicalText(), source.resource().canonicalText(), null,
-            source.resource().canonicalText(), null, source.revision(), source.payloadHash(), Status.PENDING,
-            Math.addExact(source.revision(), 1L), recoveryMutationId.toString(), source.payloadHash(), true,
-            null, null, 0L, "", "", now, now, source.assetHash(), source.corePayloadHash(),
-            source.corePayloadKind(), source.assetHash(), source.corePayloadHash(), source.corePayloadKind());
-    }
-
-    private boolean legacyAdminRecoveryRow(MutationRow row) {
-        return LEGACY_ADMIN_RECOVERY_ACTOR.equals(row.actorId()) && "DELETE".equals(row.operation())
-            && row.resultDeleted() && LEGACY_CORE_PAYLOAD_KIND.equals(row.preconditionCorePayloadKind())
-            && LEGACY_CORE_PAYLOAD_KIND.equals(row.resultCorePayloadKind());
-    }
-
-    private void recoverLegacyAdminCore(MutationRow row) {
-        if (!legacyAdminRecoveryRow(row)) {
-            throw new IllegalStateException("Legacy admin Core recovery receipt is invalid");
-        }
-        ServerResourceLocator resource = locator(row.responseResource());
-        State source = state(resource);
-        if (source == null || source.deleted() || source.revision() != row.expectedRevision()
-            || !source.payloadHash().equals(row.preconditionHash())
-            || !source.assetHash().equals(row.preconditionAssetHash())
-            || !source.corePayloadHash().equals(row.preconditionCorePayloadHash())
-            || !source.corePayloadKind().equals(row.preconditionCorePayloadKind())) {
-            throw new IllegalStateException("Legacy admin Core recovery precondition changed");
-        }
-        CoreGraphResourceAuthority.LegacyCoreRecoveryResult recovered = coreAuthority.recoverLegacyDelete(resource,
-            source.mutationId(), source.revision(), new ContentHash(source.assetHash()), row.mutationId());
-        CoreGraphStorageBoundary.CoreGraphTombstone tombstone = recovered.tombstone();
-        if (!resource.equals(tombstone.resource()) || tombstone.revision() != row.resultRevision()
-            || !row.mutationId().equals(tombstone.mutationId()) || !tombstone.deleted()
-            || !new ContentHash(source.corePayloadHash()).equals(tombstone.priorPayloadHash())) {
-            throw new IllegalStateException("Legacy admin Core recovery tombstone is not authoritative");
-        }
-        CoreState deleted = new CoreState(resource, tombstone.revision(), tombstone.mutationId(),
-            source.payloadHash(), source.assetHash(), source.corePayloadHash(), source.corePayloadKind(), true,
-            null, null, null);
-        verifyCorePostApply(command(row), coreOutcome(row, coreState(source)), deleted);
-        commitCoreApplied(row, deleted);
-    }
-
-    private State currentState(ServerResourceLocator resource) {
-        if (isCoreResource(resource)) {
-            return coreStateOrNull(resource);
-        }
-        FlowResourceAdapter<Object> resourceAdapter = adapter(resource);
-        return resourceAdapter == null ? null : authoritativeState(resource, resourceAdapter);
-    }
-
-    private boolean exactLegacyTerminalState(LegacyAdminTransition transition, State state) {
-        AssetTransactionCoordinator.ExpectedState result = transition.result();
-        return state != null && state.resource().equals(transition.resource())
-            && state.mutationId().equals(transition.mutation().mutationId())
-            && state.revision() == result.revision()
-            && state.deleted() == (result instanceof AssetTransactionCoordinator.Deleted)
-            && state.payloadHash().equals(transition.historical().payloadHash())
-            && Objects.equals(state.assetHash(), transition.historical().assetHash())
-            && Objects.equals(state.corePayloadHash(), transition.historical().corePayloadHash())
-            && Objects.equals(state.corePayloadKind(), transition.historical().corePayloadKind())
-            && (!isCoreResource(transition.resource()) || Objects.equals(state.activationState(), transition.historical().activationState()));
     }
 
     private boolean matchesProjectMetadataLineageHash(String hash, long revision, UUID mutationId, String payloadHash) {
@@ -6946,34 +4934,6 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         lineage.addProperty("payloadHash", payloadHash);
         lineage.addProperty("deleted", false);
         return lineage;
-    }
-
-    private boolean exactRecoveredReceipt(MutationRow row, LegacyAdminTransition transition) {
-        State state = transition.historical();
-        return row.status() == Status.APPLIED && transition.operation().equals(row.operation())
-            && transition.resource().canonicalText().equals(row.responseResource())
-            && row.expectedRevision() == transition.expectedRevision() && row.resultRevision() == state.revision()
-            && state.mutationId().toString().equals(row.resultMutationId()) && state.payloadHash().equals(row.resultHash())
-            && state.deleted() == row.resultDeleted() && Objects.equals(state.assetHash(), row.resultAssetHash())
-            && Objects.equals(state.corePayloadHash(), row.resultCorePayloadHash())
-            && Objects.equals(state.corePayloadKind(), row.resultCorePayloadKind())
-            && (!isCoreResource(transition.resource()) || Objects.equals(state.activationState(), row.resultActivationState()));
-    }
-
-    private MutationRow legacyAdminReceipt(LegacyAdminTransition transition) {
-        State authoritative = transition.historical();
-        AssetTransactionCoordinator.ExpectedState result = transition.result();
-        boolean deleted = result instanceof AssetTransactionCoordinator.Deleted;
-        boolean core = isCoreResource(transition.resource());
-        long now = Instant.now().toEpochMilli();
-        return new MutationRow(transition.mutation().mutationId(), LEGACY_ACTOR, transition.mutation().intentHash(),
-            transition.operation(), transition.resource().canonicalText(), transition.resource().canonicalText(), null,
-            transition.resource().canonicalText(), null, transition.expectedRevision(), transition.preconditionHash(),
-            Status.APPLIED, result.revision(), transition.mutation().mutationId().toString(),
-            authoritative.payloadHash(), deleted,
-            core && !deleted ? authoritative.activationState() : null, null, nextSequence(), "", "", now, now,
-            null, null, null, core ? authoritative.assetHash() : null, core ? authoritative.corePayloadHash() : null,
-            core ? authoritative.corePayloadKind() : null);
     }
 
     private static String string(JsonObject value, String name) {
@@ -7053,7 +5013,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         ServerResourceLocator primary = locator(pending.responseResource());
         Path assetsRoot = activeScopeRoot.resolve("assets").toAbsolutePath().normalize();
         if (baseline == null || baseline.deleted() || baseline.payload() == null || isProjectMetadata(primary)
-            || !Files.isDirectory(assetsRoot.resolve(".asset-coordinator"), LinkOption.NOFOLLOW_LINKS)) {
+            || !Files.isDirectory(assetsRoot.resolve(".store"), LinkOption.NOFOLLOW_LINKS)) {
             return null;
         }
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(assetsRoot, gson)) {
@@ -7204,30 +5164,16 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             persistReconciledProjectMetadata(recovered);
             return;
         }
-        State imported = recoverLegacyAdminProjectMetadataChain(persisted, current);
-        if (imported != null) {
-            return;
-        }
         requireForwardProjectMetadataState(persisted, current);
         persistReconciledProjectMetadata(current);
     }
 
     private boolean hasPendingMutation(ServerResourceLocator resource) {
         String canonical = resource.canonicalText();
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT 1 FROM resource_mutation_receipt
-            WHERE status = 'PENDING'
-                AND (requested_resource = ? OR response_resource = ? OR source_resource = ? OR target_resource = ?)
-            LIMIT 1
-            """)) {
-            statement.setString(1, canonical);
-            statement.setString(2, canonical);
-            statement.setString(3, canonical);
-            statement.setString(4, canonical);
-            try (ResultSet result = statement.executeQuery()) {
-                return result.next();
-            }
-        } catch (SQLException exception) {
+        try {
+            return storage.read().pending.stream().anyMatch(row -> canonical.equals(row.requestedResource())
+                || canonical.equals(row.responseResource()) || canonical.equals(row.sourceResource()) || canonical.equals(row.targetResource()));
+        } catch (StorageFailure exception) {
             throw new IllegalStateException("Failed To Read Pending Resource Mutation", exception);
         }
     }
@@ -7299,15 +5245,15 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
 
     private State bootstrapState(State state) {
         try {
-            connection.setAutoCommit(false);
+            storage.begin();
             writeState(state);
-            connection.commit();
+            storage.commit();
             return state;
-        } catch (SQLException exception) {
+        } catch (StorageFailure exception) {
             rollback();
             throw new IllegalStateException("Failed To Bootstrap Durable Resource State", exception);
         } finally {
-            resetAutoCommit();
+            endTransaction();
         }
     }
 
@@ -7427,27 +5373,21 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         if (command.target() != null) resources.add(command.target().canonicalText());
         boolean metadata = mutationKeys(command).contains(new FlowResourceKey(PROJECT_METADATA_TYPE, serverId.canonicalText()));
         if (metadata) resources.add(projectMetadataResource().canonicalText());
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT r.requested_resource, r.response_resource, r.source_resource, r.target_resource, r.operation, a.metadata_resource
-            FROM resource_mutation_receipt r LEFT JOIN resource_create_aggregate_receipt a ON a.mutation_id = r.mutation_id
-            WHERE r.status = 'PENDING' AND r.mutation_id <> ?
-            """)) {
-            statement.setString(1, command.mutationId().toString());
-            try (ResultSet result = statement.executeQuery()) {
-                while (result.next()) {
-                    if (resources.contains(result.getString("requested_resource"))
-                        || resources.contains(result.getString("response_resource"))
-                        || resources.contains(result.getString("source_resource"))
-                        || resources.contains(result.getString("target_resource"))
-                        || metadata && result.getString("metadata_resource") != null) return true;
-                    if (metadata && "DUPLICATE".equals(result.getString("operation"))) {
-                        FlowResourceAdapter<Object> adapter = adapter(locator(result.getString("response_resource")));
-                        if (adapter != null && adapter.supportsAggregateCreate()) return true;
-                    }
+        try {
+            AuthorityState admitted = storage.read();
+            for (MutationRow row : admitted.pending) {
+                if (command.mutationId().equals(row.mutationId())) continue;
+                if (resources.contains(row.requestedResource()) || resources.contains(row.responseResource())
+                    || row.sourceResource() != null && resources.contains(row.sourceResource())
+                    || row.targetResource() != null && resources.contains(row.targetResource())
+                    || metadata && admitted.aggregates.containsKey(row.mutationId())) return true;
+                if (metadata && "DUPLICATE".equals(row.operation())) {
+                    FlowResourceAdapter<Object> adapter = adapter(locator(row.responseResource()));
+                    if (adapter != null && adapter.supportsAggregateCreate()) return true;
                 }
             }
             return false;
-        } catch (SQLException exception) {
+        } catch (StorageFailure exception) {
             throw new IllegalStateException("Failed To Inspect Pending Resource Mutations", exception);
         }
     }
@@ -7474,12 +5414,16 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         }
         AggregateReceipt aggregate = aggregateReceipt(row.mutationId());
         if (aggregate != null) {
-            if (kind != ResourceOperationKind.CREATE || aggregate.metadata() == null) {
+            if (kind != ResourceOperationKind.CREATE && kind != ResourceOperationKind.DUPLICATE || aggregate.metadata() == null) {
                 throw new IllegalStateException("Aggregate resource create receipt is incomplete");
             }
             if (!publishAggregateCommitted(row)) {
                 return unavailable(ProtocolRejectionCode.RESOURCE_MUTATION_PENDING,
                     "Resource mutation publication is awaiting retry");
+            }
+            if (kind == ResourceOperationKind.DUPLICATE) {
+                return ProtocolEnvelopeDispatchResult.handled(response(envelope, kind, document, ProtocolEnvelope.Kind.ACK,
+                    ProtocolEnvelope.Status.OK, new ProtocolBody.ResourceDocumentResponse(kind, document, bodyUnknown(envelope))));
             }
             ResourceCreateResult result = new ResourceCreateResult(document, document(aggregate.metadata()), aggregate.presentation());
             return ProtocolEnvelopeDispatchResult.handled(response(envelope, kind, document, ProtocolEnvelope.Kind.ACK,
@@ -7494,19 +5438,9 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             ProtocolEnvelope.Status.OK, new ProtocolBody.ResourceDocumentResponse(kind, document, bodyUnknown(envelope))));
     }
 
-    private boolean deliverAggregatePublications(ServerResourceLocator resource) throws SQLException {
-        List<MutationRow> pending = new ArrayList<>();
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT r.* FROM resource_mutation_receipt r
-            JOIN resource_create_aggregate_receipt a ON a.mutation_id = r.mutation_id
-            WHERE r.status = 'APPLIED' AND a.published = 0 AND r.response_resource = ?
-            ORDER BY r.sequence
-            """)) {
-            statement.setString(1, resource.canonicalText());
-            try (ResultSet result = statement.executeQuery()) {
-                while (result.next()) pending.add(readMutation(result));
-            }
-        }
+    private boolean deliverAggregatePublications(ServerResourceLocator resource) throws StorageFailure {
+        AuthorityState admitted = storage.read();
+        List<MutationRow> pending = admitted.aggregateByResource.getOrDefault(resource, List.of());
         for (MutationRow row : pending) if (!publishAggregateCommitted(row)) return false;
         return true;
     }
@@ -7548,7 +5482,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             TemporaryLifecycleDiagnostics.event("aggregate_create_publication", started,
                 TemporaryLifecycleDiagnostics.with(diagnosticIdentity(row), "outcome", "published"));
             return true;
-        } catch (SQLException | RuntimeException exception) {
+        } catch (StorageFailure | RuntimeException exception) {
             TemporaryLifecycleDiagnostics.event("aggregate_create_publication", started,
                 TemporaryLifecycleDiagnostics.with(diagnosticIdentity(row), "outcome", "deferred",
                     "failure", exception.getClass().getSimpleName()));
@@ -7565,18 +5499,9 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         return original;
     }
 
-    private Set<ServerResourceLocator> recoverCommittedGenericMutations() throws SQLException {
-        List<MutationRow> pending = new ArrayList<>();
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT * FROM resource_mutation_receipt
-            WHERE status = 'APPLIED' AND generic_published = 0 AND sequence > ?
-            ORDER BY sequence, created_at, mutation_id LIMIT 32
-            """)) {
-            statement.setLong(1, genericRecoveryCursor);
-            try (ResultSet result = statement.executeQuery()) {
-                while (result.next()) pending.add(readMutation(result));
-            }
-        }
+    private Set<ServerResourceLocator> recoverCommittedGenericMutations() throws StorageFailure {
+        AuthorityState admitted = storage.read();
+        List<MutationRow> pending = admitted.genericOutbox.tailMap(genericRecoveryCursor, false).values().stream().limit(32).toList();
         if (pending.isEmpty()) genericRecoveryCursor = 0L;
         Set<ServerResourceLocator> blocked = new LinkedHashSet<>();
         long started = System.nanoTime();
@@ -7591,18 +5516,9 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         return blocked;
     }
 
-    private boolean deliverGenericPublications(ServerResourceLocator resource) throws SQLException {
-        List<MutationRow> pending = new ArrayList<>();
-        try (PreparedStatement statement = connection.prepareStatement("""
-            SELECT * FROM resource_mutation_receipt
-            WHERE status = 'APPLIED' AND generic_published = 0 AND response_resource = ?
-            ORDER BY sequence LIMIT 33
-            """)) {
-            statement.setString(1, resource.canonicalText());
-            try (ResultSet result = statement.executeQuery()) {
-                while (result.next()) pending.add(readMutation(result));
-            }
-        }
+    private boolean deliverGenericPublications(ServerResourceLocator resource) throws StorageFailure {
+        AuthorityState admitted = storage.read();
+        List<MutationRow> pending = admitted.genericByResource.getOrDefault(resource, List.of()).stream().limit(33).toList();
         for (int index = 0; index < Math.min(32, pending.size()); index++) {
             if (!publishGenericCommitted(pending.get(index))) return false;
         }
@@ -7647,25 +5563,21 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             }
             verifyStamp(resource, readStamp(resource, adapter), current.revision(), current.mutationId(),
                 new ContentHash(current.payloadHash()), current.deleted());
-            try (PreparedStatement statement = connection.prepareStatement("""
-                UPDATE resource_mutation_receipt SET generic_published = 1
-                WHERE mutation_id = ? AND status = 'APPLIED' AND generic_published = 0
-                """)) {
-                statement.setString(1, row.mutationId().toString());
-                if (statement.executeUpdate() != 1) {
-                    throw new SQLException("Committed resource publication marker was not advanced");
+            storage.update(candidate -> {
+                if (!candidate.genericPending.remove(row.mutationId())) {
+                    throw new IllegalStateException("Committed resource publication marker was not advanced");
                 }
-            }
+            });
             genericReceipts.remove(row.mutationId());
             genericReceipts.remove(current.mutationId());
             return true;
-        } catch (SQLException | RuntimeException failure) {
+        } catch (StorageFailure | RuntimeException failure) {
             Log.warn("Committed resource publication is awaiting retry: " + row.mutationId() + ": " + failure.getMessage());
             return false;
         }
     }
 
-    private State verifiedGenericReceipt(MutationRow row) throws SQLException {
+    private State verifiedGenericReceipt(MutationRow row) throws StorageFailure {
         ServerResourceLocator resource = locator(row.responseResource());
         if (row.status() != Status.APPLIED || row.sequence() < 1L || isCoreResource(resource) || !ownsType(resource.type())
             || !row.mutationId().toString().equals(row.resultMutationId())
@@ -7699,7 +5611,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             cached.payload(), cached.activationState());
     }
 
-    private void publishGenericState(State state) throws SQLException {
+    private void publishGenericState(State state) throws StorageFailure {
         FlowResourceAdapter<Object> adapter = adapter(state.resource());
         if (adapter == null) {
             throw new IllegalStateException("Committed resource publication adapter is unavailable");
@@ -7734,7 +5646,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         registry.publishCommittedMutation(state.resource(), epoch, cached.stamp(), cached.payload());
     }
 
-    private void retainGenericPublication(State state) throws SQLException {
+    private void retainGenericPublication(State state) throws StorageFailure {
         FlowResourceMutationStamp stamp = new FlowResourceMutationStamp(state.resource().resourceType().value(),
             state.resource().id(), state.revision(), state.mutationId(), state.payloadHash(), state.deleted());
         genericPublications.put(state.resource(), new GenericPublication(authorityEpoch.current(), dataVersion(),
@@ -7742,43 +5654,37 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     }
 
     private boolean genericPublished(UUID mutationId) {
-        try (PreparedStatement statement = connection.prepareStatement(
-            "SELECT generic_published FROM resource_mutation_receipt WHERE mutation_id = ?")) {
-            statement.setString(1, mutationId.toString());
-            try (ResultSet result = statement.executeQuery()) {
-                if (!result.next()) {
-                    throw new SQLException("Committed resource publication receipt is missing");
-                }
-                return result.getInt(1) != 0;
+        try {
+            AuthorityState admitted = storage.read();
+            if (!admitted.mutations.containsKey(mutationId)) {
+                throw new IllegalStateException("Committed resource publication receipt is missing");
             }
-        } catch (SQLException failure) {
+            return admitted.settledStartup.contains(mutationId) || !admitted.genericPending.contains(mutationId);
+        } catch (StorageFailure failure) {
             throw new IllegalStateException("Failed To Read Committed Resource Publication State", failure);
         }
     }
 
     private boolean aggregatePublished(UUID mutationId) {
-        try (PreparedStatement statement = connection.prepareStatement(
-            "SELECT published FROM resource_create_aggregate_receipt WHERE mutation_id = ?")) {
-            statement.setString(1, mutationId.toString());
-            try (ResultSet result = statement.executeQuery()) {
-                if (!result.next()) {
-                    throw new IllegalStateException("Aggregate resource create receipt is missing");
-                }
-                return result.getInt(1) != 0;
+        try {
+            AuthorityState admitted = storage.read();
+            if (!admitted.aggregates.containsKey(mutationId)) {
+                throw new IllegalStateException("Aggregate resource create receipt is missing");
             }
-        } catch (SQLException exception) {
+            return admitted.settledStartup.contains(mutationId) || admitted.aggregatePublished.contains(mutationId);
+        } catch (StorageFailure exception) {
             throw new IllegalStateException("Failed To Read Aggregate Resource Publication State", exception);
         }
     }
 
     private void markAggregatePublished(UUID mutationId) {
-        try (PreparedStatement statement = connection.prepareStatement(
-            "UPDATE resource_create_aggregate_receipt SET published = 1 WHERE mutation_id = ? AND published = 0")) {
-            statement.setString(1, mutationId.toString());
-            if (statement.executeUpdate() != 1) {
-                throw new IllegalStateException("Aggregate resource publication state was not advanced");
-            }
-        } catch (SQLException exception) {
+        try {
+            storage.update(candidate -> {
+                if (!candidate.aggregates.containsKey(mutationId) || !candidate.aggregatePublished.add(mutationId)) {
+                    throw new IllegalStateException("Aggregate resource publication state was not advanced");
+                }
+            });
+        } catch (StorageFailure exception) {
             throw new IllegalStateException("Failed To Persist Aggregate Resource Publication State", exception);
         }
     }
@@ -7861,9 +5767,8 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                     new ContentHash(row.resultCorePayloadHash()), "server");
             }
             if (row.resultPayload() != null) {
-                Map<String, Object> payload = payload(gson.fromJson(row.resultPayload(), Map.class));
                 return ResourceDocument.live(resource, row.resultRevision(), UUID.fromString(row.resultMutationId()),
-                    payloadCodec.canonicalize(payload), row.resultActivationState(), "server");
+                    receiptPayload(row), row.resultActivationState(), "server");
             }
             return document(synchronizeCore(resource));
         }
@@ -7871,9 +5776,9 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         if (row.resultDeleted()) {
             return ResourceDocument.tombstone(resource, row.resultRevision(), UUID.fromString(row.resultMutationId()), hash, "server");
         }
-        Map<String, Object> payload = row.resultPayload() == null ? Map.of() : payload(gson.fromJson(row.resultPayload(), Map.class));
-        return ResourceDocument.live(resource, row.resultRevision(), UUID.fromString(row.resultMutationId()), payloadCodec.canonicalize(payload),
-            row.resultActivationState() == null ? activationState(payload, ResourceActivationState.ACTIVE) : row.resultActivationState(), "server");
+        CanonicalPayload<Map<String, Object>> payload = receiptPayload(row);
+        return ResourceDocument.live(resource, row.resultRevision(), UUID.fromString(row.resultMutationId()), payload,
+            row.resultActivationState() == null ? activationState(payload.value(), ResourceActivationState.ACTIVE) : row.resultActivationState(), "server");
     }
 
     private ResourceDocument<Map<String, Object>> document(State state) {
@@ -7891,12 +5796,7 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         if (state.deleted()) {
             return ResourceDocument.tombstone(state.resource(), state.revision(), state.mutationId(), new ContentHash(state.payloadHash()), "server");
         }
-        Map<String, Object> payload = payload(gson.fromJson(state.payload(), Map.class));
-        CanonicalPayload<Map<String, Object>> canonical = payloadCodec.canonicalize(payload);
-        if (!state.payloadHash().equals(canonical.checksum().canonicalText())) {
-            throw new IllegalStateException("Stored resource state payload does not match its authoritative hash");
-        }
-        return ResourceDocument.live(state.resource(), state.revision(), state.mutationId(), canonical, state.activationState(), "server");
+        return ResourceDocument.live(state.resource(), state.revision(), state.mutationId(), statePayload(state), state.activationState(), "server");
     }
 
     private FlowResourceAdapter<Object> adapter(ServerResourceLocator resource) {
@@ -7960,6 +5860,9 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
             || !capabilitiesSupported(envelope.capabilities())) {
             return false;
         }
+        if (operation instanceof ResourceDuplicateRequest duplicate
+            && (duplicate.presentation() != null || !duplicate.copies().isEmpty())
+            && !envelope.capabilities().contains(ResourceDuplicateRequest.COPY_CAPABILITY)) return false;
         return ("resource." + operation.kind().name().toLowerCase(Locale.ROOT))
             .equals(envelope.operation().id().value());
     }
@@ -8015,58 +5918,6 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
 
     private String canonicalInput(CanonicalPayload<Map<String, Object>> canonical) {
         return payloadCodec.canonicalInput(canonical.value());
-    }
-
-    private State readState(ResultSet result, ServerResourceLocator resource) throws SQLException {
-        return new State(resource, result.getLong("revision"), UUID.fromString(result.getString("mutation_id")),
-            result.getString("payload_hash"), result.getInt("deleted") != 0, result.getString("payload"),
-            result.getInt("deleted") != 0 ? null : parseActivationState(result.getString("activation_state")),
-            result.getString("asset_hash"), result.getString("core_payload_hash"), result.getString("core_payload_kind"));
-    }
-
-    private MutationRow readMutation(ResultSet result) throws SQLException {
-        return new MutationRow(UUID.fromString(result.getString("mutation_id")), normalizeActor(result.getString("actor_id")), result.getString("fingerprint"), result.getString("operation"),
-            result.getString("requested_resource"), result.getString("response_resource"), result.getString("source_resource"), result.getString("target_resource"),
-            parseNullableActivationState(result.getString("target_activation_state")), result.getLong("expected_revision"), result.getString("precondition_hash"),
-            Status.valueOf(result.getString("status")), result.getLong("result_revision"), result.getString("result_mutation_id"), result.getString("result_hash"),
-            result.getString("result_deleted") != null && result.getInt("result_deleted") != 0,
-            parseNullableActivationState(result.getString("result_activation_state")), result.getString("result_payload"),
-            result.getLong("sequence"), result.getString("error_code"), result.getString("error_message"), result.getLong("created_at"), result.getLong("updated_at"),
-            result.getString("precondition_asset_hash"), result.getString("precondition_core_payload_hash"),
-            result.getString("precondition_core_payload_kind"), result.getString("result_asset_hash"),
-            result.getString("result_core_payload_hash"), result.getString("result_core_payload_kind"));
-    }
-
-    private void bindMutation(PreparedStatement statement, MutationRow row) throws SQLException {
-        statement.setString(1, row.mutationId().toString());
-        statement.setString(2, row.actorId());
-        statement.setString(3, row.fingerprint());
-        statement.setString(4, row.operation());
-        statement.setString(5, row.requestedResource());
-        statement.setString(6, row.responseResource());
-        statement.setString(7, row.sourceResource());
-        statement.setString(8, row.targetResource());
-        statement.setString(9, row.targetActivationState() == null ? null : row.targetActivationState().wireName());
-        statement.setLong(10, row.expectedRevision());
-        statement.setString(11, row.preconditionHash());
-        statement.setString(12, row.status().name());
-        statement.setLong(13, row.resultRevision());
-        statement.setString(14, row.resultMutationId());
-        statement.setString(15, row.resultHash());
-        statement.setInt(16, row.resultDeleted() ? 1 : 0);
-        statement.setString(17, row.resultActivationState() == null ? null : row.resultActivationState().wireName());
-        statement.setString(18, row.resultPayload());
-        statement.setString(19, row.preconditionAssetHash());
-        statement.setString(20, row.preconditionCorePayloadHash());
-        statement.setString(21, row.preconditionCorePayloadKind());
-        statement.setString(22, row.resultAssetHash());
-        statement.setString(23, row.resultCorePayloadHash());
-        statement.setString(24, row.resultCorePayloadKind());
-        statement.setLong(25, row.sequence());
-        statement.setString(26, row.errorCode());
-        statement.setString(27, row.errorMessage());
-        statement.setLong(28, row.createdAt());
-        statement.setLong(29, row.updatedAt());
     }
 
     private ServerResourceLocator locator(String canonical) {
@@ -8168,18 +6019,655 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     }
 
     private void rollback() {
-        metadataState = null;
+
         try {
-            connection.rollback();
-        } catch (SQLException ignored) {
+            storage.rollback();
+        } catch (StorageFailure ignored) {
         }
     }
 
-    private void resetAutoCommit() {
+    private void endTransaction() {
         try {
-            connection.setAutoCommit(true);
-        } catch (SQLException exception) {
+            storage.end();
+        } catch (StorageFailure exception) {
             throw new IllegalStateException("Failed To Reset Resource Mutation Transaction", exception);
+        }
+    }
+
+    private List<MutationRow> orderedMutations(AuthorityState state) {
+        return state.mutations.values().stream().sorted(Comparator.comparingLong(MutationRow::sequence)
+            .thenComparingLong(MutationRow::createdAt).thenComparing(row -> row.mutationId().toString())).toList();
+    }
+
+    private CanonicalPayload<Map<String, Object>> statePayload(State state) {
+        StatePayload cached = statePayloads.get(state.resource());
+        if (cached != null && cached.state().equals(state)) return cached.payload();
+        CanonicalPayload<Map<String, Object>> payload = canonical(state.payload());
+        if (!state.payloadHash().equals(payload.checksum().canonicalText())) {
+            throw new IllegalStateException("Stored resource state payload does not match its authoritative hash");
+        }
+        statePayloads.put(state.resource(), new StatePayload(state, payload));
+        return payload;
+    }
+
+    private CanonicalPayload<Map<String, Object>> receiptPayload(MutationRow row) {
+        ReceiptPayload cached = receiptPayloads.get(row.mutationId());
+        if (cached != null && cached.row().equals(row)) return cached.payload();
+        CanonicalPayload<Map<String, Object>> payload = row.resultPayload() == null
+            ? payloadCodec.canonicalize(Map.of()) : canonical(row.resultPayload());
+        receiptPayloads.put(row.mutationId(), new ReceiptPayload(row, payload));
+        return payload;
+    }
+
+    private void invalidateCommittedState(AuthorityState before, AuthorityState after) {
+        for (Map.Entry<ServerResourceLocator, State> entry : after.states.entrySet()) {
+            if (!entry.getValue().equals(before.states.get(entry.getKey()))) {
+                corePublications.remove(entry.getKey());
+                genericPublications.remove(entry.getKey());
+                statePayloads.remove(entry.getKey());
+                if (isProjectMetadata(entry.getKey())) projectMetadataCache = null;
+            }
+        }
+        for (Map.Entry<UUID, MutationRow> entry : after.mutations.entrySet()) {
+            if (!entry.getValue().equals(before.mutations.get(entry.getKey()))) receiptPayloads.remove(entry.getKey());
+        }
+    }
+
+    private record StatePayload(State state, CanonicalPayload<Map<String, Object>> payload) {
+    }
+
+    private record ReceiptPayload(MutationRow row, CanonicalPayload<Map<String, Object>> payload) {
+    }
+
+    private final class AuthorityFile {
+        private static final int FORMAT_VERSION = 2;
+        private static final int MAX_BYTES = 128 * 1024 * 1024;
+        private static final int MAX_ENTRIES = 100_000;
+        private static final int MAX_DEPTH = 128;
+        private final Path path;
+        private final Gson codec;
+        private AuthorityState committed;
+        private AuthorityState candidate;
+        private boolean closed;
+        private boolean failed;
+        private FileChannel leaseChannel;
+        private FileLock lease;
+
+        private AuthorityFile(Path path) throws IOException {
+            this.path = path;
+            this.codec = new GsonBuilder().registerTypeAdapter(ServerResourceLocator.class, new TypeAdapter<ServerResourceLocator>() {
+                @Override
+                public void write(JsonWriter writer, ServerResourceLocator value) throws IOException {
+                    if (value == null) writer.nullValue();
+                    else writer.value(value.canonicalText());
+                }
+
+                @Override
+                public ServerResourceLocator read(JsonReader reader) throws IOException {
+                    if (reader.peek() != JsonToken.STRING) throw new IOException("Resource locator must be canonical text");
+                    return locator(reader.nextString());
+                }
+            }).create();
+            requireSafePath();
+            rejectLegacyFile();
+            acquireLease();
+            try {
+                load();
+            } catch (IOException | RuntimeException | Error failure) {
+                try {
+                    releaseLease();
+                } catch (IOException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+                throw failure;
+            }
+        }
+
+        private void acquireLease() throws IOException {
+            Path lock = path.resolveSibling(path.getFileName() + ".lock");
+            MigrationPaths.requireNoSymlinkTraversal(path.getParent().getParent(), lock);
+            leaseChannel = FileChannel.open(lock, StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+            try {
+                lease = leaseChannel.tryLock();
+                if (lease == null) {
+                    throw new IOException("Resource Mutation Authority Is Already Open: " + path);
+                }
+            } catch (IOException | OverlappingFileLockException failure) {
+                leaseChannel.close();
+                throw new IOException("Resource Mutation Authority Is Already Open: " + path, failure);
+            }
+        }
+
+        private void releaseLease() throws IOException {
+            try {
+                if (lease != null) {
+                    lease.release();
+                }
+            } finally {
+                if (leaseChannel != null) {
+                    leaseChannel.close();
+                }
+            }
+        }
+
+        private void load() throws IOException {
+            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                byte[] bytes;
+                try (InputStream input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+                    bytes = input.readNBytes(MAX_BYTES + 1);
+                }
+                if (bytes.length > MAX_BYTES) throw new IOException("Resource mutation authority exceeds the size limit");
+                if (new String(bytes, 0, Math.min(bytes.length, 15), StandardCharsets.US_ASCII).equals("SQLite format 3")) {
+                    throw new IOException("Legacy resource mutation database requires explicit offline recovery. "
+                        + "Recover pending mutations and undelivered publications before opening the JSON authority. Existing content was preserved");
+                }
+                try {
+                    String text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
+                    try (JsonReader reader = new JsonReader(new StringReader(text))) {
+                        reader.setLenient(false);
+                        JsonElement value = readJson(reader, 0, new int[1]);
+                        if (reader.peek() != JsonToken.END_DOCUMENT) throw new IOException("Resource mutation authority has trailing content");
+                        requireDocument(value);
+                        AuthorityDocument document = codec.fromJson(value, AuthorityDocument.class);
+                        committed = admit(document);
+                    }
+                } catch (RuntimeException exception) {
+                    throw new IOException("Resource mutation authority schema is invalid", exception);
+                }
+            } else {
+                committed = new AuthorityState();
+                try {
+                    begin();
+                    commit();
+                    end();
+                } catch (StorageFailure exception) {
+                    throw new IOException("Failed To Create Resource Mutation Authority", exception);
+                }
+            }
+        }
+
+        private void requireSafePath() throws IOException {
+            Path parent = path.getParent();
+            if (parent == null || parent.getParent() == null) throw new IOException("Resource mutation authority has no scope");
+            MigrationPaths.requireNoSymlinkTraversal(parent.getParent(), path);
+            MigrationPaths.requireDirectory(parent, "resource mutation authority root");
+            requireRegularFile(path);
+        }
+
+        private void rejectLegacyFile() throws IOException {
+            String name = path.getFileName().toString();
+            Path legacy = path.resolveSibling(name.substring(0, name.length() - 5) + ".db");
+            for (Path old : List.of(legacy, legacy.resolveSibling(legacy.getFileName() + "-wal"),
+                legacy.resolveSibling(legacy.getFileName() + "-shm"))) {
+                if (Files.exists(old, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("Legacy resource mutation database requires explicit offline recovery before file authority admission. "
+                        + "Pending mutations and undelivered publications must be recovered. Existing files were preserved: " + old);
+                }
+            }
+        }
+
+        private AuthorityState read() throws StorageFailure {
+            requireAvailable();
+            AuthorityState state = candidate == null ? committed : candidate;
+            state.index();
+            return state;
+        }
+
+        private boolean idle() throws StorageFailure {
+            requireAvailable();
+            return candidate == null;
+        }
+
+        private boolean isClosed() throws StorageFailure {
+            return closed;
+        }
+
+        private boolean available() throws StorageFailure {
+            return !closed && !failed;
+        }
+
+        private void requireAvailable() throws StorageFailure {
+            if (closed || failed || lease == null || !lease.isValid()) throw new StorageFailure("Resource mutation authority requires reopening");
+        }
+
+        private void begin() throws StorageFailure {
+            requireAvailable();
+            if (candidate != null) throw new StorageFailure("Resource mutation transaction is already active");
+            candidate = new AuthorityState(committed);
+        }
+
+        private void update(Consumer<AuthorityState> operation) throws StorageFailure {
+            boolean own = idle();
+            if (own) begin();
+            try {
+                operation.accept(candidate);
+                candidate.indexed = false;
+                if (own) commit();
+            } finally {
+                if (own) end();
+            }
+        }
+
+        private void commit() throws StorageFailure {
+            requireAvailable();
+            if (candidate == null) throw new StorageFailure("Resource mutation transaction is not active");
+            candidate.sequence = Math.addExact(committed.sequence, 1L);
+            candidate.index();
+            try {
+                requireSafePath();
+                if (candidate.states.size() > MAX_ENTRIES || candidate.mutations.size() > MAX_ENTRIES) {
+                    throw new IOException("Resource mutation authority exceeds the entry limit");
+                }
+                byte[] bytes = codec.toJson(document(candidate)).getBytes(StandardCharsets.UTF_8);
+                if (bytes.length > MAX_BYTES) throw new IOException("Resource mutation authority exceeds the size limit");
+                AtomicFiles.write(path, bytes);
+            } catch (IOException | RuntimeException exception) {
+                failed = true;
+                discard();
+                if (storage == this) blockRecovery("Resource mutation authority write failed. Reopen to recover durable pending work");
+                throw new StorageFailure("Failed To Commit Resource Mutation Authority", exception);
+            }
+            AuthorityState before = committed;
+            committed = candidate;
+            candidate = null;
+            invalidateCommittedState(before, committed);
+        }
+
+        private void rollback() throws StorageFailure {
+            discard();
+        }
+
+        private void end() throws StorageFailure {
+            discard();
+        }
+
+        private void discard() {
+            if (candidate != null) {
+                for (Map.Entry<ServerResourceLocator, State> entry : candidate.states.entrySet()) {
+                    if (!entry.getValue().equals(committed.states.get(entry.getKey()))) statePayloads.remove(entry.getKey());
+                }
+                for (Map.Entry<UUID, MutationRow> entry : candidate.mutations.entrySet()) {
+                    if (!entry.getValue().equals(committed.mutations.get(entry.getKey()))) receiptPayloads.remove(entry.getKey());
+                }
+            }
+            candidate = null;
+        }
+
+        private void close() throws StorageFailure {
+            if (closed) return;
+            discard();
+            closed = true;
+            try {
+                releaseLease();
+            } catch (IOException failure) {
+                throw new StorageFailure("Failed To Close Resource Mutation Authority", failure);
+            }
+        }
+
+        private AuthorityDocument document(AuthorityState state) {
+            return new AuthorityDocument(SCHEMA, FORMAT_VERSION, serverId.canonicalText(), state.sequence,
+                state.mutationSequence, List.copyOf(state.states.values()), List.copyOf(state.mutations.values()),
+                List.copyOf(state.aggregates.values()), state.transitions, state.genericPending, state.aggregatePublished,
+                state.evolutions, state.proofs, List.copyOf(state.startup.values()), state.copies);
+        }
+
+        private void requireDocument(JsonElement value) throws IOException {
+            Set<String> fields = Set.of("schema", "version", "serverId", "sequence", "mutationSequence", "states", "mutations",
+                "aggregates", "transitions", "genericPending", "aggregatePublished", "evolutions", "proofs");
+            if (!value.isJsonObject() || !value.getAsJsonObject().keySet().containsAll(fields)
+                || value.getAsJsonObject().keySet().stream().anyMatch(name -> !fields.contains(name) && !"startup".equals(name) && !"copies".equals(name))) {
+                throw new IOException("Resource mutation authority fields do not match its schema");
+            }
+            JsonObject object = value.getAsJsonObject();
+            if (object.has("startup") && !object.get("startup").isJsonArray()) throw new IOException("Startup settlement collection is invalid");
+            if (object.has("copies") && !object.get("copies").isJsonObject()) throw new IOException("Copied resource receipt collection is invalid");
+            for (String name : List.of("schema", "serverId")) {
+                if (!object.get(name).isJsonPrimitive() || !object.get(name).getAsJsonPrimitive().isString()) {
+                    throw new IOException("Resource mutation authority identity is invalid");
+                }
+            }
+            for (String name : List.of("version", "sequence", "mutationSequence")) {
+                if (!object.get(name).isJsonPrimitive() || !object.get(name).getAsJsonPrimitive().isNumber()) {
+                    throw new IOException("Resource mutation authority sequence is invalid");
+                }
+            }
+            long version = object.get("version").getAsLong();
+            if (version != 1L && version != FORMAT_VERSION) throw new IOException("Unsupported resource mutation authority version");
+            if (version == FORMAT_VERSION && (!object.has("startup") || !object.has("copies"))) {
+                throw new IOException("Resource mutation authority settlement fields are missing");
+            }
+            for (String name : List.of("states", "mutations", "aggregates", "genericPending", "aggregatePublished")) {
+                if (!object.get(name).isJsonArray()) throw new IOException("Resource mutation authority collection is invalid");
+            }
+            for (String name : List.of("transitions", "evolutions", "proofs")) {
+                if (!object.get(name).isJsonObject()) throw new IOException("Resource mutation authority index is invalid");
+            }
+        }
+
+        private AuthorityState admit(AuthorityDocument document) throws IOException {
+            if (document == null || !(SCHEMA.equals(document.schema()) && document.version() == FORMAT_VERSION
+                    || "resource-mutation-authority-v1".equals(document.schema()) && document.version() == 1)
+                || !serverId.canonicalText().equals(document.serverId()) || document.sequence() < 1L
+                || document.mutationSequence() < 0L || document.states() == null || document.mutations() == null
+                || document.aggregates() == null || document.transitions() == null || document.genericPending() == null
+                || document.aggregatePublished() == null || document.evolutions() == null || document.proofs() == null) {
+                throw new IOException("Unsupported or incomplete resource mutation authority schema");
+            }
+            if (document.states().size() > MAX_ENTRIES || document.mutations().size() > MAX_ENTRIES) {
+                throw new IOException("Resource mutation authority exceeds the entry limit");
+            }
+            AuthorityState admitted = new AuthorityState();
+            admitted.sequence = document.sequence();
+            admitted.mutationSequence = document.mutationSequence();
+            Set<Long> sequences = new HashSet<>();
+            for (State state : document.states()) {
+                validateState(state);
+                if (admitted.states.putIfAbsent(state.resource(), state) != null) throw new IOException("Duplicate typed resource state");
+            }
+            for (MutationRow row : document.mutations()) {
+                validateMutation(row);
+                if (row.sequence() > admitted.mutationSequence || row.sequence() > 0L && !sequences.add(row.sequence())
+                    || admitted.mutations.putIfAbsent(row.mutationId(), row) != null) {
+                    throw new IOException("Duplicate or invalid resource mutation sequence or identity");
+                }
+                admitted.mutationResources.put(row.mutationId(), locator(row.responseResource()));
+            }
+            for (AggregateReceipt receipt : document.aggregates()) {
+                if (receipt == null || !projectMetadataResource().equals(receipt.metadataResource())
+                    || !admitted.mutations.containsKey(receipt.mutationId())
+                    || admitted.aggregates.putIfAbsent(receipt.mutationId(), receipt) != null) {
+                    throw new IOException("Aggregate resource receipt identity is invalid");
+                }
+                if (receipt.metadata() != null) validateState(receipt.metadata());
+            }
+            for (Map.Entry<UUID, CoreTransitionProof> entry : document.transitions().entrySet()) {
+                MutationRow row = admitted.mutations.get(entry.getKey());
+                CoreTransitionProof proof = entry.getValue();
+                if (row == null || row.status() != Status.APPLIED || row.sequence() < 1L || proof == null
+                    || proof.published() && proof.envelope() != null
+                    || !proof.published() && (proof.envelope() == null || proof.hash() == null)) {
+                    throw new IOException("Core resource publication state is invalid");
+                }
+                if (proof.hash() != null) new ContentHash(proof.hash());
+                admitted.transitions.put(entry.getKey(), proof);
+            }
+            for (UUID id : document.genericPending()) {
+                MutationRow row = admitted.mutations.get(id);
+                if (row == null || row.status() != Status.APPLIED || row.sequence() < 1L || isCoreResource(locator(row.responseResource()))) {
+                    throw new IOException("Generic resource publication state is invalid");
+                }
+                admitted.genericPending.add(id);
+            }
+            for (UUID id : document.aggregatePublished()) {
+                MutationRow row = admitted.mutations.get(id);
+                AggregateReceipt receipt = admitted.aggregates.get(id);
+                if (row == null || row.status() != Status.APPLIED || receipt == null || receipt.metadata() == null) {
+                    throw new IOException("Aggregate resource publication state is invalid");
+                }
+                admitted.aggregatePublished.add(id);
+            }
+            for (Map.Entry<UUID, EvolutionReceipt> entry : document.evolutions().entrySet()) {
+                EvolutionReceipt receipt = entry.getValue();
+                if (!admitted.mutations.containsKey(entry.getKey()) || receipt == null || receipt.registrationHash() == null
+                    || receipt.sourceEnvelope() == null || receipt.targetBinding() == null || receipt.resultAssetHash() == null
+                    || receipt.proofHash() == null) throw new IOException("Catalog evolution evidence is incomplete");
+                CatalogBinding.parseCanonicalText(receipt.targetBinding());
+                new ContentHash(receipt.resultAssetHash());
+                new ContentHash(receipt.proofHash());
+                admitted.evolutions.put(entry.getKey(), receipt);
+            }
+            for (Map.Entry<UUID, String> entry : document.proofs().entrySet()) {
+                MutationRow row = admitted.mutations.get(entry.getKey());
+                if (row == null || row.status() != Status.APPLIED || !admitted.evolutions.containsKey(entry.getKey())
+                    || entry.getValue() == null) throw new IOException("Catalog proof settlement is invalid");
+                new ContentHash(entry.getValue());
+                admitted.proofs.put(entry.getKey(), entry.getValue());
+            }
+            if (document.copies() != null) {
+                for (Map.Entry<UUID, Map<ServerResourceLocator, ServerResourceLocator>> entry : document.copies().entrySet()) {
+                    MutationRow row = admitted.mutations.get(entry.getKey());
+                    if (row == null || !"DUPLICATE".equals(row.operation()) || row.sourceResource() == null || entry.getValue() == null
+                        || entry.getValue().isEmpty() || !isCoreResource(locator(row.responseResource()))) {
+                        throw new IOException("Copied resource receipt identity is invalid");
+                    }
+                    admitted.copies.put(entry.getKey(), CoreResourceCopies.identities(locator(row.sourceResource()),
+                        locator(row.responseResource()), entry.getValue()));
+                }
+            }
+            if (document.startup() != null) {
+                for (StartupSettlement settlement : document.startup()) {
+                    if (settlement == null || settlement.after() == null || settlement.covered() == null
+                        || settlement.sequence() < 1L || settlement.sequence() > admitted.mutationSequence
+                        || !sequences.add(settlement.sequence()) || settlement.rootSequence() < 1L) {
+                        throw new IOException("Startup adoption settlement is invalid");
+                    }
+                    validateState(settlement.after());
+                    if (settlement.before() != null) {
+                        validateState(settlement.before());
+                        if (!settlement.before().resource().equals(settlement.after().resource())
+                            || settlement.before().revision() > settlement.after().revision()) throw new IOException("Startup adoption moved backwards");
+                    }
+                    if (admitted.startup.putIfAbsent(settlement.after().resource(), settlement) != null) throw new IOException("Duplicate startup adoption head");
+                    CoreTransitionProof proof = settlement.transition();
+                    if (isCoreResource(settlement.after().resource()) != (proof != null)
+                        || proof != null && (proof.hash() == null || proof.published() != settlement.published()
+                            || proof.published() && proof.envelope() != null || !proof.published() && proof.envelope() == null)) {
+                        throw new IOException("Startup adoption publication is invalid");
+                    }
+                    if (proof != null) new ContentHash(proof.hash());
+                    for (UUID id : settlement.covered()) {
+                        MutationRow row = admitted.mutations.get(id);
+                        if (row == null || row.status() != Status.APPLIED || row.sequence() >= settlement.sequence()
+                            || row.resultRevision() > settlement.after().revision()
+                            || !row.responseResource().equals(settlement.after().resource().canonicalText())) {
+                            throw new IOException("Startup adoption publication receipt linkage is invalid");
+                        }
+                    }
+                }
+            }
+            admitted.index();
+            return admitted;
+        }
+
+        private void validateState(State state) throws IOException {
+            if (state == null || state.resource() == null || !serverId.equals(state.resource().serverId())
+                || state.revision() < 1L || state.mutationId() == null || state.payloadHash() == null
+                || state.deleted() && (state.payload() != null || state.activationState() != null)
+                || !state.deleted() && state.activationState() == null) throw new IOException("Resource state is invalid");
+            new ContentHash(state.payloadHash());
+            if (isCoreResource(state.resource())) {
+                if (state.assetHash() == null || state.corePayloadHash() == null || state.corePayloadKind() == null
+                    || state.payload() != null) throw new IOException("Core resource state is incomplete");
+                new ContentHash(state.assetHash());
+                new ContentHash(state.corePayloadHash());
+            } else {
+                if (state.assetHash() != null || state.corePayloadHash() != null || state.corePayloadKind() != null) {
+                    throw new IOException("Generic resource state contains Core identity");
+                }
+                if (!state.deleted()) {
+                    CanonicalPayload<Map<String, Object>> value = statePayload(state);
+                    if (!canonicalInput(value).equals(state.payload()) || !value.checksum().canonicalText().equals(state.payloadHash())) {
+                        throw new IOException("Resource state payload differs from its committed hash");
+                    }
+                }
+            }
+        }
+
+        private void validateMutation(MutationRow row) throws IOException {
+            if (row == null || row.mutationId() == null || row.actorId() == null || row.actorId().isBlank()
+                || row.fingerprint() == null || row.operation() == null || row.status() == null
+                || row.requestedResource() == null || row.responseResource() == null || row.expectedRevision() < 0L
+                || row.preconditionHash() == null || row.resultRevision() < 0L || row.resultMutationId() == null
+                || row.resultHash() == null || row.sequence() < 0L || row.errorCode() == null || row.errorMessage() == null
+                || row.createdAt() < 0L || row.updatedAt() < 0L
+                || row.status() == Status.PENDING && row.sequence() != 0L) throw new IOException("Resource mutation receipt is incomplete");
+            new ContentHash(row.fingerprint());
+            ResourceOperationKind.valueOf(row.operation());
+            locator(row.requestedResource());
+            locator(row.responseResource());
+            if (row.sourceResource() != null) locator(row.sourceResource());
+            if (row.targetResource() != null) locator(row.targetResource());
+            UUID.fromString(row.resultMutationId());
+            if (!row.resultHash().isEmpty()) new ContentHash(row.resultHash());
+            if (row.resultAssetHash() != null) new ContentHash(row.resultAssetHash());
+            if (row.resultCorePayloadHash() != null) new ContentHash(row.resultCorePayloadHash());
+            if (row.preconditionAssetHash() != null) new ContentHash(row.preconditionAssetHash());
+            if (row.preconditionCorePayloadHash() != null) new ContentHash(row.preconditionCorePayloadHash());
+        }
+
+        private JsonElement readJson(JsonReader reader, int depth, int[] count) throws IOException {
+            if (depth > MAX_DEPTH || ++count[0] > 8_000_000) throw new IOException("Resource mutation authority exceeds JSON limits");
+            switch (reader.peek()) {
+                case BEGIN_OBJECT -> {
+                    JsonObject object = new JsonObject();
+                    reader.beginObject();
+                    while (reader.hasNext()) {
+                        String name = reader.nextName();
+                        if (name.length() > 4096 || object.has(name)) throw new IOException("Invalid or duplicate authority field");
+                        JsonElement value = readJson(reader, depth + 1, count);
+                        if ("sortOrder".equals(name) && (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()
+                            || value.getAsLong() < 0L || value.getAsLong() > Integer.MAX_VALUE)) {
+                            throw new IOException("Resource presentation order is invalid");
+                        }
+                        object.add(name, value);
+                    }
+                    reader.endObject();
+                    return object;
+                }
+                case BEGIN_ARRAY -> {
+                    JsonArray array = new JsonArray();
+                    reader.beginArray();
+                    while (reader.hasNext()) {
+                        if (array.size() >= MAX_ENTRIES) throw new IOException("Resource mutation authority array exceeds the entry limit");
+                        array.add(readJson(reader, depth + 1, count));
+                    }
+                    reader.endArray();
+                    return array;
+                }
+                case STRING -> {
+                    String value = reader.nextString();
+                    if (value.length() > 16 * 1024 * 1024) throw new IOException("Resource mutation authority text exceeds the size limit");
+                    return new JsonPrimitive(value);
+                }
+                case NUMBER -> {
+                    try {
+                        return new JsonPrimitive(new BigDecimal(reader.nextString()).longValueExact());
+                    } catch (ArithmeticException | NumberFormatException exception) {
+                        throw new IOException("Resource mutation authority number is invalid", exception);
+                    }
+                }
+                case BOOLEAN -> {
+                    return new JsonPrimitive(reader.nextBoolean());
+                }
+                case NULL -> {
+                    reader.nextNull();
+                    return JsonNull.INSTANCE;
+                }
+                default -> throw new IOException("Resource mutation authority JSON is invalid");
+            }
+        }
+    }
+
+    private static final class AuthorityState {
+        private long sequence;
+        private long mutationSequence;
+        private final Map<ServerResourceLocator, State> states = new LinkedHashMap<>();
+        private final Map<UUID, MutationRow> mutations = new LinkedHashMap<>();
+        private final Map<UUID, AggregateReceipt> aggregates = new LinkedHashMap<>();
+        private final Map<UUID, CoreTransitionProof> transitions = new LinkedHashMap<>();
+        private final Set<UUID> genericPending = new LinkedHashSet<>();
+        private final Set<UUID> aggregatePublished = new LinkedHashSet<>();
+        private final Map<UUID, EvolutionReceipt> evolutions = new LinkedHashMap<>();
+        private final Map<UUID, String> proofs = new LinkedHashMap<>();
+        private final Map<UUID, Map<ServerResourceLocator, ServerResourceLocator>> copies = new LinkedHashMap<>();
+        private final Map<ServerResourceLocator, StartupSettlement> startup = new LinkedHashMap<>();
+        private final Map<ServerResourceLocator, StartupSettlement> startupPending = new LinkedHashMap<>();
+        private final Set<UUID> settledStartup = new LinkedHashSet<>();
+        private final Map<UUID, ServerResourceLocator> mutationResources = new LinkedHashMap<>();
+        private final NavigableMap<Long, MutationRow> coreOutbox = new TreeMap<>();
+        private final NavigableMap<Long, MutationRow> genericOutbox = new TreeMap<>();
+        private final NavigableMap<Long, MutationRow> aggregateOutbox = new TreeMap<>();
+        private final Map<ServerResourceLocator, List<MutationRow>> genericByResource = new LinkedHashMap<>();
+        private final Map<ServerResourceLocator, List<MutationRow>> aggregateByResource = new LinkedHashMap<>();
+        private List<MutationRow> pending = List.of();
+        private boolean indexed;
+
+        private void index() {
+            if (indexed) return;
+            coreOutbox.clear();
+            genericOutbox.clear();
+            aggregateOutbox.clear();
+            genericByResource.clear();
+            aggregateByResource.clear();
+            startupPending.clear();
+            settledStartup.clear();
+            for (StartupSettlement settlement : startup.values()) {
+                if (settlement.published()) {
+                    for (UUID id : settlement.covered()) {
+                        AggregateReceipt aggregate = aggregates.get(id);
+                        StartupSettlement metadata = aggregate == null ? null : startup.get(aggregate.metadataResource());
+                        if (metadata == null || metadata.published()) settledStartup.add(id);
+                    }
+                } else startupPending.put(settlement.after().resource(), settlement);
+            }
+            pending = mutations.values().stream().filter(row -> row.status() == Status.PENDING).toList();
+            for (MutationRow row : mutations.values()) {
+                if (row.status() != Status.APPLIED || row.sequence() < 1L || settledStartup.contains(row.mutationId())) continue;
+                CoreTransitionProof proof = transitions.get(row.mutationId());
+                if (row.resultAssetHash() != null && row.resultCorePayloadHash() != null && proof != null
+                    && !proof.published() && proof.envelope() != null && proof.hash() != null) {
+                    coreOutbox.put(row.sequence(), row);
+                }
+                if (genericPending.contains(row.mutationId())) genericOutbox.put(row.sequence(), row);
+                if (aggregates.containsKey(row.mutationId()) && !aggregatePublished.contains(row.mutationId())) {
+                    aggregateOutbox.put(row.sequence(), row);
+                }
+            }
+            for (MutationRow row : genericOutbox.values()) {
+                genericByResource.computeIfAbsent(mutationResources.get(row.mutationId()), ignored -> new ArrayList<>()).add(row);
+            }
+            for (MutationRow row : aggregateOutbox.values()) {
+                aggregateByResource.computeIfAbsent(mutationResources.get(row.mutationId()), ignored -> new ArrayList<>()).add(row);
+            }
+            indexed = true;
+        }
+
+        private AuthorityState() {
+        }
+
+        private AuthorityState(AuthorityState source) {
+            sequence = source.sequence;
+            mutationSequence = source.mutationSequence;
+            states.putAll(source.states);
+            mutations.putAll(source.mutations);
+            aggregates.putAll(source.aggregates);
+            transitions.putAll(source.transitions);
+            genericPending.addAll(source.genericPending);
+            aggregatePublished.addAll(source.aggregatePublished);
+            evolutions.putAll(source.evolutions);
+            proofs.putAll(source.proofs);
+            copies.putAll(source.copies);
+            startup.putAll(source.startup);
+            mutationResources.putAll(source.mutationResources);
+        }
+    }
+
+    private record AuthorityDocument(String schema, int version, String serverId, long sequence, long mutationSequence,
+                                     List<State> states, List<MutationRow> mutations, List<AggregateReceipt> aggregates,
+                                     Map<UUID, CoreTransitionProof> transitions, Set<UUID> genericPending,
+                                     Set<UUID> aggregatePublished, Map<UUID, EvolutionReceipt> evolutions, Map<UUID, String> proofs,
+                                     List<StartupSettlement> startup,
+                                     Map<UUID, Map<ServerResourceLocator, ServerResourceLocator>> copies) {
+    }
+
+    private static final class StorageFailure extends Exception {
+        private StorageFailure(String message) {
+            super(message);
+        }
+
+        private StorageFailure(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 
@@ -8196,7 +6684,19 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
     private record Command(String operationName, ServerResourceLocator resource, ServerResourceLocator source,
                            ServerResourceLocator responseResource, UUID mutationId, long expectedRevision,
                            Map<String, Object> payload, ContentHash payloadHash, ResourceActivationState activationState,
-                           ResourcePresentationIntent presentation) {
+                           ResourcePresentationIntent presentation, Map<ServerResourceLocator, ServerResourceLocator> copies) {
+        private Command {
+            copies = copies == null || copies.isEmpty() ? Map.of() : CoreResourceCopies.identities(source, responseResource, copies);
+        }
+
+        private Command(String operationName, ServerResourceLocator resource, ServerResourceLocator source,
+                        ServerResourceLocator responseResource, UUID mutationId, long expectedRevision,
+                        Map<String, Object> payload, ContentHash payloadHash, ResourceActivationState activationState,
+                        ResourcePresentationIntent presentation) {
+            this(operationName, resource, source, responseResource, mutationId, expectedRevision, payload, payloadHash,
+                activationState, presentation, Map.of());
+        }
+
         private ResourceOperationKind kind() {
             return ResourceOperationKind.valueOf(operationName);
         }
@@ -8244,33 +6744,6 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
                                   long bytes) {
     }
 
-    private record CoreCatalogRebindItem(ServerResourceLocator resource, long sourceRevision,
-                                         UUID sourceMutationId, ContentHash sourceAssetHash,
-                                         ContentHash sourceCoreHash, String sourcePayloadKind,
-                                         String sourceEnvelope, UUID mutationId, String status,
-                                         String diagnostic, Long resultRevision, ContentHash resultAssetHash) {
-        private CoreCatalogRebindItem {
-            resource = Objects.requireNonNull(resource, "Core catalog rebind resource is required");
-            sourceMutationId = Objects.requireNonNull(sourceMutationId,
-                "Core catalog rebind source mutation ID is required");
-            sourceAssetHash = Objects.requireNonNull(sourceAssetHash,
-                "Core catalog rebind source asset hash is required");
-            sourceCoreHash = Objects.requireNonNull(sourceCoreHash,
-                "Core catalog rebind source Core hash is required");
-            sourcePayloadKind = Objects.requireNonNull(sourcePayloadKind,
-                "Core catalog rebind source payload kind is required");
-            sourceEnvelope = Objects.requireNonNull(sourceEnvelope,
-                "Core catalog rebind source envelope is required");
-            mutationId = Objects.requireNonNull(mutationId, "Core catalog rebind mutation ID is required");
-            status = Objects.requireNonNull(status, "Core catalog rebind status is required");
-            diagnostic = diagnostic == null ? "" : diagnostic;
-        }
-
-        private String initialStatus() {
-            return "REJECTED".equals(status) ? "REJECTED" : "PLANNED";
-        }
-    }
-
     private record State(ServerResourceLocator resource, long revision, UUID mutationId, String payloadHash,
                          boolean deleted, String payload, ResourceActivationState activationState, String assetHash,
                          String corePayloadHash, String corePayloadKind) {
@@ -8280,27 +6753,12 @@ public final class SqliteProtocolResourceMutationAuthority implements ProtocolRe
         }
     }
 
-    private record NetworkCoreCache(long epoch, Connection connection, long generation,
+    private record NetworkCoreCache(long epoch, AuthorityFile storage, long generation,
                                     FlowResourceRegistry.NetworkCoreMutations mutations) {
-    }
-
-    private record MetadataState(Connection connection, long version, ServerResourceLocator resource, State state) {
     }
 
     private record ProjectMetadataCache(FlowResourceAdapter<Object> adapter,
                                         FlowResourceAdapter.MutationObservation observation, State state) {
-    }
-
-    private record LegacyAdminChain(List<LegacyAdminTransition> transitions, String survivingCoreType, State baseline) {
-    }
-
-    private record LegacyAdminTransition(AssetTransactionCoordinator.MutationView mutation,
-                                         ServerResourceLocator resource, String operation,
-                                         long expectedRevision, AssetTransactionCoordinator.ExpectedState result, State historical, String preconditionHash, boolean raw) {
-    }
-
-    private record LegacyAdminImport(LegacyAdminTransition transition, State state,
-                                     CoreResourceMutationTransition coreTransition, boolean preserveRaw) {
     }
 
     private record MutationRow(UUID mutationId, String actorId, String fingerprint, String operation, String requestedResource, String responseResource,

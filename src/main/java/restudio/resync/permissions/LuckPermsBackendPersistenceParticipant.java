@@ -6,9 +6,6 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import restudio.resync.migration.CloseablePersistenceParticipant;
 import restudio.resync.migration.MigrationPaths;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceOwnershipProvider;
 import restudio.resync.storage.StorageSafety;
 
 import java.io.IOException;
@@ -23,7 +20,7 @@ import java.util.HexFormat;
 import java.util.Objects;
 
 public final class LuckPermsBackendPersistenceParticipant
-    implements CloseablePersistenceParticipant, PersistenceOwnershipProvider {
+    implements CloseablePersistenceParticipant {
     public static final String OWNER = "resync.runtime.luckperms-backend";
     public static final String DIRECTORY = "runtime/luckperms-backend";
     public static final String MANIFEST_FILE = "snapshot-manifest.json";
@@ -67,10 +64,6 @@ public final class LuckPermsBackendPersistenceParticipant
         return scopeRoot;
     }
 
-    @Override
-    public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-        return PersistenceOwnershipIndex.builder(context).subtreeRoot().build();
-    }
 
     @Override
     public synchronized void flush() throws IOException {

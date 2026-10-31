@@ -12,10 +12,7 @@ import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
 import restudio.resync.flow.protocol.ProtocolRejectionCode;
 import restudio.resync.flow.protocol.ResourcePresentationIntent;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
-import restudio.resync.migration.AtomicFiles;
 import restudio.resync.migration.MigrationPaths;
-import restudio.resync.migration.MigrationReportsPersistenceParticipant;
-import restudio.resync.migration.RecipeMigrationReportContract;
 import restudio.resync.modules.flow.FlowResourceMutationStamp;
 import restudio.resync.modules.flow.FlowResourceAdapter;
 import restudio.resync.nametag.NametagDefinition;
@@ -47,13 +44,11 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -68,7 +63,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 public class ReSyncJsonResourceStorage {
     private static final int MAX_ICON_BYTES = 1024 * 1024;
     private static final int MAX_ICON_TEXT = 4 * ((MAX_ICON_BYTES + 2) / 3);
-    private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
+    private final Gson gson = new GsonBuilder().serializeNulls().setPrettyPrinting().create();
     private final Map<String, JsonAssetStore<JsonObject>> stores = new LinkedHashMap<>();
     private final Map<String, CachedIconData> iconDataCache = new ConcurrentHashMap<>();
     private final List<ResourceListener> listeners = new CopyOnWriteArrayList<>();
@@ -83,8 +78,6 @@ public class ReSyncJsonResourceStorage {
     private volatile PersistenceState persistenceState = PersistenceState.OPEN;
     private volatile long snapshotGeneration;
     private final ReentrantReadWriteLock persistenceFence = new ReentrantReadWriteLock(true);
-    private RecipeMigrationReportContract.Report pendingRecipeMigrationReport;
-    private MigrationReportsPersistenceParticipant migrationReportsAuthority;
 
     private enum PersistenceState {
         OPEN,
@@ -232,10 +225,6 @@ public class ReSyncJsonResourceStorage {
         return activeScopeRoot;
     }
 
-    public Path getMigrationReportsPath() {
-        return activeScopeRoot.resolve(".migrations").toAbsolutePath().normalize();
-    }
-
     public synchronized void flushPersistence() throws IOException {
         requireAssetsRoot();
         requireCoordinator().flush();
@@ -324,7 +313,6 @@ public class ReSyncJsonResourceStorage {
         legacyRuntimeGate = candidateLegacyRuntimeGate;
         coordinatorListener = admittedListener;
         snapshotGeneration++;
-        pendingRecipeMigrationReport = null;
         iconDataCache.clear();
         closeStores(previous.values(), null);
         if (previousListener != null) {
@@ -827,54 +815,6 @@ public class ReSyncJsonResourceStorage {
         throw new IllegalStateException("Legacy JSON resource migration requires verified asset coordinator adoption");
     }
 
-    public synchronized void bindMigrationReportsAuthority(MigrationReportsPersistenceParticipant authority) {
-        Objects.requireNonNull(authority, "authority");
-        if (!activeScopeRoot.equals(authority.rebindScope())) {
-            throw new IllegalArgumentException("Migration reports authority scope does not match JSON resource storage scope");
-        }
-        if (migrationReportsAuthority != null && migrationReportsAuthority != authority) {
-            throw new IllegalStateException("Migration reports authority is already bound");
-        }
-        migrationReportsAuthority = authority;
-    }
-
-    public synchronized void flushMigrationReports(MigrationReportsPersistenceParticipant authority, Path reportsRoot) throws IOException {
-        if (persistenceState == PersistenceState.CLOSED) {
-            throw new IOException("JSON resource persistence is closed");
-        }
-        Path root = requireMigrationReportsRoot(reportsRoot);
-        if (migrationReportsAuthority != authority || authority == null || !authority.isAdmitted()
-            || !authority.root().equals(root)) {
-            throw new IOException("Migration reports can only be flushed by the admitted participant authority");
-        }
-        Path reportFile = recipeMigrationReportFile(root);
-        if (pendingRecipeMigrationReport == null) {
-            if (Files.exists(reportFile)) {
-                validateRecipeMigrationReport(reportFile);
-            }
-            return;
-        }
-        RecipeMigrationReportContract.Report pending = pendingRecipeMigrationReport;
-        byte[] expected = pending.canonicalJson().getBytes(StandardCharsets.UTF_8);
-        try {
-            AtomicFiles.writeNew(reportFile, expected);
-        } catch (FileAlreadyExistsException collision) {
-            RecipeMigrationReportContract.Report existing = readRecipeMigrationReport(reportFile);
-            byte[] actual = Files.readAllBytes(reportFile);
-            if (!pending.equals(existing) || !Arrays.equals(expected, actual)) {
-                IOException failure = new IOException("Recipe migration report already exists with different content");
-                failure.addSuppressed(collision);
-                throw failure;
-            }
-        }
-        validateRecipeMigrationReport(reportFile);
-        pendingRecipeMigrationReport = null;
-    }
-
-    public synchronized boolean hasPendingMigrationReports() {
-        return pendingRecipeMigrationReport != null;
-    }
-
     public boolean allowsLegacyMigration() {
         return false;
     }
@@ -1002,38 +942,6 @@ public class ReSyncJsonResourceStorage {
         }
     }
 
-    private Path requireMigrationReportsRoot(Path reportsRoot) throws IOException {
-        Path expected = MigrationPaths.requirePath(activeScopeRoot.resolve(".migrations"), "migration reports root");
-        Path candidate = MigrationPaths.requirePath(reportsRoot, "migration reports root");
-        if (!expected.equals(candidate)) {
-            throw new IOException("Migration reports root must be dataRoot/.migrations");
-        }
-        if (Files.exists(candidate)) {
-            MigrationPaths.requireDirectory(candidate, "migration reports root");
-        }
-        return candidate;
-    }
-
-    private Path recipeMigrationReportFile(Path reportsRoot) {
-        Path root = MigrationPaths.requirePath(reportsRoot, "migration reports root");
-        return root.resolve(RecipeMigrationReportContract.FILE_NAME).toAbsolutePath().normalize();
-    }
-
-    private RecipeMigrationReportContract.Report readRecipeMigrationReport(Path reportFile) {
-        try {
-            return RecipeMigrationReportContract.read(reportFile);
-        } catch (IOException | RuntimeException exception) {
-            if (exception instanceof IllegalStateException state) {
-                throw state;
-            }
-            throw new IllegalStateException("Recipe migration report could not be read", exception);
-        }
-    }
-
-    private void validateRecipeMigrationReport(Path reportFile) {
-        readRecipeMigrationReport(reportFile);
-    }
-
     public List<String> resourceTypes() {
         return resourceTypesStatic();
     }
@@ -1053,6 +961,7 @@ public class ReSyncJsonResourceStorage {
         if (value == null || id == null || id.isBlank()) {
             return;
         }
+        value.remove(AssetFileFormat.ASSET_ID);
         value.addProperty("id", id);
     }
 

@@ -26,9 +26,9 @@ import restudio.resync.storage.AssetPersistenceGate;
 import restudio.resync.storage.AssetProjectMetadata;
 import restudio.resync.storage.AssetTransactionCoordinator;
 import restudio.resync.storage.AssetMutationEffect;
-import restudio.resync.storage.AssetTransactionManager;
 import restudio.resync.storage.ProjectMetadataRecovery;
 import restudio.resync.storage.StorageSafety;
+import restudio.resync.storage.ProjectMetadataLineage;
 import restudio.resync.flow.validation.FlowGraphValidationException;
 import restudio.resync.flow.validation.FlowGraphValidationResult;
 import restudio.resync.flow.validation.FlowGraphValidator;
@@ -100,6 +100,14 @@ public class FlowStorage {
     private final Consumer<Path> assetTraversalObserver;
     private static final Set<String> GRAPH_TYPES = Set.of("flow", "function", "command");
     private static final Set<String> TYPED_RESOURCE_TYPES = Set.of("gui", "scoreboard", "tab");
+    private static final Map<String, Set<String>> RESOURCE_FIELDS = Map.of(
+        "gui", Set.of("id", "enabled", "title", "rows", "extendToPlayerInventory", "elements", "clickSound",
+            "openFlowId", "closeFlowId", "updateIntervalTicks", "updateFlowId", "elements[].slots", "elements[].visual",
+            "elements[].flowId", "elements[].openGuiId", "elements[].command", "elements[].action", "elements[].visual.material",
+            "elements[].visual.modelData", "elements[].visual.presetReference", "elements[].visual.lore", "elements[].visual.name",
+            "elements[].visual.enchanted", "elements[].visual.itemFlags", "elements[].visual.headTexture"),
+        "scoreboard", Set.of("id", "enabled", "title", "objectiveId", "displaySlot", "lines"),
+        "tab", Set.of("id", "enabled", "header", "entryFormat", "footer"));
     private static final String DEFAULT_SCOREBOARD_ID_KEY = "flow.default-scoreboard.id";
     private static final String DEFAULT_SCOREBOARD_USE_PAPI_KEY = "flow.default-scoreboard.usePapi";
     private static final String DEFAULT_TAB_ID_KEY = "flow.default-tab.id";
@@ -116,6 +124,10 @@ public class FlowStorage {
     private final Map<AssetTransactionCoordinator.AssetKey, ResidentCoreGraph> coreGraphs = new LinkedHashMap<>(16, 0.75f, true);
     private long coreGraphBytes;
     private ResidentCoreMetadata coreMetadata;
+    private volatile AssetIndex assetIndex;
+
+    private record AssetIndex(AssetTransactionCoordinator coordinator, long generation, long sequence, Map<String, Path> paths) {
+    }
 
     private record ResidentCoreMetadata(AssetTransactionCoordinator coordinator, long generation,
             AssetTransactionCoordinator.ExpectedProject project, AssetTransactionCoordinator.AssetMutationId lineage,
@@ -506,7 +518,7 @@ public class FlowStorage {
                 Files.createDirectories(assetsRoot);
             }
             MigrationPaths.requireDirectory(assetsRoot, "Flow asset root");
-            this.dataVersion = ReSyncDataFixer.installedVersion(assetsRoot.getParent()).orElse(1);
+            this.dataVersion = readDataVersion(assetsRoot.getParent());
         } catch (IOException | RuntimeException exception) {
             throw new IllegalStateException("Failed to initialize the Flow asset root safely", exception);
         }
@@ -518,6 +530,11 @@ public class FlowStorage {
             cleanupBelowNameData();
             migrateLegacyAssets();
         }
+    }
+
+    private static int readDataVersion(Path root) throws IOException {
+        Path file = root.resolve(ReSyncDataFixer.VERSION_FILE);
+        return Files.exists(file, LinkOption.NOFOLLOW_LINKS) ? Integer.parseInt(Files.readString(file).strip()) : 1;
     }
 
     public synchronized FlowGraph getGraph(String id) {
@@ -583,6 +600,12 @@ public class FlowStorage {
         Path root = assetsDir.toPath().toAbsolutePath().normalize();
         ServerResourceLocator resource = coreResource(type, id);
         if (stamp.state() instanceof AssetTransactionCoordinator.Deleted deleted) {
+            if (snapshot.state(tombstoneKey(type, id)).isEmpty()) {
+                if (Files.exists(stamp.path(), LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("Deleted Core graph still has a physical payload: " + type + ':' + id);
+                }
+                return Optional.empty();
+            }
             Path tombstoneFile = snapshot.path(tombstoneKey(type, id))
                 .orElseThrow(() -> new IOException("Core graph tombstone is not coordinated: " + type + ':' + id));
             requireCoreStoragePath(root, tombstoneFile);
@@ -710,7 +733,7 @@ public class FlowStorage {
         String type = resource.resourceType().value();
         UUID mutationId = UUID.fromString(stamp.mutationId().value());
         String payloadHash = jsonText(value, AssetFileFormat.CONTENT_HASH);
-        if (!resource.id().equals(jsonText(value, "id")) || !type.equals(jsonText(value, AssetFileFormat.RESOURCE_TYPE))
+        if (!AssetFileFormat.hasIdentity(value, resource.id()) || !type.equals(jsonText(value, AssetFileFormat.RESOURCE_TYPE))
             || exactGraphNumber(value, AssetFileFormat.FORMAT_VERSION) != AssetFileFormat.CURRENT_FORMAT_VERSION
             || exactGraphNumber(value, AssetFileFormat.REVISION) != live.revision()
             || exactGraphNumber(value, "resourceRevision") != live.revision()
@@ -1516,7 +1539,7 @@ public class FlowStorage {
                 String metadataJson = createOnly
                     ? metadataWithPresentation(projectMetadata, type, safeId, presentation)
                     : coreMetadataWithResourcePath(projectMetadata, type, safeId,
-                        assetFolderPath(assetsDir.toPath(), file), false);
+                        assetFilePath(file), false);
                 Path tombstoneFile = graphTombstoneFile(type, safeId);
                 List<AssetMutation> mutations = new ArrayList<>();
                 mutations.add(AssetMutation.write(assetKey(type, safeId), file, encoded));
@@ -2101,7 +2124,7 @@ public class FlowStorage {
                 && coreGraphCandidateName(path, id);
             boolean coordinatedPayload = coreGraphCandidateName(path, id)
                 && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
-                && type.equals(AssetFileFormat.readResourceType(path));
+                && type.equals(AssetFileFormat.readResourceType(path)) && id.equals(AssetFileFormat.readId(path));
             if (exact || adoptedDuplicate || coordinatedPayload) {
                 addCoreGraphCandidate(candidates, root, path, type, id);
             }
@@ -2143,7 +2166,7 @@ public class FlowStorage {
         }
         String declaredType = AssetFileFormat.readResourceType(candidate);
         if (!declaredType.isBlank()) {
-            return type.equals(declaredType);
+            return type.equals(declaredType) && id.equals(AssetFileFormat.readId(candidate));
         }
         try {
             FlowGraph graph = FlowSerializer.deserialize(new String(readCoreAssetBytes(candidate), StandardCharsets.UTF_8));
@@ -2158,7 +2181,7 @@ public class FlowStorage {
             return false;
         }
         String name = candidate.getFileName().toString();
-        return AssetFileFormat.idOnlyFileName(id).equals(name) || ("flow__" + id + ".json").equals(name);
+        return name.endsWith(".json");
     }
 
     private ServerResourceLocator coreResource(String type, String id) {
@@ -2397,7 +2420,7 @@ public class FlowStorage {
                     .sorted()
                     .toList());
             }
-            int candidateVersion = ReSyncDataFixer.installedVersion(candidate.getParent()).orElse(1);
+            int candidateVersion = readDataVersion(candidate.getParent());
             assetsGate.rebind(candidate.getParent());
             dataVersion = candidateVersion;
             assetsDir = candidate.toFile();
@@ -2711,7 +2734,7 @@ public class FlowStorage {
                 String encoded = AssetFileFormat.withResourceIdentity(
                     FlowSerializer.serialize(transformed), targetType, revision, mutationId.toString());
                 String metadataJson = metadataWithResourcePath(targetType, safeId,
-                    assetFolderPath(assetsDir.toPath(), targetFile), true);
+                    assetFilePath(targetFile), true);
                 AssetTransactionCoordinator.Reclassification reclassification = AssetTransactionCoordinator.Reclassification.of(
                     sourceKey, stored.assetFile(), sourceState, targetKey, targetFile, targetState,
                     encoded.getBytes(StandardCharsets.UTF_8));
@@ -2872,7 +2895,7 @@ public class FlowStorage {
             graph.setResourceMutationId(mutationValue);
             String json = FlowSerializer.serialize(graph);
             String assetJson = AssetFileFormat.withResourceIdentity(json, type, revision, mutationValue);
-            String metadataJson = metadataWithResourcePath(type, safeId, assetFolderPath(assetsDir.toPath(), file), false);
+            String metadataJson = metadataWithResourcePath(type, safeId, assetFilePath(file), false);
             List<AssetMutation> mutations = new ArrayList<>();
             mutations.add(AssetMutation.write(assetKey(type, safeId), file, assetJson.getBytes(StandardCharsets.UTF_8)));
             boolean physicalTombstone = coordinatorSnapshot.state(tombstoneKey(type, safeId))
@@ -4102,8 +4125,8 @@ public class FlowStorage {
             }
             try {
                 AssetTransactionCoordinator coordinator = requireAssetTransactions();
-                AssetTransactionCoordinator.MutationView source = coordinator.mutation(sourceMutationId)
-                    .orElseThrow(() -> new IOException("Source resource mutation is absent from coordinator history"));
+                AssetTransactionCoordinator.MutationView source = coordinator.mutation(sourceMutationId).orElse(null);
+                if (source == null) return null;
                 AssetTransactionCoordinator.Snapshot snapshot = coordinator.read(Function.identity());
                 return recoverProjectMetadataLineage(coordinator, snapshot, source, sourceType, sourceId,
                     sourceRevision, sourceHash, previousMetadataRevision, previousMetadataMutationId,
@@ -4128,14 +4151,14 @@ public class FlowStorage {
                 UUID sourceMutationId = Optional.ofNullable(snapshot.projectLineage())
                     .flatMap(AssetTransactionCoordinator.AssetMutationId::uuid)
                     .orElseThrow(() -> new IOException("Current project metadata transition has no runtime mutation identity"));
-                AssetTransactionCoordinator.MutationView source = coordinator.mutation(sourceMutationId)
-                    .orElseThrow(() -> new IOException("Current project metadata transition is absent from coordinator history"));
+                AssetTransactionCoordinator.MutationView source = coordinator.mutation(sourceMutationId).orElse(null);
+                if (source == null) return null;
                 JsonObject intent = source.intent();
                 ResourceIdentity observed = projectMetadataIdentity(snapshot, projectMetadataResourceId());
                 if (observed != null && !observed.deleted() && observed.revision() > previousMetadataRevision
                     && (observed.revision() != Math.addExact(previousMetadataRevision, 1L)
                     || observed.payloadHash().equals(previousMetadataHash))) {
-                    return recoverWorldGenProjectMetadataChain(coordinator, snapshot, previousMetadataRevision,
+                    return recoverProjectMetadataChain(coordinator, snapshot, previousMetadataRevision,
                         previousMetadataMutationId, previousMetadataHash);
                 }
                 ResourceIdentity normalization = recoverProjectMetadataNormalization(snapshot, source, intent,
@@ -4150,7 +4173,9 @@ public class FlowStorage {
                 if (!scope.has("action") || !scope.get("action").isJsonPrimitive()
                     || (!"worldGenProjectSave".equals(scope.get("action").getAsString())
                     && !"worldGenProjectDelete".equals(scope.get("action").getAsString()))) {
-                    return null;
+                    return scope.keySet().equals(Set.of("resourceIntents", "resourceSemantics"))
+                        ? recoverProjectMetadataChain(coordinator, snapshot, previousMetadataRevision,
+                            previousMetadataMutationId, previousMetadataHash) : null;
                 }
                 if ("worldGenProjectDelete".equals(scope.get("action").getAsString())) {
                     return recoverUnreceiptedWorldGenDeleteLineage(coordinator, snapshot, source, scope,
@@ -4167,20 +4192,19 @@ public class FlowStorage {
                 }
                 String sourceType = ReSyncResourceCatalog.WORLDGEN;
                 AssetTransactionCoordinator.AssetKey sourceKey = new AssetTransactionCoordinator.AssetKey(sourceType, sourceId);
-                AssetTransactionCoordinator.AssetKey intentKey = new AssetTransactionCoordinator.AssetKey(sourceType + ".intent", sourceId);
                 AssetTransactionCoordinator.AssetKey lineageKey = projectMetadataLineageKey();
                 AssetTransactionCoordinator.ExpectedState state = source.result().states().get(sourceKey);
                 Set<AssetTransactionCoordinator.AssetKey> resultKeys = source.result().states().keySet();
-                boolean coupledLineage = resultKeys.equals(Set.of(sourceKey, intentKey, lineageKey));
+                boolean coupledLineage = resultKeys.equals(Set.of(sourceKey, lineageKey));
                 if (!(state instanceof AssetTransactionCoordinator.Live live)
                     || live.revision() != Math.addExact(expectedRevision, 1L)
-                    || (!resultKeys.equals(Set.of(sourceKey, intentKey)) && !coupledLineage)) {
+                    || (!resultKeys.equals(Set.of(sourceKey)) && !coupledLineage)) {
                     throw new IOException("Current WorldGen project metadata transition does not own one exact resource save");
                 }
                 Path sourcePath = snapshot.path(sourceKey)
                     .orElseThrow(() -> new IOException("Current WorldGen project metadata transition has no resource path"));
                 String sourceHash = projectMetadataRecoverySourceHash(sourcePath);
-                requireUnreceiptedWorldGenScope(snapshot, source, scope, sourceKey, intentKey, sourcePath,
+                requireUnreceiptedWorldGenScope(snapshot, source, scope, sourceKey, sourcePath,
                     sourceId, sourceMutationId, expectedRevision, sourceHash, coupledLineage);
                 if (coupledLineage) {
                     requireProjectMetadataLineageBaseline(source, lineageKey, previousMetadataRevision,
@@ -4209,44 +4233,23 @@ public class FlowStorage {
         }
     }
 
-    private ResourceIdentity recoverWorldGenProjectMetadataChain(AssetTransactionCoordinator coordinator,
-                                                                  AssetTransactionCoordinator.Snapshot snapshot,
-                                                                  long previousRevision, UUID previousMutationId,
-                                                                  String previousHash) throws IOException {
+    private ResourceIdentity recoverProjectMetadataChain(AssetTransactionCoordinator coordinator,
+                                                         AssetTransactionCoordinator.Snapshot snapshot,
+                                                         long previousRevision, UUID previousMutationId,
+                                                         String previousHash) throws IOException {
         AssetTransactionCoordinator.AssetKey lineageKey = projectMetadataLineageKey();
         AssetTransactionCoordinator.MutationView baseline = coordinator.mutation(previousMutationId).orElse(null);
         if (baseline == null || !(baseline.result().states().get(lineageKey) instanceof AssetTransactionCoordinator.Live lineage)
-            || !lineage.hash().equals(StorageSafety.sha256(projectMetadataLineage(projectMetadataResourceId(),
-            previousRevision, previousMutationId, previousHash, false)))
+            || !projectMetadataLineageHashMatches(lineage.hash(), previousRevision, previousMutationId, previousHash)
             || !canonicalProjectMetadataPayloadHash(canonicalProjectMetadataJson(baseline.projectAfter().serializedJson()))
             .equals(previousHash)) {
             return null;
         }
-        Path bindings = coordinator.canonicalRoot().resolve(".asset-coordinator/bindings");
-        List<Path> files;
-        try (Stream<Path> paths = Files.list(bindings)) {
-            files = paths.limit(MAX_PROJECT_METADATA_HISTORY + 1L).toList();
-        }
-        if (files.size() > MAX_PROJECT_METADATA_HISTORY) throw new IOException("WorldGen metadata recovery history exceeds its bound");
-        List<AssetTransactionCoordinator.MutationView> history = new ArrayList<>();
-        for (Path file : files) {
-            String name = file.getFileName().toString();
-            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || !name.endsWith(".json")) {
-                throw new IOException("WorldGen metadata recovery binding is invalid");
-            }
-            UUID mutationId;
-            try {
-                mutationId = UUID.fromString(name.substring(0, name.length() - 5));
-                if (!name.equals(mutationId + ".json")) throw new IllegalArgumentException();
-            } catch (IllegalArgumentException exception) {
-                throw new IOException("WorldGen metadata recovery binding identity is invalid", exception);
-            }
-            AssetTransactionCoordinator.MutationView mutation = coordinator.mutation(mutationId)
-                .orElseThrow(() -> new IOException("WorldGen metadata recovery binding has no durable mutation"));
-            if (mutation.result().rootSequence() > baseline.result().rootSequence()
-                && mutation.result().rootSequence() <= snapshot.rootSequence()) history.add(mutation);
-        }
-        history.sort(Comparator.comparingLong(mutation -> mutation.result().rootSequence()));
+        List<AssetTransactionCoordinator.MutationView> history = coordinator.retainedMutations().stream()
+            .filter(mutation -> mutation.result().rootSequence() > baseline.result().rootSequence()
+                && mutation.result().rootSequence() <= snapshot.rootSequence())
+            .sorted(Comparator.comparingLong(mutation -> mutation.result().rootSequence())).toList();
+        if (history.isEmpty() || history.size() > MAX_PROJECT_METADATA_HISTORY) return null;
         long sequence = baseline.result().rootSequence();
         long revision = previousRevision;
         UUID mutationId = previousMutationId;
@@ -4258,7 +4261,7 @@ public class FlowStorage {
         Map<AssetTransactionCoordinator.AssetKey, Path> paths = new LinkedHashMap<>();
         for (AssetTransactionCoordinator.MutationView source : history) {
             if (source.result().rootSequence() != Math.addExact(sequence, 1L)) {
-                throw new IOException("WorldGen metadata recovery history is not contiguous");
+                return null;
             }
             JsonObject intent = source.intent();
             JsonObject scope = intent.has("scope") && intent.get("scope").isJsonObject()
@@ -4271,15 +4274,16 @@ public class FlowStorage {
                 throw new IOException("WorldGen metadata recovery project history has a different baseline");
             }
             Map<AssetTransactionCoordinator.AssetKey, JsonObject> assets = projectMetadataRecoveryAssets(source);
-            if (!worldGen) {
+            boolean jsonResource = scope != null && scope.keySet().equals(Set.of("resourceIntents", "resourceSemantics"));
+            if (!worldGen && !jsonResource) {
                 if (!source.result().project().equals(project) || !source.projectAfter().document().equals(metadata.document())
                     || !array(intent, "projectDeltas", "WorldGen metadata recovery neutral deltas are invalid").isEmpty()
                     || assets.containsKey(lineageKey)) return null;
                 sequence = source.result().rootSequence();
                 continue;
             }
-            AssetTransactionManager.TransactionInspection inspection = coordinator.inspectMutation(source.mutationId())
-                .orElseThrow(() -> new IOException("WorldGen metadata recovery has no committed transaction evidence"));
+            AssetTransactionCoordinator.MutationBytes inspection = coordinator.inspectMutation(source.mutationId()).orElse(null);
+            if (inspection == null) return null;
             Map<String, byte[]> writes = inspection.stagedWrites();
             for (Map.Entry<AssetTransactionCoordinator.AssetKey, JsonObject> entry : assets.entrySet()) {
                 AssetTransactionCoordinator.ExpectedState expected = worldGenRecoveryExpectedState(entry.getValue());
@@ -4306,8 +4310,8 @@ public class FlowStorage {
                     throw new IOException("WorldGen metadata recovery asset result differs from its exact operation");
                 }
                 byte[] bytes = writes.get(stringValue(entry.getValue(), "path", "WorldGen metadata recovery asset path is invalid"));
-                if (result instanceof AssetTransactionCoordinator.Live live
-                    && (bytes == null || !live.hash().equals(StorageSafety.sha256(bytes))
+                if (result instanceof AssetTransactionCoordinator.Live live && bytes != null
+                    && (!live.hash().equals(StorageSafety.sha256(bytes))
                     || bytes.length != longValue(entry.getValue(), "payloadSize", "WorldGen metadata recovery asset size is invalid"))) {
                     throw new IOException("WorldGen metadata recovery staged bytes differ from their durable result");
                 }
@@ -4336,8 +4340,11 @@ public class FlowStorage {
                 || source.result().project().revision() != project.revision() + (deltas.isEmpty() ? 0L : 1L)) {
                 throw new IOException("WorldGen metadata recovery project result differs from its exact effect");
             }
-            requireWorldGenRecoveryTransition(source, scope, assets, metadata.document(), after.document(), deltaPaths,
-                inspection, writes);
+            if (worldGen) {
+                requireWorldGenRecoveryTransition(source, scope, assets, metadata.document(), after.document(), deltaPaths, writes);
+            } else {
+                requireJsonProjectMetadataRecoveryTransition(source, scope, assets, metadata.document(), after.document(), deltaPaths, writes);
+            }
             if (!deltas.isEmpty()) {
                 JsonObject lineageAsset = assets.get(lineageKey);
                 if (lineageAsset == null || !previousLineage.equals(worldGenRecoveryExpectedState(lineageAsset))
@@ -4349,9 +4356,8 @@ public class FlowStorage {
                 String hash = canonicalProjectMetadataPayloadHash(canonicalProjectMetadataJson(after.serializedJson()));
                 AssetTransactionCoordinator.ExpectedState result = source.result().states().get(lineageKey);
                 if (!(result instanceof AssetTransactionCoordinator.Live live) || live.revision() != previousLineage.revision() + 1L
-                    || !live.hash().equals(StorageSafety.sha256(projectMetadataLineage(projectMetadataResourceId(),
-                    revision, mutationId, hash, false))) || !live.hash().equals(stringValue(lineageAsset, "payloadHash",
-                    "WorldGen metadata recovery lineage payload hash is invalid"))) {
+                    || !projectMetadataLineageHashMatches(live.hash(), revision, mutationId, hash)
+                    || !live.hash().equals(stringValue(lineageAsset, "payloadHash", "WorldGen metadata recovery lineage payload hash is invalid"))) {
                     throw new IOException("WorldGen metadata recovery lineage result is invalid");
                 }
                 previousLineage = result;
@@ -4366,7 +4372,18 @@ public class FlowStorage {
             if (!states.get(key).equals(snapshot.state(key).orElse(null))
                 || !mutations.get(key).equals(snapshot.mutationValue(key).orElse(""))
                 || !paths.get(key).equals(snapshot.path(key).orElse(null))) {
-                throw new IOException("WorldGen metadata recovery final asset state is not authoritative");
+                throw new IOException("Project metadata recovery final asset state is not authoritative");
+            }
+            Path path = paths.get(key);
+            if (states.get(key) instanceof AssetTransactionCoordinator.Live live) {
+                if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
+                    || !live.hash().equals(StorageSafety.sha256(Files.readAllBytes(path)))) {
+                    throw new IOException("Project metadata recovery final bytes differ from the committed asset");
+                }
+            } else if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)
+                && snapshot.states().entrySet().stream().noneMatch(entry -> entry.getValue() instanceof AssetTransactionCoordinator.Live
+                && path.equals(snapshot.paths().get(entry.getKey())))) {
+                throw new IOException("Project metadata recovery deleted asset still has live bytes");
             }
         }
         coordinator.healthCheck();
@@ -4380,6 +4397,83 @@ public class FlowStorage {
             throw new IOException("WorldGen metadata recovery final lineage is not authoritative");
         }
         return current;
+    }
+
+    private void requireJsonProjectMetadataRecoveryTransition(AssetTransactionCoordinator.MutationView source, JsonObject scope,
+                                                                Map<AssetTransactionCoordinator.AssetKey, JsonObject> assets,
+                                                                JsonObject before, JsonObject after,
+                                                                Set<String> deltaPaths, Map<String, byte[]> writes) throws IOException {
+        JsonObject semantics = object(scope, "resourceSemantics", "Project metadata recovery semantic facts are invalid");
+        if (semantics.size() != 1) throw new IOException("Project metadata recovery requires one exact JSON resource operation");
+        List<AssetTransactionCoordinator.AssetKey> primaries = assets.keySet().stream()
+            .filter(key -> semantics.has(key.canonical())).toList();
+        if (primaries.size() != 1) throw new IOException("Project metadata recovery has no exact JSON resource identity");
+        AssetTransactionCoordinator.AssetKey key = primaries.getFirst();
+        JsonObject primary = assets.get(key);
+        JsonObject semantic = JsonAssetStore.semanticIntent(source, key);
+        AssetTransactionCoordinator.ExpectedState expected = worldGenRecoveryExpectedState(primary);
+        AssetTransactionCoordinator.ExpectedState result = source.result().states().get(key);
+        boolean delete = "DELETE".equals(stringValue(primary, "operation", "Project metadata recovery resource operation is invalid"));
+        AssetTransactionCoordinator.AssetKey tombstoneKey = assetKey(key.type() + ".tombstone", key.id());
+        if (!key.type().equals(stringValue(semantic, "type", "Project metadata recovery semantic type is invalid"))
+            || !(delete ? "delete" : "save").equals(stringValue(semantic, "operation", "Project metadata recovery semantic operation is invalid"))) {
+            throw new IOException("Project metadata recovery semantic intent differs from its primary operation");
+        }
+        String operation;
+        if (delete) {
+            JsonObject tombstone = assets.get(tombstoneKey);
+            if (!semantic.keySet().equals(Set.of("operation", "type")) || !(expected instanceof AssetTransactionCoordinator.Live)
+                || !(result instanceof AssetTransactionCoordinator.Deleted) || tombstone == null
+                || !(source.result().states().get(tombstoneKey) instanceof AssetTransactionCoordinator.Live)
+                || !"WRITE".equals(stringValue(tombstone, "operation", "Project metadata recovery tombstone operation is invalid"))) {
+                throw new IOException("Project metadata recovery JSON delete is incomplete");
+            }
+            operation = "DELETE";
+        } else {
+            Set<String> fields = semantic.has("presentation")
+                ? Set.of("operation", "type", "id", "payloadHash", "auxiliaryHash", "presentation")
+                : Set.of("operation", "type", "id", "payloadHash", "auxiliaryHash");
+            if (!semantic.keySet().equals(fields) || !(result instanceof AssetTransactionCoordinator.Live)
+                || !key.id().equals(stringValue(semantic, "id", "Project metadata recovery semantic resource is invalid"))
+                || !isCanonicalPayloadHash(stringValue(semantic, "payloadHash", "Project metadata recovery semantic payload hash is invalid"))) {
+                throw new IOException("Project metadata recovery JSON save is incomplete");
+            }
+            operation = expected instanceof AssetTransactionCoordinator.Live ? "SAVE" : "CREATE";
+            JsonObject tombstone = assets.get(tombstoneKey);
+            if (tombstone != null && (!(source.result().states().get(tombstoneKey) instanceof AssetTransactionCoordinator.Deleted)
+                || !"DELETE".equals(stringValue(tombstone, "operation", "Project metadata recovery retired tombstone operation is invalid")))) {
+                throw new IOException("Project metadata recovery JSON save did not retire its tombstone");
+            }
+        }
+        for (AssetTransactionCoordinator.AssetKey assetKey : assets.keySet()) {
+            if (assetKey.equals(key) || assetKey.equals(tombstoneKey)
+                || !deltaPaths.isEmpty() && assetKey.equals(projectMetadataLineageKey())) continue;
+            JsonObject asset = assets.get(assetKey);
+            if (delete || !"blob".equals(assetKey.type()) || !(source.result().states().get(assetKey) instanceof AssetTransactionCoordinator.Live)
+                || !"WRITE".equals(stringValue(asset, "operation", "Project metadata recovery auxiliary operation is invalid"))) {
+                throw new IOException("Project metadata recovery JSON mutation includes an unrelated asset");
+            }
+        }
+        if (!delete) {
+            String recorded = exactStringValue(semantic, "auxiliaryHash", "Project metadata recovery semantic auxiliary hash is invalid");
+            if (!recorded.isEmpty() && !isCanonicalPayloadHash(recorded)) {
+                throw new IOException("Project metadata recovery JSON auxiliary hash is invalid");
+            }
+            byte[] primaryBytes = writes.get(stringValue(primary, "path", "Project metadata recovery resource path is invalid"));
+            if (primaryBytes != null) {
+                JsonObject payload = JsonParser.parseString(new String(primaryBytes, StandardCharsets.UTF_8)).getAsJsonObject();
+                if (!AssetFileFormat.verify(payload) || !AssetFileFormat.hasIdentity(payload, key.id())
+                    || !key.type().equals(stringValue(payload, AssetFileFormat.RESOURCE_TYPE, "Project metadata recovery payload type is invalid"))
+                    || longValue(payload, AssetFileFormat.REVISION, "Project metadata recovery payload revision is invalid") != result.revision()
+                    || !source.mutationId().toString().equals(stringValue(payload, AssetFileFormat.MUTATION_ID,
+                    "Project metadata recovery payload mutation is invalid"))
+                    || !recorded.equals(exactStringValue(payload, "assetAuxiliaryHash", "Project metadata recovery payload auxiliary hash is invalid"))) {
+                    throw new IOException("Project metadata recovery JSON payload differs from its committed semantic identity");
+                }
+            }
+        }
+        requireProjectMetadataRecoveryEffect(before, after, key.type(), key.id(),
+            stringValue(primary, "path", "Project metadata recovery resource path is invalid"), operation, semantic, deltaPaths);
     }
 
     private AssetTransactionCoordinator.ExpectedState worldGenRecoveryExpectedState(JsonObject asset) throws IOException {
@@ -4400,10 +4494,9 @@ public class FlowStorage {
     private void requireWorldGenRecoveryTransition(AssetTransactionCoordinator.MutationView source, JsonObject scope,
                                                      Map<AssetTransactionCoordinator.AssetKey, JsonObject> assets,
                                                      JsonObject before, JsonObject after, Set<String> deltaPaths,
-                                                     AssetTransactionManager.TransactionInspection inspection,
                                                      Map<String, byte[]> writes) throws IOException {
         if (!scope.keySet().equals(Set.of("actorClientId", "requestId", "mutationId", "operationId", "action",
-            "resourceId", "expectedRevision", "payload", "worldGenIntentHash"))) {
+            "resourceId", "expectedRevision", "payload", "worldGenIntentHash", "resourceIntents", "resourceSemantics"))) {
             throw new IOException("WorldGen metadata recovery scope is incomplete");
         }
         String action = stringValue(scope, "action", "WorldGen metadata recovery action is invalid");
@@ -4430,9 +4523,8 @@ public class FlowStorage {
         if (!CanonicalJson.sha256("worldgen-mutation", hashInput).equals(stringValue(scope, "worldGenIntentHash",
             "WorldGen metadata recovery scope hash is invalid"))) throw new IOException("WorldGen metadata recovery scope hash differs");
         AssetTransactionCoordinator.AssetKey key = assetKey(ReSyncResourceCatalog.WORLDGEN, id);
-        AssetTransactionCoordinator.AssetKey intentKey = assetKey(ReSyncResourceCatalog.WORLDGEN + ".intent", id);
         AssetTransactionCoordinator.AssetKey tombstoneKey = assetKey(ReSyncResourceCatalog.WORLDGEN + ".tombstone", id);
-        Set<AssetTransactionCoordinator.AssetKey> expectedKeys = new LinkedHashSet<>(Set.of(key, intentKey));
+        Set<AssetTransactionCoordinator.AssetKey> expectedKeys = new LinkedHashSet<>(Set.of(key));
         boolean delete = "worldGenProjectDelete".equals(action);
         if (delete) expectedKeys.add(tombstoneKey);
         if (!deltaPaths.isEmpty()) expectedKeys.add(projectMetadataLineageKey());
@@ -4456,25 +4548,20 @@ public class FlowStorage {
                 + deleted.revision() + "\n" + source.mutationId()))) {
                 throw new IOException("WorldGen metadata recovery delete result is invalid");
             }
-            String relativePath = stringValue(primary, "path", "WorldGen metadata recovery deleted path is invalid");
-            Path priorPath = assetsDir.toPath().toAbsolutePath().normalize().resolve(".snapshots")
-                .resolve(inspection.visibility().transactionId()).resolve(relativePath).normalize();
-            MigrationPaths.requireNoSymlinkTraversal(assetsDir.toPath(), priorPath);
-            byte[] priorBytes = Files.readAllBytes(priorPath);
-            if (!worldGenRecoveryExpectedState(primary).hash().equals(StorageSafety.sha256(priorBytes))) {
-                throw new IOException("WorldGen metadata recovery deleted payload backup differs from its baseline");
-            }
-            JsonObject priorPayload = worldGenRecoveryPayload(priorBytes, id, expectedRevision, null);
-            JsonObject tombstone = JsonParser.parseString(new String(writes.get(stringValue(assets.get(tombstoneKey), "path",
-                "WorldGen metadata recovery tombstone path is invalid")), StandardCharsets.UTF_8)).getAsJsonObject();
-            String priorHash = ResourcePayloadCodecs.json().hashPayload(gson.fromJson(priorPayload, Map.class)).canonicalText();
-            if (!ReSyncResourceCatalog.WORLDGEN.equals(stringValue(tombstone, "type", "WorldGen metadata recovery tombstone type is invalid"))
-                || !id.equals(stringValue(tombstone, "id", "WorldGen metadata recovery tombstone resource is invalid"))
-                || longValue(tombstone, AssetFileFormat.REVISION, "WorldGen metadata recovery tombstone revision is invalid") != result.revision()
-                || !source.mutationId().toString().equals(stringValue(tombstone, AssetFileFormat.MUTATION_ID,
-                "WorldGen metadata recovery tombstone mutation is invalid")) || !tombstone.get("deleted").getAsBoolean()
-                || !priorHash.equals(stringValue(tombstone, "payloadHash", "WorldGen metadata recovery tombstone payload hash is invalid"))) {
-                throw new IOException("WorldGen metadata recovery tombstone does not prove its exact deleted payload");
+            byte[] tombstoneBytes = writes.get(stringValue(assets.get(tombstoneKey), "path",
+                "WorldGen metadata recovery tombstone path is invalid"));
+            if (tombstoneBytes != null) {
+                JsonObject tombstone = JsonParser.parseString(new String(tombstoneBytes, StandardCharsets.UTF_8)).getAsJsonObject();
+                String priorHash = stringValue(tombstone, "payloadHash", "WorldGen metadata recovery tombstone payload hash is invalid");
+                if (!isCanonicalPayloadHash(priorHash)) throw new IOException("WorldGen metadata recovery tombstone payload hash is invalid");
+                if (!ReSyncResourceCatalog.WORLDGEN.equals(stringValue(tombstone, "type", "WorldGen metadata recovery tombstone type is invalid"))
+                    || !id.equals(stringValue(tombstone, "id", "WorldGen metadata recovery tombstone resource is invalid"))
+                    || longValue(tombstone, AssetFileFormat.REVISION, "WorldGen metadata recovery tombstone revision is invalid") != result.revision()
+                    || !source.mutationId().toString().equals(stringValue(tombstone, AssetFileFormat.MUTATION_ID,
+                    "WorldGen metadata recovery tombstone mutation is invalid")) || !tombstone.get("deleted").getAsBoolean()
+                    || !priorHash.equals(stringValue(tombstone, "payloadHash", "WorldGen metadata recovery tombstone payload hash is invalid"))) {
+                    throw new IOException("WorldGen metadata recovery tombstone does not prove its exact deleted payload");
+                }
             }
             operation = "DELETE";
         } else {
@@ -4489,9 +4576,8 @@ public class FlowStorage {
             if (!(expected instanceof AssetTransactionCoordinator.Missing) && !(expected instanceof AssetTransactionCoordinator.Live)) {
                 throw new IOException("WorldGen metadata recovery save baseline is unsupported");
             }
-            JsonObject durablePayload = worldGenRecoveryPayload(writes.get(stringValue(primary, "path",
-                "WorldGen metadata recovery saved path is invalid")), id, result.revision(), source.mutationId());
-            if (!durablePayload.equals(payload)) {
+            byte[] primaryBytes = writes.get(stringValue(primary, "path", "WorldGen metadata recovery saved path is invalid"));
+            if (primaryBytes != null && !worldGenRecoveryPayload(primaryBytes, id, result.revision(), source.mutationId()).equals(payload)) {
                 throw new IOException("WorldGen metadata recovery scope differs from its exact committed payload");
             }
             WorldGenProject value = WorldGenSerializer.deserializeProject(payload.toString());
@@ -4501,12 +4587,7 @@ public class FlowStorage {
                 JsonParser.parseString(WorldGenSerializer.serializeProjectOwned(value)).toString().getBytes(StandardCharsets.UTF_8)));
             semantic.addProperty("auxiliaryHash", "");
         }
-        AssetTransactionCoordinator.ExpectedState intentState = source.result().states().get(intentKey);
-        Gson serializer = new GsonBuilder().setPrettyPrinting().create();
-        if (!(intentState instanceof AssetTransactionCoordinator.Live live)
-            || !live.hash().equals(StorageSafety.sha256(serializer.toJson(semantic)))
-            || !live.hash().equals(stringValue(assets.get(intentKey), "payloadHash",
-            "WorldGen metadata recovery semantic hash is invalid"))) {
+        if (!semantic.equals(JsonAssetStore.semanticIntent(source, key))) {
             throw new IOException("WorldGen metadata recovery semantic intent is invalid");
         }
         requireProjectMetadataRecoveryEffect(before, after, ReSyncResourceCatalog.WORLDGEN, id,
@@ -4616,17 +4697,15 @@ public class FlowStorage {
             ReSyncResourceCatalog.WORLDGEN, sourceId);
         AssetTransactionCoordinator.AssetKey tombstoneKey = new AssetTransactionCoordinator.AssetKey(
             ReSyncResourceCatalog.WORLDGEN + ".tombstone", sourceId);
-        AssetTransactionCoordinator.AssetKey intentKey = new AssetTransactionCoordinator.AssetKey(
-            ReSyncResourceCatalog.WORLDGEN + ".intent", sourceId);
         AssetTransactionCoordinator.AssetKey lineageKey = projectMetadataLineageKey();
-        Set<AssetTransactionCoordinator.AssetKey> expectedKeys = Set.of(sourceKey, tombstoneKey, intentKey, lineageKey);
+        Set<AssetTransactionCoordinator.AssetKey> expectedKeys = Set.of(sourceKey, tombstoneKey, lineageKey);
         AssetTransactionCoordinator.ExpectedState sourceState = source.result().states().get(sourceKey);
         if (!(sourceState instanceof AssetTransactionCoordinator.Deleted deleted)
             || deleted.revision() != Math.addExact(expectedRevision, 1L)
             || !source.result().states().keySet().equals(expectedKeys)) {
             throw new IOException("Current WorldGen project metadata transition does not own one exact resource delete");
         }
-        requireUnreceiptedWorldGenDeleteScope(snapshot, source, scope, sourceKey, tombstoneKey, intentKey,
+        requireUnreceiptedWorldGenDeleteScope(snapshot, source, scope, sourceKey, tombstoneKey,
             lineageKey, sourceId, sourceMutationId, expectedRevision);
         if (!source.result().project().equals(snapshot.project())) {
             throw new IOException("Current WorldGen delete is not the current project metadata transition");
@@ -4678,23 +4757,7 @@ public class FlowStorage {
             || !sourceMutationId.toString().equals(tombstone.mutationId())) {
             throw new IOException("Current WorldGen delete tombstone identity is invalid");
         }
-        Path intentPath = snapshot.path(intentKey)
-            .orElseThrow(() -> new IOException("Current WorldGen delete has no semantic intent path"));
-        AssetTransactionCoordinator.ExpectedState intentState = snapshot.state(intentKey).orElse(null);
-        if (!(intentState instanceof AssetTransactionCoordinator.Live intentLive)
-            || !Files.isRegularFile(intentPath, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("Current WorldGen delete semantic intent is not authoritative");
-        }
-        byte[] intentBytes = Files.readAllBytes(intentPath);
-        if (!intentLive.hash().equals(StorageSafety.sha256(intentBytes))) {
-            throw new IOException("Current WorldGen delete semantic intent bytes are not authoritative");
-        }
-        JsonObject semanticIntent;
-        try {
-            semanticIntent = JsonParser.parseString(new String(intentBytes, StandardCharsets.UTF_8)).getAsJsonObject();
-        } catch (RuntimeException exception) {
-            throw new IOException("Current WorldGen delete semantic intent is invalid", exception);
-        }
+        JsonObject semanticIntent = JsonAssetStore.semanticIntent(source, sourceKey);
         if (!semanticIntent.keySet().equals(Set.of("operation", "type"))
             || !"delete".equals(stringValue(semanticIntent, "operation",
                 "Current WorldGen delete semantic operation is invalid"))
@@ -4732,9 +4795,6 @@ public class FlowStorage {
         JsonObject asset = matches.getFirst();
         JsonObject expected = object(asset, "expected", "Current project metadata lineage baseline is invalid");
         AssetTransactionCoordinator.ExpectedState resultState = source.result().states().get(lineageKey);
-        String expectedHash = StorageSafety.sha256(projectMetadataLineage(projectMetadataResourceId(),
-            previousMetadataRevision, previousMetadataMutationId, previousMetadataHash, false)
-            .getBytes(StandardCharsets.UTF_8));
         Path lineagePath = projectMetadataLineageFile();
         if (!asset.keySet().equals(Set.of("expected", "id", "key", "operation", "path", "payloadHash", "payloadSize", "type"))
             || !expected.keySet().equals(Set.of("hash", "kind", "revision"))
@@ -4742,7 +4802,8 @@ public class FlowStorage {
             || !lineageKey.canonical().equals(stringValue(asset, "key", "Current project metadata lineage key is invalid"))
             || !"LIVE".equals(stringValue(expected, "kind", "Current project metadata lineage baseline kind is invalid"))
             || longValue(expected, "revision", "Current project metadata lineage baseline revision is invalid") < 1L
-            || !expectedHash.equals(stringValue(expected, "hash", "Current project metadata lineage baseline hash is invalid"))
+            || !projectMetadataLineageHashMatches(stringValue(expected, "hash", "Current project metadata lineage baseline hash is invalid"),
+                previousMetadataRevision, previousMetadataMutationId, previousMetadataHash)
             || !assetsDir.toPath().relativize(lineagePath).toString().replace('\\', '/').equals(
                 stringValue(asset, "path", "Current project metadata lineage path is invalid"))
             || !(resultState instanceof AssetTransactionCoordinator.Live live)
@@ -4757,12 +4818,11 @@ public class FlowStorage {
                                                        JsonObject scope,
                                                        AssetTransactionCoordinator.AssetKey sourceKey,
                                                        AssetTransactionCoordinator.AssetKey tombstoneKey,
-                                                       AssetTransactionCoordinator.AssetKey intentKey,
                                                        AssetTransactionCoordinator.AssetKey lineageKey,
                                                        String sourceId, UUID sourceMutationId,
                                                        long expectedRevision) throws IOException {
         Set<String> fields = Set.of("actorClientId", "requestId", "mutationId", "operationId", "action",
-            "resourceId", "expectedRevision", "payload", "worldGenIntentHash");
+            "resourceId", "expectedRevision", "payload", "worldGenIntentHash", "resourceIntents", "resourceSemantics");
         if (!scope.keySet().equals(fields)) {
             throw new IOException("Current WorldGen delete scope is incomplete");
         }
@@ -4793,7 +4853,7 @@ public class FlowStorage {
         if (!sourceIntent.has("scope") || !scope.equals(sourceIntent.getAsJsonObject("scope"))) {
             throw new IOException("Current WorldGen delete scope is not durably bound");
         }
-        if (!source.result().states().keySet().equals(Set.of(sourceKey, tombstoneKey, intentKey, lineageKey))) {
+        if (!source.result().states().keySet().equals(Set.of(sourceKey, tombstoneKey, lineageKey))) {
             throw new IOException("Current WorldGen delete result assets are not exact");
         }
     }
@@ -4834,9 +4894,9 @@ public class FlowStorage {
         if (replay != null) {
             return replay;
         }
-        requireProjectMetadataLineageRecoverySource(coordinator, snapshot, source, sourceType, sourceId,
+        if (!requireProjectMetadataLineageRecoverySource(coordinator, snapshot, source, sourceType, sourceId,
             sourceRevision, sourceHash, previousMetadataRevision, previousMetadataMutationId,
-            previousMetadataHash);
+            previousMetadataHash)) return null;
         long revision = Math.addExact(previousMetadataRevision, 1L);
         String lineage = projectMetadataLineage(resourceId, revision, repairMutationId, payloadHash, false);
         AssetTransactionCoordinator.AssetKey lineageKey = projectMetadataLineageKey();
@@ -4885,8 +4945,8 @@ public class FlowStorage {
             || !current.payloadHash().equals(payloadHash)) {
             return null;
         }
-        requireProjectMetadataLineageRecoverySourceMutation(coordinator, snapshot, source, sourceType, sourceId,
-            sourceRevision, sourceHash, true);
+        if (!requireProjectMetadataLineageRecoverySourceMutation(coordinator, snapshot, source, sourceType, sourceId,
+            sourceRevision, sourceHash, true)) return null;
         requireProjectMetadataLineageBaseline(source, projectMetadataLineageKey(), previousMetadataRevision,
             previousMetadataMutationId, previousMetadataHash);
         return current;
@@ -5934,28 +5994,10 @@ public class FlowStorage {
     }
 
     private Path knownAssetResourceFile(String type, String id) {
-        if (type == null || type.isBlank() || id == null || id.isBlank() || !Files.isDirectory(assetsDir.toPath())) {
+        if (type == null || type.isBlank() || id == null || id.isBlank()) {
             return null;
         }
-        Path coordinated = coordinatedAssetPath(type, id);
-        Path valid = validAssetResourceFile(type, id, coordinated);
-        if (valid != null) {
-            return valid;
-        }
-        try {
-            ProjectMetadataSnapshot metadata = parseProjectMetadata(getProjectMetadata("project"));
-            ResourceEntrySnapshot resource = metadata != null ? metadata.findExactResource(type, id) : null;
-            if (resource != null) {
-                valid = validAssetResourceFile(type, id, assetResourceFile(resource));
-                if (valid != null) {
-                    return valid;
-                }
-            }
-            return validAssetResourceFile(type, id,
-                safeAssetFolder(defaultFolderForType(type)).resolve(AssetFileFormat.idOnlyFileName(id)));
-        } catch (IllegalArgumentException | IllegalStateException exception) {
-            return null;
-        }
+        return assetFiles().get(assetIndexKey(type, id));
     }
 
     private Path validAssetResourceFile(String type, String id, Path file) {
@@ -5979,6 +6021,13 @@ public class FlowStorage {
 
     private Map<String, Path> preloadAssetFiles(AssetTransactionCoordinator.Snapshot snapshot) {
         Objects.requireNonNull(snapshot, "Asset coordinator snapshot is required");
+        AssetTransactionCoordinator coordinator = requireAssetTransactions();
+        long generation = persistenceGeneration;
+        AssetIndex resident = assetIndex;
+        if (resident != null && resident.coordinator() == coordinator && resident.generation() == generation
+            && resident.sequence() == snapshot.rootSequence()) {
+            return resident.paths();
+        }
         Path root = assetsDir.toPath().toAbsolutePath().normalize();
         Map<String, Path> index = new LinkedHashMap<>();
         List<Map.Entry<AssetTransactionCoordinator.AssetKey, AssetTransactionCoordinator.ExpectedState>> entries =
@@ -6008,7 +6057,9 @@ public class FlowStorage {
             }
             index.put(assetIndexKey(key.type(), id), normalized);
         }
-        return Map.copyOf(index);
+        Map<String, Path> paths = Map.copyOf(index);
+        assetIndex = new AssetIndex(coordinator, generation, snapshot.rootSequence(), paths);
+        return paths;
     }
 
     private String assetIndexKey(String type, String id) {
@@ -6081,7 +6132,7 @@ public class FlowStorage {
     private Path assetResourceFile(ResourceEntrySnapshot resource) {
         String normalized = normalizeAssetPath(resource.path);
         String fileName = assetResourceFileName(resource.type, resource.id);
-        if (normalized.equals(fileName) || normalized.endsWith("/" + fileName)) {
+        if (normalized.endsWith(".json")) {
             return assetsDir.toPath().toAbsolutePath().normalize().resolve(normalized).normalize();
         }
         return safeAssetFolder(normalized).resolve(fileName);
@@ -6100,10 +6151,7 @@ public class FlowStorage {
     }
 
     private Path writableAssetPath(Path assetFile, String id) {
-        if (assetFile == null || AssetFileFormat.isIdOnlyFileName(assetFile.getFileName().toString())) {
-            return assetFile;
-        }
-        return assetFile.getParent().resolve(AssetFileFormat.idOnlyFileName(id));
+        return assetFile;
     }
 
     private String graphResourceTypeForWrite(FlowGraph graph) {
@@ -6124,7 +6172,7 @@ public class FlowStorage {
         return target;
     }
 
-    private String metadataWithResourcePath(String type, String id, String folder, boolean reclassifying) {
+    private String metadataWithResourcePath(String type, String id, String path, boolean reclassifying) {
         ProjectMetadataSnapshot metadata = parseProjectMetadata(getProjectMetadata("project"));
         if (metadata == null) {
             metadata = new ProjectMetadataSnapshot();
@@ -6132,8 +6180,9 @@ public class FlowStorage {
         if (reclassifying) {
             metadata.mutableResources().removeIf(resource -> resource != null && id.equals(resource.id) && GRAPH_TYPES.contains(resource.type) && !type.equals(resource.type));
         }
-        ensureFolderPath(metadata, folder);
-        ensureAssetResource(metadata, type, id, id, folder);
+        int separator = path.lastIndexOf('/');
+        ensureFolderPath(metadata, separator < 0 ? "" : path.substring(0, separator));
+        ensureAssetResource(metadata, type, id, id, path);
         return serializeProjectMetadata(metadata);
     }
 
@@ -6175,14 +6224,15 @@ public class FlowStorage {
     }
 
     private String coreMetadataWithResourcePath(CoreProjectMetadata current, String type, String id,
-                                                 String folder, boolean reclassifying) {
+                                                 String path, boolean reclassifying) {
         ProjectMetadataSnapshot metadata = current.snapshot().copy();
         if (reclassifying) {
             metadata.mutableResources().removeIf(resource -> resource != null && id.equals(resource.id)
                 && GRAPH_TYPES.contains(resource.type) && !type.equals(resource.type));
         }
-        ensureFolderPath(metadata, folder);
-        ensureAssetResource(metadata, type, id, id, folder);
+        int separator = path.lastIndexOf('/');
+        ensureFolderPath(metadata, separator < 0 ? "" : path.substring(0, separator));
+        ensureAssetResource(metadata, type, id, id, path);
         return serializeProjectMetadata(metadata);
     }
 
@@ -6223,9 +6273,8 @@ public class FlowStorage {
 
     private Path presentationAssetPath(String id, String path) throws IOException {
         String normalized = normalizeAssetPath(path);
-        String fileName = AssetFileFormat.idOnlyFileName(id);
-        if (!normalized.equals(path) || !normalized.equals(fileName) && !normalized.endsWith("/" + fileName)) {
-            throw new IllegalArgumentException("Aggregate create path must end with the resource ID: " + path);
+        if (!normalized.equals(path) || !normalized.endsWith(".json") || normalized.endsWith("/.json") || normalized.equals(".json")) {
+            throw new IllegalArgumentException("Asset path must name a JSON file: " + path);
         }
         Path root = assetsDir.toPath().toAbsolutePath().normalize();
         Path target = root.resolve(normalized).toAbsolutePath().normalize();
@@ -6436,6 +6485,12 @@ public class FlowStorage {
 
     private GraphIdentity readGraphTombstoneIdentity(String type, String id, Path tombstoneFile) {
         if (tombstoneFile == null || !Files.isRegularFile(tombstoneFile, LinkOption.NOFOLLOW_LINKS)) {
+            AssetTransactionCoordinator.Snapshot snapshot = requireAssetTransactions().committedSnapshot();
+            AssetTransactionCoordinator.AssetKey key = assetKey(type, id);
+            if (snapshot.state(key).orElse(null) instanceof AssetTransactionCoordinator.Deleted deleted
+                && snapshot.state(tombstoneKey(type, id)).isEmpty()) {
+                return new GraphIdentity(type, id, deleted.revision(), snapshot.mutationValue(key).orElseThrow(), true, deleted.hash());
+            }
             return null;
         }
         try {
@@ -6585,7 +6640,7 @@ public class FlowStorage {
             throw new IllegalArgumentException("Graph payload is not an object");
         }
         JsonObject payload = parsed.getAsJsonObject().deepCopy();
-        for (String field : List.of("resourceType", "assetFormatVersion", "assetRevision", "assetHash", "assetMutationId",
+        for (String field : List.of("assetId", "resourceType", "assetFormatVersion", "assetRevision", "assetHash", "assetMutationId",
             "resourceRevision", "resourceHash", "resourceMutationId", "revision", "mutationId")) {
             payload.remove(field);
         }
@@ -6673,11 +6728,11 @@ public class FlowStorage {
     }
 
     private AssetTransactionCoordinator.AssetKey projectMetadataLineageKey() {
-        return new AssetTransactionCoordinator.AssetKey(PROJECT_METADATA_LINEAGE_TYPE, PROJECT_METADATA_LINEAGE_ID);
+        return ProjectMetadataLineage.KEY;
     }
 
     private Path projectMetadataLineageFile() {
-        return assetsDir.toPath().resolve(".durability").resolve("project-metadata-lineage.v1.json");
+        return ProjectMetadataLineage.path(assetsDir.toPath());
     }
 
     private String projectMetadataLineage(String id, long revision, UUID mutationId, String payloadHash,
@@ -6691,6 +6746,12 @@ public class FlowStorage {
         lineage.addProperty("payloadHash", payloadHash);
         lineage.addProperty("deleted", deleted);
         return gson.toJson(lineage);
+    }
+
+    private boolean projectMetadataLineageHashMatches(String hash, long revision, UUID mutationId, String payloadHash) {
+        String compact = projectMetadataLineage(projectMetadataResourceId(), revision, mutationId, payloadHash, false);
+        String pretty = new GsonBuilder().setPrettyPrinting().create().toJson(JsonParser.parseString(compact));
+        return hash.equals(StorageSafety.sha256(compact)) || hash.equals(StorageSafety.sha256(pretty));
     }
 
     private ResourceIdentity projectMetadataIdentity(AssetTransactionCoordinator.Snapshot snapshot, String resourceId) {
@@ -6750,7 +6811,7 @@ public class FlowStorage {
             .getBytes(StandardCharsets.UTF_8));
     }
 
-    private void requireProjectMetadataLineageRecoverySource(AssetTransactionCoordinator coordinator,
+    private boolean requireProjectMetadataLineageRecoverySource(AssetTransactionCoordinator coordinator,
                                                               AssetTransactionCoordinator.Snapshot snapshot,
                                                               AssetTransactionCoordinator.MutationView source,
                                                               String sourceType, String sourceId,
@@ -6765,21 +6826,21 @@ public class FlowStorage {
             || !metadata.payloadHash().equals(previousMetadataHash)) {
             throw new IOException("Project metadata lineage recovery baseline does not match durable lineage");
         }
-        requireProjectMetadataLineageRecoverySourceMutation(coordinator, snapshot, source, sourceType, sourceId,
+        return requireProjectMetadataLineageRecoverySourceMutation(coordinator, snapshot, source, sourceType, sourceId,
             sourceRevision, sourceHash);
     }
 
-    private void requireProjectMetadataLineageRecoverySourceMutation(AssetTransactionCoordinator coordinator,
+    private boolean requireProjectMetadataLineageRecoverySourceMutation(AssetTransactionCoordinator coordinator,
                                                                       AssetTransactionCoordinator.Snapshot snapshot,
                                                                       AssetTransactionCoordinator.MutationView source,
                                                                       String sourceType, String sourceId,
                                                                       long sourceRevision,
                                                                       String sourceHash) throws IOException {
-        requireProjectMetadataLineageRecoverySourceMutation(coordinator, snapshot, source, sourceType, sourceId,
+        return requireProjectMetadataLineageRecoverySourceMutation(coordinator, snapshot, source, sourceType, sourceId,
             sourceRevision, sourceHash, false);
     }
 
-    private void requireProjectMetadataLineageRecoverySourceMutation(AssetTransactionCoordinator coordinator,
+    private boolean requireProjectMetadataLineageRecoverySourceMutation(AssetTransactionCoordinator coordinator,
                                                                       AssetTransactionCoordinator.Snapshot snapshot,
                                                                       AssetTransactionCoordinator.MutationView source,
                                                                       String sourceType, String sourceId,
@@ -6807,6 +6868,7 @@ public class FlowStorage {
             throw new IOException("Source resource mutation project transition is not exactly one revision");
         }
         JsonObject projectBefore = projectMetadataRecoveryProjectBefore(coordinator, snapshot, source, expectedProject);
+        if (projectBefore == null) return false;
         Map<AssetTransactionCoordinator.AssetKey, JsonObject> assets = projectMetadataRecoveryAssets(source);
         JsonObject primary = assets.get(sourceKey);
         if (primary == null) {
@@ -6877,56 +6939,19 @@ public class FlowStorage {
         }
         requireProjectMetadataRecoveryEffect(projectBefore, metadata, sourceType, sourceId,
             sourceRelativePath, operation, semanticIntent, deltaPaths);
+        return true;
     }
 
     private JsonObject projectMetadataRecoveryProjectBefore(AssetTransactionCoordinator coordinator,
                                                              AssetTransactionCoordinator.Snapshot snapshot,
                                                              AssetTransactionCoordinator.MutationView source,
                                                              JsonObject expectedProject) throws IOException {
-        Path root = coordinator.canonicalRoot().toAbsolutePath().normalize();
-        Path bindingPath = root.resolve(".asset-coordinator").resolve("bindings")
-            .resolve(source.mutationId() + ".json").normalize();
-        if (!bindingPath.startsWith(root) || Files.isSymbolicLink(bindingPath)
-            || !Files.isRegularFile(bindingPath, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("Source resource mutation project binding is unavailable");
-        }
-        JsonObject binding;
-        try {
-            JsonElement parsed = JsonParser.parseString(Files.readString(bindingPath));
-            if (!parsed.isJsonObject()) {
-                throw new IllegalArgumentException("binding is not an object");
-            }
-            binding = parsed.getAsJsonObject();
-        } catch (RuntimeException exception) {
-            throw new IOException("Source resource mutation project binding is invalid", exception);
-        }
-        JsonObject bindingIntent = object(binding, "intent", "Source resource mutation project binding intent is invalid");
-        JsonObject projectBefore = object(binding, "projectBefore", "Source resource mutation prior project metadata is invalid");
-        JsonObject projectAfter = object(binding, "projectAfter", "Source resource mutation resulting project metadata is invalid");
-        String beforeHash = stringValue(binding, "projectBeforeHash", "Source resource mutation prior project hash is invalid");
-        String afterHash = stringValue(binding, "projectAfterHash", "Source resource mutation resulting project hash is invalid");
-        AssetProjectMetadata before;
-        AssetProjectMetadata after;
-        try {
-            before = AssetProjectMetadata.of(projectBefore);
-            after = AssetProjectMetadata.of(projectAfter);
-        } catch (RuntimeException exception) {
-            throw new IOException("Source resource mutation project binding metadata is invalid", exception);
-        }
-        JsonElement projectWritten = binding.get("projectWritten");
-        if (!source.mutationId().toString().equals(stringValue(binding, "mutationId",
-            "Source resource mutation project binding mutation is invalid"))
-            || !source.intentHash().equals(stringValue(binding, "intentHash",
-            "Source resource mutation project binding hash is invalid"))
-            || !source.intent().equals(bindingIntent) || !before.hash().equals(beforeHash)
-            || !after.hash().equals(afterHash) || !expectedProject.get("hash").getAsString().equals(beforeHash)
-            || !source.result().project().hash().equals(afterHash)
-            || !projectAfter.equals(snapshot.metadata().document())
-            || projectWritten == null || !projectWritten.isJsonPrimitive()
-            || !projectWritten.getAsJsonPrimitive().isBoolean() || !projectWritten.getAsBoolean()) {
-            throw new IOException("Source resource mutation project binding does not match durable history");
-        }
-        return projectBefore.deepCopy();
+        String hash = stringValue(expectedProject, "hash", "Source resource mutation prior project hash is invalid");
+        long revision = longValue(expectedProject, "revision", "Source resource mutation prior project revision is invalid");
+        return coordinator.retainedMutations().stream()
+            .filter(mutation -> mutation.result().rootSequence() < source.result().rootSequence()
+                && mutation.result().project().revision() == revision && mutation.result().project().hash().equals(hash))
+            .map(mutation -> mutation.projectAfter().document()).findFirst().orElse(null);
     }
 
     private Map<AssetTransactionCoordinator.AssetKey, JsonObject> projectMetadataRecoveryAssets(
@@ -7045,44 +7070,15 @@ public class FlowStorage {
                                                              Map<AssetTransactionCoordinator.AssetKey, JsonObject> assets,
                                                              boolean coupledLineage) throws IOException {
         AssetTransactionCoordinator.AssetKey sourceKey = new AssetTransactionCoordinator.AssetKey(sourceType, sourceId);
-        AssetTransactionCoordinator.AssetKey intentKey = new AssetTransactionCoordinator.AssetKey(sourceType + ".intent", sourceId);
         AssetTransactionCoordinator.AssetKey tombstoneKey = new AssetTransactionCoordinator.AssetKey(sourceType + ".tombstone", sourceId);
         AssetTransactionCoordinator.AssetKey lineageKey = projectMetadataLineageKey();
         for (AssetTransactionCoordinator.AssetKey key : assets.keySet()) {
-            if (!key.equals(sourceKey) && !key.equals(intentKey) && !key.equals(tombstoneKey)
+            if (!key.equals(sourceKey) && !key.equals(tombstoneKey)
                 && !(coupledLineage && key.equals(lineageKey)) && !"blob".equals(key.type())) {
                 throw new IOException("Source resource mutation includes an unrelated resource asset");
             }
         }
-        JsonObject intentAsset = assets.get(intentKey);
-        AssetTransactionCoordinator.ExpectedState intentState = snapshot.state(intentKey).orElse(null);
-        if (intentAsset == null || !(intentState instanceof AssetTransactionCoordinator.Live intentLive)
-            || !"WRITE".equals(stringValue(intentAsset, "operation",
-            "Source resource mutation semantic intent operation is invalid"))
-            || !intentLive.hash().equals(stringValue(intentAsset, "payloadHash",
-            "Source resource mutation semantic intent result hash is invalid"))) {
-            throw new IOException("Source resource mutation has no exact semantic intent");
-        }
-        requireProjectMetadataRecoveryAssetLineage(snapshot, source, intentKey, intentLive);
-        Path intentPath = snapshot.path(intentKey)
-            .orElseThrow(() -> new IOException("Source resource mutation semantic intent has no durable path"));
-        if (!Files.isRegularFile(intentPath, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("Source resource mutation semantic intent is unavailable");
-        }
-        byte[] bytes = Files.readAllBytes(intentPath);
-        if (!intentLive.hash().equals(StorageSafety.sha256(bytes))) {
-            throw new IOException("Source resource mutation semantic intent bytes are not authoritative");
-        }
-        JsonObject semanticIntent;
-        try {
-            JsonElement parsed = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8));
-            if (!parsed.isJsonObject()) {
-                throw new IllegalArgumentException("semantic intent is not an object");
-            }
-            semanticIntent = parsed.getAsJsonObject();
-        } catch (RuntimeException exception) {
-            throw new IOException("Source resource mutation semantic intent is invalid", exception);
-        }
+        JsonObject semanticIntent = JsonAssetStore.semanticIntent(source, sourceKey);
         String semanticOperation = stringValue(semanticIntent, "operation",
             "Source resource mutation semantic operation is invalid");
         String semanticType = stringValue(semanticIntent, "type", "Source resource mutation semantic type is invalid");
@@ -7191,12 +7187,11 @@ public class FlowStorage {
                                                   AssetTransactionCoordinator.MutationView source,
                                                   JsonObject scope,
                                                   AssetTransactionCoordinator.AssetKey sourceKey,
-                                                  AssetTransactionCoordinator.AssetKey intentKey,
                                                   Path sourcePath, String sourceId, UUID sourceMutationId,
                                                   long expectedRevision, String sourceHash,
                                                   boolean coupledLineage) throws IOException {
         Set<String> fields = Set.of("actorClientId", "requestId", "mutationId", "operationId", "action",
-            "resourceId", "expectedRevision", "payload", "worldGenIntentHash");
+            "resourceId", "expectedRevision", "payload", "worldGenIntentHash", "resourceIntents", "resourceSemantics");
         if (!scope.keySet().equals(fields)) {
             throw new IOException("Current WorldGen project metadata transition scope is incomplete");
         }
@@ -7233,26 +7228,7 @@ public class FlowStorage {
             || !sourceHash.equals(ResourcePayloadCodecs.json().hashPayload(gson.fromJson(payload, Map.class)).canonicalText())) {
             throw new IOException("Current WorldGen scope payload does not match its durable asset");
         }
-        AssetTransactionCoordinator.ExpectedState intentState = snapshot.state(intentKey)
-            .orElseThrow(() -> new IOException("Current WorldGen transition has no durable semantic intent"));
-        if (!(intentState instanceof AssetTransactionCoordinator.Live intentLive)
-            || !intentState.equals(source.result().states().get(intentKey))
-            || !sourceMutationId.toString().equals(snapshot.mutationValue(intentKey).orElse(""))) {
-            throw new IOException("Current WorldGen semantic intent does not match its durable result");
-        }
-        Path intentPath = snapshot.path(intentKey)
-            .orElseThrow(() -> new IOException("Current WorldGen semantic intent has no durable path"));
-        byte[] intentBytes = Files.readAllBytes(intentPath);
-        if (!Files.isRegularFile(intentPath, LinkOption.NOFOLLOW_LINKS)
-            || !intentLive.hash().equals(StorageSafety.sha256(intentBytes))) {
-            throw new IOException("Current WorldGen semantic intent bytes are not authoritative");
-        }
-        JsonObject semanticIntent;
-        try {
-            semanticIntent = JsonParser.parseString(new String(intentBytes, StandardCharsets.UTF_8)).getAsJsonObject();
-        } catch (RuntimeException exception) {
-            throw new IOException("Current WorldGen semantic intent is invalid", exception);
-        }
+        JsonObject semanticIntent = JsonAssetStore.semanticIntent(source, sourceKey);
         JsonElement auxiliaryHash = semanticIntent.get("auxiliaryHash");
         if (!semanticIntent.keySet().equals(Set.of("operation", "type", "id", "payloadHash", "auxiliaryHash"))) {
             throw new IOException("Current WorldGen semantic intent fields are invalid");
@@ -7322,8 +7298,8 @@ public class FlowStorage {
         if (existing.isEmpty()) {
             return null;
         }
-        requireProjectMetadataLineageRecoverySourceMutation(coordinator, snapshot, source, sourceType, sourceId,
-            sourceRevision, sourceHash);
+        if (!requireProjectMetadataLineageRecoverySourceMutation(coordinator, snapshot, source, sourceType, sourceId,
+            sourceRevision, sourceHash)) return null;
         AssetTransactionCoordinator.MutationView repair = existing.get();
         JsonObject expectedScope = projectMetadataLineageRepairScope(source, sourceType, sourceId, sourceRevision,
             sourceHash, previousMetadataRevision, previousMetadataMutationId, previousMetadataHash,
@@ -7463,7 +7439,9 @@ public class FlowStorage {
 
     private boolean hasGraphTombstone(String type, String id) {
         return GRAPH_TYPES.contains(type)
-            && Files.isRegularFile(graphTombstoneFile(type, id), LinkOption.NOFOLLOW_LINKS);
+            && (requireAssetTransactions().committedSnapshot().state(assetKey(type, id)).orElse(null)
+                instanceof AssetTransactionCoordinator.Deleted
+                || Files.isRegularFile(graphTombstoneFile(type, id), LinkOption.NOFOLLOW_LINKS));
     }
 
     private Path findStoredGraphAssetFile(String type, String id) {
@@ -7689,7 +7667,7 @@ public class FlowStorage {
         String normalized = normalizeAssetPath(path);
         int separator = normalized.indexOf('/');
         String first = separator >= 0 ? normalized.substring(0, separator) : normalized;
-        return first.equals(".asset-coordinator") || first.equals(".transactions") || first.equals(".snapshots")
+        return first.equals(".store") || first.equals(".asset-coordinator") || first.equals(".transactions") || first.equals(".snapshots")
             || first.equals(".quarantine") || first.equals(".durability") || first.equals(".tombstones")
             || first.equals(".migrations") || first.equals("migration-backups");
     }
@@ -7927,11 +7905,20 @@ public class FlowStorage {
                 missingDurable.add(resourceKey);
                 continue;
             }
-            if (metadata.findExactResource(resourceKey.type(), id) == null) {
-                String folder = coordinatedPresentationFolder(root, coordinated, resourceKey.type());
+            String folder = coordinatedPresentationFolder(root, coordinated, resourceKey.type());
+            String path = root.toAbsolutePath().normalize().relativize(coordinated.toAbsolutePath().normalize()).toString().replace('\\', '/');
+            ResourceEntrySnapshot presentation = metadata.findExactResource(resourceKey.type(), id);
+            if (presentation == null) {
                 changed |= ensureFolderPath(metadata, folder);
-                metadata.mutableResources().add(newResource(resourceKey.type(), id, id, folder));
+                String fileName = coordinated.getFileName().toString();
+                String name = fileName.endsWith(".json") ? fileName.substring(0, fileName.length() - 5) : fileName;
+                presentation = newResource(resourceKey.type(), id, name, path);
+                metadata.mutableResources().add(presentation);
                 restoredPresentation.add(resourceKey);
+                changed = true;
+            } else if (!path.equals(presentation.path)) {
+                changed |= ensureFolderPath(metadata, folder);
+                presentation.path = path;
                 changed = true;
             }
         }
@@ -7974,8 +7961,7 @@ public class FlowStorage {
         if (!normalizedFile.startsWith(normalizedRoot) || isDurabilityInternalPath(normalizedRoot, normalizedFile)) {
             return false;
         }
-        AssetResourceName asset = parseAssetResourceName(normalizedFile);
-        return asset != null && type.equals(asset.type()) && id.equals(asset.id());
+        return true;
     }
 
     private String coordinatedPresentationFolder(Path root, Path file, String type) {
@@ -8017,8 +8003,7 @@ public class FlowStorage {
         if (!knownAssetType(type)) {
             return null;
         }
-        String id = separator > 0 ? fileName.substring(separator + 2, fileName.length() - 5)
-            : AssetFileFormat.idFromIdOnlyFileName(fileName);
+        String id = AssetFileFormat.readId(file);
         return id.isBlank() ? null : new AssetResourceName(type, id);
     }
 
@@ -8051,6 +8036,13 @@ public class FlowStorage {
         Path relative = root.toAbsolutePath().normalize().relativize(parent.toAbsolutePath().normalize());
         String path = relative.toString().replace('\\', '/');
         return ".".equals(path) ? "" : normalizeAssetPath(path);
+    }
+
+    private String assetFilePath(Path file) {
+        Path root = assetsDir.toPath().toAbsolutePath().normalize();
+        Path normalized = file.toAbsolutePath().normalize();
+        if (!normalized.startsWith(root)) throw new IllegalArgumentException("Asset Is Outside Its Root");
+        return root.relativize(normalized).toString().replace('\\', '/');
     }
 
     private boolean ensureFolderPath(ProjectMetadataSnapshot metadata, String path) {
@@ -8325,8 +8317,9 @@ public class FlowStorage {
             return false;
         }
         try {
-            Path file = safeAssetFolder(resource.path).resolve(AssetFileFormat.idOnlyFileName(resource.id));
-            return Files.isRegularFile(file) && resource.type.equals(AssetFileFormat.readResourceType(file));
+            Path file = assetResourceFile(resource);
+            return Files.isRegularFile(file) && resource.type.equals(AssetFileFormat.readResourceType(file))
+                && resource.id.equals(AssetFileFormat.readId(file));
         } catch (IllegalArgumentException ignored) {
             return false;
         }
@@ -8938,6 +8931,7 @@ public class FlowStorage {
             Path file = snapshot.path(key).orElse(null);
             if (file == null
                 || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
+                || !id.equals(AssetFileFormat.readId(file))
                 || !type.equals(AssetFileFormat.readResourceType(file))
                 || live.revision() != AssetFileFormat.readRevision(file)
                 || !mutation.equals(AssetFileFormat.readMutationId(file))
@@ -8965,6 +8959,7 @@ public class FlowStorage {
             if (!(state instanceof AssetTransactionCoordinator.Live live) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
                 || !snapshot.path(key).map(path -> path.toAbsolutePath().normalize()
                     .equals(file.toAbsolutePath().normalize())).orElse(false)
+                || !id.equals(AssetFileFormat.readId(file))
                 || !type.equals(AssetFileFormat.readResourceType(file))
                 || live.revision() != AssetFileFormat.readRevision(file)
                 || !Objects.equals(snapshot.mutationValue(key).orElse(""), AssetFileFormat.readMutationId(file))
@@ -9084,9 +9079,18 @@ public class FlowStorage {
             throw new IOException("Resource tombstone exists without logical coordinator lineage: " + type + ':' + id);
         }
         if (current instanceof AssetTransactionCoordinator.Live live) {
-            if (coordinatedPath == null || !Files.isRegularFile(coordinatedPath, LinkOption.NOFOLLOW_LINKS)
-                || !live.hash().equals(StorageSafety.sha256(Files.readAllBytes(coordinatedPath)))) {
+            if (coordinatedPath == null || !Files.isRegularFile(coordinatedPath, LinkOption.NOFOLLOW_LINKS)) {
                 throw new IOException("Resource payload diverged from the shared asset coordinator: " + type + ':' + id);
+            }
+            byte[] bytes = Files.readAllBytes(coordinatedPath);
+            if (!live.hash().equals(StorageSafety.sha256(bytes))) {
+                throw new IOException("Resource payload diverged from the shared asset coordinator: " + type + ':' + id);
+            }
+            Set<String> owned = RESOURCE_FIELDS.get(type);
+            if (owned != null) {
+                JsonObject existing = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject();
+                JsonObject serialized = JsonParser.parseString(json).getAsJsonObject();
+                json = JsonAssetStore.mergePayload(existing, serialized, owned).toString();
             }
             file = coordinatedPath;
         } else if (current instanceof AssetTransactionCoordinator.Deleted) {
@@ -9108,7 +9112,7 @@ public class FlowStorage {
         } else if (physicalTombstone) {
             throw new IOException("Live resource has a physical tombstone: " + type + ':' + id);
         }
-        String metadataJson = metadataWithResourcePath(type, id, assetFolderPath(assetsDir.toPath(), file), false);
+        String metadataJson = metadataWithResourcePath(type, id, assetFilePath(file), false);
         AssetTransactionCoordinator.TransactionResult result = transactAssets(coordinator, snapshot, mutationId,
             mutations, metadataJson);
         AssetTransactionCoordinator.ExpectedState saved = result.states().get(key);
@@ -9259,6 +9263,12 @@ public class FlowStorage {
         AssetTransactionCoordinator.ExpectedState state = snapshot.state(key)
             .orElse(AssetTransactionCoordinator.Missing.INSTANCE);
         Path liveFile = snapshot.path(assetKey(type, id)).orElse(null);
+        if (state instanceof AssetTransactionCoordinator.Missing
+            && snapshot.state(assetKey(type, id)).orElse(null) instanceof AssetTransactionCoordinator.Deleted
+            && snapshot.mutationValue(assetKey(type, id)).filter(mutationId::equals).isPresent()
+            && (liveFile == null || !Files.exists(liveFile, LinkOption.NOFOLLOW_LINKS))) {
+            return;
+        }
         if (!(state instanceof AssetTransactionCoordinator.Live live) || tombstone == null
             || !snapshot.path(key).map(path -> path.toAbsolutePath().normalize()
                 .equals(tombstone.toAbsolutePath().normalize())).orElse(false)

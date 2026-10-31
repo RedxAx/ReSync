@@ -2,7 +2,6 @@ package restudio.resync.flow;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.migration.PersistenceParticipantRegistry;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -18,39 +17,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class PersistentVariableStoreTest {
     @TempDir
     Path temporary;
-
-    @Test
-    void persistsValuesAndOwnsRecoverableJournalSidecars() throws Exception {
-        Path source = Files.createDirectory(temporary.resolve("source"));
-        PersistentVariableStore store = new PersistentVariableStore(source);
-
-        store.set("global.score", 12D);
-        store.set("global.nested", Map.of("enabled", true));
-
-        assertEquals(PersistentVariableStore.OWNER, store.owner());
-        assertEquals(source.resolve(PersistentVariableStore.FILE_NAME).toAbsolutePath().normalize(), store.root());
-        assertEquals(Map.of("global.score", 12D, "global.nested", Map.of("enabled", true)), store.getAll());
-        assertTrue(Files.isRegularFile(store.root()));
-
-        Path previous = source.resolve(PersistentVariableStore.FILE_NAME + ".previous");
-        Path quarantine = Files.createDirectories(source.resolve(".quarantine").resolve("journals"))
-            .resolve(PersistentVariableStore.FILE_NAME + ".corrupt");
-        Path nestedQuarantine = Files.createDirectories(quarantine.getParent().resolve("nested"))
-            .resolve(PersistentVariableStore.FILE_NAME + ".corrupt");
-        Path sibling = source.resolve("other.json");
-        Files.writeString(previous, "previous");
-        Files.writeString(quarantine, "corrupt");
-        Files.writeString(nestedQuarantine, "nested");
-        Files.writeString(sibling, "sibling");
-
-        PersistenceParticipantRegistry participants = new PersistenceParticipantRegistry(source);
-        participants.register(store);
-        assertEquals(store.owner(), participants.ownerFor(source, store.root()));
-        assertEquals(store.owner(), participants.ownerFor(source, previous));
-        assertEquals(store.owner(), participants.ownerFor(source, quarantine));
-        assertThrows(IOException.class, () -> participants.ownerFor(source, nestedQuarantine));
-        assertThrows(IOException.class, () -> participants.ownerFor(source, sibling));
-    }
 
     @Test
     void quiesceResumeAndRebindUseAStagedCandidateAndPreserveTheSourceOnFailure() throws Exception {

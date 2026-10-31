@@ -53,7 +53,7 @@ class ReSyncServerModuleTopologyTest {
         Path stateRoot = Files.createDirectory(dataRoot.resolve("state"));
         Path stateFile = stateRoot.resolve("world-state.json");
         List<String> events = new ArrayList<>();
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, temporary.resolve("coordination"));
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         coordinator.register(new restudio.resync.migration.RebindablePersistenceParticipant() {
             @Override
             public String owner() {

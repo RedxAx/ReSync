@@ -636,24 +636,10 @@ class CompiledGraphMetadataProviderTest {
         return new RuntimeOperationDescriptor(CAPABILITY, OPERATION, List.of(), semantics());
     }
 
-    private static RuntimeOperationDescriptor operationWithPins() {
-        TypeExpr text = TypeExpr.named(TypeReference.of("builtin", "string"));
-        return new RuntimeOperationDescriptor(CAPABILITY, OPERATION, List.of(
-            new RuntimeOperationDescriptor.Pin("input", RuntimeOperationDescriptor.Direction.INPUT, text),
-            new RuntimeOperationDescriptor.Pin("output", RuntimeOperationDescriptor.Direction.OUTPUT, text)), semantics());
-    }
-
     private static RuntimeOperationDescriptor operationWithFlowPin() {
         TypeExpr text = TypeExpr.named(TypeReference.of("builtin", "string"));
         return new RuntimeOperationDescriptor(CAPABILITY, OPERATION, List.of(
             new RuntimeOperationDescriptor.Pin("flow", RuntimeOperationDescriptor.Direction.INPUT, text)), semantics());
-    }
-
-    private static RuntimeOperationDescriptor operationWithTargetPins() {
-        TypeExpr text = TypeExpr.named(TypeReference.of("builtin", "string"));
-        return new RuntimeOperationDescriptor(CAPABILITY, TARGET_OPERATION, List.of(
-            new RuntimeOperationDescriptor.Pin("target-input", RuntimeOperationDescriptor.Direction.INPUT, text),
-            new RuntimeOperationDescriptor.Pin("target-output", RuntimeOperationDescriptor.Direction.OUTPUT, text)), semantics());
     }
 
     private static GraphDocument coreGraph(CatalogSnapshot catalog, String type, String id, long revision,

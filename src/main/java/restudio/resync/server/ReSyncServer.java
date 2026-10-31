@@ -35,7 +35,7 @@ import restudio.resync.flow.PersistentVariableStore;
 import restudio.resync.flow.handler.generic.ManagedFlowFileCapability;
 import restudio.resync.flow.handler.generic.ManagedFlowFilePersistenceParticipant;
 import restudio.resync.flow.handler.generic.RegionPersistenceParticipant;
-import restudio.resync.flow.handler.generic.SqliteManagedFlowFileCapability;
+import restudio.resync.flow.handler.generic.FileManagedFlowFileCapability;
 import restudio.resync.flow.ScoreboardTemplateManager;
 import restudio.resync.flow.automation.AutomationTaskPersistenceParticipant;
 import restudio.resync.flow.automation.AutomationTaskService;
@@ -71,7 +71,6 @@ import restudio.resync.flow.util.TextFormatter;
 import restudio.resync.flow.network.NetworkFlowBridge;
 import restudio.resync.migration.MigrationFence;
 import restudio.resync.migration.EphemeralLifecycleParticipant;
-import restudio.resync.migration.MigrationReportsPersistenceParticipant;
 import restudio.resync.migration.MigrationPaths;
 import restudio.resync.migration.AuthorityUseGrant;
 import restudio.resync.migration.AtomicFiles;
@@ -172,8 +171,6 @@ import restudio.resync.storage.AssetPersistenceGate;
 import restudio.resync.storage.AssetIntegrityService;
 import restudio.resync.storage.AssetTransactionCoordinator;
 import restudio.resync.storage.AssetsPersistenceParticipant;
-import restudio.resync.upgrade.AssetCoordinatorMigration;
-import restudio.resync.upgrade.AssetCoordinatorMigration.FreshRootAuthority;
 import restudio.resync.worldgen.WorldGenProjectStorage;
 import restudio.resync.worldgen.WorldGenGeneratedOutputPolicy;
 import restudio.resync.worldgen.WorldGenGeneratedPersistenceParticipant;
@@ -190,8 +187,6 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Collection;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -225,16 +220,12 @@ public class ReSyncServer {
     private static final Gson GSON = new Gson();
     private static final long BRIDGE_HANDSHAKE_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(8);
     private static final long BRIDGE_HANDSHAKE_TIMEOUT_TICKS = 160L;
-    private static final String FLOW_FILE_MIGRATION_REASON =
-        "If legacy physical FileHandler bytes are present, they require an explicit manifest-backed offline migration; runtime startup does not scan or delete arbitrary legacy bytes";
     private final ReSync plugin;
     private final ReSyncConfig config;
     private final ReSyncPersistenceCoordinator persistence;
     private final Path operatorDataRoot;
     private final LifecycleDiagnosticFileSink lifecycleDiagnosticSink;
     private final Path dataRoot;
-    private final AssetCoordinatorMigration.Result assetMigration;
-    private final FreshRootAuthority freshRootAuthority;
     private final PaperPlayerDataMutationAdmission playerDataAdmission;
     private final PaperPlayerDataMutationAdmission.Installation playerDataAdmissionInstallation;
     private final ConnectionManager connectionManager;
@@ -264,7 +255,7 @@ public class ReSyncServer {
     private RebindablePersistenceParticipant dormantLuckPermsJournal;
     private final PlayerTrackingManager playerTrackingManager;
     private final StructureLibrary structureLibrary;
-    private SqliteProtocolResourceMutationAuthority resourceMutationAuthority;
+    private FileProtocolResourceMutationAuthority resourceMutationAuthority;
     private volatile FlowResourceProtocolEnvelopeHandler resourceProtocolHandler;
     private volatile ServerQaService qaService;
     private volatile AuthoringTemplateProducer authoringTemplateProducer;
@@ -278,7 +269,6 @@ public class ReSyncServer {
     private ScopedPersistenceParticipant startupDiagnostics;
     private volatile ProductionAuthorityBundlePersistenceParticipant authorityBundlePersistenceParticipant;
     private final ProductionAuthorityIssuer authorityIssuer;
-    private volatile MigrationReportsPersistenceParticipant migrationReportsPersistenceParticipant;
     private volatile AssetTransactionCoordinator assetTransactions;
     private volatile AssetsPersistenceParticipant assetsPersistenceParticipant;
     private final AtomicBoolean unownedAssetCleanupScheduled = new AtomicBoolean();
@@ -309,40 +299,33 @@ public class ReSyncServer {
     private volatile CompletableFuture<NetworkShutdownResult> networkShutdownAttempt;
 
     public ReSyncServer(ReSync plugin, ReSyncConfig config) {
-        this(plugin, config, null, null, null, null, null, missingAssetMigration());
+        this(plugin, config, null, null, null, null, null);
     }
 
     public ReSyncServer(ReSync plugin, ReSyncConfig config, ProtocolEnvelopeHandler protocolEnvelopeHandler) {
-        this(plugin, config, protocolEnvelopeHandler, null, null, null, null, missingAssetMigration());
+        this(plugin, config, protocolEnvelopeHandler, null, null, null, null);
     }
 
     public ReSyncServer(ReSync plugin, ReSyncConfig config, ProtocolEnvelopeHandler protocolEnvelopeHandler,
                         ReplacementRuntimeProviderAuthority replacementRuntimeProviderAuthority) {
-        this(plugin, config, protocolEnvelopeHandler, replacementRuntimeProviderAuthority, null, null, null,
-            missingAssetMigration());
+        this(plugin, config, protocolEnvelopeHandler, replacementRuntimeProviderAuthority, null, null, null);
     }
 
     public ReSyncServer(ReSync plugin, ReSyncConfig config, ReSyncPersistenceCoordinator persistence, Path activeRoot) {
-        this(plugin, config, null, null, null, persistence, activeRoot, missingAssetMigration());
-    }
-
-    public ReSyncServer(ReSync plugin, ReSyncConfig config, ReSyncPersistenceCoordinator persistence, Path activeRoot,
-                        AssetCoordinatorMigration.Result assetMigration) {
-        this(plugin, config, null, null, null, persistence, activeRoot, assetMigration);
+        this(plugin, config, null, null, null, persistence, activeRoot);
     }
 
     public ReSyncServer(ReSync plugin, ReSyncConfig config, ProtocolEnvelopeHandler protocolEnvelopeHandler,
                         ReplacementRuntimeProviderAuthority replacementRuntimeProviderAuthority,
                         LuckPermsBackendPersistenceCapability luckPermsBackendPersistence) {
         this(plugin, config, protocolEnvelopeHandler, replacementRuntimeProviderAuthority,
-            luckPermsBackendPersistence, null, null, missingAssetMigration());
+            luckPermsBackendPersistence, null, null);
     }
 
     private ReSyncServer(ReSync plugin, ReSyncConfig config, ProtocolEnvelopeHandler protocolEnvelopeHandler,
                          ReplacementRuntimeProviderAuthority replacementRuntimeProviderAuthority,
                          LuckPermsBackendPersistenceCapability luckPermsBackendPersistence,
-                         ReSyncPersistenceCoordinator suppliedPersistence, Path suppliedActiveRoot,
-                         AssetCoordinatorMigration.Result assetMigration) {
+                         ReSyncPersistenceCoordinator suppliedPersistence, Path suppliedActiveRoot) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
         this.config = Objects.requireNonNull(config, "config");
         PreparedPersistence preparedPersistence = preparePersistence(plugin, suppliedPersistence, suppliedActiveRoot);
@@ -357,7 +340,6 @@ public class ReSyncServer {
                 throw new IllegalStateException("ReSync authority epoch could not be read", exception);
             }
         });
-        this.assetMigration = Objects.requireNonNull(assetMigration, "assetMigration");
         PaperPlayerDataMutationAdmission admission = PaperPlayerDataMutationAdmission.forBukkitWorlds();
         this.playerDataAdmission = admission;
         PaperPlayerDataMutationAdmission.Installation admissionInstallation = null;
@@ -379,9 +361,7 @@ public class ReSyncServer {
                 : replacementRuntimeProviderAuthority;
             this.configuredLuckPermsBackendPersistence = luckPermsBackendPersistence;
             ServerIdentityStore initialIdentity;
-            this.freshRootAuthority = this.assetMigration
-                .freshRootAuthority(this.persistence.coordinationRoot(), dataRoot).orElse(null);
-            initialIdentity = ServerIdentityStore.open(dataRoot.resolve("server-id"), this.freshRootAuthority,
+            initialIdentity = ServerIdentityStore.open(dataRoot.resolve("server-id"),
                 hostedServerId(), LuckPermsOperationPersistenceParticipant::prepareFreshJournal);
             if (luckPermsBackendPersistence != null || Bukkit.getServer() != null
                 && Bukkit.getPluginManager().isPluginEnabled("LuckPerms")) {
@@ -546,12 +526,11 @@ public class ReSyncServer {
                     }
                     long authorityStarted = TemporaryLifecycleDiagnostics.start();
                     try {
-                        resourceMutationAuthority = new SqliteProtocolResourceMutationAuthority(resourceRegistry, serverId,
-                            dataRoot.resolve("runtime").resolve("resource-mutations.db"),
+                        resourceMutationAuthority = new FileProtocolResourceMutationAuthority(resourceRegistry, serverId,
+                            dataRoot.resolve("runtime").resolve("resource-mutations.json"),
                             coreGraphResourceAuthority, ProtocolResourceAuthorizer.serverGranted(), authorityEpoch,
-                            resourceRegistry, moduleContext.getRequiredService(
-                                MigrationReportsPersistenceParticipant.class),
-                            SqliteProtocolResourceMutationAuthority.CatalogStartup.DEFERRED);
+                            resourceRegistry,
+                            FileProtocolResourceMutationAuthority.CatalogStartup.DEFERRED, assetTransactions);
                         setProtocolEnvelopeHandler(new FlowResourceProtocolEnvelopeHandler(resourceRegistry, serverId, resourceMutationAuthority,
                             ProtocolResourceAuthorizer.serverGranted(), authorityEpoch, authoringTemplateProducer, providerOptionQueryService));
                         TemporaryLifecycleDiagnostics.event("protocol_authority_binding", authorityStarted,
@@ -602,7 +581,7 @@ public class ReSyncServer {
                 .currentValidatedReadinessProof(registration.readiness())
                 .orElseThrow(() -> new IllegalStateException("ReSync persistence topology is not restore-ready"));
             if (flowRuntimeModule != null) {
-                SqliteProtocolResourceMutationAuthority settlementAuthority = resourceMutationAuthority;
+                FileProtocolResourceMutationAuthority settlementAuthority = resourceMutationAuthority;
                 flowRuntimeModule.bindCatalogSettlement(expected -> {
                     if (settlementAuthority == null || resourceMutationAuthority != settlementAuthority
                         || flowModule == null || flowModule.activeCatalogRuntimeActivation() != expected) {
@@ -622,7 +601,7 @@ public class ReSyncServer {
                 readinessProof = completeStartupAuthorityActivation(registration, readinessProof);
                 registration = persistenceRegistration;
                 if (resourceRegistry != null && resourceMutationAuthority != null) {
-                    SqliteProtocolResourceMutationAuthority networkAuthority = resourceMutationAuthority;
+                    FileProtocolResourceMutationAuthority networkAuthority = resourceMutationAuthority;
                     resourceRegistry.bindNetworkCoreMutations(() -> {
                         if (resourceMutationAuthority != networkAuthority) {
                             throw new IllegalStateException("Network resource mutation authority is unavailable");
@@ -828,10 +807,6 @@ public class ReSyncServer {
         }
     }
 
-    private static AssetCoordinatorMigration.Result missingAssetMigration() {
-        throw new IllegalStateException("Verified Asset Coordinator Migration Result Is Required");
-    }
-
     private void registerCoreServices() {
         long stageStarted = TemporaryLifecycleDiagnostics.start();
         LegacyRuntimeActivationGate legacyRuntimeGate = LegacyRuntimeActivationGate.runtime(dataRoot);
@@ -867,14 +842,12 @@ public class ReSyncServer {
         TemporaryLifecycleDiagnostics.event("core_service_stage", stageStarted,
             Map.of("stageName", "managedFlowFiles", "outcome", "complete"));
         moduleContext.registerService(ManagedFlowFileCapability.class, managedFlowFileCapability);
-        AssetCoordinatorMigration.Result migration = Objects.requireNonNull(
-            assetMigration, "Verified Asset Coordinator Migration Result Is Required");
         AssetTransactionCoordinator assetTransactions = null;
         try {
             stageStarted = TemporaryLifecycleDiagnostics.start();
             FreshProjectMetadataBootstrap.Admission projectMetadataAdmission =
-                FreshProjectMetadataBootstrap.preflight(dataRoot, this.freshRootAuthority);
-            assetTransactions = migration.openOrAdopt(dataRoot.resolve("assets"), GSON);
+                FreshProjectMetadataBootstrap.preflight(dataRoot, serverIdentity.freshInstall());
+            assetTransactions = AssetTransactionCoordinator.open(dataRoot.resolve("assets"), GSON);
             TemporaryLifecycleDiagnostics.event("core_service_stage", stageStarted,
                 Map.of("stageName", "assetCoordinator", "outcome", "complete"));
             stageStarted = TemporaryLifecycleDiagnostics.start();
@@ -895,20 +868,6 @@ public class ReSyncServer {
         moduleContext.registerService(AssetTransactionCoordinator.class, assetTransactions);
         ReSyncJsonResourceStorage jsonResourceStorage = new ReSyncJsonResourceStorage(
             plugin, legacyRuntimeGate, assetsGate, assetTransactions);
-        MigrationReportsPersistenceParticipant migrationReports = new MigrationReportsPersistenceParticipant(dataRoot, jsonResourceStorage);
-        migrationReportsPersistenceParticipant = migrationReports;
-        try {
-            migrationReports.admit();
-            persistence.register(migrationReports);
-        } catch (IOException | RuntimeException exception) {
-            try {
-                migrationReports.rollbackAdmission();
-            } catch (IOException | RuntimeException cleanupFailure) {
-                exception.addSuppressed(cleanupFailure);
-            }
-            throw new IllegalStateException("Migration reports persistence could not be admitted", exception);
-        }
-        moduleContext.registerService(MigrationReportsPersistenceParticipant.class, migrationReports);
         moduleContext.registerService(PlayerTrackingManager.class, playerTrackingManager);
         moduleContext.registerService(PlayerTrackingService.class, playerTrackingManager);
         moduleContext.registerService(StructureLibrary.class, structureLibrary);
@@ -967,7 +926,7 @@ public class ReSyncServer {
                                                                        ReSyncPersistenceCoordinator persistence) {
         ManagedFlowFileCapability capability = null;
         try {
-            capability = new SqliteManagedFlowFileCapability(dataRoot, freshInstall);
+            capability = new FileManagedFlowFileCapability(dataRoot);
             ManagedFlowFilePersistenceParticipant participant = new ManagedFlowFilePersistenceParticipant(dataRoot, capability);
             persistence.register(participant);
             managedFlowFilePersistenceParticipant = participant;
@@ -1019,8 +978,7 @@ public class ReSyncServer {
             if (Files.exists(diagnosticsRoot, LinkOption.NOFOLLOW_LINKS)) {
                 diagnosticsPersistenceParticipant = new DiagnosticArchiveParticipant(dataRoot, diagnosticsRoot);
             }
-            persistenceRegistration = ReSyncPersistenceTopology.failClosed(dataRoot, "Persistence topology registration is pending",
-                uncoveredDataRootWriters(dataRoot));
+            persistenceRegistration = ReSyncPersistenceTopology.failClosed(dataRoot, "Persistence topology registration is pending");
         } catch (Exception exception) {
             throw new IllegalStateException("Failed To Initialize ReSync Persistence Coordination", exception);
         }
@@ -1206,7 +1164,7 @@ public class ReSyncServer {
         }
         try {
             AssetsPersistenceParticipant assetsParticipant = new AssetsPersistenceParticipant(dataRoot, assetsGate,
-                assetTransactions, GSON, assetMigration,
+                assetTransactions, GSON,
                 coordinator -> {
                     this.assetTransactions = coordinator;
                     moduleContext.registerService(AssetTransactionCoordinator.class, coordinator);
@@ -1394,27 +1352,6 @@ public class ReSyncServer {
             bindings.add(ReSyncPersistenceTopology.requiredForRestore(
                 startupDiagnostics.owner(), startupDiagnostics.root(), startupDiagnostics));
         }
-        MigrationReportsPersistenceParticipant migrationReportsParticipant =
-            moduleContext.getService(MigrationReportsPersistenceParticipant.class);
-        if (migrationReportsParticipant != null) {
-            try {
-                migrationReportsParticipant.healthCheck();
-                bindings.add(ReSyncPersistenceTopology.requiredForRestore(
-                    MigrationReportsPersistenceParticipant.OWNER,
-                    migrationReportsParticipant.root(),
-                    migrationReportsParticipant));
-            } catch (IOException | RuntimeException exception) {
-                bindings.add(ReSyncPersistenceTopology.unavailable(
-                    MigrationReportsPersistenceParticipant.OWNER,
-                    dataRoot.resolve(MigrationReportsPersistenceParticipant.DIRECTORY),
-                    persistenceReason("Migration reports persistence is unavailable", exception)));
-            }
-        } else {
-            bindings.add(ReSyncPersistenceTopology.unavailable(
-                MigrationReportsPersistenceParticipant.OWNER,
-                dataRoot.resolve(MigrationReportsPersistenceParticipant.DIRECTORY),
-                "Migration reports persistence participant is unavailable"));
-        }
         if (assetsParticipant != null) {
             bindings.add(ReSyncPersistenceTopology.requiredForRestore(
                 AssetsPersistenceParticipant.OWNER,
@@ -1575,11 +1512,9 @@ public class ReSyncServer {
         addResourceMutationPersistenceBinding(dataRoot, bindings);
         addBoundedPersistenceBindings(dataRoot, bindings);
         addNetworkPersistenceBinding(dataRoot, bindings);
-        List<PersistenceRootReadiness.UncoveredWriter> uncoveredWriters = uncoveredDataRootWriters(dataRoot);
-        uncoveredWriters = addUncoveredWriterGaps(dataRoot, bindings, uncoveredWriters, persistence);
         try {
             ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(
-                persistence, dataRoot, bindings, uncoveredWriters);
+                persistence, dataRoot, bindings);
             if (!registration.sealed()) {
                 Log.warn("Raw ReSync persistence registration did not seal: bindings=" + bindings.size()
                     + "; participantBindings=" + bindings.stream().filter(binding -> binding.participant() != null).count()
@@ -1604,7 +1539,7 @@ public class ReSyncServer {
                 reason = exception.getClass().getSimpleName();
             }
             persistenceRegistration = ReSyncPersistenceTopology.failClosed(dataRoot,
-                "Persistence topology registration failed: " + reason, uncoveredWriters);
+                "Persistence topology registration failed: " + reason);
             Log.warn("ReSync persistence topology remains unavailable: " + reason);
         }
     }
@@ -1705,18 +1640,18 @@ public class ReSyncServer {
             bindings.add(ReSyncPersistenceTopology.unavailable(
                 ManagedFlowFilePersistenceParticipant.OWNER,
                 flowFilesRoot,
-                "Managed flow-file capability is unavailable; File nodes remain disabled; " + FLOW_FILE_MIGRATION_REASON));
+                "Managed Files Are Unavailable"));
             return;
         }
         if (!capability.available()) {
             String reason = capability.failureReason();
             if (reason == null || reason.isBlank()) {
-                reason = "Managed flow-file capability is unavailable; File nodes remain disabled";
+                reason = "Managed Files Are Unavailable";
             }
             bindings.add(ReSyncPersistenceTopology.unavailable(
                 ManagedFlowFilePersistenceParticipant.OWNER,
                 flowFilesRoot,
-                reason + "; " + FLOW_FILE_MIGRATION_REASON));
+                reason));
             return;
         }
         ManagedFlowFilePersistenceParticipant participant = managedFlowFilePersistenceParticipant;
@@ -1724,8 +1659,7 @@ public class ReSyncServer {
             bindings.add(ReSyncPersistenceTopology.unavailable(
                 ManagedFlowFilePersistenceParticipant.OWNER,
                 flowFilesRoot,
-                "Managed flow-file persistence participant was not staged; File nodes remain disabled; "
-                    + FLOW_FILE_MIGRATION_REASON));
+                "Managed Files Are Not Ready"));
             return;
         }
         try {
@@ -1733,59 +1667,14 @@ public class ReSyncServer {
             bindings.add(ReSyncPersistenceTopology.requiredForRestore(
                 ManagedFlowFilePersistenceParticipant.OWNER, participant.root(), participant));
         } catch (IOException | RuntimeException exception) {
-            String reason = persistenceReason("Managed flow-file persistence is unavailable; File nodes remain disabled", exception);
+            String reason = persistenceReason("Managed Files Are Unavailable", exception);
             bindings.add(ReSyncPersistenceTopology.unavailable(
                 ManagedFlowFilePersistenceParticipant.OWNER,
                 flowFilesRoot,
-                reason + "; " + FLOW_FILE_MIGRATION_REASON));
+                reason));
         }
     }
 
-    static List<PersistenceRootReadiness.UncoveredWriter> addUncoveredWriterGaps(
-        Path dataRoot,
-        List<ReSyncPersistenceTopology.Binding> bindings,
-        List<PersistenceRootReadiness.UncoveredWriter> inventory,
-        ReSyncPersistenceCoordinator persistence
-    ) {
-        Set<String> boundOwners = new LinkedHashSet<>(bindings.stream()
-            .map(ReSyncPersistenceTopology.Binding::owner)
-            .toList());
-        List<PersistenceRootReadiness.UncoveredWriter> diagnostics = new ArrayList<>();
-        for (PersistenceRootReadiness.UncoveredWriter writer : inventory) {
-            if (writer.externalAffected()) {
-                diagnostics.add(writer);
-                continue;
-            }
-            ReSyncPersistenceTopology.Binding matchingBinding = bindings.stream()
-                .filter(binding -> binding.owner().equals(writer.id())
-                    && binding.classification() == writer.classification()
-                    && binding.root().toAbsolutePath().normalize().equals(writer.root().toAbsolutePath().normalize()))
-                .findFirst()
-                .orElse(null);
-            if (matchingBinding != null) {
-                if (matchingBinding.participant() != null && matchingBinding.unavailableReason().isBlank()) {
-                    diagnostics.add(writer);
-                }
-                continue;
-            }
-            if (bindings.stream().anyMatch(binding -> ReSyncPersistenceTopology.ownsPath(dataRoot, binding, writer.root()))) {
-                diagnostics.add(writer);
-                continue;
-            }
-            if (findExactRegistered(persistence.registeredParticipants(), writer) != null) {
-                diagnostics.add(writer);
-                continue;
-            }
-            if (!writer.root().toAbsolutePath().normalize().startsWith(dataRoot.toAbsolutePath().normalize())) {
-                diagnostics.add(writer);
-                continue;
-            }
-            if (boundOwners.add(writer.id())) {
-                bindings.add(ReSyncPersistenceTopology.unavailable(writer.id(), writer.root(), writer.reason()));
-            }
-        }
-        return diagnostics;
-    }
 
     private void addNetworkPersistenceBinding(Path dataRoot, List<ReSyncPersistenceTopology.Binding> bindings) {
         Path networkRoot = dataRoot.resolve("network").toAbsolutePath().normalize();
@@ -1975,27 +1864,27 @@ public class ReSyncServer {
     }
 
     private void addResourceMutationPersistenceBinding(Path dataRoot, List<ReSyncPersistenceTopology.Binding> bindings) {
-        Path database = dataRoot.resolve("runtime").resolve("resource-mutations.db").toAbsolutePath().normalize();
+        Path database = dataRoot.resolve("runtime").resolve("resource-mutations.json").toAbsolutePath().normalize();
         if (resourceMutationAuthority == null) {
             bindings.add(ReSyncPersistenceTopology.unavailable(
-                SqliteProtocolResourceMutationPersistenceParticipant.OWNER,
+                FileProtocolResourceMutationPersistenceParticipant.OWNER,
                 database,
                 resourceMutationAuthorityUnavailableReason));
             return;
         }
         try {
-            SqliteProtocolResourceMutationPersistenceParticipant participant =
-                new SqliteProtocolResourceMutationPersistenceParticipant(dataRoot, resourceMutationAuthority);
+            FileProtocolResourceMutationPersistenceParticipant participant =
+                new FileProtocolResourceMutationPersistenceParticipant(dataRoot, resourceMutationAuthority);
             participant.healthCheck();
             bindings.add(ReSyncPersistenceTopology.requiredForRestore(
-                SqliteProtocolResourceMutationPersistenceParticipant.OWNER,
+                FileProtocolResourceMutationPersistenceParticipant.OWNER,
                 participant.root(),
                 participant));
         } catch (IOException | RuntimeException exception) {
             String reason = persistenceReason("Durable resource mutation persistence is unavailable", exception);
             disableResourceMutationAuthority(reason);
             bindings.add(ReSyncPersistenceTopology.unavailable(
-                SqliteProtocolResourceMutationPersistenceParticipant.OWNER,
+                FileProtocolResourceMutationPersistenceParticipant.OWNER,
                 database,
                 reason));
         }
@@ -2128,7 +2017,7 @@ public class ReSyncServer {
             return ReSyncPersistenceTopology.derivedUnavailable(
                 LuckPermsBackendPersistenceParticipant.OWNER,
                 root,
-                ReSyncUncoveredWriterInventory.LUCKPERMS_BACKEND_REASON);
+                "LuckPerms Backend Persistence Is Unavailable");
         }
         if (backendParticipant.capability() != backendPersistence) {
             return ReSyncPersistenceTopology.unavailable(
@@ -2165,7 +2054,7 @@ public class ReSyncServer {
     private void disableResourceMutationAuthority(String reason) {
         resourceMutationAuthorityUnavailableReason = reason == null || reason.isBlank()
             ? "Durable resource mutation authority is unavailable" : reason;
-        SqliteProtocolResourceMutationAuthority authority = resourceMutationAuthority;
+        FileProtocolResourceMutationAuthority authority = resourceMutationAuthority;
         resourceMutationAuthority = null;
         if (authority != null) {
             try {
@@ -2212,35 +2101,7 @@ public class ReSyncServer {
         return current == null ? throwable : current;
     }
 
-    private List<PersistenceRootReadiness.UncoveredWriter> uncoveredDataRootWriters(Path dataRoot) {
-        List<PersistenceRootReadiness.UncoveredWriter> writers = new ArrayList<>(
-            ReSyncUncoveredWriterInventory.forDataRoot(dataRoot, operatorDataRoot, networkConfig, networkPlayerStateEnabled,
-                playerDataAdmission.worldRoots()));
-        LuckPermsManagementService luckPerms = moduleContext.getService(LuckPermsManagementService.class);
-        if (luckPerms == null || moduleContext.getService(LuckPermsBackendPersistenceParticipant.class) != null) {
-            writers.removeIf(writer -> writer.id().equals(LuckPermsBackendPersistenceParticipant.OWNER));
-        }
-        PersistenceRootReadiness.Owner playerData = playerDataAdmission.readinessOwner();
-        writers.add(PersistenceRootReadiness.UncoveredWriter.externalAffected(
-            playerData.owner(), playerData.root(), playerData.reason(), "Bukkit/Paper world persistence authority"));
-        return writers.stream()
-            .sorted(Comparator.comparing(PersistenceRootReadiness.UncoveredWriter::id))
-            .toList();
-    }
 
-    private static PersistenceParticipant findExactRegistered(
-        Collection<PersistenceParticipant> participants,
-        PersistenceRootReadiness.UncoveredWriter writer
-    ) {
-        Path root = writer.root().toAbsolutePath().normalize();
-        return participants.stream()
-            .filter(Objects::nonNull)
-            .filter(participant -> writer.id().equals(participant.owner()))
-            .filter(participant -> writer.classification() == participant.classification())
-            .filter(participant -> root.equals(participant.root().toAbsolutePath().normalize()))
-            .findFirst()
-            .orElse(null);
-    }
 
     private void registerModules() {
         coreModules(replacementRuntimeProviderAuthority, configuredLuckPermsBackendPersistence, playerDataAdmission)
@@ -3909,7 +3770,7 @@ public class ReSyncServer {
                 return;
             }
         }
-        SqliteProtocolResourceMutationAuthority authority = resourceMutationAuthority;
+        FileProtocolResourceMutationAuthority authority = resourceMutationAuthority;
         try {
             closeStructures();
         } catch (RuntimeException failure) {
@@ -4172,7 +4033,7 @@ public class ReSyncServer {
         snapshot.put("sessionMemoryLimitBytes", memoryMonitor.getMaxMemoryForSessions());
         Path activeRoot = persistence.authorityEpochStore().boundRoot();
         snapshot.put("activeDataFolder", activeRoot == null ? "Unavailable" : activeRoot.toString());
-        snapshot.put("recoveryFolder", persistence.coordinationRoot().toString());
+        snapshot.put("recoveryFolder", dataRoot.toString());
         NetworkResourceSynchronizer resources = networkResourceSynchronizer;
         snapshot.put("blockedNetworkResources", resources == null ? Map.of() : resources.blockedResources());
         return snapshot;
@@ -4455,14 +4316,10 @@ public class ReSyncServer {
         boolean sealed = registration != null && registration.sealed() && persistence.sealed()
             && !persistence.shutdownStarted();
         boolean certificateMatches = sealed && certificate != null;
-        boolean luckPermsRestoreUnavailable = registration != null
-            && registration.readiness().owner(LuckPermsBackendPersistenceParticipant.OWNER) != null
-            && registration.readiness().owner(LuckPermsBackendPersistenceParticipant.OWNER).state()
-                == PersistenceRootReadiness.State.UNAVAILABLE;
+
         boolean available = certificateMatches;
-        boolean restoreReady = available && !luckPermsRestoreUnavailable;
         capability.put("available", available);
-        capability.put("restoreReady", restoreReady);
+        capability.put("restoreReady", false);
         capability.put("shutdown", persistence.shutdownStatus().payload());
         capability.put("registeredOwners", registration == null ? List.of() : registration.registeredOwners());
         capability.put("ephemeralLifecycles", !certificateMatches
@@ -4476,17 +4333,10 @@ public class ReSyncServer {
             capability.put("unavailableReasons", registration.unavailableReasons());
             capability.put("rootReadiness", registration.readiness().payload());
         }
-        if (available) {
-            capability.put("snapshot", true);
-            if (restoreReady) {
-                capability.put("restore", true);
-            } else {
-                capability.put("restoreUnavailable", luckPermsRestoreUnavailable
-                    ? "Restore Requires A Coordinated LuckPerms Backend Participant"
-                    : "Restore Requires Restore-Safe Participants And A Valid Active Root");
-            }
-        } else {
-            capability.put("unavailable", "Snapshot And Restore Require A Sealed Participant Registry");
+        capability.put("snapshot", false);
+        capability.put("restore", false);
+        if (!available) {
+            capability.put("unavailable", "Persistence Is Not Ready");
         }
         return Map.copyOf(capability);
     }
@@ -4534,14 +4384,9 @@ public class ReSyncServer {
         boolean sealed = !persistence.shutdownStarted() && persistence.sealed();
         PersistenceReadinessCertificate certificate = persistence.currentReadinessCertificate().orElse(null);
         boolean certificateMatches = certificate != null;
-        boolean luckPermsRestoreUnavailable = current != null
-            && current.readiness().owner(LuckPermsBackendPersistenceParticipant.OWNER) != null
-            && current.readiness().owner(LuckPermsBackendPersistenceParticipant.OWNER).state()
-                == PersistenceRootReadiness.State.UNAVAILABLE;
-        boolean restoreReady = sealed && certificateMatches && !luckPermsRestoreUnavailable;
         Map<String, Object> capability = new LinkedHashMap<>();
         capability.put("available", sealed);
-        capability.put("restoreReady", restoreReady);
+        capability.put("restoreReady", false);
         capability.put("shutdown", persistence.shutdownStatus().payload());
         capability.put("registeredOwners", persistence.participants().participants().stream()
             .map(participant -> participant.owner()).sorted().toList());
@@ -4554,17 +4399,10 @@ public class ReSyncServer {
             capability.put("unavailableReasons", current.unavailableReasons());
             capability.put("rootReadiness", current.readiness().payload());
         }
-        if (sealed) {
-            capability.put("snapshot", true);
-            if (restoreReady) {
-                capability.put("restore", true);
-            } else {
-                capability.put("restoreUnavailable", luckPermsRestoreUnavailable
-                    ? "Restore Requires A Coordinated LuckPerms Backend Participant"
-                    : "Restore Requires Restore-Safe Participants And A Valid Active Root");
-            }
-        } else {
-            capability.put("unavailable", "Snapshot And Restore Require A Sealed Participant Registry");
+        capability.put("snapshot", false);
+        capability.put("restore", false);
+        if (!sealed) {
+            capability.put("unavailable", "Persistence Is Not Ready");
         }
         return Map.copyOf(capability);
     }

@@ -38,7 +38,6 @@ dependencies {
     implementation("org.bouncycastle:bcpkix-jdk18on:1.80")
     implementation("com.github.retrooper:packetevents-spigot:2.14.0")
     implementation("net.java.dev.jna:jna:5.17.0")
-    runtimeOnly("org.xerial:sqlite-jdbc:3.53.2.0")
 
     testImplementation("org.junit.jupiter:junit-jupiter:6.0.3")
     testImplementation("org.mockbukkit.mockbukkit:mockbukkit-v1.21:4.99.0")
@@ -322,11 +321,10 @@ val verifyUniversalJar by tasks.registering {
             "plugin.yml",
             "velocity-plugin.json",
             "restudio/resync/ReSync.class",
-            "restudio/resync/velocity/ReSyncVelocity.class",
-            "org/sqlite/JDBC.class",
-            "META-INF/services/java.sql.Driver"
+            "restudio/resync/velocity/ReSyncVelocity.class"
         )
         val forbiddenEntryNames = setOf(
+            "META-INF/services/java.sql.Driver",
             "META-INF/services/java.security.Provider",
             "META-INF/services/restudio.resync.upgrade.adapter.OfflineUpgradeAdapterProvider",
             "META-INF/services/restudio.resync.upgrade.flow.ManagedFlowFileMigrationProvider",
@@ -339,6 +337,7 @@ val verifyUniversalJar by tasks.registering {
             "restudio/resync/flow/migration/flow-node-id-map-v1.json"
         )
         val forbiddenEntryPrefixes = setOf(
+            "org/sqlite/",
             "META-INF/versions/",
             "nodes/migrated/",
             "restudio/resync/upgrade/adapter/",

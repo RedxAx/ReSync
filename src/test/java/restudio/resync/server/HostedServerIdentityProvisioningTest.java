@@ -19,10 +19,8 @@ class HostedServerIdentityProvisioningTest {
     void configuredIdentityOwnsFreshInstallation() throws Exception {
         ServerId configured = new ServerId(UUID.fromString("684e7752-6055-40be-b498-2714e31ee6f0"));
 
-        ServerIdentityStore created = ServerIdentityStore.open(root.resolve(ServerIdentityStore.FILE_NAME), null,
-            configured);
-        ServerIdentityStore reopened = ServerIdentityStore.open(root.resolve(ServerIdentityStore.FILE_NAME), null,
-            configured);
+        ServerIdentityStore created = ServerIdentityStore.open(root.resolve(ServerIdentityStore.FILE_NAME), configured);
+        ServerIdentityStore reopened = ServerIdentityStore.open(root.resolve(ServerIdentityStore.FILE_NAME), configured);
 
         assertEquals(configured, created.serverId());
         assertEquals(configured, reopened.serverId());
@@ -31,10 +29,9 @@ class HostedServerIdentityProvisioningTest {
     @Test
     void configuredIdentityCannotReplaceDurableAuthority() throws Exception {
         ServerId configured = new ServerId(UUID.fromString("684e7752-6055-40be-b498-2714e31ee6f0"));
-        ServerIdentityStore.open(root.resolve(ServerIdentityStore.FILE_NAME), null, configured);
+        ServerIdentityStore.open(root.resolve(ServerIdentityStore.FILE_NAME), configured);
         ServerId replacement = new ServerId(UUID.fromString("19aa1e21-ab84-4443-89a4-4336c7d9fb26"));
 
-        assertThrows(IOException.class, () -> ServerIdentityStore.open(
-            root.resolve(ServerIdentityStore.FILE_NAME), null, replacement));
+        assertThrows(IOException.class, () -> ServerIdentityStore.open(root.resolve(ServerIdentityStore.FILE_NAME), replacement));
     }
 }

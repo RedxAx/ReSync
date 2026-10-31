@@ -159,6 +159,7 @@ public class WorldGenModule implements Module {
         WorldGenGeneratedOutputController generatedOutput;
         WorldGenGeneratedPersistenceParticipant participant;
         try {
+            generatedOutputRebuilder.persistCurrentRecipe();
             generatedOutput = new WorldGenGeneratedOutputController(
                 activeRoot, persistence.fence(), WorldGenGeneratedOutputController.DEFAULT_DRAIN_TIMEOUT, generatedOutputRebuilder);
             participant = new WorldGenGeneratedPersistenceParticipant(

@@ -68,7 +68,7 @@ class CoreGraphAssetCodecTest {
     }
 
     @Test
-    void v4ActivationRevisionMutationAndPayloadAreCoveredByTheAssetHash() {
+    void currentActivationRevisionMutationAndPayloadAreCoveredByTheAssetHash() {
         CoreGraphAssetCodec codec = new CoreGraphAssetCodec();
         GraphDocument graph = graph("command", "secured-command", 5,
             OpaqueData.of(Map.of("futurePolicy", Map.of("required", true))));
@@ -76,7 +76,7 @@ class CoreGraphAssetCodecTest {
         byte[] inactive = codec.encode(graph, metadata("command", 5, ResourceActivationState.INACTIVE));
         JsonValue.JsonObject object = object(inactive);
 
-        assertEquals(4, number(object, CoreGraphAssetCodec.ASSET_FORMAT_VERSION));
+        assertEquals(CoreGraphAssetCodec.CURRENT_ASSET_FORMAT_VERSION, number(object, CoreGraphAssetCodec.ASSET_FORMAT_VERSION));
         assertEquals(5, number(object, CoreGraphAssetCodec.ASSET_REVISION));
         assertEquals(MUTATION.toString(), text(object, CoreGraphAssetCodec.ASSET_MUTATION_ID));
         assertEquals("inactive", text(object, CoreGraphAssetCodec.ASSET_ACTIVATION_STATE));
@@ -99,6 +99,7 @@ class CoreGraphAssetCodecTest {
         byte[] current = codec.encode(graph("flow", "legacy-envelope", 6, OpaqueData.empty()),
             metadata("flow", 6, ResourceActivationState.ACTIVE));
         Map<String, JsonValue> fields = fields(object(current));
+        fields.remove(CoreGraphAssetCodec.ASSET_ID);
         fields.remove(CoreGraphAssetCodec.ASSET_ACTIVATION_STATE);
         fields.put(CoreGraphAssetCodec.ASSET_FORMAT_VERSION, JsonValue.of(3));
         fields.remove(CoreGraphAssetCodec.ASSET_HASH);

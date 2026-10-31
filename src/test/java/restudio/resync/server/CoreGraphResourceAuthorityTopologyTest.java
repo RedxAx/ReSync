@@ -28,7 +28,7 @@ class CoreGraphResourceAuthorityTopologyTest {
         int registryBinding = serverSource.indexOf("resourceRegistry.bindCoreGraphResourceAuthority(coreGraphResourceAuthority)");
         int mutationAuthorityRequirement = serverSource.indexOf("resourceRegistry.requireGenericMutationAuthority(");
         int activation = serverSource.indexOf("flowRuntimeModule.registerExtensionRegistryActivation()");
-        int protocolAuthority = serverSource.indexOf("new SqliteProtocolResourceMutationAuthority");
+        int protocolAuthority = serverSource.indexOf("new FileProtocolResourceMutationAuthority");
         int handler = serverSource.indexOf("new FlowResourceProtocolEnvelopeHandler");
 
         assertTrue(binding >= 0);

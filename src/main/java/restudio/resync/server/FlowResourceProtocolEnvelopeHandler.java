@@ -80,7 +80,7 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
     private static final ContractRef<ResourceTypeId> PAGE_TYPE = ContractRef.of(PROTOCOL_OWNER, new ResourceTypeId("resource.page"));
     private static final Set<String> SUPPORTED_CAPABILITIES = Set.of(
         "resources", "resource_revisions", "resource_events", "opaque_resources", "authorization", "asset_integrity",
-        "transaction_recovery", "deltas", "diagnostics", "resource_activation", "resource_create_presentation",
+        "transaction_recovery", "deltas", "diagnostics", "resource_activation", "resource_create_presentation", "resource_copy_identity",
         "option_queries", "resource_authoring", "resource_schemas", "qa"
     );
     private static final ContractRef<CapabilityId> AUTHORING_CAPABILITY = ContractRef.of(PROTOCOL_OWNER,

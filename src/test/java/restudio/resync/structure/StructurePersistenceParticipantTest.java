@@ -4,8 +4,6 @@ import com.google.gson.Gson;
 import org.bukkit.plugin.Plugin;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
 import restudio.resync.storage.AssetTransactionCoordinator;
 
 import java.io.ByteArrayOutputStream;
@@ -169,19 +167,6 @@ class StructurePersistenceParticipantTest {
         }
         assertThrows(IllegalStateException.class, () -> new StructureLibrary(dataRoot));
         assertTrue(Files.exists(file));
-    }
-
-    @Test
-    void ownershipIndexIncludesTheStructureRootAndDescendants() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("source-index"));
-        try (StructureLibrary library = new StructureLibrary(dataRoot)) {
-            StructurePersistenceParticipant participant = new StructurePersistenceParticipant(dataRoot, library);
-            PersistenceOwnershipContext context = new PersistenceOwnershipContext(dataRoot, participant.root());
-            PersistenceOwnershipIndex index = participant.ownershipIndex(context);
-
-            assertTrue(index.owns(context.relativeToSource(participant.root())));
-            assertTrue(index.owns(context.relativeToSource(participant.root().resolve("nested/structure.resync-structure"))));
-        }
     }
 
     @Test

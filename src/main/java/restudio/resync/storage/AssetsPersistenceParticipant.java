@@ -7,11 +7,7 @@ import restudio.resync.flow.FlowStorage;
 import restudio.resync.migration.CloseablePersistenceParticipant;
 import restudio.resync.migration.MigrationPaths;
 import restudio.resync.migration.ProductionPersistenceOwners;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceOwnershipProvider;
 import restudio.resync.resources.JsonAssetInventory;
-import restudio.resync.upgrade.AssetCoordinatorMigration;
 import restudio.resync.worldgen.WorldGenProjectStorage;
 import restudio.resync.server.TemporaryLifecycleDiagnostics;
 
@@ -23,12 +19,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 public final class AssetsPersistenceParticipant
-    implements CloseablePersistenceParticipant, PersistenceOwnershipProvider {
+    implements CloseablePersistenceParticipant {
     public static final String OWNER = ProductionPersistenceOwners.FLOW_ASSETS;
     private static final String ASSETS_DIRECTORY = "assets";
     private final AssetPersistenceGate gate;
     private final Gson gson;
-    private final AssetCoordinatorMigration.Result assetMigration;
     private final Consumer<AssetTransactionCoordinator> coordinatorPublisher;
     private final FlowStorage flowStorage;
     private final ReSyncJsonResourceStorage jsonStorage;
@@ -42,27 +37,27 @@ public final class AssetsPersistenceParticipant
     private boolean healthCheckedWhileQuiesced;
 
     public AssetsPersistenceParticipant(Path scopeRoot, AssetPersistenceGate gate, AssetTransactionCoordinator coordinator,
-                                        Gson gson, AssetCoordinatorMigration.Result assetMigration,
+                                        Gson gson,
                                         Consumer<AssetTransactionCoordinator> coordinatorPublisher,
                                         FlowStorage flowStorage,
                                         ReSyncJsonResourceStorage jsonStorage, CustomContentStorage customContentStorage,
                                         WorldGenProjectStorage worldGenStorage) {
-        this(scopeRoot, gate, coordinator, gson, assetMigration, coordinatorPublisher, flowStorage, jsonStorage,
+        this(scopeRoot, gate, coordinator, gson, coordinatorPublisher, flowStorage, jsonStorage,
             customContentStorage, worldGenStorage, active -> active.flush(), JsonAssetInventory::scan);
     }
 
     AssetsPersistenceParticipant(Path scopeRoot, AssetPersistenceGate gate, AssetTransactionCoordinator coordinator,
-                                 Gson gson, AssetCoordinatorMigration.Result assetMigration,
+                                 Gson gson,
                                  Consumer<AssetTransactionCoordinator> coordinatorPublisher,
                                  FlowStorage flowStorage,
                                  ReSyncJsonResourceStorage jsonStorage, CustomContentStorage customContentStorage,
                                  WorldGenProjectStorage worldGenStorage, CoordinatorFlush coordinatorFlush) {
-        this(scopeRoot, gate, coordinator, gson, assetMigration, coordinatorPublisher, flowStorage, jsonStorage,
+        this(scopeRoot, gate, coordinator, gson, coordinatorPublisher, flowStorage, jsonStorage,
             customContentStorage, worldGenStorage, coordinatorFlush, JsonAssetInventory::scan);
     }
 
     AssetsPersistenceParticipant(Path scopeRoot, AssetPersistenceGate gate, AssetTransactionCoordinator coordinator,
-                                 Gson gson, AssetCoordinatorMigration.Result assetMigration,
+                                 Gson gson,
                                  Consumer<AssetTransactionCoordinator> coordinatorPublisher,
                                  FlowStorage flowStorage,
                                  ReSyncJsonResourceStorage jsonStorage, CustomContentStorage customContentStorage,
@@ -72,7 +67,6 @@ public final class AssetsPersistenceParticipant
         this.gate = Objects.requireNonNull(gate, "gate");
         this.coordinator = Objects.requireNonNull(coordinator, "coordinator");
         this.gson = Objects.requireNonNull(gson, "gson");
-        this.assetMigration = Objects.requireNonNull(assetMigration, "assetMigration");
         this.coordinatorPublisher = Objects.requireNonNull(coordinatorPublisher, "coordinatorPublisher");
         this.flowStorage = Objects.requireNonNull(flowStorage, "flowStorage");
         this.jsonStorage = Objects.requireNonNull(jsonStorage, "jsonStorage");
@@ -106,10 +100,6 @@ public final class AssetsPersistenceParticipant
         return gate.scopeRoot();
     }
 
-    @Override
-    public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-        return PersistenceOwnershipIndex.builder(context).subtreeRoot().build();
-    }
 
     @Override
     public synchronized void flush() throws IOException {
@@ -218,7 +208,7 @@ public final class AssetsPersistenceParticipant
         Path candidateRoot = scope.resolve(ASSETS_DIRECTORY).toAbsolutePath().normalize();
         boolean coordinatorChanged = !candidateRoot.equals(previousCoordinator.canonicalRoot());
         AssetTransactionCoordinator candidate = coordinatorChanged
-            ? assetMigration.openOrAdopt(candidateRoot, gson)
+            ? AssetTransactionCoordinator.open(candidateRoot, gson)
             : previousCoordinator;
         if (!coordinatorChanged && scope.equals(previous)) {
             candidate.healthCheck();
@@ -301,21 +291,20 @@ public final class AssetsPersistenceParticipant
             synchronized (jsonStorage) {
                 synchronized (customContentStorage) {
                     synchronized (worldGenStorage) {
-                        active.withHealthCheckScope(() -> {
-                            Path assetsRoot = MigrationPaths.requireDirectory(root(), "Shared assets root");
-                            if (!assetsRoot.equals(active.canonicalRoot())) {
-                                throw new IOException("Shared assets coordinator root does not match the active asset root");
-                            }
-                            flowStorage.validateActiveCoordinator(active);
-                            jsonStorage.validateActiveCoordinator(active);
-                            customContentStorage.validateActiveCoordinator(active);
-                            worldGenStorage.validateActiveCoordinator(active);
-                            flowStorage.healthCheckPersistenceLocal();
-                            JsonAssetInventory inventory = assetInventoryFactory.scan(assetsRoot);
-                            jsonStorage.healthCheckPersistenceLocal(inventory);
-                            customContentStorage.healthCheckPersistenceLocal(inventory);
-                            worldGenStorage.healthCheckPersistenceLocal(inventory);
-                        });
+                        active.healthCheck();
+                        Path assetsRoot = MigrationPaths.requireDirectory(root(), "Shared assets root");
+                        if (!assetsRoot.equals(active.canonicalRoot())) {
+                            throw new IOException("Shared assets coordinator root does not match the active asset root");
+                        }
+                        flowStorage.validateActiveCoordinator(active);
+                        jsonStorage.validateActiveCoordinator(active);
+                        customContentStorage.validateActiveCoordinator(active);
+                        worldGenStorage.validateActiveCoordinator(active);
+                        flowStorage.healthCheckPersistenceLocal();
+                        JsonAssetInventory inventory = assetInventoryFactory.scan(assetsRoot);
+                        jsonStorage.healthCheckPersistenceLocal(inventory);
+                        customContentStorage.healthCheckPersistenceLocal(inventory);
+                        worldGenStorage.healthCheckPersistenceLocal(inventory);
                         healthCheckedWhileQuiesced = !gate.isOpen();
                     }
                 }

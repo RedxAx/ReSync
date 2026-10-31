@@ -3,6 +3,7 @@ package restudio.resync.server;
 import restudio.resync.api.OptionCatalogRegistry;
 import restudio.resync.flow.CoreGraphStorageBoundary;
 import restudio.resync.flow.FlowStorage;
+import restudio.resync.flow.catalog.CatalogSnapshot;
 import restudio.resync.flow.diagnostic.Diagnostic;
 import restudio.resync.flow.function.FunctionRevision;
 import restudio.resync.flow.function.FunctionSignature;
@@ -84,6 +85,11 @@ public final class FlowStorageCoreGraphResourceAuthority implements CoreGraphRes
             return Optional.empty();
         }
         return Optional.of(mutationValidator.activeBinding());
+    }
+
+    @Override
+    public Optional<CatalogSnapshot> activeCopyCatalog() {
+        return available() ? mutationValidator.activeCopyCatalog() : Optional.empty();
     }
 
     @Override

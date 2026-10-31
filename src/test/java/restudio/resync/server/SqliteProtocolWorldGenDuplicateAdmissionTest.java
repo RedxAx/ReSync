@@ -1,6 +1,7 @@
 package restudio.resync.server;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
@@ -28,6 +29,7 @@ import restudio.resync.flow.protocol.ResourceOperation;
 import restudio.resync.flow.protocol.ResourcePresentationIntent;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import restudio.resync.modules.flow.FlowResourceAdapter;
+import restudio.resync.modules.flow.FlowResourceCommitListener;
 import restudio.resync.modules.flow.FlowResourceKey;
 import restudio.resync.modules.flow.FlowResourceMutationListener;
 import restudio.resync.modules.flow.FlowResourceMutationStamp;
@@ -45,16 +47,12 @@ import restudio.resync.worldgen.data.WorldGenConnection;
 import restudio.resync.worldgen.data.WorldGenGraph;
 import restudio.resync.worldgen.data.WorldGenNode;
 import restudio.resync.worldgen.data.WorldGenProject;
-import restudio.resync.worldgen.data.WorldGenSerializer;
 import restudio.resync.worldgen.registry.WorldGenNodeDefinitions;
 import restudio.resync.worldgen.registry.WorldGenNodeRegistry;
 
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.PreparedStatement;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -79,14 +77,14 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
         ServerResourceLocator target = resource("target");
         ResourceDuplicateRequest duplicate = new ResourceDuplicateRequest(source, target, 4L, UUID.randomUUID());
 
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
-            registry, SERVER, directory.resolve("authority").resolve("resource.db"), CoreGraphResourceAuthority.unavailable(),
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
+            registry, SERVER, directory.resolve("authority").resolve("resource.json"), CoreGraphResourceAuthority.unavailable(),
             ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry)) {
-            Method commandFactory = SqliteProtocolResourceMutationAuthority.class.getDeclaredMethod(
+            Method commandFactory = FileProtocolResourceMutationAuthority.class.getDeclaredMethod(
                 "command", ProtocolEnvelope.class, ResourceOperation.class);
             commandFactory.setAccessible(true);
             Object command = commandFactory.invoke(authority, null, duplicate);
-            Method mutationKeys = SqliteProtocolResourceMutationAuthority.class.getDeclaredMethod("mutationKeys", command.getClass());
+            Method mutationKeys = FileProtocolResourceMutationAuthority.class.getDeclaredMethod("mutationKeys", command.getClass());
             mutationKeys.setAccessible(true);
 
             @SuppressWarnings("unchecked")
@@ -108,10 +106,10 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
         ResourceDuplicateRequest duplicate = new ResourceDuplicateRequest(alias, canonical, 4L, mutationId);
         ResourceDuplicateRequest reversed = new ResourceDuplicateRequest(canonical, alias, 4L, mutationId);
 
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
-            registry, SERVER, directory.resolve("authority").resolve("resource.db"), CoreGraphResourceAuthority.unavailable(),
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
+            registry, SERVER, directory.resolve("authority").resolve("resource.json"), CoreGraphResourceAuthority.unavailable(),
             ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry)) {
-            Method commandFactory = SqliteProtocolResourceMutationAuthority.class.getDeclaredMethod(
+            Method commandFactory = FileProtocolResourceMutationAuthority.class.getDeclaredMethod(
                 "command", ProtocolEnvelope.class, ResourceOperation.class);
             commandFactory.setAccessible(true);
             Object command = commandFactory.invoke(authority, null, duplicate);
@@ -119,7 +117,7 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
             Method sourceAccessor = command.getClass().getDeclaredMethod("source");
             Method resourceAccessor = command.getClass().getDeclaredMethod("resource");
             Method responseAccessor = command.getClass().getDeclaredMethod("responseResource");
-            Method fingerprint = SqliteProtocolResourceMutationAuthority.class.getDeclaredMethod(
+            Method fingerprint = FileProtocolResourceMutationAuthority.class.getDeclaredMethod(
                 "fingerprint", command.getClass(), String.class);
             sourceAccessor.setAccessible(true);
             resourceAccessor.setAccessible(true);
@@ -137,7 +135,7 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
     @Test
     void worldGenDuplicatePersistsAtomicStateAndReplaysAfterCallbackLossAndRestart(@TempDir Path directory) throws Exception {
         Path assets = directory.resolve("assets");
-        Path database = directory.resolve("resource.db");
+        Path database = directory.resolve("resource.json");
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(assets, GSON)) {
             AssetPersistenceGate persistenceGate = new AssetPersistenceGate(directory);
             FlowStorage storage = new FlowStorage(directory.toFile(), LegacyRuntimeActivationGate.runtime(directory), persistenceGate,
@@ -146,6 +144,15 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
                 persistenceGate, coordinator);
             try {
                 FlowResourceRegistry registry = new FlowResourceRegistry();
+                registry.setCommitListener(new FlowResourceCommitListener() {
+                    @Override
+                    public void saved(String type, String resourceId, String payload) {
+                    }
+
+                    @Override
+                    public void deleted(String type, String resourceId) {
+                    }
+                });
                 FlowResourcePacketRouter router = new FlowResourcePacketRouter(storage, null, null, null,
                     null, null, null, registry, ignored -> {
                 });
@@ -172,7 +179,7 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
                 String sourceJson;
                 ResourceDocument<Map<String, Object>> firstDocument;
                 long committedSequence;
-                try (SqliteProtocolResourceMutationAuthority authority = authority(registry, database)) {
+                try (FileProtocolResourceMutationAuthority authority = authority(registry, database)) {
                     ProtocolEnvelopeDispatchResult created = mutate(authority, create);
                     assertTrue(created.handled(), created.code() + ": " + created.message());
                     sourceStamp = worldGenAdapter.readMutationStamp(sourceResource.id());
@@ -193,8 +200,9 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
                     });
 
                     ProtocolEnvelopeDispatchResult first = mutate(authority, duplicate);
-                    assertTrue(first.handled(), first.code() + ": " + first.message());
-                    firstDocument = document(first);
+                    assertFalse(first.handled());
+                    assertEquals("RESOURCE_MUTATION_PENDING", first.code());
+                    firstDocument = authority.load(targetResource);
                     assertEquals(targetResource, firstDocument.resource());
                     assertEquals(1L, firstDocument.revision());
                     assertEquals(duplicateMutation, firstDocument.mutationId());
@@ -213,7 +221,7 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
                     assertEquals(committedSequence, coordinator.read(AssetTransactionCoordinator.Snapshot::rootSequence).longValue());
                 }
 
-                try (SqliteProtocolResourceMutationAuthority authority = authority(registry, database)) {
+                try (FileProtocolResourceMutationAuthority authority = authority(registry, database)) {
                     ProtocolEnvelopeDispatchResult restartReplay = mutate(authority, duplicate);
                     assertTrue(restartReplay.handled(), restartReplay.code() + ": " + restartReplay.message());
                     assertEquals(firstDocument, document(restartReplay));
@@ -239,8 +247,8 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
             ContractRef.of(OwnerId.of("restudio.resync"), ResourceTypeId.of(ReSyncResourceCatalog.PROJECT_METADATA)), id);
     }
 
-    private static SqliteProtocolResourceMutationAuthority authority(FlowResourceRegistry registry, Path database) {
-        return new SqliteProtocolResourceMutationAuthority(registry, SERVER, database,
+    private static FileProtocolResourceMutationAuthority authority(FlowResourceRegistry registry, Path database) {
+        return new FileProtocolResourceMutationAuthority(registry, SERVER, database,
             CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry);
     }
 
@@ -266,7 +274,7 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
             new ProtocolBody.ResourceRequest(operation));
     }
 
-    private static ProtocolEnvelopeDispatchResult mutate(SqliteProtocolResourceMutationAuthority authority,
+    private static ProtocolEnvelopeDispatchResult mutate(FileProtocolResourceMutationAuthority authority,
                                                            ProtocolEnvelope<Map<String, Object>> request) {
         ConnectionInfo connection = authenticatedConnection();
         return authority.mutate(connection, new Session("session", "client", connection,
@@ -330,65 +338,39 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
         List<?> resources = assertInstanceOf(List.class, metadataPayload.get("resources"));
         assertTrue(resources.stream().map(Map.class::cast).anyMatch(resource ->
             ReSyncResourceCatalog.WORLDGEN.equals(resource.get("type")) && target.id().equals(resource.get("id"))));
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database.toAbsolutePath());
-             PreparedStatement statement = connection.prepareStatement("""
-                 SELECT operation, requested_resource, response_resource, source_resource, target_resource,
-                     expected_revision, status, result_revision, result_mutation_id, result_hash, result_deleted
-                 FROM resource_mutation_receipt WHERE mutation_id = ?
-                 """)) {
-            statement.setString(1, mutationId.toString());
-            try (var result = statement.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals("DUPLICATE", result.getString("operation"));
-                assertEquals(target.canonicalText(), result.getString("requested_resource"));
-                assertEquals(target.canonicalText(), result.getString("response_resource"));
-                assertEquals(source.canonicalText(), result.getString("source_resource"));
-                assertEquals(target.canonicalText(), result.getString("target_resource"));
-                assertEquals(1L, result.getLong("expected_revision"));
-                assertEquals("APPLIED", result.getString("status"));
-                assertEquals(1L, result.getLong("result_revision"));
-                assertEquals(mutationId.toString(), result.getString("result_mutation_id"));
-                assertEquals(targetDocument.payloadHash().canonicalText(), result.getString("result_hash"));
-                assertEquals(0, result.getInt("result_deleted"));
-                assertFalse(result.next());
-            }
-        }
+        JsonObject receipt = persistedRow(database, "mutations", "mutationId", mutationId.toString());
+        assertEquals("DUPLICATE", receipt.get("operation").getAsString());
+        assertEquals(target.canonicalText(), receipt.get("requestedResource").getAsString());
+        assertEquals(target.canonicalText(), receipt.get("responseResource").getAsString());
+        assertEquals(source.canonicalText(), receipt.get("sourceResource").getAsString());
+        assertEquals(target.canonicalText(), receipt.get("targetResource").getAsString());
+        assertEquals(1L, receipt.get("expectedRevision").getAsLong());
+        assertEquals("APPLIED", receipt.get("status").getAsString());
+        assertEquals(1L, receipt.get("resultRevision").getAsLong());
+        assertEquals(mutationId.toString(), receipt.get("resultMutationId").getAsString());
+        assertEquals(targetDocument.payloadHash().canonicalText(), receipt.get("resultHash").getAsString());
+        assertFalse(receipt.get("resultDeleted").getAsBoolean());
     }
 
     private static void assertState(Path database, ServerResourceLocator resource, long revision,
                                     UUID mutationId, ContentHash payloadHash, boolean deleted) throws Exception {
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database.toAbsolutePath());
-             PreparedStatement statement = connection.prepareStatement("""
-                 SELECT revision, mutation_id, payload_hash, deleted FROM resource_mutation_state WHERE resource = ?
-                 """)) {
-            statement.setString(1, resource.canonicalText());
-            try (var result = statement.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals(revision, result.getLong("revision"));
-                if (mutationId != null) {
-                    assertEquals(mutationId.toString(), result.getString("mutation_id"));
-                }
-                if (payloadHash != null) {
-                    assertEquals(payloadHash.canonicalText(), result.getString("payload_hash"));
-                }
-                assertEquals(deleted, result.getInt("deleted") != 0);
-                assertFalse(result.next());
-            }
-        }
+        JsonObject state = persistedRow(database, "states", "resource", resource.canonicalText());
+        assertEquals(revision, state.get("revision").getAsLong());
+        if (mutationId != null) assertEquals(mutationId.toString(), state.get("mutationId").getAsString());
+        if (payloadHash != null) assertEquals(payloadHash.canonicalText(), state.get("payloadHash").getAsString());
+        assertEquals(deleted, state.get("deleted").getAsBoolean());
     }
 
     private static String statePayload(Path database, ServerResourceLocator resource) throws Exception {
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database.toAbsolutePath());
-             PreparedStatement statement = connection.prepareStatement(
-                 "SELECT payload FROM resource_mutation_state WHERE resource = ?")) {
-            statement.setString(1, resource.canonicalText());
-            try (var result = statement.executeQuery()) {
-                assertTrue(result.next());
-                String payload = result.getString("payload");
-                assertFalse(result.next());
-                return payload;
-            }
-        }
+        return persistedRow(database, "states", "resource", resource.canonicalText()).get("payload").getAsString();
+    }
+
+    private static JsonObject persistedRow(Path file, String collection, String field, String value) throws Exception {
+        List<JsonObject> rows = JsonParser.parseString(Files.readString(file)).getAsJsonObject()
+            .getAsJsonArray(collection).asList().stream().map(JsonElement::getAsJsonObject)
+            .filter(row -> value.equals(row.get(field).getAsString())).toList();
+        assertEquals(1, rows.size());
+        return rows.getFirst();
     }
 
     private static WorldGenProject worldGenProject(String id) {

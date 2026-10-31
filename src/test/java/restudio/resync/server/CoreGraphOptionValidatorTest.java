@@ -1,6 +1,8 @@
 package restudio.resync.server;
-
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import restudio.resync.api.OptionCatalogCapture;
@@ -14,11 +16,11 @@ import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.catalog.CatalogActivationAuthority;
 import restudio.resync.flow.catalog.CatalogBindingProof;
 import restudio.resync.flow.catalog.CatalogCapabilityDescriptor;
-import restudio.resync.flow.catalog.CatalogNodeDescriptor;
 import restudio.resync.flow.catalog.CatalogCategoryDescriptor;
 import restudio.resync.flow.catalog.CatalogCompiler;
 import restudio.resync.flow.catalog.CatalogContractRange;
 import restudio.resync.flow.catalog.CatalogContribution;
+import restudio.resync.flow.catalog.CatalogNodeDescriptor;
 import restudio.resync.flow.catalog.CatalogProvenance;
 import restudio.resync.flow.catalog.CatalogRuntimeActivation;
 import restudio.resync.flow.catalog.CatalogSnapshot;
@@ -69,22 +71,23 @@ import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourcePresentationIntent;
 import restudio.resync.flow.runtime.RuntimeBinding;
 import restudio.resync.flow.runtime.RuntimeBindingRegistry;
-import restudio.resync.flow.runtime.RuntimeRegistrySnapshot;
 import restudio.resync.flow.runtime.RuntimeFailureContract;
 import restudio.resync.flow.runtime.RuntimeOperationDescriptor;
 import restudio.resync.flow.runtime.RuntimeProviderDescriptor;
+import restudio.resync.flow.runtime.RuntimeRegistrySnapshot;
 import restudio.resync.flow.runtime.RuntimeResult;
 import restudio.resync.flow.runtime.RuntimeSemantics;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
 import restudio.resync.flow.type.TypedValue;
+import restudio.resync.migration.AtomicFiles;
+import restudio.resync.modules.flow.FlowResourceRegistry;
 import restudio.resync.storage.AssetPersistenceGate;
 import restudio.resync.storage.AssetTransactionCoordinator;
-import restudio.resync.modules.flow.FlowResourceRegistry;
 
-import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
-import java.sql.DriverManager;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -93,13 +96,13 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -337,7 +340,7 @@ class CoreGraphOptionValidatorTest {
                     CoreGraphMutationValidator.AdmissionResult admission = validator.validate(resource, core.load(resource).orElseThrow());
                     assertTrue(admission.valid(), admission.diagnostics().toString());
                 }
-                Path database = root.resolve("runtime/resource-mutations.db");
+                Path database = root.resolve("runtime/resource-mutations.json");
                 try (var authority = projectionAuthority(database, core, published)) {
                     authority.load(child);
                     authority.load(parent);
@@ -355,12 +358,11 @@ class CoreGraphOptionValidatorTest {
                 String pendingMutation = null;
                 if (interruption != 0) {
                     assertThrows(IllegalStateException.class, () -> projectionAuthority(database, core, published));
-                    try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-                         var statement = connection.prepareStatement("SELECT mutation_id FROM resource_mutation_receipt WHERE status = 'PENDING'");
-                         var rows = statement.executeQuery()) {
-                        assertTrue(rows.next());
-                        pendingMutation = rows.getString(1);
-                    }
+                    JsonObject interrupted = readAuthority(database);
+                    List<JsonObject> pending = interrupted.getAsJsonArray("mutations").asList().stream()
+                        .map(JsonElement::getAsJsonObject).filter(row -> "PENDING".equals(row.get("status").getAsString())).toList();
+                    assertEquals(1, pending.size());
+                    pendingMutation = pending.getFirst().get("mutationId").getAsString();
                 }
                 try (var authority = projectionAuthority(database, core, published)) {
                     authority.settleCatalogBinding(targetBinding);
@@ -399,17 +401,13 @@ class CoreGraphOptionValidatorTest {
                     assertEquals(2L, authority.load(parent).revision());
                 }
                 assertEquals(List.of(child, parent), published);
-                try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-                     var statement = connection.prepareStatement("""
-                         SELECT SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END),
-                             SUM(CASE WHEN status = 'APPLIED' AND transition_published = 1 THEN 1 ELSE 0 END)
-                         FROM resource_mutation_receipt
-                         """);
-                     var rows = statement.executeQuery()) {
-                    assertTrue(rows.next());
-                    assertEquals(0L, rows.getLong(1));
-                    assertEquals(2L, rows.getLong(2));
-                }
+                JsonObject settled = readAuthority(database);
+                assertEquals(0L, settled.getAsJsonArray("mutations").asList().stream()
+                    .map(JsonElement::getAsJsonObject).filter(row -> "PENDING".equals(row.get("status").getAsString())).count());
+                assertEquals(2L, settled.getAsJsonArray("mutations").asList().stream()
+                    .map(JsonElement::getAsJsonObject).filter(row -> "APPLIED".equals(row.get("status").getAsString()))
+                    .filter(row -> settled.getAsJsonObject("transitions").getAsJsonObject(row.get("mutationId").getAsString())
+                        .get("published").getAsBoolean()).count());
             } finally {
                 gate.quiesce();
                 coordinator.close();
@@ -417,7 +415,7 @@ class CoreGraphOptionValidatorTest {
         }
     }
 
-    private static SqliteProtocolResourceMutationAuthority projectionAuthority(Path database, CoreGraphResourceAuthority core,
+    private static FileProtocolResourceMutationAuthority projectionAuthority(Path database, CoreGraphResourceAuthority core,
             List<ServerResourceLocator> published) {
         FlowResourceRegistry registry = new FlowResourceRegistry();
         registry.bindCoreGraphResourceAuthority(core);
@@ -430,8 +428,7 @@ class CoreGraphOptionValidatorTest {
             core.publishCommitted(transition.locator(), transition.mutationId());
             published.add(transition.locator());
         });
-        return new SqliteProtocolResourceMutationAuthority(registry, SERVER, database, core,
-            ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry, null);
+        return new FileProtocolResourceMutationAuthority(registry, SERVER, database, core, ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry);
     }
 
     private static FunctionSourceDocument projectionFunction(ServerResourceLocator resource, long revision, CatalogBinding binding,
@@ -799,5 +796,23 @@ class CoreGraphOptionValidatorTest {
         private int captures() {
             return captures.get();
         }
+    }
+
+    private static JsonObject readAuthority(Path file) throws Exception {
+        JsonObject document = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+        assertEquals(FileProtocolResourceMutationAuthority.SCHEMA, document.get("schema").getAsString());
+        assertEquals(2, document.get("version").getAsInt());
+        return document;
+    }
+
+    private static JsonObject authorityRow(JsonObject document, String collection, String field, String value) {
+        List<JsonObject> rows = document.getAsJsonArray(collection).asList().stream().map(JsonElement::getAsJsonObject)
+            .filter(row -> value.equals(row.get(field).getAsString())).toList();
+        assertEquals(1, rows.size());
+        return rows.getFirst();
+    }
+
+    private static void writeAuthority(Path file, JsonObject document) throws Exception {
+        AtomicFiles.write(file, document.toString().getBytes(StandardCharsets.UTF_8));
     }
 }

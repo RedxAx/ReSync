@@ -6,9 +6,6 @@ import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.migration.AtomicFiles;
 import restudio.resync.migration.CloseablePersistenceParticipant;
 import restudio.resync.migration.MigrationPaths;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceOwnershipProvider;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -29,8 +26,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
 
-public final class CatalogPublicationReceiptStore implements CatalogPublicationReceiptOperations, CloseablePersistenceParticipant,
-    PersistenceOwnershipProvider {
+public final class CatalogPublicationReceiptStore implements CatalogPublicationReceiptOperations, CloseablePersistenceParticipant {
     public static final String OWNER = "resync.catalog-publication-receipts";
     public static final String FILE_NAME = "catalog-publication-receipts.json";
     private static final String KIND = "catalog-publication-receipts";
@@ -100,10 +96,6 @@ public final class CatalogPublicationReceiptStore implements CatalogPublicationR
         return activeBinding.path().equals(MigrationPaths.requirePath(file, "file"));
     }
 
-    @Override
-    public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-        return PersistenceOwnershipIndex.builder(context).exactRoot().build();
-    }
 
     public synchronized Path path() {
         return activeBinding.path();

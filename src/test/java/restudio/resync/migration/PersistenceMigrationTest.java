@@ -7,18 +7,13 @@ import org.junit.jupiter.api.io.TempDir;
 import restudio.flow.data.FlowGraph;
 import restudio.resync.flow.FlowStorage;
 import restudio.resync.storage.AssetTransactionCoordinator;
-import restudio.resync.storage.AssetTransactionManager;
 import restudio.resync.storage.MigrationLedger;
-import restudio.resync.storage.StorageSafety;
 
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -48,34 +43,6 @@ class PersistenceMigrationTest {
     }
 
     @Test
-    void assetTransactionRecoversPreparedWorkAndRestoresOnlyItsAssetTargets() throws Exception {
-        Path assets = temporaryDirectory.resolve("assets");
-        AssetTransactionManager manager = new AssetTransactionManager(assets, GSON);
-        Path target = assets.resolve("project.json");
-        String first = manager.commit(Map.of(target, "{\"state\":\"first\"}"), "first");
-        String second = manager.commit(Map.of(target, "{\"state\":\"second\"}"), "second");
-        assertEquals(Set.of("project.json"), Set.copyOf(manager.previewRestore(second).files()));
-        manager.restore(second, "restore-second");
-        assertEquals("{\"state\":\"first\"}", Files.readString(target));
-
-        String prepared = "prepared-fixture";
-        Path transaction = assets.resolve(".transactions").resolve(prepared);
-        Files.createDirectories(transaction);
-        String content = "{\"state\":\"recovered\"}";
-        StorageSafety.writeUtf8Atomic(transaction.resolve("content-0.json"), content);
-        StorageSafety.writeUtf8Atomic(transaction.resolve("journal.json"), """
-            {"version":2,"id":"prepared-fixture","mutationId":"prepared","state":"PREPARED","entries":[{"target":"recovered.json","staged":"content-0.json","hash":"%s","delete":false,"existed":false}]}
-            """.formatted(StorageSafety.sha256(content)));
-
-        AssetTransactionManager recovered = new AssetTransactionManager(assets, GSON);
-        assertEquals(1, recovered.getRecoveredTransactions());
-        assertEquals(content, Files.readString(assets.resolve("recovered.json")));
-        assertTrue(Files.readString(transaction.resolve("journal.json")).contains("COMMITTED"));
-        assertFalse(Files.exists(temporaryDirectory.resolve("world-management/recovered.json")));
-        assertNotNull(first);
-    }
-
-    @Test
     void migrationLedgerOnlyExposesCurrentComponentStates() throws Exception {
         Path assets = temporaryDirectory.resolve("assets");
         MigrationLedger ledger = new MigrationLedger(assets);
@@ -93,23 +60,6 @@ class PersistenceMigrationTest {
         assertFalse(states.contains("STAGED"));
         assertFalse(states.contains("ACTIVATED"));
         assertFalse(states.contains("ROLLED_BACK"));
-    }
-
-    @Test
-    void goldenParticipantAndJournalFixturesRecordEveryCurrentAbsenceBoundary() {
-        JsonObject participants = fixture("persistence-participants.json");
-        assertEquals(List.of(
-            "A3-PP-01", "A3-PP-02", "A3-PP-03", "A3-PP-04", "A3-PP-05", "A3-PP-06", "A3-PP-07", "A3-PP-08",
-            "A3-PP-09", "A3-PP-10", "A3-PP-11", "A3-PP-12", "A3-PP-13", "A3-PP-14", "A3-PP-15", "A3-PP-16"
-        ), participants.getAsJsonArray("currentRoots").asList().stream()
-            .map(value -> value.getAsJsonObject().get("id").getAsString())
-            .toList());
-        assertTrue(participants.getAsJsonArray("currentRoots").asList().stream()
-            .map(value -> value.getAsJsonObject())
-            .allMatch(root -> !root.get("manifest").getAsBoolean() && !root.get("atomicWholeFolder").getAsBoolean()));
-        JsonObject journal = fixture("current-journal-states.json");
-        assertEquals("absent", journal.getAsJsonObject("planJournalStates").get("TRANSFORMING").getAsString());
-        assertEquals("absent", journal.getAsJsonObject("planJournalStates").get("ROLLED_BACK").getAsString());
     }
 
     private JsonObject fixture(String name) {

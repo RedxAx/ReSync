@@ -33,10 +33,8 @@ class ReSyncServerRuntimeJournalInitializationTest {
         Path identityFile = dataRoot.resolve(ServerIdentityStore.FILE_NAME);
         Path journal = dataRoot.resolve("runtime/luckperms-operations.json");
 
-        ServerIdentityStore initial = ServerIdentityStore.open(identityFile, null, null,
-            LuckPermsOperationPersistenceParticipant::prepareFreshJournal);
-        ServerIdentityStore reopened = ServerIdentityStore.open(identityFile, null, null,
-            LuckPermsOperationPersistenceParticipant::prepareFreshJournal);
+        ServerIdentityStore initial = ServerIdentityStore.open(identityFile, null, LuckPermsOperationPersistenceParticipant::prepareFreshJournal);
+        ServerIdentityStore reopened = ServerIdentityStore.open(identityFile, null, LuckPermsOperationPersistenceParticipant::prepareFreshJournal);
         ReSyncServer.requireExistingRuntimeJournal(reopened, journal);
 
         assertEquals("[]\n", Files.readString(journal));
@@ -49,14 +47,13 @@ class ReSyncServerRuntimeJournalInitializationTest {
         Path dataRoot = Files.createDirectory(temporary.resolve("journal-interrupted"));
         Path identityFile = dataRoot.resolve(ServerIdentityStore.FILE_NAME);
         Path journal = dataRoot.resolve("runtime/luckperms-operations.json");
-        assertThrows(IOException.class, () -> ServerIdentityStore.open(identityFile, null, null, root -> {
+        assertThrows(IOException.class, () -> ServerIdentityStore.open(identityFile, null, root -> {
             throw new IOException("Journal Initialization Interrupted");
         }));
         String identity = Files.readString(identityFile);
         assertFalse(Files.exists(journal));
 
-        ServerIdentityStore resumed = ServerIdentityStore.open(identityFile, null, null,
-            LuckPermsOperationPersistenceParticipant::prepareFreshJournal);
+        ServerIdentityStore resumed = ServerIdentityStore.open(identityFile, null, LuckPermsOperationPersistenceParticipant::prepareFreshJournal);
 
         assertTrue(resumed.freshInstall());
         assertEquals(identity, Files.readString(identityFile));
@@ -69,11 +66,10 @@ class ReSyncServerRuntimeJournalInitializationTest {
         Path dataRoot = Files.createDirectory(temporary.resolve("journal-lost"));
         Path identityFile = dataRoot.resolve(ServerIdentityStore.FILE_NAME);
         Path journal = dataRoot.resolve("runtime/luckperms-operations.json");
-        ServerIdentityStore.open(identityFile, null, null, LuckPermsOperationPersistenceParticipant::prepareFreshJournal);
+        ServerIdentityStore.open(identityFile, null, LuckPermsOperationPersistenceParticipant::prepareFreshJournal);
         Files.delete(journal);
 
-        ServerIdentityStore reopened = ServerIdentityStore.open(identityFile, null, null,
-            LuckPermsOperationPersistenceParticipant::prepareFreshJournal);
+        ServerIdentityStore reopened = ServerIdentityStore.open(identityFile, null, LuckPermsOperationPersistenceParticipant::prepareFreshJournal);
 
         assertThrows(IOException.class, () -> ReSyncServer.requireExistingRuntimeJournal(reopened, journal));
         assertFalse(Files.exists(journal));
@@ -271,7 +267,7 @@ class ReSyncServerRuntimeJournalInitializationTest {
         Path dataRoot = Files.createDirectory(temporary.resolve("authority-readiness"));
         Path authorityRoot = Files.createDirectory(dataRoot.resolve("authority"));
         Path otherRoot = Files.createDirectory(dataRoot.resolve("other"));
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, temporary.resolve("authority-coordination"));
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         PersistenceParticipant authority = participant("resync.authority-bundle", authorityRoot,
             PersistenceParticipantClassification.DERIVED_CACHE);
         PersistenceParticipant other = participant("other.owner", otherRoot,

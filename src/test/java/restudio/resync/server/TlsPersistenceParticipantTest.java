@@ -2,8 +2,6 @@ package restudio.resync.server;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.migration.MigrationFence;
-import restudio.resync.migration.PersistenceOwnershipContext;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
 
 import java.io.IOException;
@@ -25,7 +23,7 @@ class TlsPersistenceParticipantTest {
         Path root = Files.createDirectory(temporary.resolve("enabled"));
         ReSyncTlsIdentity.Prepared prepared = ReSyncTlsIdentity.prepare(root, config());
         TlsPersistenceParticipant participant = prepared.persistence();
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(root, temporary.resolve("coordination"), new MigrationFence());
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(root, false);
         coordinator.register(participant);
 
         ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(coordinator, root,
@@ -38,34 +36,11 @@ class TlsPersistenceParticipantTest {
         assertEquals(activeRoot.resolve("tls/resync-server.p12"), participant.root());
         ReSyncTlsIdentity.publish(prepared);
         assertTrue(Files.readString(prepared.metadataFile()).contains(prepared.metadata().spkiPin()));
-        assertEquals(TlsPersistenceParticipant.OWNER, coordinator.participants().ownerFor(activeRoot, prepared.metadataFile()));
-        coordinator.participants().validateForRoot(activeRoot);
         participant.healthCheck();
         coordinator.close();
         assertFalse(Files.exists(prepared.metadataFile()));
         assertTrue(Files.isRegularFile(participant.root()));
         assertThrows(IOException.class, () -> ReSyncTlsIdentity.publish(prepared));
-    }
-
-    @Test
-    void exactOwnershipIncludesRotationAndOnlyItsGeneratedTemporaryNames() throws Exception {
-        Path root = Files.createDirectory(temporary.resolve("ownership"));
-        ReSyncConfig.TlsConfig config = config();
-        config.setSpkiFingerprint("00".repeat(32));
-        ReSyncTlsIdentity.Prepared prepared = ReSyncTlsIdentity.prepare(root, config);
-        TlsPersistenceParticipant participant = prepared.persistence();
-        var index = participant.ownershipIndex(new PersistenceOwnershipContext(root, participant.root()));
-
-        for (String name : List.of("resync-server.p12", "resync-server.password", "resync-server.rotation.properties",
-            "resync-server.runtime.json", "resync-server.p12123456.tmp")) {
-            assertTrue(index.owns("tls/" + name), name);
-            assertTrue(participant.owns(root.resolve("tls/" + name)), name);
-        }
-        assertTrue(Files.exists(root.resolve("tls/resync-server.rotation.properties")));
-        for (String name : List.of("unrelated.txt", "resync-server.password.extra", "resync-server.p12/child",
-            "resync-server.p12.bad.tmp", "resync-server.p12.tmp")) {
-            assertFalse(index.owns("tls/" + name), name);
-        }
     }
 
     @Test
@@ -141,34 +116,11 @@ class TlsPersistenceParticipantTest {
         assertFalse(Files.exists(prepared.metadataFile()));
         participant.healthCheck();
         assertTrue(participant.owns(root.resolve("tls/resync-server.p12")));
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(root, temporary.resolve("coordination"), new MigrationFence());
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(root, false);
         ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(coordinator, root,
             List.of(ReSyncPersistenceTopology.requiredForRestore(participant.owner(), participant.root(), participant)));
         assertTrue(registration.sealed(), registration.unavailableReasons().toString());
         coordinator.close();
-    }
-
-    @Test
-    void disabledFreshRootAndCustomMetadataLocationDoNotClaimUnrelatedFiles() throws Exception {
-        Path root = Files.createDirectory(temporary.resolve("fresh"));
-        ReSyncConfig.TlsConfig config = config();
-        config.setEnabled(false);
-        TlsPersistenceParticipant participant = ReSyncTlsIdentity.persistence(root, config);
-        assertTrue(participant.rootMayBeAbsent());
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(root, temporary.resolve("coordination"), new MigrationFence());
-        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(coordinator, root,
-            List.of(ReSyncPersistenceTopology.requiredForRestore(participant.owner(), participant.root(), participant)));
-        assertTrue(registration.sealed(), registration.unavailableReasons().toString());
-        assertFalse(Files.exists(root.resolve("tls")));
-        coordinator.close();
-
-        config.setEnabled(true);
-        config.setRuntimeMetadataFile("runtime.json");
-        ReSyncTlsIdentity.Prepared prepared = ReSyncTlsIdentity.prepare(root, config);
-        var index = prepared.persistence().ownershipIndex(new PersistenceOwnershipContext(root, prepared.persistence().root()));
-        assertTrue(index.owns("runtime.json"));
-        assertTrue(index.owns("resync-server.password"));
-        assertFalse(index.owns("config.properties"));
     }
 
     private Path copyRoot(Path source, String name) throws IOException {

@@ -25,7 +25,7 @@ import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
 public final class WorldGenGeneratedOutputRebuilder implements WorldGenGeneratedOutputController.Rebuilder {
-    public static final String RECIPE_FILE = "worldgen-generated-rebuild-recipe.v1";
+    public static final String RECIPE_FILE = ".worldgen-generated-rebuild-recipe.v1";
     private final WorldGenProjectStorage storage;
     private final WorldGenDatapackCompiler compiler;
     private final BooleanSupplier freshRepairAuthorizer;
@@ -147,9 +147,7 @@ public final class WorldGenGeneratedOutputRebuilder implements WorldGenGenerated
     }
 
     public Path recipePath() {
-        Path assets = storage.getAssetsPath();
-        Path durability = assets.resolve(".durability").toAbsolutePath().normalize();
-        return durability.resolve(RECIPE_FILE).toAbsolutePath().normalize();
+        return storage.getAssetsPath().resolve(RECIPE_FILE).toAbsolutePath().normalize();
     }
 
     public WorldGenGeneratedRebuildRecipe durableRecipe() throws IOException {

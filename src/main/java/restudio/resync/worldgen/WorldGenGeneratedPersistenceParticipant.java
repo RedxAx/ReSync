@@ -4,7 +4,6 @@ import restudio.resync.migration.CloseablePersistenceParticipant;
 import restudio.resync.migration.MigrationFence;
 import restudio.resync.migration.MigrationPaths;
 import restudio.resync.migration.PersistenceParticipantClassification;
-import restudio.resync.migration.ResolvedPersistenceOwnership;
 import restudio.resync.server.TemporaryLifecycleDiagnostics;
 
 import java.io.IOException;
@@ -14,7 +13,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
-public final class WorldGenGeneratedPersistenceParticipant implements CloseablePersistenceParticipant, ResolvedPersistenceOwnership {
+public final class WorldGenGeneratedPersistenceParticipant implements CloseablePersistenceParticipant {
     public static final String OWNER = WorldGenGeneratedOutputPolicy.OWNER;
     public static final String ROOT_DIRECTORY = WorldGenGeneratedOutputPolicy.RELATIVE_ROOT;
 
@@ -70,7 +69,6 @@ public final class WorldGenGeneratedPersistenceParticipant implements CloseableP
         return ownsResolved(generated, candidate);
     }
 
-    @Override
     public boolean ownsResolved(Path file) {
         return ownsResolved(root().toAbsolutePath().normalize(), file);
     }
@@ -93,7 +91,9 @@ public final class WorldGenGeneratedPersistenceParticipant implements CloseableP
 
     @Override
     public void flush() throws IOException {
-        run("flush", controller::flush);
+        run("flush", () -> {
+            if (!controller.rebuildRequired()) controller.flush();
+        });
     }
 
     @Override
@@ -103,7 +103,9 @@ public final class WorldGenGeneratedPersistenceParticipant implements CloseableP
 
     @Override
     public void resume() throws IOException {
-        run("resume", controller::resume);
+        run("resume", () -> {
+            if (!controller.rebuildRequired()) controller.resume();
+        });
     }
 
     @Override

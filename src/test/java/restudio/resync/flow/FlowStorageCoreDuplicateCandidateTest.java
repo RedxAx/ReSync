@@ -17,7 +17,6 @@ import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.storage.AssetPersistenceGate;
 import restudio.resync.storage.AssetTransactionCoordinator;
-import restudio.resync.storage.StorageSafety;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -166,23 +165,10 @@ class FlowStorageCoreDuplicateCandidateTest {
             Path assets = tempDir.resolve("assets");
             String firstPath = "Blueprints/Flows/" + id + ".json";
             String secondPath = "Archive/Flows/" + id + ".json";
-            return AssetTransactionCoordinator.adoptExisting(assets, new Gson(),
-                new AssetTransactionCoordinator.AdoptionInventory("flow-storage-core-duplicate-candidate-test",
-                    Files.readString(assets.resolve("project.json")), List.of(
-                        adopted("flow", id, firstPath,
-                            mutationId, encoded),
-                        adopted(duplicateType, secondPath, secondPath,
-                            mutationId, encoded))));
+            return AssetTransactionCoordinator.open(assets, new Gson());
         } catch (IOException exception) {
             throw new IllegalStateException("Failed to adopt test asset coordinator state", exception);
         }
-    }
-
-    private AssetTransactionCoordinator.AdoptedAsset adopted(String type, String id, String path,
-                                                              String mutationId, byte[] content) {
-        return new AssetTransactionCoordinator.AdoptedAsset(new AssetTransactionCoordinator.AssetKey(type, id),
-            Path.of(path), new AssetTransactionCoordinator.Live(1L, StorageSafety.sha256(content)),
-            new AssetTransactionCoordinator.AssetMutationId(mutationId), content, null);
     }
 
     private static GraphDocument graph(String id, long revision) {

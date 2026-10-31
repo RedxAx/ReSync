@@ -1,5 +1,7 @@
 package restudio.resync.server;
-
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import restudio.resync.core.ConnectionInfo;
@@ -30,15 +32,17 @@ import restudio.resync.flow.protocol.ProtocolEnvelope;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceSaveRequest;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
+import restudio.resync.migration.AtomicFiles;
 import restudio.resync.modules.flow.FlowResourceRegistry;
 import restudio.resync.protocol.FrameSender;
 import restudio.resync.protocol.ReSyncProtocolContract;
 import restudio.resync.security.ClientIdentity;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.DriverManager;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -77,17 +81,12 @@ class SqliteNestedCatalogRebindTest {
             assertEquals(parentMutation, authority.load(PARENT).mutationId());
             assertEquals(2, core.writes.size());
         }
-        assertEquals(2L, count(database, "SELECT COUNT(*) FROM core_catalog_evolution_receipt"));
-        assertEquals(2L, count(database, "SELECT COUNT(*) FROM resource_mutation_receipt WHERE status = 'APPLIED'"));
-        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             var statement = connection.prepareStatement("SELECT response_resource FROM resource_mutation_receipt ORDER BY sequence")) {
-            try (var result = statement.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals(CHILD.canonicalText(), result.getString(1));
-                assertTrue(result.next());
-                assertEquals(PARENT.canonicalText(), result.getString(1));
-            }
-        }
+        assertEquals(2L, count(database, "evolutions", null));
+        assertEquals(2L, count(database, "mutations", "APPLIED"));
+        List<String> resources = readAuthority(database).getAsJsonArray("mutations").asList().stream()
+            .map(JsonElement::getAsJsonObject).sorted(Comparator.comparingLong(row -> row.get("sequence").getAsLong()))
+            .map(row -> row.get("responseResource").getAsString()).toList();
+        assertEquals(List.of(CHILD.canonicalText(), PARENT.canonicalText()), resources);
     }
 
     @Test
@@ -97,44 +96,43 @@ class SqliteNestedCatalogRebindTest {
             Path database = seed(root.resolve("stage-" + stage), core);
             core.failure = stage;
             assertThrows(IllegalStateException.class, () -> open(database, core));
-            assertEquals(1L, count(database, "SELECT COUNT(*) FROM resource_mutation_receipt WHERE status = 'PENDING'"));
-            String mutation;
-            try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-                 var statement = connection.prepareStatement("SELECT mutation_id FROM resource_mutation_receipt WHERE status = 'PENDING'")) {
-                try (var result = statement.executeQuery()) {
-                    assertTrue(result.next());
-                    mutation = result.getString(1);
-                }
-            }
+            assertEquals(1L, count(database, "mutations", "PENDING"));
+            List<JsonObject> pending = readAuthority(database).getAsJsonArray("mutations").asList().stream()
+                .map(JsonElement::getAsJsonObject).filter(row -> "PENDING".equals(row.get("status").getAsString())).toList();
+            assertEquals(1, pending.size());
+            String mutation = pending.getFirst().get("mutationId").getAsString();
             core.failure = 0;
             try (var authority = open(database, core)) {
                 assertTrue(authority.durable());
                 assertEquals(mutation, authority.load(PARENT).mutationId().toString());
                 assertEquals(6L, core.current.get(PARENT).functionSourceDocument().graph().functions().getFirst().revision());
             }
-            assertEquals(2L, count(database, "SELECT COUNT(*) FROM resource_mutation_receipt WHERE status = 'APPLIED'"));
-            assertEquals(0L, count(database, "SELECT COUNT(*) FROM resource_mutation_receipt WHERE status = 'PENDING'"));
+            assertEquals(2L, count(database, "mutations", "APPLIED"));
+            assertEquals(0L, count(database, "mutations", "PENDING"));
             assertEquals(List.of(CHILD, PARENT), core.writes);
         }
     }
 
     @Test
     void rejectsDeletedTamperedAndDowngradedProofsDuringRestart(@TempDir Path root) throws Exception {
-        List<String> edits = List.of(
-            "DELETE FROM core_catalog_evolution_receipt WHERE mutation_id = (SELECT mutation_id FROM resource_mutation_receipt WHERE response_resource = '" + CHILD.canonicalText() + "')",
-            "UPDATE core_catalog_evolution_receipt SET source_envelope = '{}'",
-            "UPDATE core_catalog_evolution_receipt SET proof_hash = '" + "0".repeat(64) + "'",
-            "UPDATE resource_mutation_receipt SET actor_id = '" + CoreCatalogCompatibilityRebind.ACTOR + "'");
-        for (int index = 0; index < edits.size(); index++) {
+        for (int index = 0; index < 4; index++) {
             Core core = new Core();
             Path database = seed(root.resolve("tamper-" + index), core);
             try (var authority = open(database, core)) {
                 assertEquals(2L, authority.load(PARENT).revision());
             }
-            try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-                 var statement = connection.createStatement()) {
-                statement.executeUpdate(edits.get(index));
+            JsonObject document = readAuthority(database);
+            if (index == 0) {
+                String id = authorityRow(document, "mutations", "responseResource", CHILD.canonicalText()).get("mutationId").getAsString();
+                document.getAsJsonObject("evolutions").remove(id);
+            } else if (index == 1 || index == 2) {
+                for (JsonElement value : document.getAsJsonObject("evolutions").asMap().values()) {
+                    value.getAsJsonObject().addProperty(index == 1 ? "sourceEnvelope" : "proofHash", index == 1 ? "{}" : "0".repeat(64));
+                }
+            } else {
+                for (JsonElement value : document.getAsJsonArray("mutations")) value.getAsJsonObject().addProperty("actorId", CoreCatalogCompatibilityRebind.ACTOR);
             }
+            writeAuthority(database, document);
             assertThrows(IllegalStateException.class, () -> open(database, core));
             assertEquals(2L, core.current.get(PARENT).envelope().assetRevision());
             assertEquals(2, core.writes.size());
@@ -144,7 +142,7 @@ class SqliteNestedCatalogRebindTest {
     @Test
     void realChildEditsCannotAdvanceAnOlderParentPin(@TempDir Path root) throws Exception {
         Core core = new Core();
-        Path database = root.resolve("runtime/resource-mutations.db");
+        Path database = root.resolve("runtime/resource-mutations.json");
         try (var authority = open(database, core)) {
             authority.load(PARENT);
             authority.load(CHILD);
@@ -183,7 +181,7 @@ class SqliteNestedCatalogRebindTest {
         assertEquals(1L, core.current.get(PARENT).envelope().assetRevision());
         assertEquals(5L, core.current.get(PARENT).functionSourceDocument().graph().functions().getFirst().revision());
         assertEquals(List.of(CHILD), core.writes);
-        assertEquals(1L, count(database, "SELECT COUNT(*) FROM resource_mutation_receipt WHERE status = 'APPLIED'"));
+        assertEquals(1L, count(database, "mutations", "APPLIED"));
     }
 
     @Test
@@ -196,7 +194,7 @@ class SqliteNestedCatalogRebindTest {
                 core.current.remove(CHILD);
             }
             core.active = TARGET;
-            try (var authority = open(root.resolve("case-" + cycle + "/runtime/resource-mutations.db"), core)) {
+            try (var authority = open(root.resolve("case-" + cycle + "/runtime/resource-mutations.json"), core)) {
                 assertEquals(1L, authority.load(PARENT).revision());
                 assertTrue(core.writes.isEmpty());
             }
@@ -204,7 +202,7 @@ class SqliteNestedCatalogRebindTest {
     }
 
     private static Path seed(Path root, Core core) {
-        Path database = root.resolve("runtime/resource-mutations.db");
+        Path database = root.resolve("runtime/resource-mutations.json");
         try (var authority = open(database, core)) {
             authority.load(CHILD);
             authority.load(PARENT);
@@ -213,27 +211,25 @@ class SqliteNestedCatalogRebindTest {
         return database;
     }
 
-    private static SqliteProtocolResourceMutationAuthority open(Path database, Core core) {
+    private static FileProtocolResourceMutationAuthority open(Path database, Core core) {
         FlowResourceRegistry registry = new FlowResourceRegistry();
         registry.addCoreMutationListener(transition -> {
             if (core.changeTarget && transition.locator().equals(CHILD)) {
                 core.active = binding(16L, "c");
             }
         });
-        return new SqliteProtocolResourceMutationAuthority(registry, SERVER, database, core,
-            ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry, null);
+        return new FileProtocolResourceMutationAuthority(registry, SERVER, database, core, ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry);
     }
 
-    private static long count(Path database, String query) throws Exception {
-        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             var statement = connection.createStatement(); var result = statement.executeQuery(query)) {
-            assertTrue(result.next());
-            return result.getLong(1);
-        }
+    private static long count(Path database, String collection, String status) throws Exception {
+        JsonElement values = readAuthority(database).get(collection);
+        if (values.isJsonObject()) return values.getAsJsonObject().size();
+        return values.getAsJsonArray().asList().stream().map(JsonElement::getAsJsonObject)
+            .filter(row -> status == null || status.equals(row.get("status").getAsString())).count();
     }
 
     @SuppressWarnings("unchecked")
-    private static void save(SqliteProtocolResourceMutationAuthority authority, Core core, ServerResourceLocator resource, String body) {
+    private static void save(FileProtocolResourceMutationAuthority authority, Core core, ServerResourceLocator resource, String body) {
         CoreGraphStorageBoundary.Decoded previous = core.current.get(resource);
         UUID mutation = UUID.randomUUID();
         CoreGraphStorageBoundary.Decoded candidate = source(resource, previous.envelope().assetRevision() + 1L,
@@ -368,5 +364,23 @@ class SqliteNestedCatalogRebindTest {
                 UUID mutation, long expectedRevision, ContentHash checksum) {
             throw new UnsupportedOperationException();
         }
+    }
+
+    private static JsonObject readAuthority(Path file) throws Exception {
+        JsonObject document = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+        assertEquals(FileProtocolResourceMutationAuthority.SCHEMA, document.get("schema").getAsString());
+        assertEquals(2, document.get("version").getAsInt());
+        return document;
+    }
+
+    private static JsonObject authorityRow(JsonObject document, String collection, String field, String value) {
+        List<JsonObject> rows = document.getAsJsonArray(collection).asList().stream().map(JsonElement::getAsJsonObject)
+            .filter(row -> value.equals(row.get(field).getAsString())).toList();
+        assertEquals(1, rows.size());
+        return rows.getFirst();
+    }
+
+    private static void writeAuthority(Path file, JsonObject document) throws Exception {
+        AtomicFiles.write(file, document.toString().getBytes(StandardCharsets.UTF_8));
     }
 }

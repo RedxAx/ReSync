@@ -107,8 +107,7 @@ class ReSyncPersistenceReadinessObservationTest {
 
     private ReSyncPersistenceCoordinator coordinator(String name) throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve(name + "-data"));
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(
-            dataRoot, temporary.resolve(name + "-coordination"), new MigrationFence());
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         coordinator.register(participant(dataRoot));
         coordinator.seal();
         assertTrue(coordinator.restoreReady());

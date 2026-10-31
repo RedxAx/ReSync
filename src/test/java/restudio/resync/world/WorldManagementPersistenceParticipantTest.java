@@ -2,8 +2,6 @@ package restudio.resync.server;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
 import restudio.resync.migration.PersistenceRootReadiness;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
 import restudio.resync.world.WorldManagementPersistenceParticipant;
@@ -61,33 +59,17 @@ class WorldManagementPersistenceParticipantTest {
         Path dataRoot = Files.createDirectory(temporary.resolve("source"));
         WorldStateStorage storage = new WorldStateStorage(dataRoot);
         WorldManagementPersistenceParticipant participant = participant(dataRoot, storage);
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, temporary.resolve("coordination"));
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         PersistenceRootReadiness.UncoveredWriter writer = PersistenceRootReadiness.UncoveredWriter.of(
             "resync.runtime", dataRoot.resolve("runtime"), "Runtime persistence is not coordinated");
 
-        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.requiredForRestore(participant.owner(), participant.root(), participant)),
-            List.of(writer));
+        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(coordinator, dataRoot, List.of(ReSyncPersistenceTopology.requiredForRestore(participant.owner(), participant.root(), participant)));
 
         assertFalse(registration.sealed());
         assertEquals(PersistenceRootReadiness.State.REGISTERED, registration.readiness().owner(participant.owner()).state());
         assertEquals(List.of(writer.id()), registration.readiness().uncoveredWriterIds());
         assertFalse(ReSyncServer.persistenceCapability(coordinator, registration).containsKey("snapshot"));
         assertFalse(ReSyncServer.persistenceCapability(coordinator, registration).containsKey("restore"));
-    }
-
-    @Test
-    void ownershipIndexIncludesTheWorldManagementRootAndDescendants() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("source-index"));
-        WorldStateStorage storage = new WorldStateStorage(dataRoot);
-        WorldManagementPersistenceParticipant participant = participant(dataRoot, storage);
-        PersistenceOwnershipContext context = new PersistenceOwnershipContext(dataRoot, participant.root());
-        PersistenceOwnershipIndex index = participant.ownershipIndex(context);
-
-        assertTrue(index.owns(context.relativeToSource(participant.root())));
-        assertTrue(index.owns(context.relativeToSource(participant.root().resolve("nested/world.json"))));
     }
 
     private WorldManagementPersistenceParticipant participant(Path dataRoot, WorldStateStorage storage) {

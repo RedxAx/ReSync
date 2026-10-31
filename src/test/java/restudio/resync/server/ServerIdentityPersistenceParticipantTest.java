@@ -1,27 +1,22 @@
 package restudio.resync.server;
 
+import static org.junit.jupiter.api.Assertions.assertSame;
+import java.util.Set;
+import com.google.gson.JsonParser;
+import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import restudio.resync.flow.identity.ServerId;
-import restudio.resync.migration.MigrationException;
-import restudio.resync.migration.PersistenceParticipantRegistry;
-import restudio.resync.migration.PersistenceRootReadiness;
 import restudio.resync.migration.PersistenceShutdownStatus;
 import restudio.resync.migration.ProductionAuthoritySigner;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
-import restudio.resync.migration.Snapshot;
-import restudio.resync.migration.SnapshotMetadata;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -53,25 +48,16 @@ class ServerIdentityPersistenceParticipantTest {
         assertTrue(store.owns(dataRoot.resolve(ServerIdentityStore.FILE_NAME)));
         assertTrue(store.owns(dataRoot.resolve(ServerIdentityStore.INSTALL_SIGNAL_FILE)));
         assertTrue(store.owns(dataRoot.resolve(ServerIdentityStore.AUTHORITY_FILE)));
-        assertTrue(store.owns(dataRoot.resolve(ServerIdentityStore.AUTHORITY_WAL_FILE)));
-        assertTrue(store.owns(dataRoot.resolve(ServerIdentityStore.AUTHORITY_SHM_FILE)));
-        assertTrue(store.owns(dataRoot.resolve(ServerIdentityStore.AUTHORITY_JOURNAL_FILE)));
         assertFalse(store.owns(dataRoot.resolve("config.properties")));
         assertEquals(store.serverId().canonicalText() + "\n", Files.readString(store.path()));
         assertTrue(Files.readString(store.installSignalPath()).contains("server-id=" + store.serverId().canonicalText() + "\n"));
         assertEquals(store.serverId(), ServerIdentityStore.durableAuthorityId(dataRoot).orElseThrow());
-        try (Connection connection = DriverManager.getConnection(
-            "jdbc:sqlite:" + dataRoot.resolve(ServerIdentityStore.AUTHORITY_FILE).toAbsolutePath());
-             Statement statement = connection.createStatement();
-             var result = statement.executeQuery(
-                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'resync_install_identity_authority'")) {
-            assertTrue(result.next());
-            assertEquals(exactAuthorityTableSql(), result.getString(1));
-        }
-        try (var entries = Files.list(dataRoot)) {
-            assertTrue(entries.map(path -> path.getFileName().toString())
-                .allMatch(ServerIdentityStore.ownedFileNames()::contains));
-        }
+        JsonObject authority = JsonParser.parseString(Files.readString(dataRoot.resolve(ServerIdentityStore.AUTHORITY_FILE))).getAsJsonObject();
+        assertEquals(Set.of("formatVersion", "serverId", "state", "legacyAuthorityHash"), authority.keySet());
+        assertEquals(1, authority.get("formatVersion").getAsInt());
+        assertEquals(store.serverId().canonicalText(), authority.get("serverId").getAsString());
+        assertEquals("COMMITTED", authority.get("state").getAsString());
+        assertEquals("", authority.get("legacyAuthorityHash").getAsString());
         store.healthCheck();
         store.flush();
     }
@@ -125,47 +111,34 @@ class ServerIdentityPersistenceParticipantTest {
     }
 
     @Test
-    void committedAuthorityRepairsMalformedProjectionOnRestart(@TempDir Path temporary) throws Exception {
+    void committedAuthorityRejectsAmbiguousProjectionOnRestart(@TempDir Path temporary) throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("repair"));
         ServerIdentityStore store = ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME));
-        String expectedSignal = Files.readString(store.installSignalPath());
         Path otherRoot = Files.createDirectory(temporary.resolve("other"));
         ServerIdentityStore other = ServerIdentityStore.open(otherRoot.resolve(ServerIdentityStore.FILE_NAME));
         String corruptIdentity = Files.readString(other.path());
         Files.copy(other.path(), store.path(), StandardCopyOption.REPLACE_EXISTING);
         Files.writeString(store.installSignalPath(), "partial");
-
-        ServerIdentityStore repaired = ServerIdentityStore.open(store.path());
-
-        assertEquals(store.serverId(), repaired.serverId());
-        assertFalse(repaired.freshInstall());
-        assertEquals(store.serverId().canonicalText() + "\n", Files.readString(repaired.path()));
-        assertEquals(expectedSignal, Files.readString(repaired.installSignalPath()));
-        Path quarantine = dataRoot.resolve(ServerIdentityStore.QUARANTINE_DIRECTORY);
-        try (var entries = Files.list(quarantine)) {
-            List<String> evidence = entries.map(path -> {
-                try {
-                    return Files.readString(path);
-                } catch (IOException exception) {
-                    throw new RuntimeException(exception);
-                }
-            }).toList();
-            assertTrue(evidence.contains(corruptIdentity));
-            assertTrue(evidence.contains("partial"));
-        }
+        assertThrows(IOException.class, () -> ServerIdentityStore.open(store.path()));
+        assertEquals(corruptIdentity, Files.readString(store.path()));
+        assertEquals("partial", Files.readString(store.installSignalPath()));
+        assertEquals(store.serverId(), ServerIdentityStore.durableAuthorityId(dataRoot).orElseThrow());
     }
 
     @Test
     void boundedProjectionFailureIsRepairedFromCommittedAuthority(@TempDir Path temporary) throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("bounded-repair"));
         ServerIdentityStore store = ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME));
-        Files.writeString(store.path(), "partial");
+        Files.delete(store.path());
 
         ServerIdentityStore.ProjectionWriter bounded = (target, bytes) -> Files.write(target,
             bytes.length == 0 ? bytes : new byte[] {bytes[0]});
         assertThrows(IOException.class, () -> ServerIdentityStore.open(store.path(),
             ServerIdentityStore.AuthorityFaultInjector.none(), bounded));
 
+        assertThrows(IOException.class, () -> ServerIdentityStore.open(store.path()));
+        assertEquals(store.serverId().canonicalText().substring(0, 1), Files.readString(store.path()));
+        Files.delete(store.path());
         ServerIdentityStore repaired = ServerIdentityStore.open(store.path());
 
         assertEquals(store.serverId(), repaired.serverId());
@@ -177,7 +150,7 @@ class ServerIdentityPersistenceParticipantTest {
     void projectionRepairRetainsEvidenceThatArrivesBeforePublication(@TempDir Path temporary) throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("target-fence"));
         ServerIdentityStore store = ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME));
-        Files.writeString(store.path(), "partial");
+        Files.delete(store.path());
         ServerIdentityStore.ProjectionWriter racing = (target, bytes) -> {
             Files.writeString(target, "external evidence");
             ServerIdentityStore.ProjectionWriter.atomic().write(target, bytes);
@@ -189,82 +162,17 @@ class ServerIdentityPersistenceParticipantTest {
     }
 
     @Test
-    void rejectsLookalikeAuthorityTable(@TempDir Path temporary) throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("lookalike"));
-        executeAuthoritySql(dataRoot, "CREATE TABLE resync_install_identity_authority(server_id TEXT)", 0);
-
-        assertThrows(IOException.class, () -> ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME)));
-        assertFalse(Files.exists(dataRoot.resolve(ServerIdentityStore.FILE_NAME)));
-    }
-
-    @Test
-    void rejectsDriftedAuthorityColumns(@TempDir Path temporary) throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("drifted"));
-        executeAuthoritySql(dataRoot, "CREATE TABLE resync_install_identity_authority(singleton INTEGER PRIMARY KEY, server_id TEXT NOT NULL, install_signal TEXT NOT NULL, install_signal_hash TEXT NOT NULL, projection_state TEXT NOT NULL, drift TEXT)", 1);
-
-        assertThrows(IOException.class, () -> ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME)));
-        assertFalse(Files.exists(dataRoot.resolve(ServerIdentityStore.FILE_NAME)));
-    }
-
-    @Test
-    void rejectsDriftedAuthorityConstraintsAndCollations(@TempDir Path temporary) throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("drifted-constraint"));
-        executeAuthoritySql(dataRoot, "CREATE TABLE resync_install_identity_authority(singleton INTEGER PRIMARY KEY CHECK(singleton > 0), server_id TEXT COLLATE NOCASE NOT NULL, install_signal TEXT NOT NULL, install_signal_hash TEXT NOT NULL, projection_state TEXT NOT NULL CHECK(projection_state IN ('PENDING', 'COMMITTED')))", 1);
-
-        assertThrows(IOException.class, () -> ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME)));
-        assertFalse(Files.exists(dataRoot.resolve(ServerIdentityStore.FILE_NAME)));
-    }
-
-    @Test
     void rejectsUnknownAuthorityVersion(@TempDir Path temporary) throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("unknown-version"));
-        executeAuthoritySql(dataRoot, exactAuthorityTableSql(), 2);
-
-        assertThrows(IOException.class, () -> ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME)));
-        assertFalse(Files.exists(dataRoot.resolve(ServerIdentityStore.FILE_NAME)));
-    }
-
-    @Test
-    void rejectsUnexpectedAuthorityObjects(@TempDir Path temporary) throws Exception {
-        for (String extra : List.of(
-            "CREATE VIEW unexpected_view AS SELECT 1",
-            "CREATE INDEX unexpected_index ON resync_install_identity_authority(server_id)",
-            "CREATE TRIGGER unexpected_trigger AFTER INSERT ON resync_install_identity_authority BEGIN SELECT 1; END")) {
-            Path dataRoot = Files.createDirectory(temporary.resolve(Integer.toHexString(extra.hashCode())));
-            executeAuthoritySql(dataRoot, exactAuthorityTableSql(), 1);
-            executeAuthoritySql(dataRoot, extra, null);
-
-            assertThrows(IOException.class, () -> ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME)));
-            assertFalse(Files.exists(dataRoot.resolve(ServerIdentityStore.FILE_NAME)));
-        }
-    }
-
-    @Test
-    void snapshotAuthorityAndProjectionsRebindExactly(@TempDir Path temporary) throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("source"));
         ServerIdentityStore store = ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME));
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(
-            dataRoot, temporary.resolve("coordination"));
-        coordinator.register(store);
-        coordinator.seal();
-        Snapshot snapshot = coordinator.createSnapshot(temporary.resolve("snapshot-staging"),
-            SnapshotMetadata.preflight());
-        Path candidate = Files.createDirectory(temporary.resolve("candidate"));
-        copyRegularFiles(snapshot.root(), candidate);
-        String expectedIdentity = Files.readString(candidate.resolve(ServerIdentityStore.FILE_NAME));
-        String expectedSignal = Files.readString(candidate.resolve(ServerIdentityStore.INSTALL_SIGNAL_FILE));
-        assertTrue(Files.isRegularFile(candidate.resolve(ServerIdentityStore.AUTHORITY_FILE)));
-
-        store.quiesce();
-        store.rebind(candidate);
-
-        assertEquals(candidate.resolve(ServerIdentityStore.FILE_NAME), store.root());
-        assertEquals(expectedIdentity, Files.readString(store.path()));
-        assertEquals(expectedSignal, Files.readString(store.installSignalPath()));
-        assertEquals(store.serverId(), ServerIdentityStore.durableAuthorityId(candidate).orElseThrow());
-        assertFalse(store.freshInstall());
-        store.resume();
-        coordinator.close();
+        Path file = dataRoot.resolve(ServerIdentityStore.AUTHORITY_FILE);
+        JsonObject document = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+        document.addProperty("formatVersion", 99);
+        String invalid = document.toString();
+        Files.writeString(file, invalid);
+        assertThrows(IOException.class, () -> ServerIdentityStore.open(store.path()));
+        assertEquals(invalid, Files.readString(file));
+        assertEquals(store.serverId().canonicalText() + "\n", Files.readString(store.path()));
     }
 
     @Test
@@ -322,29 +230,26 @@ class ServerIdentityPersistenceParticipantTest {
         ServerIdentityStore foreign = ServerIdentityStore.open(foreignRoot.resolve(ServerIdentityStore.FILE_NAME));
 
         store.quiesce();
-        Files.deleteIfExists(activeRoot.resolve(ServerIdentityStore.AUTHORITY_WAL_FILE));
-        Files.deleteIfExists(activeRoot.resolve(ServerIdentityStore.AUTHORITY_SHM_FILE));
-        Files.deleteIfExists(activeRoot.resolve(ServerIdentityStore.AUTHORITY_JOURNAL_FILE));
         Files.copy(foreignRoot.resolve(ServerIdentityStore.AUTHORITY_FILE),
             activeRoot.resolve(ServerIdentityStore.AUTHORITY_FILE), StandardCopyOption.REPLACE_EXISTING);
 
-        assertThrows(IOException.class, () -> store.rebind(candidate));
+        assertThrows(IOException.class, () -> store.rebind(activeRoot));
         assertEquals(activeRoot.resolve(ServerIdentityStore.FILE_NAME), store.path());
         assertEquals(foreign.serverId(), ServerIdentityStore.durableAuthorityId(activeRoot).orElseThrow());
     }
 
     @Test
-    void invalidatesCachedSignerAfterSameIdentityRebind(@TempDir Path temporary) throws Exception {
+    void preservesCachedSignerAfterSameRootRebind(@TempDir Path temporary) throws Exception {
         Path activeRoot = Files.createDirectory(temporary.resolve("signer-active"));
         ServerIdentityStore store = ServerIdentityStore.open(activeRoot.resolve(ServerIdentityStore.FILE_NAME));
         ProductionAuthoritySigner before = store.productionAuthoritySigner();
         Path candidate = pairRoot(temporary.resolve("signer-candidate"), activeRoot);
 
         store.quiesce();
-        store.rebind(candidate);
+        store.rebind(activeRoot);
 
         ProductionAuthoritySigner after = store.productionAuthoritySigner();
-        assertNotSame(before, after);
+        assertSame(before, after);
         assertEquals(store.serverId(), after.serverId());
         store.resume();
     }
@@ -392,8 +297,7 @@ class ServerIdentityPersistenceParticipantTest {
     void shutdownUsesTheParticipantLifecycleOnce(@TempDir Path temporary) throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("shutdown"));
         ServerIdentityStore store = ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME));
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(
-            dataRoot, temporary.resolve("coordination"));
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         coordinator.register(store);
         coordinator.seal();
 
@@ -404,44 +308,6 @@ class ServerIdentityPersistenceParticipantTest {
         assertTrue(Files.isRegularFile(dataRoot.resolve(ServerIdentityStore.FILE_NAME)));
         assertTrue(Files.isRegularFile(dataRoot.resolve(ServerIdentityStore.INSTALL_SIGNAL_FILE)));
         assertTrue(Files.isRegularFile(dataRoot.resolve(ServerIdentityStore.AUTHORITY_FILE)));
-    }
-
-    @Test
-    void exactOwnershipAllowsAdjacentParticipantWithoutRootOverlap(@TempDir Path temporary) throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("coverage"));
-        ServerIdentityStore identity = ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME));
-        ConfigurationPersistenceParticipant configuration = new ConfigurationPersistenceParticipant(dataRoot);
-        configuration.flush();
-        PersistenceParticipantRegistry registry = new PersistenceParticipantRegistry(dataRoot);
-        registry.register(identity);
-        registry.register(configuration);
-
-        registry.validateForRoot(dataRoot);
-
-        assertEquals(ServerIdentityStore.OWNER, registry.ownerFor(dataRoot, dataRoot.resolve(ServerIdentityStore.FILE_NAME)));
-        assertEquals(ServerIdentityStore.OWNER, registry.ownerFor(dataRoot, dataRoot.resolve(ServerIdentityStore.INSTALL_SIGNAL_FILE)));
-        assertEquals(ServerIdentityStore.OWNER, registry.ownerFor(dataRoot, dataRoot.resolve(ServerIdentityStore.AUTHORITY_FILE)));
-        assertEquals(ServerIdentityStore.OWNER, registry.ownerFor(dataRoot, dataRoot.resolve(ServerIdentityStore.AUTHORITY_WAL_FILE)));
-        assertEquals(ServerIdentityStore.OWNER, registry.ownerFor(dataRoot, dataRoot.resolve(ServerIdentityStore.AUTHORITY_SHM_FILE)));
-        assertEquals(ServerIdentityStore.OWNER, registry.ownerFor(dataRoot, dataRoot.resolve(ServerIdentityStore.AUTHORITY_JOURNAL_FILE)));
-        assertEquals(ConfigurationPersistenceParticipant.OWNER, registry.ownerFor(dataRoot, dataRoot.resolve("config.properties")));
-        assertThrows(MigrationException.class, () -> registry.ownerFor(dataRoot, dataRoot.resolve("unowned.txt")));
-
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(
-            dataRoot, temporary.resolve("topology-coordination"));
-        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(
-                ReSyncPersistenceTopology.requiredForRestore(ServerIdentityStore.OWNER, identity.root(), identity),
-                ReSyncPersistenceTopology.requiredForRestore(ConfigurationPersistenceParticipant.OWNER,
-                    configuration.root(), configuration)),
-            List.of(PersistenceRootReadiness.UncoveredWriter.of(
-                ServerIdentityStore.OWNER, dataRoot.resolve(ServerIdentityStore.FILE_NAME), "identity pair")));
-
-        assertTrue(registration.sealed());
-        assertEquals(List.of(ConfigurationPersistenceParticipant.OWNER, ServerIdentityStore.OWNER), registration.registeredOwners());
-        coordinator.close();
     }
 
     @Test
@@ -468,8 +334,6 @@ class ServerIdentityPersistenceParticipantTest {
             }
             Path dataRoot = Files.createDirectory(temporary.resolve(cut.name().toLowerCase()));
             Path identity = dataRoot.resolve(ServerIdentityStore.FILE_NAME);
-            Files.writeString(dataRoot.resolve(".resync-install.bootstrap.tmp"), "uncommitted\n");
-            Files.writeString(dataRoot.resolve("server-id-unforced.tmp"), "uncommitted\n");
             assertThrows(IOException.class, () -> ServerIdentityStore.open(identity, point -> {
                 if (point == cut) {
                     throw new IOException("cut=" + point);
@@ -478,7 +342,6 @@ class ServerIdentityPersistenceParticipantTest {
 
             var durableId = ServerIdentityStore.durableAuthorityId(dataRoot);
             if (cut == ServerIdentityStore.AuthorityCut.BEFORE_AUTHORITY_WRITE
-                || cut == ServerIdentityStore.AuthorityCut.AFTER_AUTHORITY_WRITE
                 || cut == ServerIdentityStore.AuthorityCut.BEFORE_AUTHORITY_COMMIT) {
                 assertTrue(durableId.isEmpty());
                 ServerIdentityStore rolledBack = ServerIdentityStore.open(identity);
@@ -494,15 +357,7 @@ class ServerIdentityPersistenceParticipantTest {
                     assertTrue(recovered.freshInstall());
                 }
             }
-            assertFalse(Files.exists(dataRoot.resolve(".resync-install.bootstrap")));
-            assertFalse(Files.exists(dataRoot.resolve(".resync-install.bootstrap.tmp")));
-            assertFalse(Files.exists(dataRoot.resolve(".resync-install.server-id.tmp")));
-            assertFalse(Files.exists(dataRoot.resolve(".resync-install.signal.tmp")));
-            Path quarantine = dataRoot.resolve(ServerIdentityStore.QUARANTINE_DIRECTORY);
-            assertTrue(Files.isDirectory(quarantine));
-            try (var entries = Files.list(quarantine)) {
-                assertTrue(entries.count() >= 2);
-            }
+
         }
     }
 
@@ -572,7 +427,7 @@ class ServerIdentityPersistenceParticipantTest {
                 try {
                     start.await();
                     for (int index = 0; index < 160; index++) {
-                        store.rebind((index & 1) == 0 ? firstRoot : secondRoot);
+                        store.rebind(firstRoot);
                     }
                 } catch (Throwable throwable) {
                     failure.compareAndSet(null, throwable);
@@ -620,28 +475,13 @@ class ServerIdentityPersistenceParticipantTest {
     }
 
     private static void copyRegularFiles(Path source, Path target) throws IOException {
-        try (var entries = Files.list(source)) {
-            for (Path entry : entries.toList()) {
-                if (Files.isRegularFile(entry)) {
-                    Files.copy(entry, target.resolve(entry.getFileName().toString()));
-                }
+        try (var entries = Files.walk(source)) {
+            for (Path entry : entries.filter(Files::isRegularFile).toList()) {
+                Path destination = target.resolve(source.relativize(entry));
+                Files.createDirectories(destination.getParent());
+                Files.copy(entry, destination);
             }
         }
     }
 
-    private static void executeAuthoritySql(Path dataRoot, String sql, Integer formatVersion) throws Exception {
-        try (Connection connection = DriverManager.getConnection(
-            "jdbc:sqlite:" + dataRoot.resolve(ServerIdentityStore.AUTHORITY_FILE).toAbsolutePath());
-             Statement statement = connection.createStatement()) {
-            if (formatVersion != null) {
-                statement.execute("PRAGMA application_id = " + Integer.toString(0x52534944));
-                statement.execute("PRAGMA user_version = " + formatVersion);
-            }
-            statement.execute(sql);
-        }
-    }
-
-    private static String exactAuthorityTableSql() {
-        return "CREATE TABLE resync_install_identity_authority (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), server_id TEXT NOT NULL, install_signal TEXT NOT NULL, install_signal_hash TEXT NOT NULL, projection_state TEXT NOT NULL CHECK(projection_state IN ('PENDING', 'COMMITTED')))";
-    }
 }

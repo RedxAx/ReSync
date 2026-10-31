@@ -2,9 +2,6 @@ package restudio.resync.server;
 
 import restudio.resync.migration.CloseablePersistenceParticipant;
 import restudio.resync.migration.MigrationPaths;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceOwnershipProvider;
 import restudio.resync.storage.StorageSafety;
 
 import java.io.IOException;
@@ -21,7 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
-public final class TlsPersistenceParticipant implements CloseablePersistenceParticipant, PersistenceOwnershipProvider {
+public final class TlsPersistenceParticipant implements CloseablePersistenceParticipant {
     public static final String OWNER = "resync.tls-identity";
     private static final int MAX_FILE_BYTES = 1_048_576;
     private final Path scopeRoot;
@@ -73,22 +70,7 @@ public final class TlsPersistenceParticipant implements CloseablePersistencePart
         return scopeRoot;
     }
 
-    @Override
-    public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-        return PersistenceOwnershipIndex.builder(context).exactRoot()
-            .rootSiblingExact(ReSyncTlsIdentity.PASSWORD_FILE)
-            .rootSiblingExact(ReSyncTlsIdentity.ROTATION_FILE)
-            .rootSiblingExact(relativeMetadata.getFileName().toString())
-            .rootSiblingAtomicTemp(".tmp").build();
-    }
 
-    @Override
-    public synchronized boolean owns(Path path) {
-        Path candidate = MigrationPaths.requirePath(path, "TLS file");
-        if (!candidate.startsWith(activeScope) || candidate.equals(activeScope)) return false;
-        PersistenceOwnershipContext context = new PersistenceOwnershipContext(activeScope, root());
-        return ownershipIndex(context).owns(context.relativeToSource(candidate));
-    }
 
     public synchronized Path metadataFile() {
         return activeScope.resolve(relativeMetadata);

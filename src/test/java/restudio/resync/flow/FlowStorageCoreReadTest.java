@@ -23,7 +23,6 @@ import restudio.resync.storage.StorageSafety;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -49,11 +48,7 @@ class FlowStorageCoreReadTest {
         Path archive = tempDir.resolve("assets/Archive/main.json");
         Files.createDirectories(archive.getParent());
         Files.write(archive, historical);
-        var shadow = new AssetTransactionCoordinator.AdoptedAsset(
-            new AssetTransactionCoordinator.AssetKey("legacy-duplicate:flow", "historical-main"),
-            Path.of("Archive/main.json"), new AssetTransactionCoordinator.Live(3L, StorageSafety.sha256(historical)),
-            new AssetTransactionCoordinator.AssetMutationId("33333333-3333-4333-8333-333333333333"), historical, null);
-        try (AssetTransactionCoordinator coordinator = transactions(shadow)) {
+        try (AssetTransactionCoordinator coordinator = transactions()) {
             FlowStorage storage = new FlowStorage(tempDir.toFile(), LegacyRuntimeActivationGate.runtime(tempDir),
                 new AssetPersistenceGate(tempDir), SERVER, coordinator);
             Path legacyNamed = file.resolveSibling("flow__main.json");
@@ -149,22 +144,9 @@ class FlowStorageCoreReadTest {
         }
     }
 
-    private AssetTransactionCoordinator transactions(AssetTransactionCoordinator.AdoptedAsset... historical) {
+    private AssetTransactionCoordinator transactions() {
         try {
-            Path assets = tempDir.resolve("assets");
-            Path file = assets.resolve("Blueprints/Flows/main.json");
-            byte[] content = Files.readAllBytes(file);
-            List<AssetTransactionCoordinator.AdoptedAsset> inventory = new ArrayList<>();
-            inventory.add(new AssetTransactionCoordinator.AdoptedAsset(
-                new AssetTransactionCoordinator.AssetKey("flow", "main"),
-                Path.of("Blueprints/Flows/main.json"),
-                new AssetTransactionCoordinator.Live(3L, StorageSafety.sha256(content)),
-                new AssetTransactionCoordinator.AssetMutationId(
-                    "33333333-3333-4333-8333-333333333333"), content, null));
-            inventory.addAll(List.of(historical));
-            return AssetTransactionCoordinator.adoptExisting(assets, new Gson(),
-                new AssetTransactionCoordinator.AdoptionInventory("flow-storage-core-read-test",
-                    Files.readString(assets.resolve("project.json")), inventory));
+            return AssetTransactionCoordinator.open(tempDir.resolve("assets"), new Gson());
         } catch (IOException exception) {
             throw new IllegalStateException("Failed to open asset transaction coordinator", exception);
         }

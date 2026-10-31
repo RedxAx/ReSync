@@ -2,6 +2,7 @@ package restudio.resync.server;
 
 import restudio.resync.flow.CoreGraphStorageBoundary;
 import restudio.resync.flow.FlowStorage;
+import restudio.resync.flow.catalog.CatalogSnapshot;
 import restudio.resync.flow.function.FunctionSourceDocument;
 import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.identity.CatalogBinding;
@@ -30,6 +31,10 @@ public interface CoreGraphResourceAuthority {
     Optional<CoreGraphStorageBoundary.Decoded> load(ServerResourceLocator resource);
 
     default Optional<CatalogBinding> activeCatalogBinding() {
+        return Optional.empty();
+    }
+
+    default Optional<CatalogSnapshot> activeCopyCatalog() {
         return Optional.empty();
     }
 
@@ -92,7 +97,7 @@ public interface CoreGraphResourceAuthority {
         return save(resource, candidate, mutationId, expectedRevision, payloadChecksum);
     }
 
-    sealed interface CatalogProjection permits SqliteProtocolResourceMutationAuthority.CatalogProjection {
+    sealed interface CatalogProjection permits FileProtocolResourceMutationAuthority.CatalogProjection {
         void requireCurrent(CoreGraphResourceAuthority authority, ServerResourceLocator resource,
             CoreGraphStorageBoundary.Decoded candidate, UUID mutationId, long expectedRevision, ContentHash payloadChecksum);
     }

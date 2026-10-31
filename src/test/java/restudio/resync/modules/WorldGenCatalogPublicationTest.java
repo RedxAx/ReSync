@@ -37,7 +37,6 @@ import restudio.resync.flow.runtime.RuntimeOperationDescriptor;
 import restudio.resync.flow.runtime.RuntimeProviderDescriptor;
 import restudio.resync.flow.runtime.RuntimeResult;
 import restudio.resync.flow.runtime.RuntimeSemantics;
-import restudio.resync.migration.MigrationFence;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
 import restudio.resync.modules.flow.FlowCatalogPublicationPacketHandler;
 import restudio.resync.modules.flow.FlowPacketSender;
@@ -196,8 +195,7 @@ class WorldGenCatalogPublicationTest {
         Path dataRoot = Files.createDirectory(temporary.resolve("catalog-receipts"));
         CatalogPublicationReceiptStore receiptStore = new CatalogPublicationReceiptStore(dataRoot,
             dataRoot.resolve(CatalogPublicationReceiptStore.FILE_NAME));
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot,
-            temporary.resolve("coordination"), new MigrationFence());
+        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         coordinator.register(receiptStore);
         coordinator.seal();
         try {

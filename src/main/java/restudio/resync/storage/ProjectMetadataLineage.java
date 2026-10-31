@@ -23,9 +23,8 @@ import java.util.Map;
 import java.util.UUID;
 
 public final class ProjectMetadataLineage {
+    public static final AssetKey KEY = new AssetKey("project_metadata.lineage", "project");
     private static final String TYPE = "project_metadata";
-    private static final String LINEAGE_TYPE = "project_metadata.lineage";
-    private static final String LINEAGE_ID = "project";
     private static final String FORMAT = "project-metadata-lineage-v1";
 
     private ProjectMetadataLineage() {
@@ -40,9 +39,8 @@ public final class ProjectMetadataLineage {
     }
 
     private static JsonAssetStore.ProjectMetadataLineageWriter writer(Path assetsRoot, Gson gson, boolean required) {
-        Path lineageFile = assetsRoot.resolve(".durability").resolve("project-metadata-lineage.v1.json")
-            .toAbsolutePath().normalize();
-        AssetKey lineageKey = new AssetKey(LINEAGE_TYPE, LINEAGE_ID);
+        Path lineageFile = path(assetsRoot);
+        AssetKey lineageKey = KEY;
         return (snapshot, projectDeltas, mutationId) -> {
             AssetProjectMetadata after = snapshot.metadata().apply(projectDeltas.stream()
                 .map(delta -> new AssetProjectMetadata.Delta(delta.path(), delta.value(), delta.remove()))
@@ -55,19 +53,37 @@ public final class ProjectMetadataLineage {
             String currentPayloadHash = ResourcePayloadCodecs.json().hashPayload(
                 gson.fromJson(snapshot.metadata().serializedJson(), Map.class)).canonicalText();
             long revision = revision(snapshot, expected, lineageKey, lineageFile, resourceId, currentPayloadHash);
-            String payloadHash = ResourcePayloadCodecs.json().hashPayload(
-                gson.fromJson(after.serializedJson(), Map.class)).canonicalText();
-            JsonObject lineage = new JsonObject();
-            lineage.addProperty("format", FORMAT);
-            lineage.addProperty("type", TYPE);
-            lineage.addProperty("id", resourceId);
-            lineage.addProperty("revision", revision);
-            lineage.addProperty("mutationId", mutationId.toString());
-            lineage.addProperty("payloadHash", payloadHash);
-            lineage.addProperty("deleted", false);
-            return AssetDelta.write(lineageKey, lineageFile, expected,
-                gson.toJson(lineage).getBytes(StandardCharsets.UTF_8));
+            return AssetDelta.write(lineageKey, lineageFile, expected, encode(after, revision, mutationId, gson));
         };
+    }
+
+    public static Path path(Path assetsRoot) {
+        return assetsRoot.resolve(".project-metadata-lineage.json").toAbsolutePath().normalize();
+    }
+
+    static boolean hasIdentity(AssetProjectMetadata metadata) {
+        try {
+            return resourceId(metadata.document(), false) != null;
+        } catch (IOException invalid) {
+            return false;
+        }
+    }
+
+    static byte[] encode(AssetProjectMetadata metadata, long revision, UUID mutationId, Gson gson) throws IOException {
+        if (revision < 1L) {
+            throw new IOException("Project metadata lineage revision must be positive");
+        }
+        String resourceId = resourceId(metadata.document(), true);
+        String payloadHash = ResourcePayloadCodecs.json().hashPayload(gson.fromJson(metadata.serializedJson(), Map.class)).canonicalText();
+        JsonObject lineage = new JsonObject();
+        lineage.addProperty("format", FORMAT);
+        lineage.addProperty("type", TYPE);
+        lineage.addProperty("id", resourceId);
+        lineage.addProperty("revision", revision);
+        lineage.addProperty("mutationId", mutationId.toString());
+        lineage.addProperty("payloadHash", payloadHash);
+        lineage.addProperty("deleted", false);
+        return gson.toJson(lineage).getBytes(StandardCharsets.UTF_8);
     }
 
     private static String resourceId(JsonObject metadata, boolean required) throws IOException {

@@ -19,7 +19,7 @@ public record VelocityNetworkConfig(boolean enabled, String networkId, String no
         nodeId = normalize(nodeId);
         displayName = normalize(displayName);
         bindHost = normalize(bindHost);
-        databasePath = databasePath == null ? Path.of("network.db") : databasePath.toAbsolutePath().normalize();
+        databasePath = databasePath == null ? Path.of("network.json") : databasePath.toAbsolutePath().normalize();
         dataDirectory = dataDirectory == null ? databasePath.getParent() : dataDirectory.toAbsolutePath().normalize();
         tls = tls == null ? Tls.disabled() : tls;
         enrollmentNodes = enrollmentNodes == null ? Map.of() : Map.copyOf(new LinkedHashMap<>(enrollmentNodes));

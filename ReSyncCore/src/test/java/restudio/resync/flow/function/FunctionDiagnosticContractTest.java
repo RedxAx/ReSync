@@ -12,7 +12,6 @@ import restudio.resync.contract.diagnostic.DiagnosticCodeCatalog;
 import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.diagnostic.DiagnosticMetricPolicy;
 import restudio.resync.flow.diagnostic.DiagnosticPhase;
-import restudio.resync.flow.diagnostic.DiagnosticProvenance;
 import restudio.resync.flow.diagnostic.DiagnosticRedaction;
 import restudio.resync.flow.diagnostic.DiagnosticSeverity;
 import restudio.resync.flow.diagnostic.DiagnosticSourceKind;

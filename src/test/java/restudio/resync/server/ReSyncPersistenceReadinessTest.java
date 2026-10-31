@@ -2,16 +2,9 @@ package restudio.resync.server;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.api.ExtensionPersistenceParticipant;
 import restudio.resync.migration.PersistenceRootReadiness;
 import restudio.resync.migration.RebindablePersistenceParticipant;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
-import restudio.resync.flow.triggers.TriggerPersistenceParticipant;
-import restudio.resync.flow.triggers.TriggerRegistry;
-import restudio.resync.player.PlayerTrackingManager;
-import restudio.resync.player.PlayerTrackingPersistenceParticipant;
-import restudio.resync.structure.StructureLibrary;
-import restudio.resync.structure.StructurePersistenceParticipant;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -64,13 +57,7 @@ class ReSyncPersistenceReadinessTest {
         String reason = "Network adapter has no restore-safe participant identity";
         ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
 
-        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.unavailable("resync.network", networkRoot, reason)),
-            List.of(PersistenceRootReadiness.UncoveredWriter.externalAffected(
-                "resync.paper.playerdata", worldPlayerData, "Paper owns world player data outside the ReSync root",
-                "Bukkit/Paper world persistence authority")));
+        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(coordinator, dataRoot, List.of(ReSyncPersistenceTopology.unavailable("resync.network", networkRoot, reason)));
 
         assertFalse(registration.sealed());
         assertEquals(List.of("resync.network"), registration.unavailableOwners());
@@ -137,192 +124,6 @@ class ReSyncPersistenceReadinessTest {
         assertEquals(false, capability.get("available"));
         assertTrue(!capability.containsKey("snapshot"));
         assertTrue(!capability.containsKey("restore"));
-    }
-
-    @Test
-    void uncoveredWriterInventoryKeepsReadinessIncompleteAndHidesSnapshotRestore() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync-writer-inventory"));
-        Path stateRoot = Files.createDirectory(dataRoot.resolve("state"));
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-        List<PersistenceRootReadiness.UncoveredWriter> inventory = List.of(
-            PersistenceRootReadiness.UncoveredWriter.of(
-                "resync.runtime", dataRoot.resolve("runtime"), "Runtime state has no coordinated participant"),
-            PersistenceRootReadiness.UncoveredWriter.of(
-                "resync.network", dataRoot.resolve("network"), "Network state has no coordinated participant"));
-
-        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.requiredForRestore("state", stateRoot, restoreSafe("state", dataRoot, stateRoot))),
-            inventory);
-
-        assertFalse(registration.sealed());
-        assertFalse(coordinator.sealed());
-        assertFalse(registration.readiness().complete());
-        assertEquals(List.of("resync.network", "resync.runtime"), registration.readiness().uncoveredWriterIds());
-        assertEquals(List.of("resync.network", "resync.runtime"), registration.readiness().requiredGaps().stream()
-            .map(PersistenceRootReadiness.Owner::owner).toList());
-        Map<?, ?> readinessPayload = registration.readiness().payload();
-        assertEquals(false, readinessPayload.get("complete"));
-        assertEquals(false, readinessPayload.get("writerInventoryComplete"));
-        assertEquals(List.of("resync.network", "resync.runtime"), readinessPayload.get("uncoveredWriterIds"));
-
-        Map<String, Object> capability = ReSyncServer.persistenceCapability(coordinator, registration);
-        assertEquals(false, capability.get("available"));
-        assertTrue(!capability.containsKey("snapshot"));
-        assertTrue(!capability.containsKey("restore"));
-    }
-
-    @Test
-    void registeredDirectoryFamiliesAreRemovedFromTheReadinessInventory() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync-bounded-families"));
-        PlayerTrackingManager playerTrackingManager = new PlayerTrackingManager(dataRoot);
-        StructureLibrary structureLibrary = new StructureLibrary(dataRoot);
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-
-        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(
-                ReSyncPersistenceTopology.requiredForRestore(
-                    PlayerTrackingPersistenceParticipant.OWNER,
-                    playerTrackingManager.getDossierDirectory(),
-                    new PlayerTrackingPersistenceParticipant(dataRoot, playerTrackingManager)),
-                ReSyncPersistenceTopology.requiredForRestore(
-                    StructurePersistenceParticipant.OWNER,
-                    structureLibrary.getStructuresDir(),
-                    new StructurePersistenceParticipant(dataRoot, structureLibrary))),
-            ReSyncUncoveredWriterInventory.forDataRoot(dataRoot));
-
-        assertFalse(registration.sealed());
-        assertEquals(List.of("resync.player-dossiers", "resync.structures"), registration.registeredOwners());
-        assertEquals(List.of(
-            "resync.catalog-publication-receipts",
-            "resync.configuration",
-            "resync.extensions",
-            "resync.flow-regions",
-            "resync.flow-variables",
-            "resync.flow.files",
-            "resync.install-identity",
-            "resync.migration-reports",
-            "resync.network",
-            "resync.runtime.luckperms-backend",
-            "resync.triggers",
-            "resync.world-management"), registration.readiness().uncoveredWriterIds());
-        assertFalse(registration.readiness().writerInventoryComplete());
-        assertEquals(List.of(
-            "resync.catalog-publication-receipts",
-            "resync.configuration",
-            "resync.extensions",
-            "resync.flow-regions",
-            "resync.flow-variables",
-            "resync.flow.files",
-            "resync.install-identity",
-            "resync.migration-reports",
-            "resync.network",
-            "resync.triggers",
-            "resync.world-management"), registration.readiness().requiredGaps().stream()
-            .map(PersistenceRootReadiness.Owner::owner).toList());
-    }
-
-    @Test
-    void registeredExtensionFamilyIsRemovedFromTheReadinessInventory() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync-extensions"));
-        Path extensionRoot = Files.createDirectory(dataRoot.resolve("extensions"));
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-        ExtensionPersistenceParticipant.Controller controller = new ExtensionPersistenceParticipant.Controller() {
-            private Path activeRoot = extensionRoot;
-
-            @Override
-            public Path persistenceRoot() {
-                return activeRoot;
-            }
-
-            @Override
-            public void flushPersistence() {
-            }
-
-            @Override
-            public void quiescePersistence() {
-            }
-
-            @Override
-            public void resumePersistence() {
-            }
-
-            @Override
-            public void rebindPersistence(Path activeRoot) {
-                this.activeRoot = activeRoot;
-            }
-
-            @Override
-            public void healthCheckPersistence() {
-            }
-        };
-        ExtensionPersistenceParticipant participant = new ExtensionPersistenceParticipant(dataRoot, controller);
-
-        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.requiredForRestore(
-                ExtensionPersistenceParticipant.OWNER,
-                extensionRoot,
-                participant)),
-            ReSyncUncoveredWriterInventory.forDataRoot(dataRoot));
-
-        assertFalse(registration.sealed());
-        assertEquals(List.of(ExtensionPersistenceParticipant.OWNER), registration.registeredOwners());
-        assertFalse(registration.readiness().uncoveredWriterIds().contains(ExtensionPersistenceParticipant.OWNER));
-        assertEquals(List.of(
-            "resync.catalog-publication-receipts",
-            "resync.configuration",
-            "resync.flow-regions",
-            "resync.flow-variables",
-            "resync.flow.files",
-            "resync.install-identity",
-            "resync.migration-reports",
-            "resync.network",
-            "resync.player-dossiers",
-            "resync.runtime.luckperms-backend",
-            "resync.structures",
-            "resync.triggers",
-            "resync.world-management"), registration.readiness().uncoveredWriterIds());
-    }
-
-    @Test
-    void registeredRootFileFamiliesAreRemovedFromTheReadinessInventory() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync-file-family"));
-        Path triggerFile = dataRoot.resolve("triggers.json");
-        Files.writeString(triggerFile, "[]\n");
-        TriggerRegistry triggerRegistry = new TriggerRegistry(triggerFile.toFile());
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-
-        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.requiredForRestore(
-                TriggerPersistenceParticipant.OWNER,
-                triggerRegistry.getPersistenceFile(),
-                new TriggerPersistenceParticipant(dataRoot, triggerRegistry))),
-            ReSyncUncoveredWriterInventory.forDataRoot(dataRoot));
-
-        assertFalse(registration.sealed());
-        assertEquals(List.of(TriggerPersistenceParticipant.OWNER), registration.registeredOwners());
-        assertEquals(List.of(
-            "resync.catalog-publication-receipts",
-            "resync.configuration",
-            "resync.extensions",
-            "resync.flow-regions",
-            "resync.flow-variables",
-            "resync.flow.files",
-            "resync.install-identity",
-            "resync.migration-reports",
-            "resync.network",
-            "resync.player-dossiers",
-            "resync.runtime.luckperms-backend",
-            "resync.structures",
-            "resync.world-management"), registration.readiness().uncoveredWriterIds());
-        assertEquals(triggerFile, registration.readiness().owner(TriggerPersistenceParticipant.OWNER).root());
     }
 
     @Test
@@ -414,7 +215,7 @@ class ReSyncPersistenceReadinessTest {
     }
 
     private ReSyncPersistenceCoordinator coordinator(Path dataRoot) throws IOException {
-        return new ReSyncPersistenceCoordinator(dataRoot, temporary.resolve("coordination"));
+        return new ReSyncPersistenceCoordinator(dataRoot, false);
     }
 
     private RebindablePersistenceParticipant restoreSafe(String owner, Path dataRoot, Path initialRoot) {

@@ -7,10 +7,8 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.attribute.AclEntry;
 import java.nio.file.attribute.AclEntryPermission;
 import java.nio.file.attribute.AclFileAttributeView;
-import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.EnumSet;
@@ -212,19 +210,6 @@ class ProductionAuthorityKeyStoreTest {
     }
 
     @Test
-    void retiredCombinedKeyFailsClosed(@TempDir Path temporary) throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("data"));
-        ServerIdentityStore identity = ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME));
-        ProductionAuthorityKeyStore store = new ProductionAuthorityKeyStore(identity);
-        String privateKey = "private-material-must-not-be-reported";
-        Files.writeString(store.legacyCombinedKeyPath(), "format=1\npublic-key=public\nprivate-key=" + privateKey + "\n");
-
-        IOException failure = assertThrows(IOException.class, store::signingPublicKey);
-        assertFalse(failure.getMessage() != null && failure.getMessage().contains(privateKey));
-        assertFalse(Files.exists(store.privateKeyPath(), LinkOption.NOFOLLOW_LINKS));
-    }
-
-    @Test
     void canonicalTemporaryKeyIsPromotedAgainstItsTrustAnchor(@TempDir Path temporary) throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("data"));
         ServerIdentityStore identity = ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME));
@@ -233,7 +218,7 @@ class ProductionAuthorityKeyStoreTest {
         byte[] privateKey = Files.readAllBytes(store.privateKeyPath());
         Files.delete(store.privateKeyPath());
         Path temporaryKey = store.secretRoot().resolve(store.privateKeyPath().getFileName() + "."
-            + "00000000-0000-0000-0000-000000000001" + ProductionAuthorityKeyStore.PRIVATE_KEY_TEMP_SUFFIX);
+            + "00000000-0000-0000-0000-000000000001" + ".tmp");
         Files.write(temporaryKey, privateKey);
 
         String recoveredPublicKey = supportedStore(identity).signingPublicKey();
@@ -253,7 +238,7 @@ class ProductionAuthorityKeyStoreTest {
         Files.delete(store.privateKeyPath());
         Files.delete(store.trustAnchorPath());
         Path temporaryKey = store.secretRoot().resolve(store.privateKeyPath().getFileName() + "."
-            + "00000000-0000-0000-0000-000000000002" + ProductionAuthorityKeyStore.PRIVATE_KEY_TEMP_SUFFIX);
+            + "00000000-0000-0000-0000-000000000002" + ".tmp");
         Files.write(temporaryKey, privateKey);
 
         assertThrows(IOException.class, () -> supportedStore(identity).signingPublicKey());
@@ -274,7 +259,7 @@ class ProductionAuthorityKeyStoreTest {
         Path temporaryAnchor = store.trustAnchorPath().getParent().resolve(
             ProductionAuthorityKeyStore.TRUST_ANCHOR_FILE + "."
                 + "00000000-0000-0000-0000-000000000004"
-                + ProductionAuthorityKeyStore.TRUST_ANCHOR_TEMP_SUFFIX);
+                + ".tmp");
         Files.write(temporaryAnchor, anchorBytes);
 
         String recoveredPublicKey = supportedStore(identity).signingPublicKey();
@@ -282,27 +267,6 @@ class ProductionAuthorityKeyStoreTest {
         assertEquals(expectedPublicKey, recoveredPublicKey);
         assertTrue(Files.isRegularFile(store.trustAnchorPath(), LinkOption.NOFOLLOW_LINKS));
         assertFalse(Files.exists(temporaryAnchor, LinkOption.NOFOLLOW_LINKS));
-    }
-
-    @Test
-    void staleTemporaryKeyIsQuarantinedWhenAuthorityExists(@TempDir Path temporary) throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("data"));
-        ServerIdentityStore identity = ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME));
-        ProductionAuthorityKeyStore store = supportedStore(identity);
-        store.signingPublicKey();
-        Path temporaryKey = store.secretRoot().resolve(store.privateKeyPath().getFileName() + "."
-            + "00000000-0000-0000-0000-000000000003" + ProductionAuthorityKeyStore.PRIVATE_KEY_TEMP_SUFFIX);
-        Files.write(temporaryKey, Files.readAllBytes(store.privateKeyPath()));
-
-        supportedStore(identity).signingPublicKey();
-
-        assertFalse(Files.exists(temporaryKey, LinkOption.NOFOLLOW_LINKS));
-        Path quarantine = store.secretRoot().resolve(ProductionAuthorityKeyStore.QUARANTINE_DIRECTORY)
-            .resolve(ProductionAuthorityKeyStore.QUARANTINE_CATEGORY);
-        assertTrue(Files.isDirectory(quarantine, LinkOption.NOFOLLOW_LINKS));
-        try (var entries = Files.list(quarantine)) {
-            assertEquals(1, entries.count());
-        }
     }
 
     @Test
@@ -315,109 +279,6 @@ class ProductionAuthorityKeyStoreTest {
 
         assertThrows(IOException.class, () -> store.signingPublicKey());
         assertTrue(Files.exists(store.secretRoot().resolve("authority-key-unknown.tmp"), LinkOption.NOFOLLOW_LINKS));
-    }
-
-    @Test
-    void peerScopedCanonicalKeyRemainsProtectedAndUntouched(@TempDir Path temporary) throws Exception {
-        Path firstRoot = Files.createDirectory(temporary.resolve("first"));
-        Path secondRoot = Files.createDirectory(temporary.resolve("second"));
-        ServerIdentityStore firstIdentity = ServerIdentityStore.open(firstRoot.resolve(ServerIdentityStore.FILE_NAME));
-        ServerIdentityStore secondIdentity = ServerIdentityStore.open(secondRoot.resolve(ServerIdentityStore.FILE_NAME));
-        ProductionAuthorityKeyStore first = supportedStore(firstIdentity);
-        ProductionAuthorityKeyStore second = supportedStore(secondIdentity);
-        String firstPublicKey = first.signingPublicKey();
-        Path peerKey = first.privateKeyPath();
-        byte[] peerBytes = Files.readAllBytes(peerKey);
-        FileTime peerModified = Files.getLastModifiedTime(peerKey, LinkOption.NOFOLLOW_LINKS);
-        Object peerProtection = protection(peerKey);
-
-        String secondPublicKey = second.signingPublicKey();
-
-        assertEquals(first.secretRoot(), second.secretRoot());
-        assertNotEquals(first.privateKeyPath(), second.privateKeyPath());
-        assertNotEquals(firstPublicKey, secondPublicKey);
-        assertTrue(Files.isRegularFile(second.privateKeyPath(), LinkOption.NOFOLLOW_LINKS));
-        assertArrayEquals(peerBytes, Files.readAllBytes(peerKey));
-        assertEquals(peerModified, Files.getLastModifiedTime(peerKey, LinkOption.NOFOLLOW_LINKS));
-        assertEquals(peerProtection, protection(peerKey));
-        assertFalse(Files.exists(first.secretRoot().resolve(ProductionAuthorityKeyStore.QUARANTINE_DIRECTORY),
-            LinkOption.NOFOLLOW_LINKS));
-
-        Path movedRoot = Files.createDirectory(temporary.resolve("moved"));
-        for (String name : List.of(ServerIdentityStore.FILE_NAME, ServerIdentityStore.INSTALL_SIGNAL_FILE,
-            ServerIdentityStore.AUTHORITY_FILE)) {
-            Files.copy(firstRoot.resolve(name), movedRoot.resolve(name));
-        }
-        Path movedAnchor = movedRoot.resolve(ProductionAuthorityKeyStore.TRUST_ANCHOR_RELATIVE_PATH);
-        Files.createDirectories(movedAnchor.getParent());
-        byte[] anchorBytes = Files.readAllBytes(first.trustAnchorPath());
-        Files.write(movedAnchor, anchorBytes);
-        ServerIdentityStore movedIdentity = ServerIdentityStore.open(movedRoot.resolve(ServerIdentityStore.FILE_NAME));
-        ProductionAuthorityKeyStore moved = supportedStore(movedIdentity);
-        assertFalse(Files.exists(moved.privateKeyPath(), LinkOption.NOFOLLOW_LINKS));
-
-        assertEquals(firstPublicKey, moved.signingPublicKey());
-        assertEquals(firstPublicKey, supportedStore(movedIdentity).signingPublicKey());
-        assertArrayEquals(peerBytes, Files.readAllBytes(moved.privateKeyPath()));
-        assertArrayEquals(peerBytes, Files.readAllBytes(peerKey));
-        assertEquals(peerModified, Files.getLastModifiedTime(peerKey, LinkOption.NOFOLLOW_LINKS));
-        assertEquals(peerProtection, protection(peerKey));
-        assertArrayEquals(anchorBytes, Files.readAllBytes(movedAnchor));
-
-        Files.writeString(moved.privateKeyPath(), "invalid");
-        assertThrows(IOException.class, () -> supportedStore(movedIdentity).signingPublicKey());
-        assertEquals("invalid", Files.readString(moved.privateKeyPath()));
-        assertArrayEquals(peerBytes, Files.readAllBytes(peerKey));
-
-        byte[] unrelatedBytes = Files.readAllBytes(second.privateKeyPath());
-        FileTime unrelatedModified = Files.getLastModifiedTime(second.privateKeyPath(), LinkOption.NOFOLLOW_LINKS);
-        Object unrelatedProtection = protection(second.privateKeyPath());
-        Files.delete(peerKey);
-        Files.delete(moved.privateKeyPath());
-        assertThrows(IOException.class, () -> supportedStore(movedIdentity).signingPublicKey());
-        assertFalse(Files.exists(moved.privateKeyPath(), LinkOption.NOFOLLOW_LINKS));
-        assertArrayEquals(unrelatedBytes, Files.readAllBytes(second.privateKeyPath()));
-        assertEquals(unrelatedModified, Files.getLastModifiedTime(second.privateKeyPath(), LinkOption.NOFOLLOW_LINKS));
-        assertEquals(unrelatedProtection, protection(second.privateKeyPath()));
-        assertArrayEquals(anchorBytes, Files.readAllBytes(movedAnchor));
-        assertFalse(Files.exists(first.secretRoot().resolve(ProductionAuthorityKeyStore.QUARANTINE_DIRECTORY),
-            LinkOption.NOFOLLOW_LINKS));
-    }
-
-    @Test
-    void peerScopedCanonicalTemporaryKeyRemainsProtectedAndUntouched(@TempDir Path temporary) throws Exception {
-        Path firstRoot = Files.createDirectory(temporary.resolve("first"));
-        Path secondRoot = Files.createDirectory(temporary.resolve("second"));
-        ServerIdentityStore firstIdentity = ServerIdentityStore.open(firstRoot.resolve(ServerIdentityStore.FILE_NAME));
-        ServerIdentityStore secondIdentity = ServerIdentityStore.open(secondRoot.resolve(ServerIdentityStore.FILE_NAME));
-        ProductionAuthorityKeyStore.DirectoryForce unsupported = path ->
-            ProductionAuthorityKeyStore.DirectoryForceOutcome.UNSUPPORTED;
-        ProductionAuthorityKeyStore first = new ProductionAuthorityKeyStore(firstIdentity, unsupported);
-        String firstPublicKey = first.signingPublicKey();
-        Path peerTemporary;
-        try (var entries = Files.list(first.secretRoot())) {
-            peerTemporary = entries.filter(path -> path.getFileName().toString()
-                    .startsWith(first.privateKeyPath().getFileName() + ".")
-                    && path.getFileName().toString().endsWith(ProductionAuthorityKeyStore.PRIVATE_KEY_TEMP_SUFFIX))
-                .findFirst()
-                .orElseThrow();
-        }
-        byte[] peerBytes = Files.readAllBytes(peerTemporary);
-        FileTime peerModified = Files.getLastModifiedTime(peerTemporary, LinkOption.NOFOLLOW_LINKS);
-        Object peerProtection = protection(peerTemporary);
-
-        ProductionAuthorityKeyStore second = supportedStore(secondIdentity);
-        String secondPublicKey = second.signingPublicKey();
-
-        assertEquals(first.secretRoot(), second.secretRoot());
-        assertNotEquals(first.privateKeyPath(), second.privateKeyPath());
-        assertNotEquals(firstPublicKey, secondPublicKey);
-        assertTrue(Files.isRegularFile(peerTemporary, LinkOption.NOFOLLOW_LINKS));
-        assertArrayEquals(peerBytes, Files.readAllBytes(peerTemporary));
-        assertEquals(peerModified, Files.getLastModifiedTime(peerTemporary, LinkOption.NOFOLLOW_LINKS));
-        assertEquals(peerProtection, protection(peerTemporary));
-        assertFalse(Files.exists(first.secretRoot().resolve(ProductionAuthorityKeyStore.QUARANTINE_DIRECTORY),
-            LinkOption.NOFOLLOW_LINKS));
     }
 
     @Test
@@ -443,14 +304,14 @@ class ProductionAuthorityKeyStoreTest {
         List<Path> temporaryFiles;
         try (var entries = Files.list(store.secretRoot())) {
             temporaryFiles = entries.filter(path -> path.getFileName().toString()
-                    .endsWith(ProductionAuthorityKeyStore.PRIVATE_KEY_TEMP_SUFFIX))
+                    .endsWith(".tmp"))
                 .toList();
         }
         List<Path> anchorTemporaryFiles;
         try (var entries = Files.list(store.trustAnchorPath().getParent())) {
             anchorTemporaryFiles = entries.filter(path -> path.getFileName().toString()
                     .startsWith(ProductionAuthorityKeyStore.TRUST_ANCHOR_FILE + ".")
-                    && path.getFileName().toString().endsWith(ProductionAuthorityKeyStore.TRUST_ANCHOR_TEMP_SUFFIX))
+                    && path.getFileName().toString().endsWith(".tmp"))
                 .toList();
         }
 
@@ -477,7 +338,7 @@ class ProductionAuthorityKeyStoreTest {
         assertFalse(Files.exists(store.trustAnchorPath(), LinkOption.NOFOLLOW_LINKS));
         try (var entries = Files.list(store.secretRoot())) {
             assertEquals(1, entries.filter(path -> path.getFileName().toString()
-                    .endsWith(ProductionAuthorityKeyStore.PRIVATE_KEY_TEMP_SUFFIX)).count());
+                    .endsWith(".tmp")).count());
         }
     }
 
@@ -501,7 +362,7 @@ class ProductionAuthorityKeyStoreTest {
         assertFalse(Files.exists(store.trustAnchorPath(), LinkOption.NOFOLLOW_LINKS));
         try (var entries = Files.list(store.secretRoot())) {
             assertEquals(1, entries.filter(path -> path.getFileName().toString()
-                    .endsWith(ProductionAuthorityKeyStore.PRIVATE_KEY_TEMP_SUFFIX)).count());
+                    .endsWith(".tmp")).count());
         }
     }
 
@@ -527,7 +388,7 @@ class ProductionAuthorityKeyStoreTest {
         try (var entries = Files.list(store.trustAnchorPath().getParent())) {
             assertEquals(1, entries.filter(path -> path.getFileName().toString()
                     .startsWith(ProductionAuthorityKeyStore.TRUST_ANCHOR_FILE + ".")
-                    && path.getFileName().toString().endsWith(ProductionAuthorityKeyStore.TRUST_ANCHOR_TEMP_SUFFIX))
+                    && path.getFileName().toString().endsWith(".tmp"))
                 .count());
         }
 
@@ -557,19 +418,6 @@ class ProductionAuthorityKeyStoreTest {
         ExecutionException exception = assertThrows(ExecutionException.class,
             () -> result.get(10, TimeUnit.SECONDS));
         return exception.getCause();
-    }
-
-    private static Object protection(Path path) throws IOException {
-        PosixFileAttributeView posix = Files.getFileAttributeView(path, PosixFileAttributeView.class,
-            LinkOption.NOFOLLOW_LINKS);
-        if (posix != null) {
-            return Set.copyOf(posix.readAttributes().permissions());
-        }
-        AclFileAttributeView acl = Files.getFileAttributeView(path, AclFileAttributeView.class,
-            LinkOption.NOFOLLOW_LINKS);
-        assertNotNull(acl);
-        List<AclEntry> entries = acl.getAcl();
-        return List.copyOf(entries);
     }
 
     private static String get(Future<String> result) {

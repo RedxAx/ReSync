@@ -1,8 +1,5 @@
 package restudio.resync.api;
 
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceOwnershipProvider;
 import restudio.resync.migration.RebindablePersistenceParticipant;
 
 import java.io.IOException;
@@ -12,7 +9,7 @@ import java.nio.file.Path;
 import java.util.Objects;
 
 public final class ExtensionPersistenceParticipant
-    implements RebindablePersistenceParticipant, PersistenceOwnershipProvider {
+    implements RebindablePersistenceParticipant {
     public static final String OWNER = "resync.extensions";
     private static final String ROOT_DIRECTORY = "extensions";
     private final Path scopeRoot;
@@ -43,10 +40,6 @@ public final class ExtensionPersistenceParticipant
         return scopeRoot;
     }
 
-    @Override
-    public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-        return PersistenceOwnershipIndex.builder(context).subtreeRoot().build();
-    }
 
     @Override
     public void flush() throws IOException {

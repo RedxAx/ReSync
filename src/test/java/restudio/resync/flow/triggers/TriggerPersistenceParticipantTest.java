@@ -2,7 +2,6 @@ package restudio.resync.flow.triggers;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.migration.PersistenceOwnershipContext;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -93,18 +92,6 @@ class TriggerPersistenceParticipantTest {
 
         assertThrows(IOException.class, participant::resume);
         assertThrows(IllegalStateException.class, () -> registry.removeBinding("event-primary"));
-    }
-
-    @Test
-    void ownershipIndexClaimsOnlyTheTriggerFile() throws Exception {
-        Path source = Files.createDirectory(temporary.resolve("ownership"));
-        TriggerRegistry registry = registry(source);
-        TriggerPersistenceParticipant participant = new TriggerPersistenceParticipant(source, registry);
-        var index = participant.ownershipIndex(new PersistenceOwnershipContext(source, participant.root()));
-
-        assertTrue(index.owns("triggers.json"));
-        assertFalse(index.owns("triggers.json.tmp"));
-        assertFalse(index.owns("triggers.json/nested"));
     }
 
     private TriggerRegistry registry(Path root) {

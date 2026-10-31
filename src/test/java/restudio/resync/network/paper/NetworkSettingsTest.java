@@ -2,14 +2,10 @@ package restudio.resync.network.paper;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.migration.LegacyInstallBoundary;
-import restudio.resync.migration.MigrationException;
-import restudio.resync.network.paper.state.NetworkPlayerStateConfig;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -32,7 +28,6 @@ class NetworkSettingsTest {
 
         assertFalse(Files.exists(operator));
         assertEquals(previous, Files.readString(plugins.resolve(NetworkSettings.LEGACY_FILE_NAME)));
-        assertFalse(LegacyInstallBoundary.prepare(operator, coordination).archived());
         assertFalse(ReSyncNetworkAgentConfig.load(operator).enabled());
         NetworkSettings.prepareBootstrap(operator, coordination);
         assertEquals(previous, Files.readString(plugins.resolve(NetworkSettings.LEGACY_FILE_NAME)));
@@ -47,7 +42,6 @@ class NetworkSettingsTest {
         Files.writeString(plugins.resolve(NetworkSettings.FILE_NAME), "network.config-version=1\nnetwork.id=new-network\nnetwork.node-id=lobby\n");
         NetworkSettings.prepareBootstrap(operator, coordination);
         assertEquals(previous, Files.readString(operator.resolve("resync.properties")));
-        assertFalse(LegacyInstallBoundary.prepare(operator, coordination).archived());
         assertEquals(previous, Files.readString(operator.resolve("resync.properties")));
         assertEquals("network.config-version=1\nnetwork.id=new-network\nnetwork.node-id=lobby\n",
             Files.readString(plugins.resolve(NetworkSettings.FILE_NAME)));
@@ -65,53 +59,13 @@ class NetworkSettingsTest {
         NetworkSettings.prepareBootstrap(operator, coordination);
         assertTrue(Files.exists(operator.resolve("assets")));
         assertFalse(Files.exists(plugins.resolve(NetworkSettings.LEGACY_FILE_NAME)));
-        assertFalse(LegacyInstallBoundary.prepare(operator, coordination).archived());
         assertTrue(Files.isDirectory(operator.resolve("assets")));
         Path legacy = operator.resolve("assets/legacy.json");
         Files.writeString(legacy, "preserve");
         NetworkSettings.prepareBootstrap(operator, coordination);
-        assertThrows(MigrationException.class, () -> LegacyInstallBoundary.prepare(operator, coordination));
         assertEquals("preserve", Files.readString(legacy));
         assertEquals(previous, Files.readString(operator.resolve("resync.properties")));
         assertFalse(Files.exists(plugins.resolve(NetworkSettings.LEGACY_FILE_NAME)));
-    }
-
-    @Test
-    void managedSettingsPermitFreshBootstrapAndSurviveAnExplicitLegacyArchive() throws Exception {
-        Path operator = plugins.resolve("ReSync");
-        Path coordination = plugins.resolve(".resync-coordination");
-        Path managed = plugins.resolve(NetworkSettings.FILE_NAME);
-        String settings = """
-            network.config-version=1
-            network.enabled=true
-            network.id=network-one
-            network.node-id=lobby
-            network.hub-url=ws://127.0.0.1:12442
-            network.enrollment-token=test-enrollment
-            network.transfer.profile=SURVIVAL_SHARED
-            network.transfer.realm=survival
-            """;
-        Files.writeString(managed, settings);
-
-        assertFalse(LegacyInstallBoundary.prepare(operator, coordination).archived());
-        assertFalse(Files.exists(operator));
-        Properties admitted = NetworkSettings.load(operator);
-        ReSyncNetworkAgentConfig agent = ReSyncNetworkAgentConfig.load(operator, operator, admitted);
-        NetworkPlayerStateConfig playerState = NetworkPlayerStateConfig.load(admitted);
-        assertTrue(agent.enabled());
-        assertEquals("test-enrollment", agent.enrollmentToken());
-        assertTrue(playerState.inventory());
-        assertEquals(agent.nodeId(), playerState.nodeId());
-
-        Files.createDirectories(operator.resolve("assets"));
-        Files.writeString(operator.resolve("assets/legacy.json"), "preserve");
-        assertThrows(MigrationException.class, () -> LegacyInstallBoundary.prepare(operator, coordination));
-        Files.writeString(plugins.resolve(LegacyInstallBoundary.RESET_MARKER), "");
-        LegacyInstallBoundary.Result archived = LegacyInstallBoundary.prepare(operator, coordination);
-        assertTrue(archived.archived());
-        assertEquals("preserve", Files.readString(archived.dataBackup().resolve("assets/legacy.json")));
-        assertEquals(settings, Files.readString(managed));
-        assertTrue(ReSyncNetworkAgentConfig.load(operator).enabled());
     }
 
     @Test

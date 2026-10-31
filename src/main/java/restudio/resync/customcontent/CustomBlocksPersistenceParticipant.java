@@ -2,16 +2,13 @@ package restudio.resync.customcontent;
 
 import restudio.resync.migration.CloseablePersistenceParticipant;
 import restudio.resync.migration.MigrationPaths;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceOwnershipProvider;
 
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Objects;
 
 public final class CustomBlocksPersistenceParticipant
-    implements CloseablePersistenceParticipant, PersistenceOwnershipProvider {
+    implements CloseablePersistenceParticipant {
     public static final String OWNER = "resync.custom-blocks";
     public static final String FILE_NAME = "custom-blocks.json";
     private final Path scopeRoot;
@@ -36,10 +33,6 @@ public final class CustomBlocksPersistenceParticipant
         return provider.persistenceRoot();
     }
 
-    @Override
-    public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-        return PersistenceOwnershipIndex.builder(context).exactRoot().build();
-    }
 
     @Override
     public boolean owns(Path file) {

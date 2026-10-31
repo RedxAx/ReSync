@@ -1,9 +1,6 @@
 package restudio.resync.server;
 
 import restudio.resync.migration.MigrationPaths;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceOwnershipProvider;
 import restudio.resync.migration.ProductionPersistenceOwners;
 import restudio.resync.migration.RebindablePersistenceParticipant;
 
@@ -13,23 +10,20 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 
-public final class SqliteProtocolResourceMutationPersistenceParticipant implements RebindablePersistenceParticipant,
-    PersistenceOwnershipProvider {
+public final class FileProtocolResourceMutationPersistenceParticipant implements RebindablePersistenceParticipant {
     public static final String OWNER = "resync.runtime.resource-mutations";
     private static final String RUNTIME_DIRECTORY = "runtime";
-    private static final String DATABASE_NAME = "resource-mutations.db";
-    private static final String WAL_SUFFIX = "-wal";
-    private static final String SHM_SUFFIX = "-shm";
+    private static final String AUTHORITY_NAME = "resource-mutations.json";
     private final Path scopeRoot;
-    private final SqliteProtocolResourceMutationAuthority authority;
+    private final FileProtocolResourceMutationAuthority authority;
 
-    public SqliteProtocolResourceMutationPersistenceParticipant(Path scopeRoot,
-                                                                 SqliteProtocolResourceMutationAuthority authority) {
+    public FileProtocolResourceMutationPersistenceParticipant(Path scopeRoot,
+                                                                 FileProtocolResourceMutationAuthority authority) {
         this.scopeRoot = MigrationPaths.requirePath(scopeRoot, "scopeRoot");
         this.authority = Objects.requireNonNull(authority, "authority");
-        Path expected = this.scopeRoot.resolve(RUNTIME_DIRECTORY).resolve(DATABASE_NAME).toAbsolutePath().normalize();
+        Path expected = this.scopeRoot.resolve(RUNTIME_DIRECTORY).resolve(AUTHORITY_NAME).toAbsolutePath().normalize();
         if (!expected.equals(authority.databasePath())) {
-            throw new IllegalArgumentException("Resource mutation authority is not bound to the runtime database");
+            throw new IllegalArgumentException("Resource mutation authority is not bound to the runtime authority file");
         }
     }
 
@@ -50,22 +44,9 @@ public final class SqliteProtocolResourceMutationPersistenceParticipant implemen
 
     @Override
     public boolean owns(Path file) {
-        Path database = root();
-        Path candidate = MigrationPaths.requirePath(file, "file");
-        return candidate.equals(database)
-            || candidate.equals(sidecar(database, WAL_SUFFIX))
-            || candidate.equals(sidecar(database, SHM_SUFFIX));
+        return MigrationPaths.requirePath(file, "file").equals(root());
     }
 
-    @Override
-    public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-        Path database = context.participantRoot();
-        return PersistenceOwnershipIndex.builder()
-            .exact(context.participantRootRelative())
-            .exact(context.relativeToSource(sidecar(database, WAL_SUFFIX)))
-            .exact(context.relativeToSource(sidecar(database, SHM_SUFFIX)))
-            .build();
-    }
 
     @Override
     public Path rebindScope() {
@@ -103,10 +84,6 @@ public final class SqliteProtocolResourceMutationPersistenceParticipant implemen
     @Override
     public void healthCheck() throws IOException {
         authority.healthCheckPersistence();
-    }
-
-    private static Path sidecar(Path database, String suffix) {
-        return database.resolveSibling(database.getFileName() + suffix);
     }
 
     private static String diagnosticReason(Throwable failure) {

@@ -2,7 +2,6 @@ package restudio.resync.worldgen.datapack;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.migration.PersistenceOwnershipContext;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -49,24 +48,6 @@ class WorldGenInstalledDatapackPersistenceParticipantTest {
         assertTrue(Files.isDirectory(cachedOrphan));
         participant.close();
         assertEquals(WorldGenInstalledDatapackCapability.State.CLOSED, installer.state());
-    }
-
-    @Test
-    void ownershipIndexRemainsEmptyForTheNoOpRoot() throws IOException {
-        Path scope = Files.createDirectory(temporary.resolve("ownership-scope"));
-        Path worlds = Files.createDirectory(temporary.resolve("ownership-worlds"));
-        WorldGenDatapackInstaller installer = new WorldGenDatapackInstaller(
-            worlds,
-            "26.2",
-            ignored -> false,
-            WorldGenDatapackInstaller.DirectoryDurability.noop());
-        WorldGenInstalledDatapackPersistenceParticipant participant =
-            new WorldGenInstalledDatapackPersistenceParticipant(scope, installer);
-        var index = participant.ownershipIndex(new PersistenceOwnershipContext(scope, participant.root()));
-
-        assertFalse(index.owns("worldgen/installed-datapack-lifecycle"));
-        assertFalse(index.owns("worldgen/installed-datapack-lifecycle/child"));
-        participant.close();
     }
 
     private Path orphanStage(Path worlds, String token) throws IOException {

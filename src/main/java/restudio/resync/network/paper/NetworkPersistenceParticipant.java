@@ -1,9 +1,6 @@
 package restudio.resync.network.paper;
 
 import restudio.resync.migration.MigrationPaths;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceOwnershipProvider;
 import restudio.resync.migration.RebindablePersistenceParticipant;
 
 import java.io.IOException;
@@ -11,7 +8,7 @@ import java.nio.file.Path;
 import java.util.Objects;
 
 public final class NetworkPersistenceParticipant
-    implements RebindablePersistenceParticipant, PersistenceOwnershipProvider {
+    implements RebindablePersistenceParticipant {
     public static final String OWNER = "resync.network";
     private static final String NETWORK_DIRECTORY = "network";
     private volatile Path scopeRoot;
@@ -46,10 +43,6 @@ public final class NetworkPersistenceParticipant
         return scopeRoot;
     }
 
-    @Override
-    public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-        return PersistenceOwnershipIndex.builder(context).subtreeRoot().build();
-    }
 
     @Override
     public void flush() throws IOException {

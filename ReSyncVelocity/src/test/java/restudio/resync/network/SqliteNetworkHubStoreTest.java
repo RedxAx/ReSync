@@ -1,12 +1,15 @@
 package restudio.resync.network;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.DriverManager;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -22,13 +25,13 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-class SqliteNetworkHubStoreTest {
+class FileNetworkHubStoreTest {
     @TempDir
     Path temporaryDirectory;
 
     @Test
     void exchangesEnrollmentTokensOnceAndRevokesNodeCredentials() {
-        try (SqliteNetworkHubStore store = store()) {
+        try (FileNetworkHubStore store = store()) {
             long now = 500;
             String token = NetworkCredentials.generate();
             String credential = NetworkCredentials.generate();
@@ -46,39 +49,21 @@ class SqliteNetworkHubStoreTest {
     }
 
     @Test
-    void migratesVersionOneEnrollmentAndMetricsStorage() throws Exception {
-        Path database = temporaryDirectory.resolve("version-one.db");
-        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database); var statement = connection.createStatement()) {
-            statement.execute("CREATE TABLE audit_records(audit_id INTEGER PRIMARY KEY AUTOINCREMENT, network_id TEXT NOT NULL, actor_node_id TEXT NOT NULL, action TEXT NOT NULL, subject TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL)");
-            statement.execute("PRAGMA user_version = 1");
-        }
-
-        try (SqliteNetworkHubStore store = new SqliteNetworkHubStore(database)) {
-            store.open().join();
-            String token = NetworkCredentials.generate();
-            String credential = NetworkCredentials.generate();
-            store.seedEnrollment("network", "lobby", NetworkCredentials.hash(token), 0, 100).join();
-            assertTrue(store.enrollNode("network", "lobby", NetworkCredentials.hash(token), NetworkCredentials.hash(credential), 101).join());
-            assertTrue(store.authenticateNode("network", "lobby", NetworkCredentials.hash(credential)).join());
-            NetworkNodeMetrics metrics = new NetworkNodeMetrics("network", "lobby", 4, 100, 20, 12.5, 1024, 4096, 102);
-            assertEquals(metrics, store.updateNodeMetrics(metrics).join());
-            assertEquals(metrics, store.listNodeMetrics("network").join().getFirst());
-        }
-
-        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database); var statement = connection.createStatement(); var result = statement.executeQuery("PRAGMA user_version")) {
-            assertTrue(result.next());
-            assertEquals(3, result.getInt(1));
-        }
-    }
-
-    @Test
     void drainsAcceptedWritesWhenClosingAFullQueue() throws Exception {
-        Path database = temporaryDirectory.resolve("close-full.db");
+        Path database = temporaryDirectory.resolve("close-full.json");
         List<CompletableFuture<Void>> writes = new ArrayList<>();
-        try (SqliteNetworkHubStore store = new SqliteNetworkHubStore(database, 32)) {
+        try (FileNetworkHubStore store = new FileNetworkHubStore(database, 32)) {
             store.open().join();
-            try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database); var statement = connection.createStatement()) {
-                statement.execute("BEGIN IMMEDIATE");
+            var field = FileNetworkHubStore.class.getDeclaredField("executor");
+            field.setAccessible(true);
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            ((Executor) field.get(store)).execute(() -> {
+                entered.countDown();
+                try { release.await(); } catch (InterruptedException failure) { Thread.currentThread().interrupt(); }
+            });
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            try {
                 for (int index = 0; index < 34; index++) {
                     CompletableFuture<Void> write = store.appendAudit("network", "operator", "proxy.command", "proxy", "sha256:abc", index);
                     if (write.isCompletedExceptionally()) {
@@ -97,39 +82,35 @@ class SqliteNetworkHubStoreTest {
                     rejection = failure.getCause().getMessage();
                 } while (!"Network Store Is Closing".equals(rejection) && System.nanoTime() < deadline);
                 assertEquals("Network Store Is Closing", rejection);
-                statement.execute("COMMIT");
+                release.countDown();
                 CompletableFuture.allOf(writes.toArray(CompletableFuture[]::new)).get(5, TimeUnit.SECONDS);
                 closing.get(5, TimeUnit.SECONDS);
+            } finally {
+                release.countDown();
             }
         }
-        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database); var statement = connection.createStatement(); var result = statement.executeQuery("SELECT COUNT(*) FROM audit_records")) {
-            assertTrue(result.next());
-            assertEquals(writes.size(), result.getInt(1));
-        }
+        assertEquals(writes.size(), JsonParser.parseString(Files.readString(database)).getAsJsonObject()
+            .getAsJsonArray("audits").size());
     }
 
     @Test
     void appendsRedactedOperatorAuditRecords() throws Exception {
-        Path database = temporaryDirectory.resolve("audit.db");
-        try (SqliteNetworkHubStore store = new SqliteNetworkHubStore(database)) {
+        Path database = temporaryDirectory.resolve("audit.json");
+        try (FileNetworkHubStore store = new FileNetworkHubStore(database)) {
             store.open().join();
             store.appendAudit("network", "operator", "proxy.command", "proxy", "sha256:abc", 500).join();
         }
-
-        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + database); var statement = connection.prepareStatement("SELECT actor_node_id, action, detail FROM audit_records WHERE network_id = ?")) {
-            statement.setString(1, "network");
-            try (var result = statement.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals("operator", result.getString("actor_node_id"));
-                assertEquals("proxy.command", result.getString("action"));
-                assertEquals("sha256:abc", result.getString("detail"));
-            }
-        }
+        JsonObject audit = JsonParser.parseString(Files.readString(database)).getAsJsonObject()
+            .getAsJsonArray("audits").get(0).getAsJsonObject();
+        assertEquals("network", audit.get("networkId").getAsString());
+        assertEquals("operator", audit.get("actorNodeId").getAsString());
+        assertEquals("proxy.command", audit.get("action").getAsString());
+        assertEquals("sha256:abc", audit.get("detail").getAsString());
     }
 
     @Test
     void storesCompareAndSetVariablesAndDurableEvents() {
-        try (SqliteNetworkHubStore store = store()) {
+        try (FileNetworkHubStore store = store()) {
             long now = 1_000;
             NetworkVariable first = new NetworkVariable("network", NetworkVariableScope.NETWORK, "", "maintenance", NetworkVariableType.BOOLEAN, bytes("false"), 0, 0, "proxy", now);
             NetworkVariable saved = store.compareAndSetVariable(first, 0).join();
@@ -153,7 +134,7 @@ class SqliteNetworkHubStoreTest {
 
     @Test
     void storesRevisionedResourcesAndDurableTombstones() {
-        try (SqliteNetworkHubStore store = store()) {
+        try (FileNetworkHubStore store = store()) {
             byte[] firstPayload = bytes("{\"id\":\"welcome\"}");
             NetworkResource first = store.compareAndSetResource("network", "lobby", NetworkResourceMutation.save("function", "welcome", 0, firstPayload), 1_000).join();
 
@@ -174,7 +155,7 @@ class SqliteNetworkHubStoreTest {
 
     @Test
     void fencesStateAndCommitsOwnershipOnlyAfterApplyAcknowledgement() {
-        try (SqliteNetworkHubStore store = store()) {
+        try (FileNetworkHubStore store = store()) {
             UUID playerId = UUID.randomUUID();
             long now = System.currentTimeMillis();
             PlayerTransfer transfer = store.beginTransfer("transfer-one", "network", playerId, "lobby", "survival", now + 30_000, now).join();
@@ -209,7 +190,7 @@ class SqliteNetworkHubStoreTest {
 
     @Test
     void rejectsSnapshotsWithForgedPayloadHashes() {
-        try (SqliteNetworkHubStore store = store()) {
+        try (FileNetworkHubStore store = store()) {
             long now = System.currentTimeMillis();
             UUID playerId = UUID.randomUUID();
             PlayerTransfer transfer = store.beginTransfer("transfer-forged", "network", playerId, "lobby", "survival", now + 30_000, now).join();
@@ -222,7 +203,7 @@ class SqliteNetworkHubStoreTest {
 
     @Test
     void savesOwnedDisconnectSnapshotsAndStartsFencedRestores() {
-        try (SqliteNetworkHubStore store = store()) {
+        try (FileNetworkHubStore store = store()) {
             long now = System.currentTimeMillis();
             UUID playerId = UUID.randomUUID();
             PlayerLease lease = store.claimOwnership("network", playerId, "survival-one", now).join();
@@ -242,7 +223,7 @@ class SqliteNetworkHubStoreTest {
 
     @Test
     void restoresHistoricalSnapshotsAndRetainsPinnedHistory() {
-        try (SqliteNetworkHubStore store = store()) {
+        try (FileNetworkHubStore store = store()) {
             long now = System.currentTimeMillis();
             UUID playerId = UUID.randomUUID();
             PlayerLease lease = store.claimOwnership("network", playerId, "survival-one", now).join();
@@ -265,8 +246,8 @@ class SqliteNetworkHubStoreTest {
 
     @Test
     void expiresTransfersAndCreatesConsistentBackups() throws Exception {
-        Path backup = temporaryDirectory.resolve("backup.db");
-        try (SqliteNetworkHubStore store = store()) {
+        Path backup = temporaryDirectory.resolve("backup.json");
+        try (FileNetworkHubStore store = store()) {
             long now = System.currentTimeMillis();
             UUID playerId = UUID.randomUUID();
             store.beginTransfer("transfer-one", "network", playerId, "lobby", "survival", now + 30_000, now).join();
@@ -280,8 +261,8 @@ class SqliteNetworkHubStoreTest {
         assertTrue(Files.size(backup) > 0);
     }
 
-    private SqliteNetworkHubStore store() {
-        SqliteNetworkHubStore store = new SqliteNetworkHubStore(temporaryDirectory.resolve(UUID.randomUUID() + ".db"));
+    private FileNetworkHubStore store() {
+        FileNetworkHubStore store = new FileNetworkHubStore(temporaryDirectory.resolve(UUID.randomUUID() + ".db"));
         store.open().join();
         return store;
     }

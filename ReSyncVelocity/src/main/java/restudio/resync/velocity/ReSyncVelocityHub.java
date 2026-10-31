@@ -73,8 +73,8 @@ import restudio.resync.network.NetworkVariableQuery;
 import restudio.resync.network.PlayerStateSnapshot;
 import restudio.resync.network.PlayerLease;
 import restudio.resync.network.PlayerTransfer;
-import restudio.resync.network.SqliteNetworkHubStore;
-import restudio.resync.network.SqliteNetworkHubStore.ExpiredTransfer;
+import restudio.resync.network.FileNetworkHubStore;
+import restudio.resync.network.FileNetworkHubStore.ExpiredTransfer;
 
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
@@ -123,7 +123,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
     private final VelocityNetworkConfig config;
     private final Logger logger;
     private final ProxyServer proxyServer;
-    private final SqliteNetworkHubStore store;
+    private final FileNetworkHubStore store;
     private final NetworkFrameCodec codec;
     private final VelocityRouteRegistry routes;
     private final NetworkEventDeliveryService events;
@@ -154,7 +154,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
         this.config = config;
         this.logger = logger;
         this.proxyServer = proxyServer;
-        this.store = new SqliteNetworkHubStore(config.databasePath());
+        this.store = new FileNetworkHubStore(config.databasePath());
         this.codec = new NetworkFrameCodec(config.maximumFrameBytes(), config.maximumPayloadBytes());
         this.enrollmentNodes = Map.copyOf(config.enrollmentNodes());
         this.nodeAccess = access(config.enrollmentNodes());

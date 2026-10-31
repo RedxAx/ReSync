@@ -2,7 +2,6 @@ package restudio.resync.server;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.migration.MigrationFence;
 import restudio.resync.migration.RebindablePersistenceParticipant;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
 import restudio.resync.storage.AssetPersistenceGate;
@@ -77,7 +76,7 @@ class ReSyncPersistenceSharedGateLifecycleTest {
     }
 
     private ReSyncPersistenceCoordinator coordinator(Path dataRoot) throws IOException {
-        return new ReSyncPersistenceCoordinator(dataRoot, temporary.resolve("coordination"), new MigrationFence());
+        return new ReSyncPersistenceCoordinator(dataRoot, false);
     }
 
     private ReSyncPersistenceTopology.Registration register(ReSyncPersistenceCoordinator coordinator, Path dataRoot,

@@ -2,7 +2,6 @@ package restudio.resync.flow.automation;
 
 import restudio.resync.migration.MigrationPaths;
 import restudio.resync.migration.RebindablePersistenceParticipant;
-import restudio.resync.migration.ResolvedPersistenceOwnership;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -11,7 +10,7 @@ import java.nio.file.Path;
 import java.util.Objects;
 import java.util.UUID;
 
-public final class AutomationTaskPersistenceParticipant implements RebindablePersistenceParticipant, ResolvedPersistenceOwnership {
+public final class AutomationTaskPersistenceParticipant implements RebindablePersistenceParticipant {
     public static final String OWNER = "resync.jobs.automation-tasks";
     public static final String DIRECTORY = "runtime";
     public static final String FILE_NAME = "automation-tasks.json";
@@ -63,7 +62,6 @@ public final class AutomationTaskPersistenceParticipant implements RebindablePer
         return ownsResolved(journal, candidate);
     }
 
-    @Override
     public boolean ownsResolved(Path file) {
         return ownsResolved(service.persistenceRoot(), file);
     }

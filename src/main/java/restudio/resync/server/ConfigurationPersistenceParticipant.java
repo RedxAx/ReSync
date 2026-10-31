@@ -1,9 +1,6 @@
 package restudio.resync.server;
 
 import restudio.resync.migration.MigrationPaths;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceOwnershipProvider;
 import restudio.resync.migration.RebindablePersistenceParticipant;
 import restudio.resync.storage.StorageSafety;
 
@@ -20,7 +17,7 @@ import java.util.Properties;
 import java.util.function.Consumer;
 
 public final class ConfigurationPersistenceParticipant
-    implements RebindablePersistenceParticipant, PersistenceOwnershipProvider {
+    implements RebindablePersistenceParticipant {
     public static final String OWNER = "resync.configuration";
     public static final String FILE_NAME = "config.properties";
 
@@ -64,10 +61,6 @@ public final class ConfigurationPersistenceParticipant
         return file;
     }
 
-    @Override
-    public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-        return PersistenceOwnershipIndex.builder(context).exactRoot().build();
-    }
 
     @Override
     public Path rebindScope() {

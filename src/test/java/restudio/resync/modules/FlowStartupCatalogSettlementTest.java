@@ -62,7 +62,7 @@ import restudio.resync.server.CoreCatalogEvolution;
 import restudio.resync.server.CoreGraphMutationValidator;
 import restudio.resync.server.FlowStorageCoreGraphResourceAuthority;
 import restudio.resync.server.ProtocolResourceAuthorizer;
-import restudio.resync.server.SqliteProtocolResourceMutationAuthority;
+import restudio.resync.server.FileProtocolResourceMutationAuthority;
 import restudio.resync.storage.AssetPersistenceGate;
 import restudio.resync.storage.AssetTransactionCoordinator;
 import restudio.resync.worldgen.registry.WorldGenFlowCatalogContribution;
@@ -101,7 +101,7 @@ class FlowStartupCatalogSettlementTest {
         Path copy = temporary.resolve("coordination");
         copyTree(snapshot, copy);
         Path root = copy.resolve(ACTIVE_ROOT);
-        assertTrue(Files.isRegularFile(root.resolve("runtime/resource-mutations.db")));
+        assertTrue(Files.isRegularFile(root.resolve("runtime/resource-mutations.json")));
         assertTrue(Files.isRegularFile(root.resolve("assets/.migrations/replacement-activation.record")));
         PersistentVariableStore variables = new PersistentVariableStore(root);
         try (AutoCloseable variableScope = variables::close;
@@ -138,7 +138,7 @@ class FlowStartupCatalogSettlementTest {
         String artifact = System.getenv("RESYNC_ACCEPTANCE_JAR");
         if (artifact != null && !artifact.isBlank()) {
             for (Class<?> type : List.of(FlowRuntimeModule.class, FlowModule.class, GlobalTriggers.class,
-                CompiledTriggerExecution.class, ServerCompiledPlanRepository.class, SqliteProtocolResourceMutationAuthority.class,
+                CompiledTriggerExecution.class, ServerCompiledPlanRepository.class, FileProtocolResourceMutationAuthority.class,
                 ExtensionRegistryActivation.class, ReSyncExtensionManager.class, NodeDefinitionRegistry.class)) {
                 assertEquals(Path.of(artifact).toRealPath(), Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath(),
                     "Startup acceptance must use the exact candidate class: " + type.getName());
@@ -226,9 +226,7 @@ class FlowStartupCatalogSettlementTest {
                 storage.setGraphChangeListener(change -> invoke(owner, "handleCoreGraphChange", change));
                 List<Long> publicationResidents = new ArrayList<>();
                 resources.addCoreMutationListener(transition -> publicationResidents.add((long) plans.cachedPlanCount()));
-                try (SqliteProtocolResourceMutationAuthority mutations = new SqliteProtocolResourceMutationAuthority(resources, SERVER,
-                    root.resolve("runtime/resource-mutations.db"), authority, ProtocolResourceAuthorizer.serverGranted(),
-                    AuthorityEpoch.fixed(1L), resources, null, SqliteProtocolResourceMutationAuthority.CatalogStartup.DEFERRED)) {
+                try (FileProtocolResourceMutationAuthority mutations = new FileProtocolResourceMutationAuthority(resources, SERVER, root.resolve("runtime/resource-mutations.json"), authority, ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), resources, FileProtocolResourceMutationAuthority.CatalogStartup.DEFERRED)) {
                     assertFalse(mutations.authoritativeCoreReads());
                     FlowRuntimeModule.settleCatalog(activation, module::activeCatalogRuntimeActivation,
                         expected -> mutations.settleCatalogBinding(target));

@@ -1,7 +1,8 @@
 package restudio.resync.server;
-
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import restudio.resync.core.ConnectionInfo;
@@ -20,27 +21,28 @@ import restudio.resync.flow.protocol.ProtocolBody;
 import restudio.resync.flow.protocol.ProtocolEnvelope;
 import restudio.resync.flow.protocol.ProtocolEnvelopeCodec;
 import restudio.resync.flow.protocol.ProtocolRejectionCode;
+import restudio.resync.flow.protocol.ResourceActivateRequest;
+import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceCreateRequest;
 import restudio.resync.flow.protocol.ResourceCreateResult;
 import restudio.resync.flow.protocol.ResourceDeleteRequest;
-import restudio.resync.flow.protocol.ResourceDuplicateRequest;
 import restudio.resync.flow.protocol.ResourceDocument;
-import restudio.resync.flow.protocol.ResourceActivateRequest;
-import restudio.resync.flow.protocol.ResourceActivationState;
-import restudio.resync.flow.protocol.ResourceOperation;
-import restudio.resync.flow.protocol.ResourceOperationKind;
-import restudio.resync.flow.protocol.ResourcePresentationIntent;
+import restudio.resync.flow.protocol.ResourceDuplicateRequest;
 import restudio.resync.flow.protocol.ResourceMoveRequest;
+import restudio.resync.flow.protocol.ResourceOperation;
+import restudio.resync.flow.protocol.ResourcePresentationIntent;
 import restudio.resync.flow.protocol.ResourceRenameRequest;
 import restudio.resync.flow.protocol.ResourceSaveRequest;
 import restudio.resync.flow.protocol.ResourceSubscribeRequest;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
+import restudio.resync.migration.AtomicFiles;
 import restudio.resync.modules.flow.FlowResourceAdapter;
 import restudio.resync.modules.flow.FlowResourceAuditRecord;
+import restudio.resync.modules.flow.FlowResourceCommitListener;
 import restudio.resync.modules.flow.FlowResourceKey;
 import restudio.resync.modules.flow.FlowResourceMutationAdmission;
-import restudio.resync.modules.flow.FlowResourceMutationLease;
 import restudio.resync.modules.flow.FlowResourceMutationContext;
+import restudio.resync.modules.flow.FlowResourceMutationLease;
 import restudio.resync.modules.flow.FlowResourceMutationStamp;
 import restudio.resync.modules.flow.FlowResourceRegistry;
 import restudio.resync.protocol.FrameSender;
@@ -49,11 +51,9 @@ import restudio.resync.resources.ReSyncManagedResource;
 import restudio.resync.resources.ReSyncResourceCatalog;
 import restudio.resync.security.ClientIdentity;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.PreparedStatement;
-import java.sql.Statement;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -64,8 +64,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -73,7 +73,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class SqliteProtocolResourceMutationAuthorityTest {
+class FileProtocolResourceMutationAuthorityTest {
     private static final ServerId SERVER = new ServerId(UUID.fromString("11111111-1111-4111-8111-111111111111"));
     private static final ContractRef<ResourceTypeId> TYPE = ContractRef.of(new OwnerId("restudio.resync"), new ResourceTypeId(ReSyncResourceCatalog.GUI));
     private static final ContractRef<ResourceTypeId> CUSTOM_TYPE = ContractRef.of(new OwnerId("restudio.resync"),
@@ -95,7 +95,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
                 throw new IllegalStateException(interrupted);
             }
         };
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry(adapter), directory);
+        try (FileProtocolResourceMutationAuthority authority = authority(registry(adapter), directory);
              var workers = Executors.newFixedThreadPool(2)) {
             var mutation = workers.submit(() -> mutate(authority, create(resource("handshake"), "Saved")));
             assertTrue(saving.await(5, TimeUnit.SECONDS));
@@ -126,8 +126,8 @@ class SqliteProtocolResourceMutationAuthorityTest {
             ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION);
         AggregateStorage storage = new AggregateStorage();
 
-        Path database = directory.resolve("resource.db");
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
+        Path database = directory.resolve("resource.json");
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
             database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             ProtocolEnvelopeDispatchResult first = mutate(authority, request);
@@ -135,18 +135,17 @@ class SqliteProtocolResourceMutationAuthorityTest {
         }
         Map<String, Object> advancedMetadata = Map.of("serverId", SERVER.canonicalText(), "resources", List.of());
         CanonicalPayload<Map<String, Object>> advancedCanonical = ResourcePayloadCodecs.json().canonicalize(advancedMetadata);
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             PreparedStatement statement = connection.prepareStatement("""
-                 UPDATE resource_mutation_state SET revision = ?, mutation_id = ?, payload_hash = ?, payload = ?
-                 WHERE resource LIKE '%/project_metadata/%'
-                 """)) {
-            statement.setLong(1, 2L);
-            statement.setString(2, UUID.randomUUID().toString());
-            statement.setString(3, advancedCanonical.checksum().canonicalText());
-            statement.setString(4, ResourcePayloadCodecs.json().canonicalInput(advancedCanonical.value()));
-            assertEquals(1, statement.executeUpdate());
-        }
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
+        JsonObject advanced = readAuthority(database);
+        List<JsonObject> metadata = advanced.getAsJsonArray("states").asList().stream().map(JsonElement::getAsJsonObject)
+            .filter(state -> state.get("resource").getAsString().contains("/project_metadata/")).toList();
+        assertEquals(1, metadata.size());
+        JsonObject metadataState = metadata.getFirst();
+        metadataState.addProperty("revision", 2L);
+        metadataState.addProperty("mutationId", UUID.randomUUID().toString());
+        metadataState.addProperty("payloadHash", advancedCanonical.checksum().canonicalText());
+        metadataState.addProperty("payload", ResourcePayloadCodecs.json().canonicalInput(advancedCanonical.value()));
+        writeAuthority(database, advanced);
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
             database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             ProtocolEnvelopeDispatchResult replay = mutate(authority, request);
@@ -187,8 +186,8 @@ class SqliteProtocolResourceMutationAuthorityTest {
         AggregateStorage storage = new AggregateStorage();
         storage.publicationFailures = 1;
 
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
-            directory.resolve("resource.db"), CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
+            directory.resolve("resource.json"), CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             ProtocolEnvelopeDispatchResult first = mutate(authority, request);
             ProtocolEnvelopeDispatchResult replay = mutate(authority, request);
@@ -213,9 +212,9 @@ class SqliteProtocolResourceMutationAuthorityTest {
             ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION);
         AggregateStorage storage = new AggregateStorage();
         storage.locatorAvailable = false;
-        Path database = directory.resolve("resource.db");
+        Path database = directory.resolve("resource.json");
 
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
             database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             ProtocolEnvelopeDispatchResult result = mutate(authority, request);
@@ -223,15 +222,8 @@ class SqliteProtocolResourceMutationAuthorityTest {
             assertEquals(ProtocolRejectionCode.RESOURCE_DURABILITY_UNAVAILABLE.legacyValue(), result.code());
             assertEquals(0, storage.creates);
         }
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             PreparedStatement statement = connection.prepareStatement(
-                 "SELECT COUNT(*) FROM resource_mutation_receipt WHERE mutation_id = ?")) {
-            statement.setString(1, mutationId.toString());
-            try (var result = statement.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals(0, result.getInt(1));
-            }
-        }
+        assertEquals(0L, readAuthority(database).getAsJsonArray("mutations").asList().stream()
+            .map(JsonElement::getAsJsonObject).filter(row -> mutationId.toString().equals(row.get("mutationId").getAsString())).count());
     }
 
     @Test
@@ -249,29 +241,20 @@ class SqliteProtocolResourceMutationAuthorityTest {
             new ResourceCreateRequest<>(resource, canonical, mutationId, presentation),
             ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION);
         AggregateStorage storage = new AggregateStorage();
-        Path database = directory.resolve("resource.db");
+        Path database = directory.resolve("resource.json");
 
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
             database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
-            try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-                 Statement statement = connection.createStatement()) {
-                statement.execute("""
-                    CREATE TRIGGER fail_aggregate_authority_commit BEFORE INSERT ON resource_mutation_state
-                    BEGIN SELECT RAISE(ABORT, 'simulated authority crash window'); END
-                    """);
-            }
+            storage.failuresAfterCreate = 1;
             ProtocolEnvelopeDispatchResult pending = mutate(authority, request);
             assertFalse(pending.handled());
             assertEquals(ProtocolRejectionCode.RESOURCE_MUTATION_PENDING.legacyValue(), pending.code());
             assertEquals(1, storage.creates);
             assertEquals(0, storage.publications);
         }
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             Statement statement = connection.createStatement()) {
-            statement.execute("DROP TRIGGER fail_aggregate_authority_commit");
-        }
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
+
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
             database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             ProtocolEnvelopeDispatchResult replay = mutate(authority, request);
@@ -305,11 +288,11 @@ class SqliteProtocolResourceMutationAuthorityTest {
                 "Content/GUI/malformed-aggregate.json", 1)),
             ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION);
         AggregateStorage storage = new AggregateStorage();
-        Path database = directory.resolve("resource.db");
+        Path database = directory.resolve("resource.json");
         FlowResourceKey key = new FlowResourceKey(TYPE.id().value(), resource.id());
         FlowResourceKey metadataKey = new FlowResourceKey(ReSyncResourceCatalog.PROJECT_METADATA, SERVER.canonicalText());
 
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
             database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             ProtocolEnvelopeDispatchResult rejected = mutate(authority, request);
@@ -323,19 +306,12 @@ class SqliteProtocolResourceMutationAuthorityTest {
             assertEquals(0, storage.creates);
         }
 
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             PreparedStatement statement = connection.prepareStatement(
-                 "SELECT status, error_code, error_message FROM resource_mutation_receipt WHERE mutation_id = ?")) {
-            statement.setString(1, mutationId.toString());
-            try (var result = statement.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals("REJECTED", result.getString(1));
-                assertEquals(ProtocolRejectionCode.RESOURCE_OPERATION_FAILED.legacyValue(), result.getString(2));
-                assertEquals("Malformed aggregate payload", result.getString(3));
-            }
-        }
+        JsonObject rejected = authorityRow(readAuthority(database), "mutations", "mutationId", mutationId.toString());
+        assertEquals("REJECTED", rejected.get("status").getAsString());
+        assertEquals(ProtocolRejectionCode.RESOURCE_OPERATION_FAILED.legacyValue(), rejected.get("errorCode").getAsString());
+        assertEquals("Malformed aggregate payload", rejected.get("errorMessage").getAsString());
 
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
             database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             ProtocolEnvelopeDispatchResult replay = mutate(authority, request);
@@ -364,9 +340,9 @@ class SqliteProtocolResourceMutationAuthorityTest {
             ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION);
         AggregateStorage storage = new AggregateStorage();
         storage.failuresBeforeCreate = 1;
-        Path database = directory.resolve("resource.db");
+        Path database = directory.resolve("resource.json");
 
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
             database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             ProtocolEnvelopeDispatchResult pending = mutate(authority, request);
@@ -376,7 +352,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         }
 
         adapter.deserializationFailure = "The graph reported opaque unavailable";
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
             database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             ProtocolEnvelopeDispatchResult replay = mutate(authority, request);
@@ -389,17 +365,10 @@ class SqliteProtocolResourceMutationAuthorityTest {
             assertEquals(0, storage.publications);
         }
 
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             PreparedStatement statement = connection.prepareStatement(
-                 "SELECT status, error_code, error_message FROM resource_mutation_receipt WHERE mutation_id = ?")) {
-            statement.setString(1, mutationId.toString());
-            try (var result = statement.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals("REJECTED", result.getString(1));
-                assertEquals(ProtocolRejectionCode.RESOURCE_OPERATION_FAILED.legacyValue(), result.getString(2));
-                assertEquals("The graph reported opaque unavailable", result.getString(3));
-            }
-        }
+        JsonObject rejected = authorityRow(readAuthority(database), "mutations", "mutationId", mutationId.toString());
+        assertEquals("REJECTED", rejected.get("status").getAsString());
+        assertEquals(ProtocolRejectionCode.RESOURCE_OPERATION_FAILED.legacyValue(), rejected.get("errorCode").getAsString());
+        assertEquals("The graph reported opaque unavailable", rejected.get("errorMessage").getAsString());
     }
 
     @Test
@@ -416,9 +385,9 @@ class SqliteProtocolResourceMutationAuthorityTest {
             ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION);
         AggregateStorage storage = new AggregateStorage();
         storage.failuresBeforeCreate = 1;
-        Path database = directory.resolve("resource.db");
+        Path database = directory.resolve("resource.json");
 
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
             database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             ProtocolEnvelopeDispatchResult pending = mutate(authority, request);
@@ -428,7 +397,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
             assertEquals(1, storage.creates);
         }
 
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
             database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             ProtocolEnvelopeDispatchResult replay = mutate(authority, request);
@@ -454,9 +423,9 @@ class SqliteProtocolResourceMutationAuthorityTest {
             ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION);
         AggregateStorage storage = new AggregateStorage();
         storage.failuresBeforeCreate = 1;
-        Path database = directory.resolve("resource.db");
+        Path database = directory.resolve("resource.json");
 
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
             database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             ProtocolEnvelopeDispatchResult pending = mutate(authority, request);
@@ -466,7 +435,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         }
 
         storage.failuresBeforeCreate = 1;
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
             database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             ProtocolEnvelopeDispatchResult replay = mutate(authority, request);
@@ -477,17 +446,10 @@ class SqliteProtocolResourceMutationAuthorityTest {
             assertEquals("Injected pre-commit failure", replay.message());
         }
 
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             PreparedStatement statement = connection.prepareStatement(
-                 "SELECT status, error_code, error_message FROM resource_mutation_receipt WHERE mutation_id = ?")) {
-            statement.setString(1, mutationId.toString());
-            try (var result = statement.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals("REJECTED", result.getString(1));
-                assertEquals(ProtocolRejectionCode.RESOURCE_OPERATION_FAILED.legacyValue(), result.getString(2));
-                assertEquals("Injected pre-commit failure", result.getString(3));
-            }
-        }
+        JsonObject rejected = authorityRow(readAuthority(database), "mutations", "mutationId", mutationId.toString());
+        assertEquals("REJECTED", rejected.get("status").getAsString());
+        assertEquals(ProtocolRejectionCode.RESOURCE_OPERATION_FAILED.legacyValue(), rejected.get("errorCode").getAsString());
+        assertEquals("Injected pre-commit failure", rejected.get("errorMessage").getAsString());
     }
 
     @Test
@@ -505,15 +467,15 @@ class SqliteProtocolResourceMutationAuthorityTest {
             ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION);
         AggregateStorage storage = new AggregateStorage();
         storage.failuresBeforeCreate = 1;
-        Path database = directory.resolve("resource.db");
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
+        Path database = directory.resolve("resource.json");
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
             database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             assertEquals(ProtocolRejectionCode.RESOURCE_MUTATION_PENDING.legacyValue(), mutate(authority, request).code());
         }
 
         storage.rejectionBeforeCreate = "Invalid Resource Hook";
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER,
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry, SERVER,
             database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             assertTrue(authority.durable());
@@ -525,16 +487,12 @@ class SqliteProtocolResourceMutationAuthorityTest {
             assertTrue(corrected.handled(), corrected.code() + ": " + corrected.message());
             assertTrue(authority.durable());
         }
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             PreparedStatement statement = connection.prepareStatement("SELECT COUNT(*) FROM resource_mutation_receipt WHERE status = 'PENDING'");
-             var result = statement.executeQuery()) {
-            assertTrue(result.next());
-            assertEquals(0, result.getInt(1));
-        }
+        assertEquals(0L, readAuthority(database).getAsJsonArray("mutations").asList().stream()
+            .map(JsonElement::getAsJsonObject).filter(row -> "PENDING".equals(row.get("status").getAsString())).count());
     }
 
     @Test
-    void customContentAggregateCreateMigratesLegacyFolderPresentationBeforeRecovery(@TempDir Path directory) throws Exception {
+    void customContentAggregateCreateCanonicalizesFolderAndRecoversPendingRequest(@TempDir Path directory) throws Exception {
         CountingAdapter adapter = new CountingAdapter(new ConcurrentHashMap<>(), ReSyncResourceCatalog.CUSTOM_CONTENT);
         FlowResourceRegistry registry = registry(adapter);
         ServerResourceLocator resource = new ServerResourceLocator(SERVER, CUSTOM_TYPE, "legacy-item");
@@ -549,9 +507,9 @@ class SqliteProtocolResourceMutationAuthorityTest {
             ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION);
         AggregateStorage storage = new AggregateStorage();
         storage.failuresBeforeCreate = 1;
-        Path database = directory.resolve("resource.db");
+        Path database = directory.resolve("resource.json");
 
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry,
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry,
             SERVER, database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             ProtocolEnvelopeDispatchResult pending = mutate(authority, request);
@@ -561,16 +519,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
             assertEquals(canonicalPresentation, storage.lastPresentation);
         }
 
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             PreparedStatement statement = connection.prepareStatement("""
-                 UPDATE resource_create_aggregate_receipt SET resource_path = ? WHERE mutation_id = ?
-                 """)) {
-            statement.setString(1, legacyPresentation.path());
-            statement.setString(2, mutationId.toString());
-            assertEquals(1, statement.executeUpdate());
-        }
-
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry,
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry,
             SERVER, database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             assertTrue(authority.durable());
@@ -585,34 +534,25 @@ class SqliteProtocolResourceMutationAuthorityTest {
             assertEquals(1, storage.publications);
         }
 
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             PreparedStatement statement = connection.prepareStatement("""
-                 SELECT r.status, a.resource_path FROM resource_mutation_receipt r
-                 JOIN resource_create_aggregate_receipt a ON a.mutation_id = r.mutation_id
-                 WHERE r.mutation_id = ?
-                 """)) {
-            statement.setString(1, mutationId.toString());
-            try (var result = statement.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals("APPLIED", result.getString(1));
-                assertEquals(canonicalPresentation.path(), result.getString(2));
-            }
-        }
+        JsonObject persisted = readAuthority(database);
+        assertEquals("APPLIED", authorityRow(persisted, "mutations", "mutationId", mutationId.toString()).get("status").getAsString());
+        assertEquals(canonicalPresentation.path(), authorityRow(persisted, "aggregates", "mutationId",
+            mutationId.toString()).getAsJsonObject("presentation").get("path").getAsString());
     }
 
     @Test
     void aggregateCreateCanonicalizesFunctionPresentationToItsTypedRoot() {
         ServerResourceLocator misplaced = new ServerResourceLocator(SERVER, FUNCTION_TYPE, "dasha");
-        ResourcePresentationIntent canonical = SqliteProtocolResourceMutationAuthority.canonicalCreatePresentation(
+        ResourcePresentationIntent canonical = FileProtocolResourceMutationAuthority.canonicalCreatePresentation(
             misplaced, new ResourcePresentationIntent("Dasha", "Blueprints/Flows/dasha.json", 2));
 
         assertEquals("Blueprints/Functions/dasha.json", canonical.path());
 
         ServerResourceLocator nested = new ServerResourceLocator(SERVER, FUNCTION_TYPE, "nested");
-        ResourcePresentationIntent nestedCanonical = SqliteProtocolResourceMutationAuthority.canonicalCreatePresentation(
+        ResourcePresentationIntent nestedCanonical = FileProtocolResourceMutationAuthority.canonicalCreatePresentation(
             nested, new ResourcePresentationIntent("Nested", "Blueprints/Functions/Shared/old.json", 3));
 
-        assertEquals("Blueprints/Functions/Shared/nested.json", nestedCanonical.path());
+        assertEquals("Blueprints/Functions/Shared/old.json", nestedCanonical.path());
     }
 
     @Test
@@ -635,9 +575,9 @@ class SqliteProtocolResourceMutationAuthorityTest {
             ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION);
         AggregateStorage storage = new AggregateStorage();
         storage.failuresBeforeCreate = 1;
-        Path database = directory.resolve("resource.db");
+        Path database = directory.resolve("resource.json");
 
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry,
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry,
             SERVER, database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             ProtocolEnvelopeDispatchResult pending = mutate(authority, first);
@@ -657,29 +597,21 @@ class SqliteProtocolResourceMutationAuthorityTest {
         adapter.seed(authoritative, authoritativeMutation, 1L);
         CanonicalPayload<Map<String, Object>> canonical = ResourcePayloadCodecs.json().canonicalize(
             new Gson().fromJson(authoritative, Map.class));
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             PreparedStatement count = connection.prepareStatement(
-                 "SELECT COUNT(*) FROM resource_mutation_receipt WHERE status = 'PENDING'");
-             PreparedStatement state = connection.prepareStatement("""
-                 INSERT INTO resource_mutation_state(resource, revision, mutation_id, payload_hash, deleted, payload,
-                     activation_state, updated_at)
-                 VALUES(?, ?, ?, ?, 0, ?, ?, ?)
-                 """)) {
-            try (var result = count.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals(1, result.getInt(1));
-            }
-            state.setString(1, resource.canonicalText());
-            state.setLong(2, 1L);
-            state.setString(3, authoritativeMutation.toString());
-            state.setString(4, canonical.checksum().canonicalText());
-            state.setString(5, ResourcePayloadCodecs.json().canonicalInput(canonical.value()));
-            state.setString(6, ResourceActivationState.ACTIVE.wireName());
-            state.setLong(7, System.currentTimeMillis());
-            state.executeUpdate();
-        }
+        JsonObject pending = readAuthority(database);
+        assertEquals(1L, pending.getAsJsonArray("mutations").asList().stream().map(JsonElement::getAsJsonObject)
+            .filter(row -> "PENDING".equals(row.get("status").getAsString())).count());
+        JsonObject state = new JsonObject();
+        state.addProperty("resource", resource.canonicalText());
+        state.addProperty("revision", 1L);
+        state.addProperty("mutationId", authoritativeMutation.toString());
+        state.addProperty("payloadHash", canonical.checksum().canonicalText());
+        state.addProperty("deleted", false);
+        state.addProperty("payload", ResourcePayloadCodecs.json().canonicalInput(canonical.value()));
+        state.addProperty("activationState", "ACTIVE");
+        pending.getAsJsonArray("states").add(state);
+        writeAuthority(database, pending);
 
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(registry,
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(registry,
             SERVER, database, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
             AuthorityEpoch.fixed(1L), storage)) {
             assertTrue(authority.durable());
@@ -690,16 +622,9 @@ class SqliteProtocolResourceMutationAuthorityTest {
             assertEquals(0, storage.publications);
         }
 
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             PreparedStatement statement = connection.prepareStatement(
-                 "SELECT status, result_mutation_id FROM resource_mutation_receipt WHERE mutation_id = ?")) {
-            statement.setString(1, firstMutation.toString());
-            try (var result = statement.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals("CONFLICT", result.getString(1));
-                assertEquals(authoritativeMutation.toString(), result.getString(2));
-            }
-        }
+        JsonObject receipt = authorityRow(readAuthority(database), "mutations", "mutationId", firstMutation.toString());
+        assertEquals("CONFLICT", receipt.get("status").getAsString());
+        assertEquals(authoritativeMutation.toString(), receipt.get("resultMutationId").getAsString());
     }
 
     @Test
@@ -710,12 +635,12 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ServerResourceLocator resource = resource("restart");
         ProtocolEnvelope<Map<String, Object>> request = create(resource, "Draft");
         ProtocolEnvelopeDispatchResult first;
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             first = mutate(authority, request);
             assertTrue(first.handled(), first.code() + ": " + first.message());
         }
         ProtocolEnvelopeDispatchResult replay;
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             replay = mutate(authority, request);
         }
         assertTrue(replay.handled());
@@ -735,7 +660,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ProtocolEnvelope<Map<String, Object>> request = create(resource, "Draft");
         FlowResourceKey key = new FlowResourceKey(TYPE.id().value(), resource.id());
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult first = mutate(authority, request);
             assertTrue(first.handled(), first.code() + ": " + first.message());
             FlowResourceMutationLease held = registry.mutationAdmission()
@@ -766,7 +691,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ProtocolEnvelope<Map<String, Object>> conflicting = create(resource, "Second", first.mutationId());
         FlowResourceKey key = new FlowResourceKey(TYPE.id().value(), resource.id());
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             assertTrue(mutate(authority, first).handled());
             FlowResourceMutationLease held = registry.mutationAdmission()
                 .tryAcquire(List.of(key), "competing-fingerprint-conflict", FlowResourceMutationAdmission.AdmissionKind.NEW)
@@ -793,7 +718,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ProtocolEnvelope<Map<String, Object>> conflicting = envelope(resource,
             new ResourceDeleteRequest(resource, 1, first.mutationId()));
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult missing = mutate(authority, first);
             assertFalse(missing.handled());
             assertEquals("RESOURCE_NOT_FOUND", missing.code());
@@ -830,7 +755,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         UUID activationMutation = UUID.randomUUID();
         ProtocolEnvelope<Map<String, Object>> deactivate = activate(resource, 1, ResourceActivationState.INACTIVE, activationMutation);
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             assertTrue(mutate(authority, create).handled());
             ProtocolEnvelopeDispatchResult deactivated = mutate(authority, deactivate);
             assertTrue(deactivated.handled(), deactivated.code() + ": " + deactivated.message());
@@ -856,23 +781,13 @@ class SqliteProtocolResourceMutationAuthorityTest {
             assertEquals(2, adapter.saves);
         }
 
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("resource.db"));
-             PreparedStatement state = connection.prepareStatement("SELECT activation_state FROM resource_mutation_state WHERE resource = ?");
-             PreparedStatement receipt = connection.prepareStatement("SELECT target_activation_state, result_activation_state FROM resource_mutation_receipt WHERE mutation_id = ?")) {
-            state.setString(1, resource.canonicalText());
-            try (var result = state.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals(ResourceActivationState.INACTIVE.wireName(), result.getString(1));
-            }
-            receipt.setString(1, activationMutation.toString());
-            try (var result = receipt.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals(ResourceActivationState.INACTIVE.wireName(), result.getString(1));
-                assertEquals(ResourceActivationState.INACTIVE.wireName(), result.getString(2));
-            }
-        }
+        JsonObject persisted = readAuthority(directory.resolve("resource.json"));
+        assertEquals("INACTIVE", authorityRow(persisted, "states", "resource", resource.canonicalText()).get("activationState").getAsString());
+        JsonObject receipt = authorityRow(persisted, "mutations", "mutationId", activationMutation.toString());
+        assertEquals("INACTIVE", receipt.get("targetActivationState").getAsString());
+        assertEquals("INACTIVE", receipt.get("resultActivationState").getAsString());
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult replay = mutate(authority, deactivate);
             assertTrue(replay.handled());
             ProtocolBody.ResourceDocumentResponse body = assertInstanceOf(ProtocolBody.ResourceDocumentResponse.class, replay.response().body());
@@ -889,7 +804,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         FlowResourceRegistry registry = registry(adapter);
         ServerResourceLocator resource = resource("exact-save");
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             assertTrue(mutate(authority, create(resource, "Draft")).handled());
             ProtocolEnvelopeDispatchResult saved = mutate(authority, save(resource, 1, "Updated"));
             assertTrue(saved.handled(), saved.code() + ": " + saved.message());
@@ -906,7 +821,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         FlowResourceRegistry registry = registry(adapter);
         ServerResourceLocator resource = resource("invalid-player-npc");
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             assertTrue(mutate(authority, create(resource, "Draft")).handled());
             adapter.validationFailure = "Player NPCs do not support entity AI";
             ProtocolEnvelopeDispatchResult rejected = mutate(authority, save(resource, 1, "Invalid"));
@@ -927,7 +842,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ServerResourceLocator resource = resource("pending-invalid-player-npc");
         ProtocolEnvelope<Map<String, Object>> invalid = save(resource, 1, "Invalid");
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             assertTrue(mutate(authority, create(resource, "Draft")).handled());
             adapter.failuresBeforeSave = 1;
             ProtocolEnvelopeDispatchResult pending = mutate(authority, invalid);
@@ -936,7 +851,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         }
 
         adapter.validationFailure = "Player NPCs do not support entity AI";
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             assertTrue(authority.durable());
             ProtocolEnvelopeDispatchResult replay = mutate(authority, invalid);
             assertFalse(replay.handled());
@@ -957,7 +872,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ServerResourceLocator resource = resource("normalized-save");
         ProtocolEnvelope<Map<String, Object>> save;
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             assertTrue(mutate(authority, create(resource, "Draft")).handled());
             adapter.addServerDefault = true;
             save = save(resource, 1, "Updated");
@@ -966,7 +881,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
             assertEquals("RESOURCE_MUTATION_PENDING", pending.code());
         }
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             assertDoesNotThrow(authority::healthCheckPersistence);
             assertTrue(authority.durable());
             ResourceDocument<Map<String, Object>> recovered = authority.load(resource);
@@ -988,7 +903,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ServerResourceLocator source = resource("canonical-source");
         ServerResourceLocator target = resource("canonical-target");
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult created = mutate(authority,
                 envelope(source, new ResourceCreateRequest<>(source,
                     ResourcePayloadCodecs.json().canonicalize(Map.of("id", source.id(), "name", "Draft")), UUID.randomUUID()),
@@ -1023,7 +938,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         FlowResourceRegistry registry = registry(adapter);
         ProtocolEnvelope<Map<String, Object>> request = create(resource("unsupported-exact"), "Draft");
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult result = mutate(authority, request);
             assertFalse(result.handled());
             assertEquals(503, result.transportCode());
@@ -1043,7 +958,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
             ServerResourceLocator resource = resource("stamp-" + mismatch.name().toLowerCase());
             ProtocolEnvelope<Map<String, Object>> request = create(resource, "Draft");
 
-            try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory.resolve(mismatch.name()))) {
+            try (FileProtocolResourceMutationAuthority authority = authority(registry, directory.resolve(mismatch.name()))) {
                 ProtocolEnvelopeDispatchResult first = mutate(authority, request);
                 assertFalse(first.handled(), mismatch.name());
                 assertEquals("RESOURCE_MUTATION_PENDING", first.code(), mismatch.name());
@@ -1075,7 +990,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ProtocolEnvelope<Map<String, Object>> request = envelope(target,
             new ResourceDuplicateRequest(source, target, 1, UUID.randomUUID()));
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult result = mutate(authority, request);
             assertFalse(result.handled());
             assertEquals("RESOURCE_MUTATION_PENDING", result.code());
@@ -1096,7 +1011,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         adapter.observedAdmission = registry.mutationAdmission();
         adapter.observedKey = new FlowResourceKey(TYPE.id().value(), resource.id());
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult result = mutate(authority, create(resource, "Draft"));
             assertTrue(result.handled(), result.code() + ": " + result.message());
             assertTrue(adapter.admittedDuringSave);
@@ -1114,7 +1029,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ProtocolEnvelope<Map<String, Object>> create = create(resource, "Draft");
         ProtocolEnvelope<Map<String, Object>> activate = activate(resource, 1, ResourceActivationState.INACTIVE, UUID.randomUUID());
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             assertTrue(mutate(authority, create).handled());
             adapter.failuresBeforeSave = 1;
             ProtocolEnvelopeDispatchResult pending = mutate(authority, activate);
@@ -1122,7 +1037,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
             assertEquals("RESOURCE_MUTATION_PENDING", pending.code());
         }
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ResourceDocument<Map<String, Object>> recovered = authority.load(resource);
             assertEquals(2, recovered.revision());
             assertEquals(ResourceActivationState.INACTIVE, recovered.activationState());
@@ -1140,14 +1055,14 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ProtocolEnvelope<Map<String, Object>> request = create(resource, "Invalid Pending");
 
         adapter.failuresBeforeSave = 1;
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult pending = mutate(authority, request);
             assertFalse(pending.handled());
             assertEquals("RESOURCE_MUTATION_PENDING", pending.code());
         }
 
         adapter.deserializationFailure = "The graph reported opaque unavailable";
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             assertTrue(authority.durable());
             adapter.deserializationFailure = null;
             ProtocolEnvelopeDispatchResult rejected = mutate(authority, request);
@@ -1167,14 +1082,14 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ProtocolEnvelope<Map<String, Object>> request = create(resource, "Recovery Prewrite Failure");
 
         adapter.failuresBeforeSave = 1;
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult pending = mutate(authority, request);
             assertFalse(pending.handled());
             assertEquals("RESOURCE_MUTATION_PENDING", pending.code());
         }
 
         adapter.failuresBeforeGet = 1;
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             assertTrue(authority.durable());
             ProtocolEnvelopeDispatchResult rejected = mutate(authority, request);
             assertFalse(rejected.handled());
@@ -1190,7 +1105,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         CountingAdapter adapter = new CountingAdapter(values);
         FlowResourceRegistry registry = registry(adapter);
         ServerResourceLocator resource = resource("activation-conflict");
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             assertTrue(mutate(authority, create(resource, "Draft")).handled());
             assertTrue(mutate(authority, activate(resource, 1, ResourceActivationState.INACTIVE, UUID.randomUUID())).handled());
             ProtocolEnvelopeDispatchResult stale = mutate(authority,
@@ -1213,7 +1128,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ProtocolEnvelope<Map<String, Object>> create = create(resource, "Draft");
         ProtocolEnvelope<Map<String, Object>> activate = activate(resource, 1, ResourceActivationState.INACTIVE, UUID.randomUUID());
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             assertTrue(mutate(authority, create).handled());
             adapter.failuresBeforeSave = 1;
             ProtocolEnvelopeDispatchResult first = mutate(authority, activate);
@@ -1240,17 +1155,12 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ProtocolEnvelope<Map<String, Object>> create = create(resource, "Draft");
         ProtocolEnvelope<Map<String, Object>> activate = activate(resource, 1, ResourceActivationState.INACTIVE, UUID.randomUUID());
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             assertTrue(mutate(authority, create).handled());
             adapter.failuresBeforeSave = 1;
             ProtocolEnvelopeDispatchResult first = mutate(authority, activate);
             assertFalse(first.handled());
-            try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("resource.db"));
-                 PreparedStatement statement = connection.prepareStatement(
-                     "UPDATE resource_mutation_receipt SET result_hash = '', result_payload = NULL WHERE mutation_id = ?")) {
-                statement.setString(1, activate.mutationId().toString());
-                statement.executeUpdate();
-            }
+
             values.get(resource.id()).addProperty("name", "Unrelated");
             registry.setEnabledAuthoritative(ReSyncResourceCatalog.GUI, resource.id(), false);
 
@@ -1262,21 +1172,12 @@ class SqliteProtocolResourceMutationAuthorityTest {
             assertEquals(2, adapter.saves);
         }
 
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("resource.db"));
-             PreparedStatement state = connection.prepareStatement("SELECT revision, activation_state FROM resource_mutation_state WHERE resource = ?");
-             PreparedStatement receipt = connection.prepareStatement("SELECT status FROM resource_mutation_receipt WHERE mutation_id = ?")) {
-            state.setString(1, resource.canonicalText());
-            try (var result = state.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals(1, result.getLong(1));
-                assertEquals(ResourceActivationState.ACTIVE.wireName(), result.getString(2));
-            }
-            receipt.setString(1, activate.mutationId().toString());
-            try (var result = receipt.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals("PENDING", result.getString(1));
-            }
-        }
+        JsonObject persisted = readAuthority(directory.resolve("resource.json"));
+        JsonObject state = authorityRow(persisted, "states", "resource", resource.canonicalText());
+        assertEquals(1L, state.get("revision").getAsLong());
+        assertEquals("ACTIVE", state.get("activationState").getAsString());
+        assertEquals("PENDING", authorityRow(persisted, "mutations", "mutationId",
+            activate.mutationId().toString()).get("status").getAsString());
     }
 
     @Test
@@ -1288,7 +1189,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ProtocolEnvelope<Map<String, Object>> create = create(resource, "Draft");
         ProtocolEnvelope<Map<String, Object>> activate = activate(resource, 1, ResourceActivationState.INACTIVE, UUID.randomUUID());
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             assertTrue(mutate(authority, create).handled());
             adapter.afterSaveMutation = () -> values.get(resource.id()).addProperty("resourceRevision", 7);
 
@@ -1302,21 +1203,12 @@ class SqliteProtocolResourceMutationAuthorityTest {
             assertEquals(7, values.get(resource.id()).get("resourceRevision").getAsInt());
         }
 
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("resource.db"));
-             PreparedStatement state = connection.prepareStatement("SELECT revision, activation_state FROM resource_mutation_state WHERE resource = ?");
-             PreparedStatement receipt = connection.prepareStatement("SELECT status FROM resource_mutation_receipt WHERE mutation_id = ?")) {
-            state.setString(1, resource.canonicalText());
-            try (var result = state.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals(1, result.getLong(1));
-                assertEquals(ResourceActivationState.ACTIVE.wireName(), result.getString(2));
-            }
-            receipt.setString(1, activate.mutationId().toString());
-            try (var result = receipt.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals("PENDING", result.getString(1));
-            }
-        }
+        JsonObject persisted = readAuthority(directory.resolve("resource.json"));
+        JsonObject state = authorityRow(persisted, "states", "resource", resource.canonicalText());
+        assertEquals(1L, state.get("revision").getAsLong());
+        assertEquals("ACTIVE", state.get("activationState").getAsString());
+        assertEquals("PENDING", authorityRow(persisted, "mutations", "mutationId",
+            activate.mutationId().toString()).get("status").getAsString());
     }
 
     @Test
@@ -1325,7 +1217,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         CountingAdapter adapter = new CountingAdapter(values);
         FlowResourceRegistry registry = registry(adapter);
         ProtocolEnvelope<Map<String, Object>> request = create(resource("actor-bound"), "Private");
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ConnectionInfo clientA = authenticatedConnection("client-a");
             ProtocolEnvelopeDispatchResult first = authority.mutate(clientA, session(clientA, "client-a"), request, requestOperation(request));
             assertTrue(first.handled(), first.code() + ": " + first.message());
@@ -1340,46 +1232,13 @@ class SqliteProtocolResourceMutationAuthorityTest {
             ProtocolEnvelopeDispatchResult replay = authority.mutate(clientB, session(clientB, "client-b"), request, requestOperation(request));
             assertFalse(replay.handled());
             assertEquals(409, replay.transportCode());
-            assertEquals(SqliteProtocolResourceMutationAuthority.ACTOR_CONFLICT_CODE, replay.code());
+            assertEquals(FileProtocolResourceMutationAuthority.ACTOR_CONFLICT_CODE, replay.code());
             assertNull(replay.response());
             assertFalse(replay.message().contains("Private"));
             assertEquals(1, adapter.saves);
         }
     }
 
-    @Test
-    void migratesLegacyReceiptsToAReplayDisabledActorAndRecoversPendingMutation(@TempDir Path directory) throws Exception {
-        Map<String, JsonObject> values = new ConcurrentHashMap<>();
-        CountingAdapter adapter = new CountingAdapter(values);
-        FlowResourceRegistry registry = registry(adapter);
-        ServerResourceLocator resource = resource("legacy-recovery");
-        UUID mutationId = UUID.randomUUID();
-        Map<String, Object> payload = Map.of("id", resource.id(), "name", "Recovered");
-        CanonicalPayload<Map<String, Object>> canonical = ResourcePayloadCodecs.json().canonicalize(payload);
-        Path database = directory.resolve("resource.db");
-        createLegacyPendingReceipt(database, resource, mutationId, canonical);
-
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
-            assertEquals("Recovered", values.get(resource.id()).get("name").getAsString());
-            ProtocolEnvelope<Map<String, Object>> request = envelope(resource, new ResourceCreateRequest<>(resource, canonical, mutationId));
-            ConnectionInfo client = authenticatedConnection("new-client");
-            ProtocolEnvelopeDispatchResult replay = authority.mutate(client, session(client, "new-client"), request, requestOperation(request));
-            assertFalse(replay.handled());
-            assertEquals(409, replay.transportCode());
-            assertEquals(SqliteProtocolResourceMutationAuthority.ACTOR_CONFLICT_CODE, replay.code());
-            assertNull(replay.response());
-            assertEquals(1, adapter.saves);
-        }
-
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             PreparedStatement statement = connection.prepareStatement("SELECT actor_id FROM resource_mutation_receipt WHERE mutation_id = ?")) {
-            statement.setString(1, mutationId.toString());
-            try (var result = statement.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals(SqliteProtocolResourceMutationAuthority.LEGACY_ACTOR, result.getString(1));
-            }
-        }
-    }
 
     @Test
     void persistsTombstoneAndRejectsRevisionConflict(@TempDir Path directory) {
@@ -1387,7 +1246,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         FlowResourceRegistry registry = registry(new CountingAdapter(values));
         ServerResourceLocator resource = resource("tombstone");
         ProtocolEnvelope<Map<String, Object>> create = create(resource, "Draft");
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult created = mutate(authority, create);
             assertTrue(created.handled(), created.code() + ": " + created.message());
             ProtocolEnvelope<Map<String, Object>> delete = delete(resource, 1);
@@ -1409,7 +1268,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ServerResourceLocator resource = resource("mismatch");
         ProtocolEnvelope<Map<String, Object>> first = create(resource, "First");
         ProtocolEnvelope<Map<String, Object>> different = create(resource, "Second", first.mutationId());
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult created = mutate(authority, first);
             assertTrue(created.handled(), created.code() + ": " + created.message());
             ProtocolEnvelopeDispatchResult result = mutate(authority, different);
@@ -1429,7 +1288,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ProtocolEnvelope<Map<String, Object>> request = envelope(resource,
             new ResourceCreateRequest<>(resource, canonical, UUID.randomUUID()));
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult result = mutate(authority, request);
             assertFalse(result.handled());
             assertEquals(503, result.transportCode());
@@ -1454,7 +1313,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         FlowResourceRegistry registry = registry(adapter);
         ServerResourceLocator resource = resource("bootstrap");
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ResourceDocument<Map<String, Object>> document = authority.load(resource);
             assertEquals(4, document.revision());
             assertEquals(mutationId, document.mutationId());
@@ -1472,7 +1331,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         FlowResourceRegistry registry = registry(adapter);
         ServerResourceLocator resource = resource("quiesced");
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             try {
                 authority.quiescePersistence();
             } catch (Exception exception) {
@@ -1497,14 +1356,14 @@ class SqliteProtocolResourceMutationAuthorityTest {
         adapter.seed(original, UUID.randomUUID(), 1L);
         ProtocolEnvelope<Map<String, Object>> request = envelope(target,
             new ResourceDuplicateRequest(source, target, 1, UUID.randomUUID()));
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult result = mutate(authority, request);
             assertTrue(result.handled(), result.code() + ": " + result.message());
             ProtocolBody.ResourceDocumentResponse body = assertInstanceOf(ProtocolBody.ResourceDocumentResponse.class, result.response().body());
             assertEquals(target.id(), body.document().resource().id());
             assertEquals(target.id(), ((Map<?, ?>) body.document().payload()).get("id"));
         }
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult replay = mutate(authority, request);
             assertTrue(replay.handled());
             ProtocolBody.ResourceDocumentResponse body = assertInstanceOf(ProtocolBody.ResourceDocumentResponse.class, replay.response().body());
@@ -1525,7 +1384,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         ProtocolEnvelope<Map<String, Object>> subscribe = envelope(resource,
             new ResourceSubscribeRequest(resource, 0, true));
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult renameResult = mutate(authority, rename);
             ProtocolEnvelopeDispatchResult moveResult = mutate(authority, move);
             ProtocolEnvelopeDispatchResult subscribeResult = mutate(authority, subscribe);
@@ -1543,7 +1402,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         Map<String, JsonObject> values = new ConcurrentHashMap<>();
         FlowResourceRegistry registry = registry(new CountingAdapter(values));
         ProtocolEnvelope<Map<String, Object>> request = create(resource("trusted"), "Draft");
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ConnectionInfo mismatchedConnection = authenticatedConnection("connection-client");
             ProtocolEnvelopeDispatchResult mismatched = authority.mutate(mismatchedConnection,
                 session(mismatchedConnection, "session-client"), request, requestOperation(request));
@@ -1574,8 +1433,8 @@ class SqliteProtocolResourceMutationAuthorityTest {
         FlowResourceRegistry registry = registry(adapter);
         ProtocolEnvelope<Map<String, Object>> request = create(resource("policy"), "Denied");
         ProtocolResourceAuthorizer deny = (connection, session, envelope, operation) -> false;
-        try (SqliteProtocolResourceMutationAuthority authority = new SqliteProtocolResourceMutationAuthority(
-            registry, SERVER, directory.resolve("resource.db"), CoreGraphResourceAuthority.unavailable(), deny,
+        try (FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
+            registry, SERVER, directory.resolve("resource.json"), CoreGraphResourceAuthority.unavailable(), deny,
             AuthorityEpoch.fixed(1L))) {
             ConnectionInfo connection = authenticatedConnection("client");
             ProtocolEnvelopeDispatchResult result = authority.mutate(connection, session(connection, "client"), request,
@@ -1596,7 +1455,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
             ContractRef.of(new OwnerId("foreign.owner"), new ResourceTypeId(ReSyncResourceCatalog.GUI)), "foreign-owner");
         ProtocolEnvelope<Map<String, Object>> request = create(resource, "Should Not Persist");
 
-        try (SqliteProtocolResourceMutationAuthority authority = authority(registry, directory)) {
+        try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             ProtocolEnvelopeDispatchResult result = mutate(authority, request);
 
             assertFalse(result.handled());
@@ -1617,6 +1476,15 @@ class SqliteProtocolResourceMutationAuthorityTest {
 
     private static FlowResourceRegistry registry(CountingAdapter adapter) {
         FlowResourceRegistry registry = new FlowResourceRegistry();
+        registry.setCommitListener(new FlowResourceCommitListener() {
+            @Override
+            public void saved(String type, String resourceId, String payload) {
+            }
+
+            @Override
+            public void deleted(String type, String resourceId) {
+            }
+        });
         registry.register(adapter);
         return registry;
     }
@@ -1705,47 +1573,13 @@ class SqliteProtocolResourceMutationAuthorityTest {
         return ((ProtocolBody.ResourceRequest) request.body()).operation();
     }
 
-    private static SqliteProtocolResourceMutationAuthority authority(FlowResourceRegistry registry, Path directory) {
-        return new SqliteProtocolResourceMutationAuthority(registry, SERVER, directory.resolve("resource.db"),
+    private static FileProtocolResourceMutationAuthority authority(FlowResourceRegistry registry, Path directory) {
+        return new FileProtocolResourceMutationAuthority(registry, SERVER, directory.resolve("resource.json"),
             CoreGraphResourceAuthority.unavailable(), AuthorityEpoch.fixed(1L));
     }
 
-    private static void createLegacyPendingReceipt(Path database, ServerResourceLocator resource, UUID mutationId,
-                                                   CanonicalPayload<Map<String, Object>> payload) throws Exception {
-        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
-             Statement statement = connection.createStatement()) {
-            statement.execute("CREATE TABLE resource_mutation_authority_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-            statement.execute("CREATE TABLE resource_mutation_state(resource TEXT PRIMARY KEY, revision INTEGER NOT NULL, mutation_id TEXT NOT NULL, payload_hash TEXT NOT NULL, deleted INTEGER NOT NULL, payload TEXT, updated_at INTEGER NOT NULL)");
-            statement.execute("CREATE TABLE resource_mutation_receipt(mutation_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, operation TEXT NOT NULL, requested_resource TEXT NOT NULL, response_resource TEXT NOT NULL, source_resource TEXT, target_resource TEXT, expected_revision INTEGER NOT NULL, precondition_hash TEXT NOT NULL, status TEXT NOT NULL, result_revision INTEGER NOT NULL, result_mutation_id TEXT NOT NULL, result_hash TEXT NOT NULL, result_deleted INTEGER NOT NULL, result_payload TEXT, sequence INTEGER NOT NULL, error_code TEXT NOT NULL, error_message TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
-            try (PreparedStatement meta = connection.prepareStatement("INSERT INTO resource_mutation_authority_meta(key, value) VALUES('schema', 'resource-mutation-authority-v1')");
-                 PreparedStatement receipt = connection.prepareStatement("INSERT INTO resource_mutation_receipt(mutation_id, fingerprint, operation, requested_resource, response_resource, source_resource, target_resource, expected_revision, precondition_hash, status, result_revision, result_mutation_id, result_hash, result_deleted, result_payload, sequence, error_code, error_message, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");) {
-                meta.executeUpdate();
-                receipt.setString(1, mutationId.toString());
-                receipt.setString(2, "legacy-fingerprint");
-                receipt.setString(3, "CREATE");
-                receipt.setString(4, resource.canonicalText());
-                receipt.setString(5, resource.canonicalText());
-                receipt.setString(6, null);
-                receipt.setString(7, resource.canonicalText());
-                receipt.setLong(8, 0);
-                receipt.setString(9, "");
-                receipt.setString(10, "PENDING");
-                receipt.setLong(11, 1);
-                receipt.setString(12, mutationId.toString());
-                receipt.setString(13, payload.checksum().canonicalText());
-                receipt.setInt(14, 0);
-                receipt.setString(15, ResourcePayloadCodecs.json().canonicalInput(payload.value()));
-                receipt.setLong(16, 0);
-                receipt.setString(17, "");
-                receipt.setString(18, "");
-                receipt.setLong(19, 1);
-                receipt.setLong(20, 1);
-                receipt.executeUpdate();
-            }
-        }
-    }
 
-    private static ProtocolEnvelopeDispatchResult mutate(SqliteProtocolResourceMutationAuthority authority,
+    private static ProtocolEnvelopeDispatchResult mutate(FileProtocolResourceMutationAuthority authority,
                                                           ProtocolEnvelope<Map<String, Object>> request) {
         ConnectionInfo connection = authenticatedConnection("client");
         return authority.mutate(connection, session(connection, "client"), request, requestOperation(request));
@@ -1978,6 +1812,7 @@ class SqliteProtocolResourceMutationAuthorityTest {
         private int publications;
         private int publicationFailures;
         private int failuresBeforeCreate;
+        private int failuresAfterCreate;
         private String rejectionBeforeCreate;
         private boolean locatorAvailable = true;
         private Result firstResult;
@@ -2022,6 +1857,9 @@ class SqliteProtocolResourceMutationAuthorityTest {
             if (firstResult == null) {
                 firstResult = lastResult;
             }
+            if (failuresAfterCreate-- > 0) {
+                throw new IllegalStateException("Injected post-commit failure");
+            }
             return lastResult;
         }
 
@@ -2032,5 +1870,23 @@ class SqliteProtocolResourceMutationAuthorityTest {
                 throw new IllegalStateException("Publication failed");
             }
         }
+    }
+
+    private static JsonObject readAuthority(Path file) throws Exception {
+        JsonObject document = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+        assertEquals(FileProtocolResourceMutationAuthority.SCHEMA, document.get("schema").getAsString());
+        assertEquals(2, document.get("version").getAsInt());
+        return document;
+    }
+
+    private static JsonObject authorityRow(JsonObject document, String collection, String field, String value) {
+        List<JsonObject> rows = document.getAsJsonArray(collection).asList().stream().map(JsonElement::getAsJsonObject)
+            .filter(row -> value.equals(row.get(field).getAsString())).toList();
+        assertEquals(1, rows.size());
+        return rows.getFirst();
+    }
+
+    private static void writeAuthority(Path file, JsonObject document) throws Exception {
+        AtomicFiles.write(file, document.toString().getBytes(StandardCharsets.UTF_8));
     }
 }

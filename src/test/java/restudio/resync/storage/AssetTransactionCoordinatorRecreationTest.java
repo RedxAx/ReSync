@@ -26,7 +26,7 @@ class AssetTransactionCoordinatorRecreationTest {
     Path tempDir;
 
     @Test
-    void deletedAssetCanRebindItsPathAndReplayThroughFullJournalValidation() throws Exception {
+    void deletedAssetCanRebindItsPathAndReplayAfterReopen() throws Exception {
         Path root = tempDir.resolve("replay");
         AssetTransactionCoordinator.TransactionRequest recreate;
         AssetTransactionCoordinator.Deleted deleted;
@@ -39,9 +39,7 @@ class AssetTransactionCoordinatorRecreationTest {
             assertEquals("second", Files.readString(root.resolve(RECREATED)));
             assertTrue(coordinator.transact(recreate).replay());
         }
-        Files.delete(root.resolve(".asset-coordinator/history-checkpoint.json"));
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(root, GSON)) {
-            assertTrue(coordinator.validationMetrics().managerJournalReads() > 0L);
             assertEquals(root.resolve(RECREATED), coordinator.read(snapshot -> snapshot.path(KEY).orElseThrow()));
             long revision = coordinator.read(snapshot -> snapshot.state(KEY).orElseThrow().revision());
             assertEquals(deleted.revision() + 1L, revision);

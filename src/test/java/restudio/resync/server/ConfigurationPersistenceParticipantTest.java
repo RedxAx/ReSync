@@ -2,7 +2,6 @@ package restudio.resync.server;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.migration.PersistenceOwnershipContext;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -161,17 +160,6 @@ class ConfigurationPersistenceParticipantTest {
 
         assertThrows(IOException.class, () -> participant.replacePropertiesAndFlush(properties("enabled", "false")));
         assertEquals("true", participant.properties().getProperty("enabled"));
-    }
-
-    @Test
-    void ownershipIndexClaimsOnlyTheConfigurationFile() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("ownership"));
-        ConfigurationPersistenceParticipant participant = new ConfigurationPersistenceParticipant(dataRoot);
-        var index = participant.ownershipIndex(new PersistenceOwnershipContext(dataRoot, participant.root()));
-
-        assertTrue(index.owns(ConfigurationPersistenceParticipant.FILE_NAME));
-        assertFalse(index.owns(ConfigurationPersistenceParticipant.FILE_NAME + ".tmp"));
-        assertFalse(index.owns(ConfigurationPersistenceParticipant.FILE_NAME + "/nested"));
     }
 
     private Properties properties(String key, String value) {

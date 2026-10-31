@@ -10,12 +10,15 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
 public final class MigrationPaths {
+    private static final ThreadLocal<ResidentScope> RESIDENT_SCOPE = new ThreadLocal<>();
+
     private MigrationPaths() {
     }
 
@@ -127,8 +130,18 @@ public final class MigrationPaths {
         }
     }
 
+    public static ResidentScope residentScope() {
+        ResidentScope scope = new ResidentScope(RESIDENT_SCOPE.get());
+        RESIDENT_SCOPE.set(scope);
+        return scope;
+    }
+
     public static void requireNoSymlinkTree(Path root) throws IOException {
         Path normalizedRoot = requireDirectory(root, "root");
+        ResidentScope scope = RESIDENT_SCOPE.get();
+        if (scope != null && !scope.trees.add(normalizedRoot)) {
+            return;
+        }
         Files.walkFileTree(normalizedRoot, Set.of(), Integer.MAX_VALUE, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes) throws IOException {
@@ -198,15 +211,22 @@ public final class MigrationPaths {
 
     private static void requireNoSymlinkAncestors(Path path, PathAttributeReader reader) throws IOException {
         Path absolute = path.toAbsolutePath().normalize();
+        ResidentScope scope = RESIDENT_SCOPE.get();
         Path current = absolute.getRoot();
         for (Path part : absolute) {
             current = current == null ? part : current.resolve(part);
+            if (scope != null && scope.directories.contains(current)) {
+                continue;
+            }
             BasicFileAttributes attributes = requireAttributes(current, "Path Ancestor", reader);
             if (attributes.isSymbolicLink()) {
                 throw new MigrationException("Symbolic Link Ancestor Is Not Allowed: " + current);
             }
             if (!attributes.isDirectory()) {
                 throw new MigrationException("Path Ancestor Is Not A Directory: " + current);
+            }
+            if (scope != null) {
+                scope.directories.add(current);
             }
         }
     }
@@ -249,11 +269,19 @@ public final class MigrationPaths {
 
     private static boolean hasSymlinkAncestor(Path path) {
         Path absolute = path.toAbsolutePath().normalize();
+        ResidentScope scope = RESIDENT_SCOPE.get();
         Path current = absolute.getRoot();
         for (Path part : absolute) {
             current = current == null ? part : current.resolve(part);
+            boolean ancestor = !current.equals(absolute);
+            if (scope != null && ancestor && scope.directories.contains(current)) {
+                continue;
+            }
             if (Files.isSymbolicLink(current)) {
                 return true;
+            }
+            if (scope != null && ancestor) {
+                scope.directories.add(current);
             }
         }
         return false;
@@ -264,6 +292,25 @@ public final class MigrationPaths {
             throw new IllegalArgumentException(field + " Is Required");
         }
         return path.toAbsolutePath().normalize();
+    }
+
+    public static final class ResidentScope implements AutoCloseable {
+        private final ResidentScope previous;
+        private final Set<Path> directories = new HashSet<>();
+        private final Set<Path> trees = new HashSet<>();
+
+        private ResidentScope(ResidentScope previous) {
+            this.previous = previous;
+        }
+
+        @Override
+        public void close() {
+            if (previous == null) {
+                RESIDENT_SCOPE.remove();
+            } else {
+                RESIDENT_SCOPE.set(previous);
+            }
+        }
     }
 
     @FunctionalInterface

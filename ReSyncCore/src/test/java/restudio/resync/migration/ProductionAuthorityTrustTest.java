@@ -13,9 +13,7 @@ import java.security.Signature;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -52,17 +50,6 @@ class ProductionAuthorityTrustTest {
 
         assertFalse(forged.verifySignature(fixture.context()));
         assertFalse(forged.verifySignature(fixture.root(), fixture.trustedAuthority()));
-    }
-
-    @Test
-    void unsignedActivationBindingFailsClosed() throws Exception {
-        Path root = Files.createDirectory(temporary.resolve("unsigned"));
-        MigrationPlan plan = new MigrationPlan("snapshot", "a".repeat(64), 1, 2, "b".repeat(64), List.of());
-        StagedMigration staged = new StagedMigration(root, Optional.empty(), plan.planHash(), "c".repeat(64));
-        ActivationMarkerWriter.Binding binding = new ActivationMarkerWriter.Binding(
-            "d".repeat(64), "e".repeat(64), 1, "f".repeat(64), 1);
-
-        assertThrows(MigrationException.class, () -> ActivationMarkerWriter.replacementRoot(binding).write(plan, staged));
     }
 
     @Test

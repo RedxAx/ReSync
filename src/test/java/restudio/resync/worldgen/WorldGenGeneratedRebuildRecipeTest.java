@@ -37,7 +37,7 @@ class WorldGenGeneratedRebuildRecipeTest {
         WorldGenGeneratedRebuildRecipe.Entry entry = new WorldGenGeneratedRebuildRecipe.Entry("project-a", entryRecipe);
         WorldGenGeneratedRebuildRecipe recipe = WorldGenGeneratedRebuildRecipe.capture(List.of(entry));
         Path assets = temporary.resolve("assets");
-        Path file = assets.resolve(".durability").resolve(WorldGenGeneratedOutputRebuilder.RECIPE_FILE);
+        Path file = assets.resolve(WorldGenGeneratedOutputRebuilder.RECIPE_FILE);
 
         try (AssetTransactionCoordinator coordinator = coordinator(assets)) {
             materialize(coordinator, recipe);
@@ -57,7 +57,7 @@ class WorldGenGeneratedRebuildRecipeTest {
         WorldGenGeneratedRebuildRecipe recipe = WorldGenGeneratedRebuildRecipe.capture(List.of(
             new WorldGenGeneratedRebuildRecipe.Entry("project-b", entryRecipe)));
         Path assets = temporary.resolve("assets");
-        Path file = assets.resolve(".durability").resolve(WorldGenGeneratedOutputRebuilder.RECIPE_FILE);
+        Path file = assets.resolve(WorldGenGeneratedOutputRebuilder.RECIPE_FILE);
 
         try (AssetTransactionCoordinator coordinator = coordinator(assets)) {
             materialize(coordinator, recipe);
@@ -65,7 +65,7 @@ class WorldGenGeneratedRebuildRecipeTest {
                 "selfHash=" + "0".repeat(64)));
             byte[] tampered = Files.readAllBytes(file);
 
-            assertThrows(IOException.class, coordinator::healthCheck);
+            assertThrows(IOException.class, () -> WorldGenGeneratedRebuildRecipe.read(file));
             assertArrayEquals(tampered, Files.readAllBytes(file));
         }
     }
@@ -75,12 +75,12 @@ class WorldGenGeneratedRebuildRecipeTest {
         WorldGenGeneratedRebuildRecipe recipe = WorldGenGeneratedRebuildRecipe.capture(List.of(
             new WorldGenGeneratedRebuildRecipe.Entry("project-c", recipe("c", 13L))));
         Path assets = temporary.resolve("assets");
-        Path file = assets.resolve(".durability").resolve(WorldGenGeneratedOutputRebuilder.RECIPE_FILE);
+        Path file = assets.resolve(WorldGenGeneratedOutputRebuilder.RECIPE_FILE);
         try (AssetTransactionCoordinator coordinator = coordinator(assets)) {
             materialize(coordinator, recipe);
             Files.delete(file);
 
-            assertThrows(IOException.class, coordinator::healthCheck);
+            assertThrows(IOException.class, () -> WorldGenGeneratedRebuildRecipe.read(file));
             assertFalse(Files.exists(file));
         }
     }
@@ -89,7 +89,7 @@ class WorldGenGeneratedRebuildRecipeTest {
     void malformedUntrackedRecipeIsPreservedAndRejected() throws Exception {
         WorldGenGeneratedRebuildRecipe recipe = WorldGenGeneratedRebuildRecipe.capture(List.of());
         Path assets = temporary.resolve("assets");
-        Path file = assets.resolve(".durability").resolve(WorldGenGeneratedOutputRebuilder.RECIPE_FILE);
+        Path file = assets.resolve(WorldGenGeneratedOutputRebuilder.RECIPE_FILE);
 
         try (AssetTransactionCoordinator coordinator = coordinator(assets)) {
             Files.createDirectories(file.getParent());
@@ -138,7 +138,7 @@ class WorldGenGeneratedRebuildRecipeTest {
     void nonRegularUntrackedRecipeIsRejectedWithoutReplacement() throws Exception {
         WorldGenGeneratedRebuildRecipe recipe = WorldGenGeneratedRebuildRecipe.capture(List.of());
         Path assets = temporary.resolve("assets");
-        Path file = assets.resolve(".durability").resolve(WorldGenGeneratedOutputRebuilder.RECIPE_FILE);
+        Path file = assets.resolve(WorldGenGeneratedOutputRebuilder.RECIPE_FILE);
 
         try (AssetTransactionCoordinator coordinator = coordinator(assets)) {
             Files.createDirectories(file);
@@ -155,7 +155,7 @@ class WorldGenGeneratedRebuildRecipeTest {
     private void materialize(AssetTransactionCoordinator coordinator, WorldGenGeneratedRebuildRecipe recipe)
         throws IOException {
         Snapshot snapshot = coordinator.read(current -> current);
-        Path path = coordinator.canonicalRoot().resolve(".durability").resolve(WorldGenGeneratedOutputRebuilder.RECIPE_FILE);
+        Path path = coordinator.canonicalRoot().resolve(WorldGenGeneratedOutputRebuilder.RECIPE_FILE);
         coordinator.transact(new TransactionRequest(UUID.randomUUID(), snapshot.project(), List.of(
             AssetDelta.write(WorldGenGeneratedRebuildRecipe.ASSET_KEY, path, Missing.INSTANCE, recipe.encodedBytes())), List.of()));
     }

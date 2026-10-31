@@ -2,7 +2,6 @@ package restudio.resync.storage;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -42,31 +41,14 @@ class AssetTransactionCoordinatorMutationHistoryTest {
     }
 
     @Test
-    void alteredProjectSnapshotCannotBeReadAsCommittedHistory() throws Exception {
-        Path root = directory.resolve("tampered-assets");
-        UUID mutation = UUID.randomUUID();
-        try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(root, new Gson())) {
-            setTitle(coordinator, mutation, "First");
-            Path binding = root.resolve(".asset-coordinator/bindings/" + mutation + ".json");
-            JsonObject document = JsonParser.parseString(Files.readString(binding)).getAsJsonObject();
-            document.getAsJsonObject("projectAfter").addProperty("title", "Changed");
-            Files.writeString(binding, document.toString());
-            assertThrows(IOException.class, () -> coordinator.mutation(mutation));
-        }
-    }
-
-    @Test
     void unchangedFormattedProjectDoesNotInvalidateExistingMutationHistory() throws Exception {
         Path root = directory.resolve("formatted-assets");
         Files.createDirectories(root);
         String project = "{\n  \"title\": \"Existing\"\n}\n";
         Files.writeString(root.resolve("project.json"), project);
         UUID mutation = UUID.randomUUID();
-        AssetTransactionCoordinator.AdoptionInventory inventory = new AssetTransactionCoordinator.AdoptionInventory(
-            "replacement-manifest-v1", project, List.of(), List.of());
-        AssetTransactionCoordinator.AdoptionBinding binding = new AssetTransactionCoordinator.AdoptionBinding(
-            StorageSafety.sha256("artifact"), StorageSafety.sha256("manifest"));
-        try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.openOrAdopt(root, new Gson(), inventory, binding)) {
+
+        try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(root, new Gson())) {
             AssetTransactionCoordinator.TransactionResult result = coordinator.transact(new AssetTransactionCoordinator.TransactionRequest(
                 mutation, coordinator.read(AssetTransactionCoordinator.Snapshot::project),
                 List.of(AssetTransactionCoordinator.AssetDelta.write(new AssetTransactionCoordinator.AssetKey("test", "one"),

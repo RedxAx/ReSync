@@ -6,7 +6,6 @@ import org.junit.jupiter.api.io.TempDir;
 import restudio.resync.flow.FlowStorage;
 import restudio.resync.migration.MigrationActivationMarker;
 import restudio.resync.storage.AssetTransactionCoordinator;
-import restudio.resync.storage.StorageSafety;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,7 +13,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
-import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -79,11 +77,8 @@ class LegacyRuntimeActivationGateTest {
         Path assets = temporary.resolve("assets");
         Path marker = LegacyRuntimeActivationGate.markerPath(temporary);
         byte[] markerBytes = Files.readAllBytes(marker);
-        AssetTransactionCoordinator.AdoptionEvidence evidence = new AssetTransactionCoordinator.AdoptionEvidence(
-            assets.relativize(marker).toString().replace('\\', '/'), StorageSafety.sha256(markerBytes), markerBytes.length);
-        AssetTransactionCoordinator.AdoptionInventory adoption = new AssetTransactionCoordinator.AdoptionInventory(
-            "legacy-runtime-activation-gate-test", "{}", List.of(), List.of(), List.of(evidence));
-        try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.adoptExisting(assets, new Gson(), adoption)) {
+
+        try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(assets, new Gson())) {
             FlowStorage storage = new FlowStorage(temporary.toFile(), LegacyRuntimeActivationGate.runtime(temporary), coordinator);
 
             assertFalse(storage.allowsLegacyMigration());

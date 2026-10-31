@@ -1,8 +1,5 @@
 package restudio.resync.flow.catalog;
 
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceOwnershipProvider;
 import restudio.resync.migration.PersistenceParticipantClassification;
 import restudio.resync.migration.RebindablePersistenceParticipant;
 import restudio.resync.migration.ScopedPersistenceParticipant;
@@ -13,7 +10,7 @@ import java.nio.file.Path;
 import java.util.Objects;
 
 public final class CatalogStartupIndexPersistenceParticipant
-    implements RebindablePersistenceParticipant, PersistenceOwnershipProvider {
+    implements RebindablePersistenceParticipant {
     public static final String OWNER = "resync.catalog-startup-index";
     private final ScopedPersistenceParticipant delegate;
 
@@ -67,10 +64,6 @@ public final class CatalogStartupIndexPersistenceParticipant
         return delegate.rebindScope();
     }
 
-    @Override
-    public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-        return PersistenceOwnershipIndex.builder(context).subtreeRoot().build();
-    }
 
     @Override
     public void flush() throws IOException {

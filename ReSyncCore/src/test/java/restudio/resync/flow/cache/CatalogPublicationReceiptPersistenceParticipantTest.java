@@ -6,12 +6,6 @@ import restudio.resync.contract.canonical.CanonicalHash;
 import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ServerId;
-import restudio.resync.migration.MigrationFence;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.ReSyncPersistenceCoordinator;
-import restudio.resync.migration.Snapshot;
-import restudio.resync.migration.SnapshotMetadata;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -61,23 +55,6 @@ class CatalogPublicationReceiptPersistenceParticipantTest {
         store.healthCheck();
         assertThrows(IllegalArgumentException.class,
             () -> new CatalogPublicationReceiptStore(root, root.resolve("other-receipts.json")));
-    }
-
-    @Test
-    void ownershipIndexMatchesExactReceiptOwnership() throws Exception {
-        Path root = Files.createDirectory(temporary.resolve("ownership"));
-        Path file = root.resolve(CatalogPublicationReceiptStore.FILE_NAME);
-        CatalogPublicationReceiptStore store = new CatalogPublicationReceiptStore(root, file);
-        PersistenceOwnershipContext context = new PersistenceOwnershipContext(root, store.root());
-        PersistenceOwnershipIndex index = store.ownershipIndex(context);
-        Path rejected = root.resolve("other-receipts.json");
-
-        assertTrue(store.owns(file));
-        assertTrue(index.owns(context.relativeToSource(file)));
-        assertFalse(store.owns(root));
-        assertFalse(index.owns(context.relativeToSource(root.resolve("other-receipts.json"))));
-        assertFalse(store.owns(rejected));
-        assertFalse(index.owns(context.relativeToSource(rejected)));
     }
 
     @Test
@@ -301,24 +278,4 @@ class CatalogPublicationReceiptPersistenceParticipantTest {
         return JsonValue.fromJava(base).canonicalBytes();
     }
 
-    @Test
-    void snapshotCopiesTheReceiptFileAndShutdownClosesAdmission() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("snapshot-data"));
-        CatalogPublicationReceiptStore store = new CatalogPublicationReceiptStore(dataRoot,
-            dataRoot.resolve(CatalogPublicationReceiptStore.FILE_NAME));
-        store.recordDispatch("session", OWNER, PUBLICATION);
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot,
-            temporary.resolve("coordination"), new MigrationFence());
-        coordinator.register(store);
-        coordinator.seal();
-
-        Snapshot snapshot = coordinator.createSnapshot(temporary.resolve("staging"), SnapshotMetadata.preflight());
-
-        assertTrue(snapshot.verified());
-        assertArrayEquals(Files.readAllBytes(store.root()),
-            Files.readAllBytes(snapshot.root().resolve(CatalogPublicationReceiptStore.FILE_NAME)));
-        coordinator.close();
-        assertTrue(store.isClosed());
-        assertThrows(IllegalStateException.class, () -> store.remove("session", OWNER));
-    }
 }

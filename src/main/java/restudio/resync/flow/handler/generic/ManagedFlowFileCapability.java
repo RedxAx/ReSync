@@ -8,11 +8,8 @@ import restudio.resync.migration.ManagedFlowFileStoreContract;
 
 public interface ManagedFlowFileCapability extends AutoCloseable {
     String ROOT_DIRECTORY = ManagedFlowFileStoreContract.ROOT_DIRECTORY;
-    String DATABASE_FILE = ManagedFlowFileStoreContract.DATABASE_FILE;
 
     Path root();
-
-    Path databaseFile();
 
     Path persistenceRoot();
 
@@ -83,24 +80,17 @@ public interface ManagedFlowFileCapability extends AutoCloseable {
 
     final class Unavailable implements ManagedFlowFileCapability {
         private final Path persistenceRoot;
-        private final Path databaseFile;
         private final String message;
 
         private Unavailable(Path trustedDataRoot, Throwable cause) {
             Path dataRoot = trustedDataRoot.toAbsolutePath().normalize();
             this.persistenceRoot = dataRoot.resolve(ROOT_DIRECTORY).normalize();
-            this.databaseFile = persistenceRoot.resolve(DATABASE_FILE).normalize();
-            this.message = "Managed flow-file storage is unavailable";
+            this.message = "Managed flow-file storage is unavailable" + (cause == null || cause.getMessage() == null ? "" : ": " + cause.getMessage());
         }
 
         @Override
         public Path root() {
             return persistenceRoot;
-        }
-
-        @Override
-        public Path databaseFile() {
-            return databaseFile;
         }
 
         @Override
@@ -110,8 +100,7 @@ public interface ManagedFlowFileCapability extends AutoCloseable {
 
         @Override
         public List<Path> persistenceFiles() {
-            return List.of(databaseFile, databaseFile.resolveSibling(DATABASE_FILE + "-wal"),
-                databaseFile.resolveSibling(DATABASE_FILE + "-shm"), databaseFile.resolveSibling(DATABASE_FILE + "-journal"));
+            return List.of(persistenceRoot);
         }
 
         @Override

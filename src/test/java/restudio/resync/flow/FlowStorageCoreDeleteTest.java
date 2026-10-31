@@ -166,7 +166,7 @@ class FlowStorageCoreDeleteTest {
         Path asset = assets.resolve("Blueprints/Flows").resolve(id + ".json");
         Path project = assets.resolve("project.json");
         Path tombstoneFile = assets.resolve(".tombstones/flow").resolve(id + ".json");
-        byte[] priorState = Files.readAllBytes(assets.resolve(".asset-coordinator/state.json"));
+        byte[] priorState = Files.readAllBytes(assets.resolve(".store/state.json"));
         byte[] priorProject = Files.readAllBytes(project);
         byte[] priorAsset = Files.readAllBytes(asset);
         CoreGraphStorageBoundary.CoreGraphTombstone persisted = first.deleteCoreGraph("flow", id,
@@ -176,7 +176,7 @@ class FlowStorageCoreDeleteTest {
         journalObject.addProperty("state", "PREPARED");
         coordinator.close();
         Files.writeString(journal, journalObject.toString());
-        Files.write(assets.resolve(".asset-coordinator/state.json"), priorState);
+        Files.write(assets.resolve(".store/state.json"), priorState);
         Files.write(project, priorProject);
         Files.write(asset, priorAsset);
         Files.deleteIfExists(tombstoneFile);

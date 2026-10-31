@@ -6,7 +6,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockbukkit.mockbukkit.MockBukkit;
 import org.bukkit.plugin.java.JavaPlugin;
-import restudio.resync.migration.PersistenceOwnershipContext;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -198,19 +197,6 @@ class LuckPermsOperationPersistenceParticipantTest {
         } finally {
             restarted.close();
         }
-    }
-
-    @Test
-    void ownershipIndexClaimsOnlyTheLuckPermsJournal() throws Exception {
-        Path dataRoot = plugin.getDataFolder().toPath();
-        LuckPermsManagementService service = new LuckPermsManagementService(plugin);
-        LuckPermsOperationPersistenceParticipant participant = new LuckPermsOperationPersistenceParticipant(dataRoot, service);
-        var index = participant.ownershipIndex(new PersistenceOwnershipContext(dataRoot, participant.root()));
-
-        assertTrue(index.owns("runtime/luckperms-operations.json"));
-        assertFalse(index.owns("runtime/luckperms-operations.json.tmp"));
-        assertFalse(index.owns("runtime/luckperms-operations.json/nested"));
-        service.close();
     }
 
     private Exception assertRejectedCandidatePreservesReceipts(Path candidateRoot) throws Exception {

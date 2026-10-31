@@ -12,7 +12,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockbukkit.mockbukkit.MockBukkit;
 import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
-import restudio.resync.migration.PersistenceOwnershipContext;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -263,20 +262,6 @@ class NpcServiceTest {
         assertTrue(runtime.isActive("guide"));
         runtime.failDespawn = false;
         participant.resume();
-        service.shutdown();
-    }
-
-    @Test
-    void playerNpcOwnershipIndexClaimsOnlyThePersistenceFile() throws Exception {
-        TestNpcService service = service(playerNpcDefinition(), new TestPlayerNpcRuntime(), new RecordingDispatcher());
-        PlayerNpcPersistenceParticipant participant = new PlayerNpcPersistenceParticipant(
-            plugin.getDataFolder().toPath(), service);
-        var index = participant.ownershipIndex(new PersistenceOwnershipContext(
-            plugin.getDataFolder().toPath(), participant.root()));
-
-        assertTrue(index.owns("runtime/player-npcs.json"));
-        assertFalse(index.owns("runtime/player-npcs.json.tmp"));
-        assertFalse(index.owns("runtime/player-npcs.json/nested"));
         service.shutdown();
     }
 

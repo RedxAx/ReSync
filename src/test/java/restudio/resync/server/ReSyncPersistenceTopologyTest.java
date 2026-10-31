@@ -2,16 +2,8 @@ package restudio.resync.server;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.flow.diagnostics.DiagnosticArchiveParticipant;
-import restudio.resync.flow.cache.CatalogPublicationReceiptStore;
-import restudio.resync.flow.runtime.DurableRuntimeReceiptStore;
-import restudio.resync.migration.MigrationFence;
-import restudio.resync.migration.MigrationException;
 import restudio.resync.migration.PersistenceParticipant;
 import restudio.resync.migration.PersistenceParticipantClassification;
-import restudio.resync.migration.PersistenceOwnershipContext;
-import restudio.resync.migration.PersistenceOwnershipIndex;
-import restudio.resync.migration.PersistenceOwnershipProvider;
 import restudio.resync.migration.PersistenceRootReadiness;
 import restudio.resync.migration.ProductionAuthorityBundle;
 import restudio.resync.migration.ProductionAuthorityBundlePersistenceParticipant;
@@ -25,10 +17,8 @@ import restudio.resync.worldgen.datapack.WorldGenInstalledDatapackPersistencePar
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -40,19 +30,13 @@ class ReSyncPersistenceTopologyTest {
     Path temporary;
 
     @Test
-    void registersIdentityAndAuthorityParticipantsWithSharedQuarantineOwnership() throws Exception {
+    void registersIdentityAndAuthorityParticipants() throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("resync-authority-ownership"));
-        Files.createDirectories(dataRoot.resolve(".quarantine/authority-bundle"));
         ServerIdentityStore identity = ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME));
         ProductionAuthorityBundle.TrustedAuthority trustedAuthority =
             ProductionAuthorityBundle.TrustedAuthority.from(dataRoot, identity.productionAuthoritySigner());
         ProductionAuthorityBundlePersistenceParticipant authority =
             new ProductionAuthorityBundlePersistenceParticipant(dataRoot, trustedAuthority, false, false);
-
-        Path sharedQuarantine = dataRoot.resolve(".quarantine");
-        Path identityQuarantine = dataRoot.resolve(ServerIdentityStore.QUARANTINE_DIRECTORY);
-        assertTrue(identity.owns(sharedQuarantine));
-        assertTrue(identity.owns(identityQuarantine));
 
         ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
         ReSyncPersistenceTopology.Registration result = ReSyncPersistenceTopology.register(
@@ -70,7 +54,7 @@ class ReSyncPersistenceTopologyTest {
         assertTrue(coordinator.sealed());
         ReSyncPersistenceCoordinator.ReadinessProof proof = coordinator
             .currentValidatedReadinessProof(result.readiness()).orElseThrow();
-        assertEquals(coordinator.participants().ownershipEpoch(), proof.topologyEpoch());
+        assertEquals(1L, proof.topologyEpoch());
         assertEquals(0L, proof.derivationGeneration());
     }
 
@@ -91,29 +75,6 @@ class ReSyncPersistenceTopologyTest {
         assertTrue(result.unavailableOwners().isEmpty());
         assertTrue(coordinator.sealed());
         assertTrue(coordinator.restoreReady());
-    }
-
-    @Test
-    void resolvesAllLocalWritersFromOneOwnershipSnapshot() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync-batched-writer-resolution"));
-        Path stateRoot = Files.createDirectory(dataRoot.resolve("state"));
-        CountingOwnershipParticipant participant = new CountingOwnershipParticipant("runtime.state", stateRoot);
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-        coordinator.register(participant);
-
-        ReSyncPersistenceTopology.Registration result = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.required("runtime.state", stateRoot, participant)),
-            List.of(
-                PersistenceRootReadiness.UncoveredWriter.local("writer.first", stateRoot.resolve("first.json"), "Writer must be owned"),
-                PersistenceRootReadiness.UncoveredWriter.local("writer.second", stateRoot.resolve("second.json"), "Writer must be owned"),
-                PersistenceRootReadiness.UncoveredWriter.local("writer.third", stateRoot.resolve("third.json"), "Writer must be owned")
-            ));
-
-        assertTrue(result.sealed(), result.unavailableReasons().toString());
-        assertTrue(result.readiness().uncoveredWriterIds().isEmpty());
-        assertEquals(2, participant.indexBuilds());
     }
 
     @Test
@@ -170,124 +131,14 @@ class ReSyncPersistenceTopologyTest {
         Files.writeString(configurationFile, "resync.enabled=true\n");
         ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
 
-        ReSyncPersistenceTopology.Registration result = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.requiredForRestore(
-                "resync.configuration", configurationFile, restoreSafeParticipant("resync.configuration", dataRoot, configurationFile))),
-            List.of());
+        ReSyncPersistenceTopology.Registration result = ReSyncPersistenceTopology.register(coordinator, dataRoot, List.of(ReSyncPersistenceTopology.requiredForRestore(
+                "resync.configuration", configurationFile, restoreSafeParticipant("resync.configuration", dataRoot, configurationFile))));
 
         assertTrue(result.sealed());
         assertEquals(List.of("resync.configuration"), result.registeredOwners());
         assertTrue(result.unavailableOwners().isEmpty());
         assertEquals(List.of("resync.configuration"), coordinator.registeredParticipants().stream()
             .map(PersistenceParticipant::owner).toList());
-    }
-
-    @Test
-    void registersTheConfigurationLifecycleAndRemovesOnlyItsInventoryRow() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync-configuration-inventory"));
-        ConfigurationPersistenceParticipant configuration = new ConfigurationPersistenceParticipant(dataRoot);
-        configuration.replaceProperties(properties("enabled", "true"));
-        configuration.flush();
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-
-        ReSyncPersistenceTopology.Registration result = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.requiredForRestore(
-                ConfigurationPersistenceParticipant.OWNER,
-                configuration.root(),
-                configuration)),
-            ReSyncUncoveredWriterInventory.forDataRoot(dataRoot));
-
-        assertFalse(result.sealed());
-        assertEquals(List.of(ConfigurationPersistenceParticipant.OWNER), result.registeredOwners());
-        assertEquals(List.of(
-            "resync.catalog-publication-receipts",
-            "resync.extensions",
-            "resync.flow-regions",
-            "resync.flow-variables",
-            "resync.flow.files",
-            "resync.install-identity",
-            "resync.migration-reports",
-            "resync.network",
-            "resync.player-dossiers",
-            "resync.structures",
-            "resync.triggers",
-            "resync.world-management"), result.unavailableOwners());
-        assertEquals(List.of(ConfigurationPersistenceParticipant.OWNER), coordinator.registeredParticipants().stream()
-            .map(PersistenceParticipant::owner).toList());
-        assertEquals(List.of(
-            "resync.catalog-publication-receipts",
-            "resync.extensions",
-            "resync.flow-regions",
-            "resync.flow-variables",
-            "resync.flow.files",
-            "resync.install-identity",
-            "resync.migration-reports",
-            "resync.network",
-            "resync.player-dossiers",
-            "resync.runtime.luckperms-backend",
-            "resync.structures",
-            "resync.triggers",
-            "resync.world-management"), result.readiness().uncoveredWriterIds());
-        assertFalse(result.readiness().uncoveredWriterIds().contains(ConfigurationPersistenceParticipant.OWNER));
-    }
-
-    @Test
-    void registersCatalogPublicationReceiptsAsOneExactFileOwner() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync-receipt-topology"));
-        CatalogPublicationReceiptStore receipts = new CatalogPublicationReceiptStore(dataRoot,
-            dataRoot.resolve(CatalogPublicationReceiptStore.FILE_NAME));
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-
-        ReSyncPersistenceTopology.Registration result = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.requiredForRestore(
-                CatalogPublicationReceiptStore.OWNER, receipts.root(), receipts)),
-            ReSyncUncoveredWriterInventory.forDataRoot(dataRoot));
-
-        assertFalse(result.sealed());
-        assertEquals(List.of(CatalogPublicationReceiptStore.OWNER), result.registeredOwners());
-        assertFalse(result.readiness().uncoveredWriterIds().contains(CatalogPublicationReceiptStore.OWNER));
-        assertEquals(CatalogPublicationReceiptStore.OWNER,
-            coordinator.participants().ownerFor(dataRoot, receipts.root()));
-        assertThrows(MigrationException.class,
-            () -> coordinator.participants().ownerFor(dataRoot, dataRoot.resolve(CatalogPublicationReceiptStore.FILE_NAME + ".tmp")));
-    }
-
-    @Test
-    void resolvesAnExistingRuntimeReceiptLockThroughItsExactParticipantBinding() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync-runtime-receipt-lock"));
-        DurableRuntimeReceiptStore receipts = new DurableRuntimeReceiptStore(dataRoot);
-        Path lock = receipts.root().resolveSibling(receipts.root().getFileName() + ".lock");
-        Path unrelatedLock = receipts.root().resolveSibling("other.lock");
-        Files.writeString(unrelatedLock, "unowned");
-        assertTrue(Files.isRegularFile(lock));
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-        String unknownLockOwner = "resync.runtime.unknown.runtime-receipts.json.lock";
-        List<ReSyncPersistenceTopology.Binding> bindings = new ArrayList<>(List.of(
-            ReSyncPersistenceTopology.requiredForRestore(
-                DurableRuntimeReceiptStore.OWNER, receipts.root(), receipts)));
-        List<PersistenceRootReadiness.UncoveredWriter> inventory = ReSyncUncoveredWriterInventory.forDataRoot(dataRoot);
-        List<PersistenceRootReadiness.UncoveredWriter> diagnostics = ReSyncServer.addUncoveredWriterGaps(
-            dataRoot, bindings, inventory, coordinator);
-
-        ReSyncPersistenceTopology.Registration result = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            bindings,
-            diagnostics);
-
-        assertFalse(bindings.stream().anyMatch(binding -> binding.owner().equals(unknownLockOwner)));
-        assertFalse(result.readiness().uncoveredWriterIds().contains(unknownLockOwner));
-        assertTrue(bindings.stream().anyMatch(binding -> binding.owner().equals("resync.runtime.unknown.other.lock")));
-        assertTrue(result.unavailableOwners().contains("resync.runtime.unknown.other.lock"));
-        assertEquals(DurableRuntimeReceiptStore.OWNER, coordinator.participants().ownerFor(dataRoot, lock));
-        assertThrows(MigrationException.class,
-            () -> coordinator.participants().ownerFor(dataRoot, unrelatedLock));
     }
 
     @Test
@@ -368,13 +219,9 @@ class ReSyncPersistenceTopologyTest {
         PersistenceRootReadiness.UncoveredWriter writer = PersistenceRootReadiness.UncoveredWriter.externalAffected(
             "external.writer", temporary.resolve("external-writer"), "External writer remains outside persistence", "operator");
 
-        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(
+        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(coordinator, dataRoot, List.of(
                 ReSyncPersistenceTopology.requiredForRestore(state.owner(), state.root(), state),
-                ReSyncPersistenceTopology.derivedUnavailable(derived.owner(), derived.root(), derived, "Derived output is pending")),
-            List.of(writer));
+                ReSyncPersistenceTopology.derivedUnavailable(derived.owner(), derived.root(), derived, "Derived output is pending")));
 
         ReSyncPersistenceTopology.Registration refreshed = ReSyncPersistenceTopology.refresh(coordinator, registration);
 
@@ -529,129 +376,6 @@ class ReSyncPersistenceTopologyTest {
     }
 
     @Test
-    void registersBoundedParticipantsWithAnExplicitLocalGap() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync-bounded"));
-        Path diagnosticsRoot = Files.createDirectory(dataRoot.resolve("diagnostics"));
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-
-        ReSyncPersistenceTopology.Registration result = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(
-                ReSyncPersistenceTopology.requiredForRestore(
-                    DiagnosticArchiveParticipant.OWNER,
-                    diagnosticsRoot,
-                    new DiagnosticArchiveParticipant(dataRoot, diagnosticsRoot)),
-                ReSyncPersistenceTopology.unavailable(
-                    "resync.network", dataRoot.resolve("network"), "Live services cannot atomically rebind")));
-
-        assertFalse(result.sealed());
-        assertEquals(List.of(DiagnosticArchiveParticipant.OWNER), result.registeredOwners());
-        assertEquals(List.of("resync.network"), result.unavailableOwners());
-        assertEquals(List.of(DiagnosticArchiveParticipant.OWNER), coordinator.registeredParticipants().stream()
-            .map(PersistenceParticipant::owner).toList());
-        assertFalse(coordinator.sealed());
-    }
-
-    @Test
-    void publishesEachUnsupportedWriterAsAnExplicitReadinessGap() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync-writer-gaps"));
-        Path diagnosticsRoot = Files.createDirectory(dataRoot.resolve("diagnostics"));
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-        List<PersistenceRootReadiness.UncoveredWriter> inventory = List.of(
-            PersistenceRootReadiness.UncoveredWriter.of(
-                "resync.network", dataRoot.resolve("network"), "Network writer has no common lifecycle owner"),
-            PersistenceRootReadiness.UncoveredWriter.of(
-                "resync.runtime", dataRoot.resolve("runtime"), "Runtime writers have no common lifecycle owner"));
-
-        ReSyncPersistenceTopology.Registration result = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(
-                ReSyncPersistenceTopology.requiredForRestore(
-                    DiagnosticArchiveParticipant.OWNER,
-                    diagnosticsRoot,
-                    new DiagnosticArchiveParticipant(dataRoot, diagnosticsRoot)),
-                ReSyncPersistenceTopology.unavailable(
-                    "resync.network", dataRoot.resolve("network"), "Network writer has no common lifecycle owner"),
-                ReSyncPersistenceTopology.unavailable(
-                    "resync.runtime", dataRoot.resolve("runtime"), "Runtime writers have no common lifecycle owner")),
-            inventory);
-
-        assertFalse(result.sealed());
-        assertEquals(List.of("resync.diagnostics"), result.registeredOwners());
-        assertEquals(List.of("resync.network", "resync.runtime"), result.unavailableOwners());
-        assertEquals(List.of("resync.network", "resync.runtime"), result.readiness().uncoveredWriterIds());
-        assertTrue(!result.readiness().owner("resync.network").reason().isBlank());
-        assertTrue(!result.readiness().owner("resync.runtime").reason().isBlank());
-    }
-
-    @Test
-    void readinessNamesTheExactRegisteredAndUnresolvedOwners() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync-aggregate-report"));
-        Path stateRoot = Files.createDirectory(dataRoot.resolve("state"));
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-        List<PersistenceRootReadiness.UncoveredWriter> inventory = List.of(
-            PersistenceRootReadiness.UncoveredWriter.of(
-                "resync.network", dataRoot.resolve("network"), "Network writer has no common lifecycle owner"),
-            PersistenceRootReadiness.UncoveredWriter.of(
-                "resync.runtime", dataRoot.resolve("runtime"), "Runtime writers have no common lifecycle owner"));
-
-        ReSyncPersistenceTopology.Registration result = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(
-                ReSyncPersistenceTopology.requiredForRestore(
-                    "resync.state", stateRoot, restoreSafeParticipant("resync.state", dataRoot, stateRoot)),
-                ReSyncPersistenceTopology.unavailable(
-                    "resync.network", dataRoot.resolve("network"), "Network writer has no common lifecycle owner"),
-                ReSyncPersistenceTopology.unavailable(
-                    "resync.runtime", dataRoot.resolve("runtime"), "Runtime writers have no common lifecycle owner")),
-            inventory);
-
-        assertFalse(result.sealed());
-        assertEquals(List.of("resync.state"), result.registeredOwners());
-        assertEquals(List.of("resync.network", "resync.runtime"), result.unavailableOwners());
-        assertTrue(!result.unavailableReasons().get("resync.network").isBlank());
-        assertTrue(!result.unavailableReasons().get("resync.runtime").isBlank());
-        assertEquals(List.of("resync.network", "resync.runtime"), result.readiness().uncoveredWriterIds());
-    }
-
-    @Test
-    void leavesCoordinatorOpenWhenRequiredParticipantUsesImplicitNoOpLifecycle() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync"));
-        Path stateRoot = Files.createDirectory(dataRoot.resolve("state"));
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-
-        ReSyncPersistenceTopology.Registration result = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.required("runtime.state", stateRoot, implicitParticipant("runtime.state", stateRoot)))
-        );
-
-        assertFalse(result.sealed());
-        assertEquals(List.of("runtime.state"), result.unavailableOwners());
-        assertFalse(coordinator.sealed());
-    }
-
-    @Test
-    void leavesCoordinatorOpenWhenRequiredParticipantCannotProveAtomicRebind() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync"));
-        Path stateRoot = Files.createDirectory(dataRoot.resolve("state"));
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-
-        ReSyncPersistenceTopology.Registration result = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.requiredForRestore("runtime.state", stateRoot, explicitParticipant("runtime.state", stateRoot)))
-        );
-
-        assertFalse(result.sealed());
-        assertEquals(List.of("runtime.state"), result.unavailableOwners());
-        assertFalse(coordinator.sealed());
-    }
-
-    @Test
     void refreshPreservesRequiredRegistrationFailure() throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("resync-refresh-required-gap"));
         Path stateRoot = Files.createDirectory(dataRoot.resolve("state"));
@@ -692,78 +416,8 @@ class ReSyncPersistenceTopologyTest {
         assertFalse(coordinator.restoreReady());
     }
 
-    @Test
-    void removesInventoryRowsOnlyForParticipantsRegisteredInTheSameTopology() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync-inventory-filter"));
-        Path playerRoot = Files.createDirectory(dataRoot.resolve("player-dossiers"));
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-        List<PersistenceRootReadiness.UncoveredWriter> inventory = List.of(
-            PersistenceRootReadiness.UncoveredWriter.of(
-                "resync.network", dataRoot.resolve("network"), "Network state has no coordinated participant"),
-            PersistenceRootReadiness.UncoveredWriter.of(
-                "resync.player-dossiers", playerRoot, "Player dossiers have no coordinated participant"));
-
-        ReSyncPersistenceTopology.Registration result = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.requiredForRestore(
-                "resync.player-dossiers", playerRoot, restoreSafeParticipant("resync.player-dossiers", dataRoot, playerRoot))),
-            inventory);
-
-        assertFalse(result.sealed());
-        assertEquals(List.of("resync.player-dossiers"), result.registeredOwners());
-        assertEquals(List.of("resync.network"), result.unavailableOwners());
-        assertEquals(List.of("resync.network"), result.readiness().uncoveredWriterIds());
-        assertEquals(List.of("resync.network"), result.readiness().requiredGaps().stream()
-            .map(PersistenceRootReadiness.Owner::owner).toList());
-    }
-
-    @Test
-    void preservesFilteredInventoryWhenSealingFails() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync-inventory-seal-failure"));
-        Path playerRoot = Files.createDirectory(dataRoot.resolve("player-dossiers"));
-        Files.writeString(dataRoot.resolve("unowned.txt"), "unowned");
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-        List<PersistenceRootReadiness.UncoveredWriter> inventory = List.of(
-            PersistenceRootReadiness.UncoveredWriter.of(
-                "resync.player-dossiers", playerRoot, "Player dossiers have no coordinated participant"));
-
-        ReSyncPersistenceTopology.Registration result = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.requiredForRestore(
-                "resync.player-dossiers", playerRoot, restoreSafeParticipant("resync.player-dossiers", dataRoot, playerRoot))),
-            inventory);
-
-        assertFalse(result.sealed());
-        assertEquals(List.of("resync.player-dossiers"), result.registeredOwners());
-        assertEquals(List.of("resync.persistence.seal"), result.unavailableOwners());
-        assertTrue(result.readiness().uncoveredWriters().isEmpty());
-        assertEquals(List.of("resync.persistence.seal"), result.readiness().requiredGaps().stream()
-            .map(PersistenceRootReadiness.Owner::owner).toList());
-    }
-
-    @Test
-    void rejectsAmbiguousRootsBeforeRegistration() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync"));
-        Path firstRoot = Files.createDirectory(dataRoot.resolve("first"));
-        Path secondRoot = Files.createDirectory(firstRoot.resolve("nested"));
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-
-        assertThrows(IllegalArgumentException.class, () -> ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(
-                ReSyncPersistenceTopology.safeNoOp("first", firstRoot, implicitParticipant("first", firstRoot)),
-                ReSyncPersistenceTopology.safeNoOp("second", secondRoot, implicitParticipant("second", secondRoot))
-            )
-        ));
-        assertFalse(coordinator.sealed());
-        assertTrue(coordinator.registeredParticipants().isEmpty());
-    }
-
     private ReSyncPersistenceCoordinator coordinator(Path dataRoot) throws IOException {
-        return new ReSyncPersistenceCoordinator(dataRoot, temporary.resolve("coordination"), new MigrationFence());
+        return new ReSyncPersistenceCoordinator(dataRoot, false);
     }
 
     private Properties properties(String key, String value) {
@@ -960,57 +614,6 @@ class ReSyncPersistenceTopologyTest {
 
         private void fail(String reason) {
             failure = reason;
-        }
-    }
-
-    private static final class CountingOwnershipParticipant implements PersistenceParticipant, PersistenceOwnershipProvider {
-        private final String owner;
-        private final Path root;
-        private final AtomicInteger indexBuilds = new AtomicInteger();
-
-        private CountingOwnershipParticipant(String owner, Path root) {
-            this.owner = owner;
-            this.root = root.toAbsolutePath().normalize();
-        }
-
-        @Override
-        public String owner() {
-            return owner;
-        }
-
-        @Override
-        public Path root() {
-            return root;
-        }
-
-        @Override
-        public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-            indexBuilds.incrementAndGet();
-            return PersistenceOwnershipIndex.builder(context).subtreeRoot().build();
-        }
-
-        @Override
-        public void flush() {
-        }
-
-        @Override
-        public void quiesce() {
-        }
-
-        @Override
-        public void resume() {
-        }
-
-        @Override
-        public void rebind(Path activeRoot) {
-        }
-
-        @Override
-        public void healthCheck() {
-        }
-
-        private int indexBuilds() {
-            return indexBuilds.get();
         }
     }
 

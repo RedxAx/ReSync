@@ -38,31 +38,6 @@ class ProductionAuthorityBundlePersistenceParticipantTest {
     }
 
     @Test
-    void ownershipIndexMatchesAuthoritySubtreeOwnership() throws Exception {
-        Fixture fixture = fixture("ownership");
-        ProductionAuthorityBundlePersistenceParticipant participant =
-            new ProductionAuthorityBundlePersistenceParticipant(fixture.root(), fixture.authority(), false, true);
-        PersistenceOwnershipContext context = new PersistenceOwnershipContext(fixture.root(), participant.root());
-        PersistenceOwnershipIndex index = participant.ownershipIndex(context);
-        Path owned = participant.root().resolve(ProductionAuthorityBundle.AUTHORITY_FILE);
-        byte[] retained = "retained-authority-bundle".getBytes(StandardCharsets.UTF_8);
-        Path retainedPath = writeQuarantine(fixture.root(), retained);
-        Path rejected = fixture.root().resolve("authority-sibling");
-        Path rejectedQuarantine = retainedPath.resolveSibling(retainedPath.getFileName().toString().replace(".json", ".JSON"));
-
-        assertTrue(participant.owns(owned));
-        assertTrue(index.owns(context.relativeToSource(owned)));
-        assertTrue(participant.owns(participant.root()));
-        assertTrue(index.owns(context.relativeToSource(participant.root())));
-        assertTrue(participant.owns(retainedPath));
-        assertTrue(index.owns(context.relativeToSource(retainedPath)));
-        assertFalse(participant.owns(rejectedQuarantine));
-        assertFalse(index.owns(context.relativeToSource(rejectedQuarantine)));
-        assertFalse(participant.owns(rejected));
-        assertFalse(index.owns(context.relativeToSource(rejected)));
-    }
-
-    @Test
     void validQuarantineArtifactsAreRetainedAndVerifiedByRawContentHash() throws Exception {
         Fixture fixture = fixture("valid-quarantine");
         byte[] retained = "retained-authority-bundle".getBytes(StandardCharsets.UTF_8);

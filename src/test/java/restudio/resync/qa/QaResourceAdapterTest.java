@@ -67,7 +67,7 @@ import restudio.resync.server.FlowResourceProtocolEnvelopeHandler;
 import restudio.resync.server.ProtocolEnvelopeDispatchResult;
 import restudio.resync.server.ProtocolRequestAuthority;
 import restudio.resync.server.ProtocolResourceAuthorizer;
-import restudio.resync.server.SqliteProtocolResourceMutationAuthority;
+import restudio.resync.server.FileProtocolResourceMutationAuthority;
 
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
@@ -582,7 +582,7 @@ class QaResourceAdapterTest {
         private final AtomicReference<CatalogSnapshot> catalog = new AtomicReference<>(CATALOG);
         private final AtomicReference<FlowResourceProtocolEnvelopeHandler> handler = new AtomicReference<>();
         private final AuthorityEpoch epoch;
-        private final SqliteProtocolResourceMutationAuthority authority;
+        private final FileProtocolResourceMutationAuthority authority;
 
         private Fixture(Path directory, AuthorityEpoch epoch) {
             this(directory, epoch, new FixtureAdapter(new ConcurrentHashMap<>()));
@@ -593,7 +593,7 @@ class QaResourceAdapterTest {
             this.storage = storage;
             this.values = storage.values;
             registry.register(storage);
-            authority = new SqliteProtocolResourceMutationAuthority(registry, SERVER, directory.resolve("resource.db"),
+            authority = new FileProtocolResourceMutationAuthority(registry, SERVER, directory.resolve("resource.json"),
                 CoreGraphResourceAuthority.unavailable(), epoch);
             handler.set(new FlowResourceProtocolEnvelopeHandler(registry, SERVER, authority, ProtocolResourceAuthorizer.serverGranted(), epoch));
         }

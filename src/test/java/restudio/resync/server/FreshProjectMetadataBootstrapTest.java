@@ -16,7 +16,6 @@ import restudio.resync.storage.AssetTransactionCoordinator.ProjectDelta;
 import restudio.resync.storage.AssetTransactionCoordinator.Snapshot;
 import restudio.resync.storage.ProjectMetadataLineage;
 import restudio.resync.storage.StorageSafety;
-import restudio.resync.upgrade.AssetCoordinatorMigration;
 import restudio.resync.worldgen.WorldGenGeneratedRebuildRecipe;
 
 import java.io.IOException;
@@ -100,22 +99,6 @@ class FreshProjectMetadataBootstrapTest {
     }
 
     @Test
-    void forgedFreshProvenanceFailsBeforeAssetGenesis(@TempDir Path temporary) throws Exception {
-        try (FreshFixture fixture = freshFixture(temporary)) {
-            AssetCoordinatorMigration.Result durable = fixture.migration();
-            AssetCoordinatorMigration.Result forged = new AssetCoordinatorMigration.Result(
-                durable.artifactPath(), durable.artifactHash(), durable.manifestHash(),
-                new AssetTransactionCoordinator.AdoptionInventory("fresh-root:" + "4".repeat(64), "{}", List.of()),
-                List.of());
-
-            assertThrows(IOException.class, () -> FreshProjectMetadataBootstrap.preflight(
-                fixture.coordinationRoot(), fixture.activeRoot(), forged));
-            assertTrue(Files.notExists(fixture.activeRoot().resolve("assets")));
-            assertTrue(Files.notExists(fixture.activeRoot().resolve("assets/.asset-coordinator/genesis.json")));
-        }
-    }
-
-    @Test
     void rejectsProjectIdentityWithoutCoordinatorLineageAndPreservesIt(@TempDir Path temporary) throws Exception {
         try (FreshFixture fixture = freshFixture(temporary)) {
             ServerIdentityStore identity = ServerIdentityStore.open(
@@ -156,7 +139,7 @@ class FreshProjectMetadataBootstrapTest {
                 assertThrows(IOException.class, () -> admission.ensure(identity, coordinator, GSON));
                 assertEquals(0L, coordinator.read(Snapshot::rootSequence));
                 assertArrayEquals(ambiguous, Files.readAllBytes(lineage));
-                assertEquals("{}", Files.readString(fixture.activeRoot().resolve("assets/project.json")));
+                assertTrue(Files.notExists(fixture.activeRoot().resolve("assets/project.json")));
             }
         }
     }
@@ -195,14 +178,13 @@ class FreshProjectMetadataBootstrapTest {
     void nonFreshEmptyCoordinatorFailsClosed(@TempDir Path temporary) throws Exception {
         Path activeRoot = Files.createDirectory(temporary.resolve("active"));
         ServerIdentityStore identity = ServerIdentityStore.open(activeRoot.resolve(ServerIdentityStore.FILE_NAME));
-        AssetCoordinatorMigration.Result migration = nonFreshMigration(temporary);
         FreshProjectMetadataBootstrap.Admission admission = FreshProjectMetadataBootstrap.preflight(
-            temporary.resolve("coordination"), activeRoot, migration);
+            activeRoot, false);
 
-        try (AssetTransactionCoordinator coordinator = migration.openOrAdopt(activeRoot.resolve("assets"), GSON)) {
+        try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(activeRoot.resolve("assets"), GSON)) {
             assertThrows(IOException.class, () -> admission.ensure(identity, coordinator, GSON));
             assertEquals(0L, coordinator.read(Snapshot::rootSequence));
-            assertEquals("{}", Files.readString(activeRoot.resolve("assets/project.json")));
+            assertTrue(Files.notExists(activeRoot.resolve("assets/project.json")));
             assertTrue(Files.notExists(lineagePath(activeRoot)));
         }
     }
@@ -211,19 +193,18 @@ class FreshProjectMetadataBootstrapTest {
     void nonFreshCanonicalRestartValidatesWithoutWriting(@TempDir Path temporary) throws Exception {
         Path activeRoot = Files.createDirectory(temporary.resolve("active"));
         ServerIdentityStore identity = ServerIdentityStore.open(activeRoot.resolve(ServerIdentityStore.FILE_NAME));
-        AssetCoordinatorMigration.Result migration = nonFreshMigration(temporary);
         byte[] projectBytes;
         byte[] lineageBytes;
 
-        try (AssetTransactionCoordinator coordinator = migration.openOrAdopt(activeRoot.resolve("assets"), GSON)) {
+        try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(activeRoot.resolve("assets"), GSON)) {
             seedCanonicalPair(coordinator, identity.serverId().canonicalText());
             projectBytes = Files.readAllBytes(activeRoot.resolve("assets/project.json"));
             lineageBytes = Files.readAllBytes(lineagePath(activeRoot));
         }
 
         FreshProjectMetadataBootstrap.Admission admission = FreshProjectMetadataBootstrap.preflight(
-            temporary.resolve("coordination"), activeRoot, migration);
-        try (AssetTransactionCoordinator coordinator = migration.openOrAdopt(activeRoot.resolve("assets"), GSON)) {
+            activeRoot, false);
+        try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(activeRoot.resolve("assets"), GSON)) {
             admission.ensure(identity, coordinator, GSON);
 
             assertEquals(1L, coordinator.read(Snapshot::rootSequence));
@@ -239,7 +220,7 @@ class FreshProjectMetadataBootstrapTest {
             try (AssetTransactionCoordinator coordinator = fixture.openAssets()) {
                 seedCanonicalPair(coordinator, identity.serverId().canonicalText());
                 Snapshot beforeRecipe = coordinator.read(current -> current);
-                Path recipe = coordinator.canonicalRoot().resolve(".durability/worldgen-generated-rebuild-recipe.v1");
+                Path recipe = coordinator.canonicalRoot().resolve(".worldgen-generated-rebuild-recipe.v1");
                 byte[] recipeBytes = WorldGenGeneratedRebuildRecipe.capture(List.of()).encodedBytes();
                 coordinator.transact(new AssetTransactionCoordinator.TransactionRequest(UUID.randomUUID(), beforeRecipe.project(),
                     List.of(AssetDelta.write(WorldGenGeneratedRebuildRecipe.ASSET_KEY, recipe, Missing.INSTANCE, recipeBytes)), List.of()));
@@ -345,29 +326,8 @@ class FreshProjectMetadataBootstrapTest {
     }
 
     private static FreshFixture freshFixture(Path temporary) throws Exception {
-        Path coordinationRoot = temporary.resolve("coordination");
-        ReSyncPersistenceCoordinator persistence = ReSyncPersistenceCoordinator.bootstrap(
-            temporary.resolve("source"), coordinationRoot);
-        try {
-            Path activeRoot = persistence.prepareActiveRoot();
-            AssetCoordinatorMigration.Result migration = AssetCoordinatorMigration.prepareEmpty(
-                coordinationRoot, persistence.freshRootProvenance().orElseThrow());
-            return new FreshFixture(persistence, activeRoot, coordinationRoot, migration);
-        } catch (Exception failure) {
-            try {
-                persistence.shutdown();
-            } catch (Exception cleanupFailure) {
-                failure.addSuppressed(cleanupFailure);
-            }
-            throw failure;
-        }
-    }
-
-    private static AssetCoordinatorMigration.Result nonFreshMigration(Path temporary) {
-        return new AssetCoordinatorMigration.Result(
-            temporary.resolve("coordination/asset-adoption-v1.json"), ARTIFACT_HASH, MANIFEST_HASH,
-            new AssetTransactionCoordinator.AdoptionInventory("snapshot:" + "1".repeat(64), "{}", List.of()),
-            List.of());
+        ReSyncPersistenceCoordinator persistence = new ReSyncPersistenceCoordinator(temporary.resolve("data"), true);
+        return new FreshFixture(persistence, persistence.prepareActiveRoot());
     }
 
     private static void seedCanonicalPair(AssetTransactionCoordinator coordinator, String serverId) throws IOException {
@@ -387,17 +347,16 @@ class FreshProjectMetadataBootstrapTest {
     }
 
     private static Path lineagePath(Path activeRoot) {
-        return activeRoot.resolve("assets/.durability/project-metadata-lineage.v1.json");
+        return ProjectMetadataLineage.path(activeRoot.resolve("assets"));
     }
 
-    private record FreshFixture(ReSyncPersistenceCoordinator persistence, Path activeRoot, Path coordinationRoot,
-                                AssetCoordinatorMigration.Result migration) implements AutoCloseable {
+    private record FreshFixture(ReSyncPersistenceCoordinator persistence, Path activeRoot) implements AutoCloseable {
         private FreshProjectMetadataBootstrap.Admission preflight() throws IOException {
-            return FreshProjectMetadataBootstrap.preflight(coordinationRoot, activeRoot, migration);
+            return FreshProjectMetadataBootstrap.preflight(activeRoot, true);
         }
 
         private AssetTransactionCoordinator openAssets() throws IOException {
-            return migration.openOrAdopt(activeRoot.resolve("assets"), GSON);
+            return AssetTransactionCoordinator.open(activeRoot.resolve("assets"), GSON);
         }
 
         @Override

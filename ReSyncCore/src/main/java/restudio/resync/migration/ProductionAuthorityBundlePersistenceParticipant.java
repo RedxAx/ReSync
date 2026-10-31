@@ -19,8 +19,7 @@ import java.util.Optional;
 
 import restudio.resync.flow.identity.ServerId;
 
-public final class ProductionAuthorityBundlePersistenceParticipant implements RebindablePersistenceParticipant,
-    PersistenceOwnershipProvider {
+public final class ProductionAuthorityBundlePersistenceParticipant implements RebindablePersistenceParticipant {
     public static final String OWNER = "resync.authority-bundle";
     public static final String DIRECTORY = ProductionAuthorityBundle.AUTHORITY_DIRECTORY;
     public static final String TRUST_ANCHOR_FILE = "authority-trust-anchor.json";
@@ -113,20 +112,14 @@ public final class ProductionAuthorityBundlePersistenceParticipant implements Re
         return PersistenceParticipantClassification.DERIVED_CACHE;
     }
 
-    @Override
-    public PersistenceOwnershipIndex ownershipIndex(PersistenceOwnershipContext context) {
-        return PersistenceOwnershipIndex.builder(context)
-            .subtreeRoot()
-            .rootSiblingHashJson(AUTHORITY_QUARANTINE_DIRECTORY)
-            .build();
-    }
 
     @Override
     public boolean owns(Path file) {
         Path candidate = MigrationPaths.requirePath(file, "file");
         Path currentRoot = MigrationPaths.requirePath(root, "authority participant root");
         if (candidate.startsWith(currentRoot)) {
-            return true;
+            return candidate.getParent() != null && (!candidate.getParent().equals(currentRoot)
+                || !isInstallIdentityFile(candidate.getFileName().toString()));
         }
         Path dataRoot = currentRoot.getParent();
         if (dataRoot == null || candidate.getParent() == null) {
@@ -206,6 +199,10 @@ public final class ProductionAuthorityBundlePersistenceParticipant implements Re
         }
         Path candidateRoot = MigrationPaths.requireDirectory(activeRoot, "activeRoot");
         Path candidateAuthorityRoot = MigrationPaths.resolveInside(candidateRoot, DIRECTORY);
+        if (candidateAuthorityRoot.equals(root)) {
+            requireLifecycleRoot(root);
+            return;
+        }
         Files.createDirectories(candidateAuthorityRoot);
         Path previousRoot = root;
         boolean previousMissingDerivedOutput = reboundMissingDerivedOutput;
@@ -271,7 +268,7 @@ public final class ProductionAuthorityBundlePersistenceParticipant implements Re
         for (Path entry : entries) {
             String name = entry.getFileName().toString();
             if (!TRUST_ANCHOR_FILE.equals(name) && !ProductionAuthorityBundle.AUTHORITY_FILE.equals(name)
-                && !isCanonicalTrustAnchorTemporaryName(name)) {
+                && !isCanonicalTrustAnchorTemporaryName(name) && !isInstallIdentityFile(name)) {
                 throw new MigrationException("Authority Bundle Rebind Candidate Contains An Unexpected Entry: " + name);
             }
             if (Files.isSymbolicLink(entry) || !Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)) {
@@ -582,7 +579,7 @@ public final class ProductionAuthorityBundlePersistenceParticipant implements Re
             return false;
         }
         try (var children = Files.list(normalized)) {
-            List<Path> entries = children.toList();
+            List<Path> entries = children.filter(path -> !isInstallIdentityFile(path.getFileName().toString())).toList();
             if (entries.size() != 1) {
                 return false;
             }
@@ -596,6 +593,12 @@ public final class ProductionAuthorityBundlePersistenceParticipant implements Re
             }
             return bootstrap;
         }
+    }
+
+    private static boolean isInstallIdentityFile(String name) {
+        return name.equals(Path.of(ProductionAuthorityBundle.INSTALL_AUTHORITY_FILE).getFileName().toString())
+            || name.equals("signing.key") || name.equals("authority.lock")
+            || name.matches("signing\\.key\\.[0-9a-f-]{36}\\.tmp");
     }
 
     private static Path target(Path root) {

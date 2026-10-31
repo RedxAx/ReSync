@@ -21,7 +21,7 @@ import java.util.Map;
 import java.util.Set;
 
 public class FlowSerializer {
-    private static final Set<String> GRAPH_PROPERTIES = Set.of("id", "enabled", "version", "nodes", "connections", "localVariables", "function", "functionOwner", "functionNamespace", "functionVersion", "functionDescription", "functionInputs", "functionOutputs", "editorPassthroughs", "contentProperties", "resourceType", "resourceRevision", "resourceHash", "resourceMutationId", "assetFormatVersion", "assetRevision", "assetHash", "assetMutationId");
+    private static final Set<String> GRAPH_PROPERTIES = Set.of("assetId", "id", "enabled", "version", "nodes", "connections", "localVariables", "function", "functionOwner", "functionNamespace", "functionVersion", "functionDescription", "functionInputs", "functionOutputs", "editorPassthroughs", "contentProperties", "resourceType", "resourceRevision", "resourceHash", "resourceMutationId", "assetFormatVersion", "assetRevision", "assetHash", "assetMutationId");
     private static final Set<String> NODE_PROPERTIES = Set.of("type", "version", "x", "y", "inputValues", "handlerConfig");
     private static final Set<String> CONNECTION_PROPERTIES = Set.of("sourceNodeId", "sourcePin", "sourcePinId", "sourcePinDisplayName", "targetNodeId", "targetPin", "targetPinId", "targetPinDisplayName", "editorSourceNodeId", "editorSourcePin", "editorSourcePinId", "editorSourcePinDisplayName");
     private static final FlowDataObjectAdapter DATA_OBJECT_ADAPTER = new FlowDataObjectAdapter();

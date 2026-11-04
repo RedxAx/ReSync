@@ -143,8 +143,19 @@ public final class LiveDocumentChannel<D, O, A, I> {
             if (connectionState == ConnectionState.CONNECTED) {
                 join(target, connectionEpoch);
             }
+        } else if (sequences.containsKey(target) && !resyncing.contains(target)) {
+            resync(target);
         }
         return first;
+    }
+
+    public synchronized boolean resync(WorkspaceTarget target) {
+        if (target == null || !active(joinAuthorities.get(target), target)) {
+            return false;
+        }
+        resyncing.add(target);
+        transport.join(target);
+        return true;
     }
 
     public synchronized boolean leave(WorkspaceTarget target, Listener<D, O, A, I> listener) {

@@ -24,6 +24,7 @@ import restudio.resync.resources.ReSyncResourceCatalog;
 import restudio.resync.storage.AssetIntegrityService;
 import restudio.resync.storage.AssetPersistenceGate;
 import restudio.resync.storage.AssetProjectMetadata;
+import restudio.resync.flow.resource.ResourceNames;
 import restudio.resync.storage.AssetTransactionCoordinator;
 import restudio.resync.storage.AssetMutationEffect;
 import restudio.resync.storage.ProjectMetadataRecovery;
@@ -445,7 +446,7 @@ public class FlowStorage {
         }
     }
 
-    private record CoreProjectMetadata(ProjectMetadataSnapshot snapshot, String json) {
+    private record CoreProjectMetadata(ProjectMetadataSnapshot snapshot, String json, ResourceNames names) {
         private CoreProjectMetadata {
             snapshot = Objects.requireNonNull(snapshot, "Core project metadata snapshot is required");
         }
@@ -3956,6 +3957,14 @@ public class FlowStorage {
         }
     }
 
+    public synchronized ResourceNames resourceNames() {
+        try (AssetPersistenceGate.MutationLease ignored = requirePersistenceReadOpen()) {
+            return readCoreProjectMetadata().names();
+        } catch (IOException exception) {
+            throw new IllegalStateException("Failed to read resource names", exception);
+        }
+    }
+
     public synchronized String getProjectMetadata(String id) {
         try (AssetPersistenceGate.MutationLease ignored = requirePersistenceReadOpen()) {
             if (!isProjectMetadataId(id)) {
@@ -6212,7 +6221,11 @@ public class FlowStorage {
             }
             metadata.folders = Collections.unmodifiableList(new ArrayList<>(metadata.folders()));
             metadata.resources = Collections.unmodifiableList(new ArrayList<>(metadata.resources()));
-            CoreProjectMetadata admitted = new CoreProjectMetadata(metadata, canonicalJson);
+            CoreProjectMetadata admitted = new CoreProjectMetadata(metadata, canonicalJson, new ResourceNames(stamp.project().revision() + ":" + stamp.project().hash(), metadata.resources().stream()
+                .filter(resource -> resource != null && resource.type != null && !resource.type.isBlank()
+                    && resource.id != null && !resource.id.isBlank())
+                .map(resource -> new ResourceNames.Entry(ResourceNames.key(resource.type, resource.id), resource.displayName, resource.path))
+                .toList()));
             if (coordinator != requireAssetTransactions() || generation != persistenceGeneration) {
                 throw new IllegalStateException("Core Project Authority Changed During Metadata Admission");
             }

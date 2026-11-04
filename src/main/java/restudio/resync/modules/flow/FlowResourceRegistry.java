@@ -24,6 +24,7 @@ import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceDocument;
 import restudio.resync.flow.protocol.ResourcePresentationIntent;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
+import restudio.resync.flow.resource.ResourceNames;
 import restudio.resync.api.ExtensionRegistryActivation;
 import restudio.resync.flow.sync.FlowResourceMetadata;
 import restudio.resync.resources.ReSyncManagedResource;
@@ -81,6 +82,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
     private final AtomicReference<CoreGraphResourceAuthority> coreGraphAuthority;
     private AtomicReference<Supplier<NetworkCoreMutations>> networkCoreMutations = new AtomicReference<>();
     private final CoreResourceMutationBus coreMutationBus;
+    private AtomicReference<Supplier<ResourceNames>> resourceNames = new AtomicReference<>(ResourceNames::empty);
     private Object publicationMonitor = new Object();
     private Map<ServerResourceLocator, PublicationStamp> catalogPublications = new LinkedHashMap<>();
     private Map<ServerResourceLocator, PublicationStamp> networkPublications = new LinkedHashMap<>();
@@ -95,6 +97,14 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
     private volatile String genericMutationAuthorityReason = "";
     private FlowResourceAuthorizationPolicy authorizationPolicy = (context, operation, resourceType, resourceId) ->
         "system".equals(context.source()) || "flow".equals(context.source()) || "protocol".equals(context.source());
+
+    public void setResourceNames(Supplier<ResourceNames> names) {
+        resourceNames.set(Objects.requireNonNull(names, "Resource names are required"));
+    }
+
+    public ResourceNames resourceNames() {
+        return resourceNames.get().get();
+    }
 
     public FlowResourceRegistry() {
         this(new FlowResourceMutationAdmission(), new ConcurrentHashMap<>(), new Object(),
@@ -1622,6 +1632,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             coreMutationBus);
         copy.registrations.putAll(registrations);
         copy.networkCoreMutations = networkCoreMutations;
+        copy.resourceNames = resourceNames;
         copy.publicationMonitor = publicationMonitor;
         copy.catalogPublications = catalogPublications;
         copy.networkPublications = networkPublications;

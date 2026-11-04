@@ -208,6 +208,7 @@ import restudio.resync.protocol.messages.DataMessage;
 import restudio.resync.protocol.messages.SubscribeRequest;
 import restudio.resync.protocol.messages.UnsubscribeRequest;
 import restudio.resync.resources.ReSyncResourceCatalog;
+import restudio.resync.flow.resource.ResourceNames;
 import restudio.resync.server.ConfigurationPersistenceParticipant;
 import restudio.resync.storage.AssetPersistenceGate;
 import restudio.resync.storage.AssetTransactionCoordinator;
@@ -3543,6 +3544,8 @@ public class FlowRuntimeModule implements Module {
     private void registerResourceCatalog(OptionCatalogRegistry registry, String type,
                                          OptionCatalogProvider.CaptureAffinity affinity, Supplier<List<String>> values) {
         registry.register(new OptionCatalogProvider() {
+            private final AtomicReference<PreparedResourceCatalog> prepared = new AtomicReference<>();
+
             @Override
             public String sourceId() {
                 return "server:resync:" + type;
@@ -3555,14 +3558,30 @@ public class FlowRuntimeModule implements Module {
 
             @Override
             public OptionCatalogCapture capture(OptionCatalogQuery query) {
-                List<String> capturedIds = List.copyOf(values.get());
-                return new OptionCatalogCapture(resourceCatalogRevision(type, capturedIds), resourceCatalogItems(type, capturedIds),
-                    "available", "");
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    if (stopped || stopPending) throw new IllegalStateException("Resource option catalog admission is closed");
+                    PreparedResourceCatalog current = prepared.get();
+                    FlowStorage.RuntimeObservation observation = storage.observeRuntime()
+                        .orElseThrow(() -> new IllegalStateException("Resource option catalog authority is unavailable"));
+                    ResourceNames names = affinity == CaptureAffinity.SERVER_MAIN ? ResourceNames.empty() : storage.resourceNames();
+                    List<String> capturedIds = List.copyOf(values.get());
+                    if (!storage.isRuntimeObservationCurrent(observation)) continue;
+                    if (current != null && current.ids().equals(capturedIds) && current.names().equals(names.stamp())
+                        && !stopped && !stopPending && storage.isRuntimeObservationCurrent(observation)) {
+                        return current.capture();
+                    }
+                    OptionCatalogCapture capture = new OptionCatalogCapture(resourceCatalogRevision(type, capturedIds) + ':' + names.stamp(),
+                        resourceCatalogItems(type, capturedIds, names), "available", "");
+                    PreparedResourceCatalog candidate = new PreparedResourceCatalog(capturedIds, names.stamp(), capture);
+                    if (!stopped && !stopPending && storage.isRuntimeObservationCurrent(observation)
+                        && prepared.compareAndSet(current, candidate) && storage.isRuntimeObservationCurrent(observation)) return capture;
+                }
+                throw new IllegalStateException("Resource option catalog authority changed during capture");
             }
 
             @Override
             public String revision() {
-                return resourceCatalogRevision(type, values.get());
+                return capture(new OptionCatalogQuery(sourceId(), Map.of())).revision();
             }
 
             @Override
@@ -3572,7 +3591,7 @@ public class FlowRuntimeModule implements Module {
 
             @Override
             public List<OptionCatalogItem> items() {
-                return resourceCatalogItems(type, values());
+                return capture(new OptionCatalogQuery(sourceId(), Map.of())).items();
             }
         });
     }
@@ -3621,8 +3640,9 @@ public class FlowRuntimeModule implements Module {
                     return current.capture();
                 }
                 FlowStorage.CommittedGraphIds source = storage.readCommittedGraphIds(ReSyncResourceCatalog.FUNCTION);
-                OptionCatalogCapture capture = new OptionCatalogCapture(resourceCatalogRevision(ReSyncResourceCatalog.FUNCTION, source.ids()),
-                    resourceCatalogItems(ReSyncResourceCatalog.FUNCTION, source.ids()), "available", "");
+                ResourceNames names = storage.resourceNames();
+                OptionCatalogCapture capture = new OptionCatalogCapture(resourceCatalogRevision(ReSyncResourceCatalog.FUNCTION, source.ids()) + ':' + names.stamp(),
+                    resourceCatalogItems(ReSyncResourceCatalog.FUNCTION, source.ids(), names), "available", "");
                 PreparedFunctionCatalog candidate = new PreparedFunctionCatalog(source, capture);
                 if (!stopped && !stopPending && storage.isRuntimeObservationCurrent(source.observation())
                     && prepared.compareAndSet(current, candidate)) {
@@ -3653,11 +3673,15 @@ public class FlowRuntimeModule implements Module {
     private record PreparedFunctionCatalog(FlowStorage.CommittedGraphIds source, OptionCatalogCapture capture) {
     }
 
-    private List<OptionCatalogItem> resourceCatalogItems(String type, List<String> ids) {
+    private record PreparedResourceCatalog(List<String> ids, String names, OptionCatalogCapture capture) {
+    }
+
+    private List<OptionCatalogItem> resourceCatalogItems(String type, List<String> ids, ResourceNames names) {
         ReSyncManagedResource resource = ReSyncResourceCatalog.byType(type);
         String resourceName = resource != null ? resource.displayName() : type;
-        return ids.stream().map(id -> new OptionCatalogItem(id, id, resourceName, "resource", resourceName,
-            Map.of("resourceType", type, "owner", "server", "available", true))).toList();
+        return ids.stream().map(id -> new OptionCatalogItem(id, names.label(type, id), resourceName, "resource", resourceName,
+            Map.of("resourceType", type, "owner", "server", "available", true,
+                "path", names.entry(ResourceNames.key(type, id)).address()))).toList();
     }
 
     static String resourceCatalogRevision(String type, List<String> ids) {

@@ -15,6 +15,7 @@ import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.inspector.OptionQuerySchemaV1;
 import restudio.resync.flow.protocol.OptionItem;
+import restudio.resync.flow.resource.ResourceNames;
 import restudio.resync.flow.protocol.OptionPage;
 import restudio.resync.flow.protocol.OptionQuery;
 import restudio.resync.flow.protocol.ProtocolRejectionCode;
@@ -99,10 +100,11 @@ public final class FlowResourceOptionQueryAdapter {
     Prepared prepare(OptionQuery request, OptionQueryAuthority.Source source, OptionCatalogCapture capture) {
         TypeExpr optionType = requireProviderQuery(request, source);
         Objects.requireNonNull(capture, "Option catalog capture is required");
+        ResourceNames names = optionType instanceof TypeExpr.ResourceType ? registry.resourceNames() : ResourceNames.empty();
         List<OptionItem> options = new ArrayList<>();
         Set<String> identities = new HashSet<>();
         for (OptionCatalogItem item : capture.items()) {
-            OptionItem option = option(optionType, item);
+            OptionItem option = option(optionType, item, names);
             if (!identities.add(option.value().canonicalJson())) {
                 throw rejected(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE,
                     "Option provider returned a duplicate canonical typed identity");
@@ -157,14 +159,19 @@ public final class FlowResourceOptionQueryAdapter {
         return optionType;
     }
 
-    private OptionItem option(TypeExpr type, OptionCatalogItem item) {
+    private OptionItem option(TypeExpr type, OptionCatalogItem item, ResourceNames names) {
         if (item == null || item.value() == null || item.value().isBlank()) {
             throw rejected(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE,
                 "Option provider returned a blank identity");
         }
         TypedValue typed = CoreOptionCatalogSupport.value(type, serverId, item);
+        String label = item.label();
+        if (typed.locator() != null) {
+            var key = ResourceNames.key(typed.locator().resourceType().value(), typed.locator().id());
+            if (names.contains(key) || label.equals(typed.locator().id()) || ResourceNames.opaque(label)) label = names.label(key);
+        }
         boolean available = !(item.metadata().get("available") instanceof Boolean flag) || flag;
-        String description = item.description() == null || item.description().isBlank() ? item.label() + " option." : item.description();
+        String description = item.description() == null || item.description().isBlank() ? label + " option." : item.description();
         String reason = available ? null : safe(String.valueOf(item.metadata().getOrDefault("reason", "Option is unavailable")),
             "Option is unavailable");
         Map<String, Object> metadata = new LinkedHashMap<>(item.metadata());
@@ -179,7 +186,7 @@ public final class FlowResourceOptionQueryAdapter {
         if (!metadata.isEmpty()) {
             presentation.put("metadata", metadata);
         }
-        return new OptionItem(typed, bounded(item.label(), 256), bounded(description, 512), available, reason, presentation);
+        return new OptionItem(typed, bounded(label, 256), bounded(description, 512), available, reason, presentation);
     }
 
     private String providerContentHash(OptionQuery query, OptionQueryAuthority.Source source, OptionCatalogCapture capture,
@@ -210,6 +217,7 @@ public final class FlowResourceOptionQueryAdapter {
         if (adapter == null) {
             throw rejected(ProtocolRejectionCode.RESOURCE_TYPE_UNAVAILABLE, "Resource option type is unavailable");
         }
+        ResourceNames names = registry.resourceNames();
         List<OptionItem> options = new ArrayList<>();
         Set<String> identities = new HashSet<>();
         for (FlowResourceReference reference : discovered.value()) {
@@ -223,18 +231,21 @@ public final class FlowResourceOptionQueryAdapter {
                 throw rejected(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE,
                     safe(loaded.message(), "Resource option could not be loaded"));
             }
-            options.add(option(type, optionType, reference, adapter, loaded.value()));
+            options.add(option(type, optionType, reference, adapter, loaded.value(), names));
         }
         return options;
     }
 
     private OptionItem option(ContractRef<ResourceTypeId> type, TypeExpr.ResourceType optionType,
                               FlowResourceReference reference,
-                              FlowResourceAdapter<?> adapter, Object value) {
+                              FlowResourceAdapter<?> adapter, Object value, ResourceNames names) {
         JsonObject payload = payload(adapter, value);
-        String label = firstText(payload, "displayName", "name", "title", "label", "id");
-        if (label == null) {
-            label = reference.id();
+        var key = ResourceNames.key(type.id().value(), reference.id());
+        ResourceNames.Entry presentation = names.entry(key);
+        String label = names.label(key);
+        if (!names.contains(key)) {
+            String fallback = firstText(payload, "displayName", "name", "title", "label");
+            if (fallback != null && !fallback.equals(reference.id()) && !ResourceNames.opaque(fallback)) label = fallback;
         }
         label = bounded(label, 256);
         String description = firstText(payload, "description", "summary");
@@ -253,7 +264,8 @@ public final class FlowResourceOptionQueryAdapter {
             reason = bounded(reason, 512);
         }
         ServerResourceLocator locator = new ServerResourceLocator(serverId, type, reference.id());
-        return new OptionItem(TypedValue.locator(optionType, locator), label, description, available, reason);
+        return new OptionItem(TypedValue.locator(optionType, locator), label, description, available, reason,
+            Map.of("path", presentation.address()));
     }
 
     @SuppressWarnings("unchecked")

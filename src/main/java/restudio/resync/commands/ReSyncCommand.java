@@ -51,6 +51,7 @@ import restudio.resync.world.WorldProfileSettings;
 import restudio.resync.world.WorldRegistryEntry;
 import restudio.resync.world.WorldSignPortal;
 import restudio.resync.resources.ReSyncResourceCatalog;
+import restudio.resync.flow.resource.ResourceNames;
 import restudio.resync.metadata.MinecraftSchemaBundle;
 
 import java.io.IOException;
@@ -148,7 +149,14 @@ public class ReSyncCommand implements TabExecutor {
             sendUsage(sender);
             return true;
         }
-        return branch.executor().apply(sender, args);
+        String[] resolved;
+        try {
+            resolved = resourceArguments(args, false).arguments();
+        } catch (IllegalArgumentException exception) {
+            sendError(sender, "Resource Selection Failed", exception.getMessage());
+            return true;
+        }
+        return branch.executor().apply(sender, resolved);
     }
 
     @Override
@@ -160,7 +168,111 @@ public class ReSyncCommand implements TabExecutor {
             return qa.complete(sender, Arrays.copyOfRange(args, 1, args.length));
         }
         CommandBranch branch = commandTree.get(args[0].toLowerCase(Locale.ROOT));
-        return branch != null ? branch.completer().apply(args) : List.of();
+        if (branch == null) return List.of();
+        try {
+            ResourceArguments resolved = resourceArguments(args, true);
+            return resolved.completions() == null ? branch.completer().apply(resolved.arguments()) : resolved.completions();
+        } catch (IllegalArgumentException exception) {
+            return List.of();
+        }
+    }
+
+    private record ResourceArgument(String type, int index) {
+    }
+
+    private record ResourceArguments(String[] arguments, List<String> completions) {
+    }
+
+    private ResourceNames resourceNames() {
+        FlowStorage storage = getStorage();
+        return storage == null ? ResourceNames.empty() : storage.resourceNames();
+    }
+
+    private String resourceName(String type, String id) {
+        return resourceNames().label(type, id);
+    }
+
+    private List<ResourceArgument> resourceParameters(String[] args) {
+        if (args.length < 2) return List.of();
+        String action = args[1].toLowerCase(Locale.ROOT);
+        return switch (args[0].toLowerCase(Locale.ROOT)) {
+            case "resource" -> args.length > 2 && List.of("info", "set", "apply", "delete", "enable", "disable").contains(action)
+                ? List.of(new ResourceArgument(resourceTypeAlias(args[2]), 3)) : List.of();
+            case "npc" -> List.of("spawn", "despawn", "open").contains(action)
+                ? List.of(new ResourceArgument(ReSyncResourceCatalog.NPC_DEFINITION, 2))
+                : List.of("trade", "profile").contains(action) ? List.of(new ResourceArgument(ReSyncResourceCatalog.NPC_DEFINITION, 2),
+                    new ResourceArgument(ReSyncResourceCatalog.TRADE_PROFILE, 3)) : List.of();
+            case "trade" -> List.of("apply", "spawn", "open").contains(action)
+                ? List.of(new ResourceArgument(ReSyncResourceCatalog.TRADE_PROFILE, 2)) : List.of();
+            case "item" -> "give".equals(action) ? List.of(new ResourceArgument(ReSyncResourceCatalog.CUSTOM_CONTENT, 3)) : List.of();
+            case "scoreboard" -> "show".equals(action) ? List.of(new ResourceArgument(ReSyncResourceCatalog.SCOREBOARD, 3))
+                : "default".equals(action) ? List.of(new ResourceArgument(ReSyncResourceCatalog.SCOREBOARD, 2)) : List.of();
+            case "tab" -> List.of("apply", "default").contains(action) ? List.of(new ResourceArgument(ReSyncResourceCatalog.TAB, 2)) : List.of();
+            case "nametag" -> List.of("apply", "place", "list").contains(action)
+                ? List.of(new ResourceArgument(ReSyncResourceCatalog.NAMETAG_DEFINITION, 2)) : List.of();
+            default -> List.of();
+        };
+    }
+
+    private ResourceArguments resourceArguments(String[] input, boolean completing) {
+        String[] args = input;
+        ResourceNames names = null;
+        for (ResourceArgument parameter : resourceParameters(input)) {
+            int start = parameter.index();
+            if (args.length <= start) break;
+            if (names == null) names = resourceNames();
+            Set<String> ids = new LinkedHashSet<>(resourceIds(getJsonResourceStorage(), parameter.type()));
+            boolean defaults = start == 2 && "default".equalsIgnoreCase(args[1]);
+            if (defaults && "none".equalsIgnoreCase(args[start])) {
+                if (completing && args.length == start + 1) return new ResourceArguments(args, List.of("none"));
+                continue;
+            }
+            if (completing) {
+                String prefix = String.join(" ", Arrays.copyOfRange(args, start, args.length));
+                List<String> options = new ArrayList<>(names.labels(parameter.type(), ids));
+                if (defaults) options.add("none");
+                if (prefix.startsWith("\"")) options = options.stream().map(value -> "\"" + value + "\"").toList();
+                List<String> matches = options.stream().filter(value -> value.toLowerCase(Locale.ROOT).startsWith(prefix.toLowerCase(Locale.ROOT))).toList();
+                if (!matches.isEmpty() || args.length == start + 1) {
+                    int offset = prefix.length() - args[args.length - 1].length();
+                    return new ResourceArguments(args, matches.stream().map(value -> value.substring(offset)).toList());
+                }
+            }
+            int limit = completing ? args.length - 1 : args.length;
+            List<String> matches = List.of();
+            int end = start + 1;
+            if (ids.contains(args[start])) {
+                matches = List.of(args[start]);
+            } else {
+                int matchedEnd = start;
+                for (end = limit; end > start; end--) {
+                    String value = String.join(" ", Arrays.copyOfRange(args, start, end));
+                    if (value.length() > 1 && value.startsWith("\"") && value.endsWith("\"")) value = value.substring(1, value.length() - 1);
+                    List<String> found = names.matches(parameter.type(), value, ids);
+                    if (found.isEmpty()) continue;
+                    if (!matches.isEmpty() && !matches.equals(found)) {
+                        throw new IllegalArgumentException("Resource Name Needs Quotes. Quote The Name Before Other Arguments");
+                    }
+                    if (matches.isEmpty()) matchedEnd = end;
+                    matches = found;
+                    if (value.length() > 1 && args[start].startsWith("\"")) break;
+                }
+                end = matchedEnd;
+            }
+            if (matches.size() > 1) {
+                throw new IllegalArgumentException("Name Is Ambiguous. Use A Folder Path: "
+                    + String.join(", ", matches.stream().map(id -> resourceName(parameter.type(), id)).toList()));
+            }
+            if (matches.isEmpty()) {
+                if (completing) return new ResourceArguments(args, List.of());
+                throw new IllegalArgumentException("Resource Not Found: " + args[start]);
+            }
+            List<String> resolved = new ArrayList<>(Arrays.asList(args).subList(0, start));
+            resolved.add(matches.getFirst());
+            resolved.addAll(Arrays.asList(args).subList(end, args.length));
+            args = resolved.toArray(String[]::new);
+        }
+        return new ResourceArguments(args, null);
     }
 
     private void register(String name, String description, BiFunction<CommandSender, String[], Boolean> executor,
@@ -423,7 +535,7 @@ public class ReSyncCommand implements TabExecutor {
     private boolean handleItem(CommandSender sender, String[] args) {
         if (args.length < 2) {
             sendUsageLine(sender, "/resync item list");
-            sendUsageLine(sender, "/resync item give <player> <itemId> [amount]");
+            sendUsageLine(sender, "/resync item give <player> <name> [amount]");
             return true;
         }
         String action = args[1].toLowerCase(Locale.ROOT);
@@ -442,12 +554,12 @@ public class ReSyncCommand implements TabExecutor {
                 return true;
             }
             for (CustomContentDefinition item : items) {
-                sendInfo(sender, item.getId(), safeText(item.getType()) + " · " + safeText(item.getMaterial()) + " · " + safeText(item.getDisplayName()));
+                sendInfo(sender, resourceName(ReSyncResourceCatalog.CUSTOM_CONTENT, item.getId()), safeText(item.getType()) + " · " + safeText(item.getMaterial()) + " · " + safeText(item.getDisplayName()));
             }
             return true;
         }
         if (!"give".equals(action) || args.length < 4) {
-            sendUsageLine(sender, "/resync item give <player> <itemId> [amount]");
+            sendUsageLine(sender, "/resync item give <player> <name> [amount]");
             return true;
         }
         Player target = findPlayer(args[2]);
@@ -473,17 +585,17 @@ public class ReSyncCommand implements TabExecutor {
         }
         CustomContentDefinition definition = storage.get(itemId);
         if (definition == null) {
-            sendError(sender, "Item Not Found", itemId);
+            sendError(sender, "Item Not Found", resourceName(ReSyncResourceCatalog.CUSTOM_CONTENT, itemId));
             return true;
         }
         ItemStack item = service.createItem(itemId, amount);
         if (item == null) {
-            sendError(sender, "Item Create Failed", itemId);
+            sendError(sender, "Item Create Failed", resourceName(ReSyncResourceCatalog.CUSTOM_CONTENT, itemId));
             return true;
         }
         PaperPlayerDataMutationAdmission.shared().mutatePlayer("command-item-give:" + target.getUniqueId(), target,
             () -> target.getInventory().addItem(item));
-        sendSuccess(sender, "Item Given", itemId + " -> " + target.getName() + " x" + amount);
+        sendSuccess(sender, "Item Given", resourceName(ReSyncResourceCatalog.CUSTOM_CONTENT, itemId) + " -> " + target.getName() + " x" + amount);
         return true;
     }
 
@@ -494,9 +606,6 @@ public class ReSyncCommand implements TabExecutor {
         if (args.length == 3 && "give".equalsIgnoreCase(args[1])) {
             return filter(onlinePlayers(), args[2]);
         }
-        if (args.length == 4 && "give".equalsIgnoreCase(args[1])) {
-            return filter(customContentIds(), args[3]);
-        }
         if (args.length == 5 && "give".equalsIgnoreCase(args[1])) {
             return filter(List.of("1", "8", "16", "32", "64"), args[4]);
         }
@@ -506,10 +615,10 @@ public class ReSyncCommand implements TabExecutor {
     private boolean handleNpc(CommandSender sender, String[] args) {
         if (args.length < 2) {
             sendUsageLine(sender, "/resync npc list");
-            sendUsageLine(sender, "/resync npc spawn <npcId> [player]");
-            sendUsageLine(sender, "/resync npc despawn <npcId>");
-            sendUsageLine(sender, "/resync npc open <npcId> [player]");
-            sendUsageLine(sender, "/resync npc trade <npcId> <profileId>");
+            sendUsageLine(sender, "/resync npc spawn <name> [player]");
+            sendUsageLine(sender, "/resync npc despawn <name>");
+            sendUsageLine(sender, "/resync npc open <name> [player]");
+            sendUsageLine(sender, "/resync npc trade <name> <name>");
             return true;
         }
         String action = args[1].toLowerCase(Locale.ROOT);
@@ -521,25 +630,25 @@ public class ReSyncCommand implements TabExecutor {
         }
         if ("list".equals(action)) {
             List<String> ids = storage.listIds(ReSyncResourceCatalog.NPC_DEFINITION).stream().sorted(String.CASE_INSENSITIVE_ORDER).toList();
-            sendInfo(sender, "NPCs", ids.isEmpty() ? "None" : String.join(", ", ids));
+            sendInfo(sender, "NPCs", ids.isEmpty() ? "None" : String.join(", ", resourceNames().labels(ReSyncResourceCatalog.NPC_DEFINITION, ids)));
             return true;
         }
-        String id = requiredArg(sender, args, 2, "/resync npc " + action + " <npcId>");
+        String id = requiredArg(sender, args, 2, "/resync npc " + action + " <name>");
         if (id == null) {
             return true;
         }
         if (storage.get(ReSyncResourceCatalog.NPC_DEFINITION, id) == null) {
-            sendError(sender, "NPC Not Found", id);
+            sendError(sender, "NPC Not Found", resourceName(ReSyncResourceCatalog.NPC_DEFINITION, id));
             return true;
         }
         return switch (action) {
             case "spawn" -> {
-                Player target = targetPlayerArg(sender, args, 3, "/resync npc spawn " + id + " [player]");
+                Player target = targetPlayerArg(sender, args, 3, "/resync npc spawn " + resourceName(ReSyncResourceCatalog.NPC_DEFINITION, id) + " [player]");
                 if (target != null) {
                     service.spawn(id, target.getLocation());
                 }
                 if (target != null && service.isActive(id)) {
-                    sendSuccess(sender, "NPC Spawned", id);
+                    sendSuccess(sender, "NPC Spawned", resourceName(ReSyncResourceCatalog.NPC_DEFINITION, id));
                 } else if (target != null) {
                     sendError(sender, "NPC Spawn Failed", service.spawnFailureReason(id));
                 }
@@ -547,34 +656,34 @@ public class ReSyncCommand implements TabExecutor {
             }
             case "despawn" -> {
                 if (service.despawn(id)) {
-                    sendSuccess(sender, "NPC Despawned", id);
+                    sendSuccess(sender, "NPC Despawned", resourceName(ReSyncResourceCatalog.NPC_DEFINITION, id));
                 } else {
-                    sendError(sender, "NPC Not Active", id);
+                    sendError(sender, "NPC Not Active", resourceName(ReSyncResourceCatalog.NPC_DEFINITION, id));
                 }
                 yield true;
             }
             case "open" -> {
-                Player target = targetPlayerArg(sender, args, 3, "/resync npc open " + id + " [player]");
+                Player target = targetPlayerArg(sender, args, 3, "/resync npc open " + resourceName(ReSyncResourceCatalog.NPC_DEFINITION, id) + " [player]");
                 if (target != null && service.open(target, id)) {
-                    sendSuccess(sender, "NPC Opened", id);
+                    sendSuccess(sender, "NPC Opened", resourceName(ReSyncResourceCatalog.NPC_DEFINITION, id));
                 } else if (target != null) {
-                    sendError(sender, "NPC Open Failed", id);
+                    sendError(sender, "NPC Open Failed", resourceName(ReSyncResourceCatalog.NPC_DEFINITION, id));
                 }
                 yield true;
             }
             case "trade", "profile" -> {
-                String profileId = requiredArg(sender, args, 3, "/resync npc trade " + id + " <profileId>");
+                String profileId = requiredArg(sender, args, 3, "/resync npc trade " + id + " <name>");
                 if (profileId == null) {
                     yield true;
                 }
                 if (storage.get(ReSyncResourceCatalog.TRADE_PROFILE, profileId) == null) {
-                    sendError(sender, "Trade Profile Not Found", profileId);
+                    sendError(sender, "Trade Profile Not Found", resourceName(ReSyncResourceCatalog.TRADE_PROFILE, profileId));
                     yield true;
                 }
                 if (service.setProfile(id, profileId)) {
-                    sendSuccess(sender, "NPC Trade Set", id + " -> " + profileId);
+                    sendSuccess(sender, "NPC Trade Set", resourceName(ReSyncResourceCatalog.NPC_DEFINITION, id) + " -> " + resourceName(ReSyncResourceCatalog.TRADE_PROFILE, profileId));
                 } else {
-                    sendError(sender, "NPC Trade Failed", id);
+                    sendError(sender, "NPC Trade Failed", resourceName(ReSyncResourceCatalog.NPC_DEFINITION, id));
                 }
                 yield true;
             }
@@ -593,14 +702,8 @@ public class ReSyncCommand implements TabExecutor {
         if (storage == null) {
             return List.of();
         }
-        if (args.length == 3 && List.of("spawn", "despawn", "open", "trade").contains(args[1].toLowerCase(Locale.ROOT))) {
-            return filter(storage.listIds(ReSyncResourceCatalog.NPC_DEFINITION), args[2]);
-        }
         if (args.length == 4 && List.of("spawn", "open").contains(args[1].toLowerCase(Locale.ROOT))) {
             return filter(onlinePlayers(), args[3]);
-        }
-        if (args.length == 4 && "trade".equalsIgnoreCase(args[1])) {
-            return filter(storage.listIds(ReSyncResourceCatalog.TRADE_PROFILE), args[3]);
         }
         return List.of();
     }
@@ -624,9 +727,9 @@ public class ReSyncCommand implements TabExecutor {
     private boolean handleTrade(CommandSender sender, String[] args) {
         if (args.length < 2) {
             sendUsageLine(sender, "/resync trade list");
-            sendUsageLine(sender, "/resync trade apply <profileId>");
-            sendUsageLine(sender, "/resync trade spawn <profileId> [player]");
-            sendUsageLine(sender, "/resync trade open <profileId> [player]");
+            sendUsageLine(sender, "/resync trade apply <name>");
+            sendUsageLine(sender, "/resync trade spawn <name> [player]");
+            sendUsageLine(sender, "/resync trade open <name> [player]");
             return true;
         }
         String action = args[1].toLowerCase(Locale.ROOT);
@@ -637,19 +740,19 @@ public class ReSyncCommand implements TabExecutor {
         }
         if ("list".equals(action)) {
             List<String> ids = storage.listIds(ReSyncResourceCatalog.TRADE_PROFILE).stream().sorted(String.CASE_INSENSITIVE_ORDER).toList();
-            sendInfo(sender, "Trade Profiles", ids.isEmpty() ? "None" : String.join(", ", ids));
+            sendInfo(sender, "Trade Profiles", ids.isEmpty() ? "None" : String.join(", ", resourceNames().labels(ReSyncResourceCatalog.TRADE_PROFILE, ids)));
             return true;
         }
         if (!List.of("apply", "spawn", "open").contains(action)) {
             sendUsageLine(sender, "/resync trade <list|apply|spawn|open> ...");
             return true;
         }
-        String id = requiredArg(sender, args, 2, "/resync trade " + action + " <profileId>");
+        String id = requiredArg(sender, args, 2, "/resync trade " + action + " <name>");
         if (id == null) {
             return true;
         }
         if (storage.get(ReSyncResourceCatalog.TRADE_PROFILE, id) == null) {
-            sendError(sender, "Trade Profile Not Found", id);
+            sendError(sender, "Trade Profile Not Found", resourceName(ReSyncResourceCatalog.TRADE_PROFILE, id));
             return true;
         }
         return switch (action) {
@@ -667,9 +770,6 @@ public class ReSyncCommand implements TabExecutor {
         if (storage == null) {
             return List.of();
         }
-        if (args.length == 3 && List.of("apply", "spawn", "open").contains(args[1].toLowerCase(Locale.ROOT))) {
-            return filter(storage.listIds(ReSyncResourceCatalog.TRADE_PROFILE), args[2]);
-        }
         if (args.length == 4 && List.of("spawn", "open").contains(args[1].toLowerCase(Locale.ROOT))) {
             return filter(onlinePlayers(), args[3]);
         }
@@ -686,13 +786,13 @@ public class ReSyncCommand implements TabExecutor {
         if (args.length < 2) {
             sendUsageLine(sender, "/resync resource types");
             sendUsageLine(sender, "/resync resource list <type>");
-            sendUsageLine(sender, "/resync resource info <type> <id>");
+            sendUsageLine(sender, "/resync resource info <type> <name>");
             sendUsageLine(sender, "/resync resource create <type> <id>");
-            sendUsageLine(sender, "/resync resource enable <type> <id>");
-            sendUsageLine(sender, "/resync resource disable <type> <id>");
-            sendUsageLine(sender, "/resync resource set <type> <id> <field> <value>");
-            sendUsageLine(sender, "/resync resource apply <type> <id> [target]");
-            sendUsageLine(sender, "/resync resource delete <type> <id>");
+            sendUsageLine(sender, "/resync resource enable <type> <name>");
+            sendUsageLine(sender, "/resync resource disable <type> <name>");
+            sendUsageLine(sender, "/resync resource set <type> <name> <field> <value>");
+            sendUsageLine(sender, "/resync resource apply <type> <name> [target]");
+            sendUsageLine(sender, "/resync resource delete <type> <name>");
             return true;
         }
         String action = args[1].toLowerCase(Locale.ROOT);
@@ -726,16 +826,16 @@ public class ReSyncCommand implements TabExecutor {
             sendInfo(sender, "No Resources", type);
             return true;
         }
-        sendInfo(sender, prettyResourceType(type), String.join(", ", ids));
+        sendInfo(sender, prettyResourceType(type), String.join(", ", resourceNames().labels(type, ids)));
         return true;
     }
 
     private boolean handleResourceInfo(CommandSender sender, ReSyncJsonResourceStorage storage, String[] args) {
-        String type = resourceTypeArg(sender, storage, args, 2, "/resync resource info <type> <id>");
+        String type = resourceTypeArg(sender, storage, args, 2, "/resync resource info <type> <name>");
         if (type == null) {
             return true;
         }
-        String id = requiredArg(sender, args, 3, "/resync resource info <type> <id>");
+        String id = requiredArg(sender, args, 3, "/resync resource info <type> <name>");
         if (id == null) {
             return true;
         }
@@ -744,9 +844,9 @@ public class ReSyncCommand implements TabExecutor {
             sendError(sender, "Resource Not Found", id);
             return true;
         }
-        sendInfo(sender, prettyResourceType(type), id);
+        sendInfo(sender, prettyResourceType(type), resourceName(type, id));
         for (Map.Entry<String, JsonElement> entry : resource.entrySet()) {
-            sendInfo(sender, entry.getKey(), shortJsonValue(entry.getValue()));
+            if (!List.of("id", "assetId").contains(entry.getKey())) sendInfo(sender, entry.getKey(), shortJsonValue(entry.getValue()));
         }
         return true;
     }
@@ -776,21 +876,21 @@ public class ReSyncCommand implements TabExecutor {
     }
 
     private boolean handleResourceSet(CommandSender sender, ReSyncJsonResourceStorage storage, String[] args) {
-        String type = resourceTypeArg(sender, storage, args, 2, "/resync resource set <type> <id> <field> <value>");
+        String type = resourceTypeArg(sender, storage, args, 2, "/resync resource set <type> <name> <field> <value>");
         if (type == null) {
             return true;
         }
-        String id = requiredArg(sender, args, 3, "/resync resource set <type> <id> <field> <value>");
-        String field = requiredArg(sender, args, 4, "/resync resource set <type> <id> <field> <value>");
+        String id = requiredArg(sender, args, 3, "/resync resource set <type> <name> <field> <value>");
+        String field = requiredArg(sender, args, 4, "/resync resource set <type> <name> <field> <value>");
         if (id == null || field == null || args.length < 6) {
             if (args.length < 6) {
-                sendError(sender, "Usage", "/resync resource set <type> <id> <field> <value>");
+                sendError(sender, "Usage", "/resync resource set <type> <name> <field> <value>");
             }
             return true;
         }
         JsonObject stored = resourceJson(storage, type, id);
         if (stored == null) {
-            sendError(sender, "Resource Not Found", id);
+            sendError(sender, "Resource Not Found", resourceName(type, id));
             return true;
         }
         JsonObject resource = stored.deepCopy();
@@ -802,36 +902,37 @@ public class ReSyncCommand implements TabExecutor {
             sendError(sender, "Resource Update Rejected", exception.getMessage());
             return true;
         }
-        sendSuccess(sender, "Resource Updated", id + " " + field);
+        sendSuccess(sender, "Resource Updated", resourceName(type, id) + " " + field);
         return true;
     }
 
     private boolean handleResourceDelete(CommandSender sender, ReSyncJsonResourceStorage storage, String[] args) {
-        String type = resourceTypeArg(sender, storage, args, 2, "/resync resource delete <type> <id>");
+        String type = resourceTypeArg(sender, storage, args, 2, "/resync resource delete <type> <name>");
         if (type == null) {
             return true;
         }
-        String id = requiredArg(sender, args, 3, "/resync resource delete <type> <id>");
+        String id = requiredArg(sender, args, 3, "/resync resource delete <type> <name>");
         if (id == null) {
             return true;
         }
         if (resourceJson(storage, type, id) == null) {
-            sendError(sender, "Resource Not Found", id);
+            sendError(sender, "Resource Not Found", resourceName(type, id));
             return true;
         }
+        String name = resourceName(type, id);
         try {
             deleteResource(storage, type, id);
         } catch (IllegalArgumentException exception) {
             sendError(sender, "Resource Delete Rejected", exception.getMessage());
             return true;
         }
-        sendSuccess(sender, "Resource Deleted", id);
+        sendSuccess(sender, "Resource Deleted", name);
         return true;
     }
 
     private boolean handleResourceActivation(CommandSender sender, String[] args, boolean enabled) {
         String action = enabled ? "enable" : "disable";
-        String usage = "/resync resource " + action + " <type> <id>";
+        String usage = "/resync resource " + action + " <type> <name>";
         String type = requiredArg(sender, args, 2, usage);
         if (type == null) return true;
         type = resourceTypeAlias(type);
@@ -847,11 +948,11 @@ public class ReSyncCommand implements TabExecutor {
             sendError(sender, "Resource Apply Unavailable");
             return true;
         }
-        String type = resourceTypeArg(sender, storage, args, 2, "/resync resource apply <type> <id>");
+        String type = resourceTypeArg(sender, storage, args, 2, "/resync resource apply <type> <name>");
         if (type == null) {
             return true;
         }
-        String id = requiredArg(sender, args, 3, "/resync resource apply <type> <id>");
+        String id = requiredArg(sender, args, 3, "/resync resource apply <type> <name>");
         if (id == null) {
             return true;
         }
@@ -1025,33 +1126,33 @@ public class ReSyncCommand implements TabExecutor {
     }
 
     private boolean applyLootResource(CommandSender sender, String id, String[] args) {
-        Player target = resourceTargetPlayer(sender, args, "/resync resource apply loot " + id + " <player>");
+        Player target = resourceTargetPlayer(sender, args, "/resync resource apply loot " + resourceName(ReSyncResourceCatalog.LOOT_TABLE, id) + " <player>");
         if (target == null) {
             return true;
         }
         LootTableService service = plugin.getReSyncServer().getModuleContext().getService(LootTableService.class);
         if (service == null) {
-            sendError(sender, "Loot Service Unavailable", id);
+            sendError(sender, "Loot Service Unavailable", resourceName(ReSyncResourceCatalog.LOOT_TABLE, id));
             return true;
         }
         service.give(target, id);
-        sendSuccess(sender, "Loot Given", id);
+        sendSuccess(sender, "Loot Given", resourceName(ReSyncResourceCatalog.LOOT_TABLE, id));
         return true;
     }
 
     private boolean applyNpcResource(CommandSender sender, String id, String[] args) {
-        Player target = resourceTargetPlayer(sender, args, "/resync resource apply npc " + id + " <player>");
+        Player target = resourceTargetPlayer(sender, args, "/resync resource apply npc " + resourceName(ReSyncResourceCatalog.NPC_DEFINITION, id) + " <player>");
         if (target == null) {
             return true;
         }
         NpcService service = plugin.getReSyncServer().getModuleContext().getService(NpcService.class);
         if (service == null) {
-            sendError(sender, "NPC Service Unavailable", id);
+            sendError(sender, "NPC Service Unavailable", resourceName(ReSyncResourceCatalog.NPC_DEFINITION, id));
             return true;
         }
         service.spawn(id, target.getLocation());
         if (service.isActive(id)) {
-            sendSuccess(sender, "NPC Spawned", id);
+            sendSuccess(sender, "NPC Spawned", resourceName(ReSyncResourceCatalog.NPC_DEFINITION, id));
         } else {
             sendError(sender, "NPC Spawn Failed", service.spawnFailureReason(id));
         }
@@ -1060,7 +1161,7 @@ public class ReSyncCommand implements TabExecutor {
 
     private boolean applyTradeResource(CommandSender sender, String id) {
         if (!(sender instanceof Player player)) {
-            sendError(sender, "Villager Target Required", "/resync resource apply trade " + id);
+            sendError(sender, "Villager Target Required", "/resync resource apply trade " + resourceName(ReSyncResourceCatalog.TRADE_PROFILE, id));
             return true;
         }
         Villager villager = player.getNearbyEntities(8, 8, 8).stream()
@@ -1069,52 +1170,52 @@ public class ReSyncCommand implements TabExecutor {
             .min((first, second) -> Double.compare(first.getLocation().distanceSquared(player.getLocation()), second.getLocation().distanceSquared(player.getLocation())))
             .orElse(null);
         if (villager == null) {
-            sendError(sender, "Villager Target Required", "/resync resource apply trade " + id);
+            sendError(sender, "Villager Target Required", "/resync resource apply trade " + resourceName(ReSyncResourceCatalog.TRADE_PROFILE, id));
             return true;
         }
         TradeProfileService service = plugin.getReSyncServer().getModuleContext().getService(TradeProfileService.class);
         if (service == null || !service.apply(villager, id)) {
-            sendError(sender, "Trade Apply Failed", id);
+            sendError(sender, "Trade Apply Failed", resourceName(ReSyncResourceCatalog.TRADE_PROFILE, id));
             return true;
         }
-        sendSuccess(sender, "Trade Applied", id);
+        sendSuccess(sender, "Trade Applied", resourceName(ReSyncResourceCatalog.TRADE_PROFILE, id));
         return true;
     }
 
     private boolean spawnTradeResource(CommandSender sender, String id, String[] args) {
-        Player target = targetPlayerArg(sender, args, 3, "/resync trade spawn " + id + " [player]");
+        Player target = targetPlayerArg(sender, args, 3, "/resync trade spawn " + resourceName(ReSyncResourceCatalog.TRADE_PROFILE, id) + " [player]");
         if (target == null) {
             return true;
         }
         TradeProfileService service = plugin.getReSyncServer().getModuleContext().getService(TradeProfileService.class);
         if (service == null) {
-            sendError(sender, "Trade Service Unavailable", id);
+            sendError(sender, "Trade Service Unavailable", resourceName(ReSyncResourceCatalog.TRADE_PROFILE, id));
             return true;
         }
         Villager villager = service.spawn(target.getLocation(), id);
         if (villager == null) {
-            sendError(sender, "Trade Spawn Failed", id);
+            sendError(sender, "Trade Spawn Failed", resourceName(ReSyncResourceCatalog.TRADE_PROFILE, id));
             return true;
         }
-        sendSuccess(sender, "Trade Spawned", id);
+        sendSuccess(sender, "Trade Spawned", resourceName(ReSyncResourceCatalog.TRADE_PROFILE, id));
         return true;
     }
 
     private boolean openTradeResource(CommandSender sender, String id, String[] args) {
-        Player target = targetPlayerArg(sender, args, 3, "/resync trade open " + id + " [player]");
+        Player target = targetPlayerArg(sender, args, 3, "/resync trade open " + resourceName(ReSyncResourceCatalog.TRADE_PROFILE, id) + " [player]");
         if (target == null) {
             return true;
         }
         TradeProfileService service = plugin.getReSyncServer().getModuleContext().getService(TradeProfileService.class);
         if (service == null) {
-            sendError(sender, "Trade Service Unavailable", id);
+            sendError(sender, "Trade Service Unavailable", resourceName(ReSyncResourceCatalog.TRADE_PROFILE, id));
             return true;
         }
         if (!service.openVirtualTrades(target, id)) {
-            sendError(sender, "Trade Open Failed", id);
+            sendError(sender, "Trade Open Failed", resourceName(ReSyncResourceCatalog.TRADE_PROFILE, id));
             return true;
         }
-        sendSuccess(sender, "Trade Opened", id);
+        sendSuccess(sender, "Trade Opened", resourceName(ReSyncResourceCatalog.TRADE_PROFILE, id));
         return true;
     }
 
@@ -1145,7 +1246,7 @@ public class ReSyncCommand implements TabExecutor {
         } else if (sender instanceof Player player) {
             target = player;
         } else {
-            sendError(sender, "Player Required", "/resync resource apply dialog " + id + " <player>");
+            sendError(sender, "Player Required", "/resync resource apply dialog " + resourceName(ReSyncResourceCatalog.DIALOG, id) + " <player>");
             return true;
         }
         DialogService service = plugin.getReSyncServer().getModuleContext().getService(DialogService.class);
@@ -1160,10 +1261,10 @@ public class ReSyncCommand implements TabExecutor {
         }
         if (!service.show(target, id)) {
             String reason = service.lastError();
-            sendError(sender, "Dialog Failed", reason == null || reason.isBlank() ? id : reason);
+            sendError(sender, "Dialog Failed", reason == null || reason.isBlank() ? resourceName(ReSyncResourceCatalog.DIALOG, id) : reason);
             return true;
         }
-        sendSuccess(sender, "Dialog Shown", id);
+        sendSuccess(sender, "Dialog Shown", resourceName(ReSyncResourceCatalog.DIALOG, id));
         return true;
     }
 
@@ -1177,9 +1278,6 @@ public class ReSyncCommand implements TabExecutor {
         }
         if (args.length == 3 && !List.of("types").contains(args[1].toLowerCase(Locale.ROOT))) {
             return filter(resourceTypeOptions(storage), args[2]);
-        }
-        if (args.length == 4 && List.of("info", "enable", "disable", "set", "apply", "delete").contains(args[1].toLowerCase(Locale.ROOT))) {
-            return filter(resourceIds(storage, resourceTypeAlias(args[2])), args[3]);
         }
         if (args.length == 5 && "set".equalsIgnoreCase(args[1])) {
             return filter(resourceFieldOptions(resourceTypeAlias(args[2])), args[4]);
@@ -1875,19 +1973,11 @@ public class ReSyncCommand implements TabExecutor {
         if (args.length == 2) {
             return filter(List.of("show", "hide", "list", "default"), args[1]);
         }
-        if (args.length == 3 && "default".equalsIgnoreCase(args[1])) {
-            List<String> options = new ArrayList<>(runtimeScoreboardIds());
-            options.add("none");
-            return filter(options, args[2]);
-        }
         if (args.length == 4 && "default".equalsIgnoreCase(args[1])) {
             return filter(booleanOptions(), args[3]);
         }
         if (args.length == 3) {
             return filter(onlinePlayers(), args[2]);
-        }
-        if (args.length == 4 && "show".equalsIgnoreCase(args[1])) {
-            return filter(runtimeScoreboardIds(), args[3]);
         }
         if (args.length == 5 && "show".equalsIgnoreCase(args[1])) {
             return filter(booleanOptions(), args[4]);
@@ -1899,13 +1989,6 @@ public class ReSyncCommand implements TabExecutor {
         if (args.length == 2) {
             return filter(List.of("list", "apply", "clear", "default", "interval"), args[1]);
         }
-        if (args.length == 3 && "apply".equalsIgnoreCase(args[1])) {
-            FlowStorage storage = getStorage();
-            if (storage == null) {
-                return List.of();
-            }
-            return filter(storage.listTabIds(), args[2]);
-        }
         if (args.length == 4 && "apply".equalsIgnoreCase(args[1])) {
             List<String> options = new ArrayList<>(onlinePlayers());
             options.addAll(booleanOptions());
@@ -1916,15 +1999,6 @@ public class ReSyncCommand implements TabExecutor {
         }
         if (args.length == 3 && "clear".equalsIgnoreCase(args[1])) {
             return filter(onlinePlayers(), args[2]);
-        }
-        if (args.length == 3 && "default".equalsIgnoreCase(args[1])) {
-            FlowStorage storage = getStorage();
-            if (storage == null) {
-                return List.of();
-            }
-            List<String> options = new ArrayList<>(storage.listTabIds());
-            options.add("none");
-            return filter(options, args[2]);
         }
         if (args.length == 4 && "default".equalsIgnoreCase(args[1])) {
             return filter(booleanOptions(), args[3]);
@@ -2106,7 +2180,7 @@ public class ReSyncCommand implements TabExecutor {
             if (ids.isEmpty()) {
                 sendInfo(sender, "No Scoreboards Found");
             } else {
-                sendInfo(sender, "Scoreboards", String.join(", ", ids));
+                sendInfo(sender, "Scoreboards", String.join(", ", resourceNames().labels(ReSyncResourceCatalog.SCOREBOARD, ids)));
             }
             return true;
         }
@@ -2116,7 +2190,7 @@ public class ReSyncCommand implements TabExecutor {
                 if (defaultId == null || defaultId.isBlank()) {
                     sendInfo(sender, "Default Scoreboard", "None");
                 } else {
-                    sendInfo(sender, "Default Scoreboard", defaultId + " · Papi " + ScoreboardTemplateManager.isDefaultScoreboardUsePapi());
+                    sendInfo(sender, "Default Scoreboard", resourceName(ReSyncResourceCatalog.SCOREBOARD, defaultId) + " · Papi " + ScoreboardTemplateManager.isDefaultScoreboardUsePapi());
                 }
                 return true;
             }
@@ -2133,9 +2207,9 @@ public class ReSyncCommand implements TabExecutor {
             boolean usePapi = args.length < 4 || Boolean.parseBoolean(args[3]);
             boolean changed = ScoreboardTemplateManager.setDefaultScoreboard(id, usePapi);
             if (changed) {
-                sendSuccess(sender, "Default Scoreboard", id + " · Papi " + usePapi);
+                sendSuccess(sender, "Default Scoreboard", resourceName(ReSyncResourceCatalog.SCOREBOARD, id) + " · Papi " + usePapi);
             } else {
-                sendError(sender, "Default Scoreboard Set Failed", id);
+                sendError(sender, "Default Scoreboard Set Failed", resourceName(ReSyncResourceCatalog.SCOREBOARD, id));
             }
             return true;
         }
@@ -2159,25 +2233,17 @@ public class ReSyncCommand implements TabExecutor {
         }
         String scoreboardId = args[3];
         if (ScoreboardTemplateManager.getRuntimeScoreboard(scoreboardId) == null) {
-            sendError(sender, "Scoreboard Not Found", scoreboardId);
+            sendError(sender, "Scoreboard Not Found", resourceName(ReSyncResourceCatalog.SCOREBOARD, scoreboardId));
             return true;
         }
         boolean usePapi = args.length < 5 || Boolean.parseBoolean(args[4]);
         boolean applied = ScoreboardTemplateManager.showTemplate(target, scoreboardId, usePapi);
         if (applied) {
-            sendSuccess(sender, "Scoreboard Applied", scoreboardId + " -> " + target.getName());
+            sendSuccess(sender, "Scoreboard Applied", resourceName(ReSyncResourceCatalog.SCOREBOARD, scoreboardId) + " -> " + target.getName());
         } else {
-            sendError(sender, "Scoreboard Apply Failed", scoreboardId);
+            sendError(sender, "Scoreboard Apply Failed", resourceName(ReSyncResourceCatalog.SCOREBOARD, scoreboardId));
         }
         return true;
-    }
-
-    private List<String> runtimeScoreboardIds() {
-        try {
-            return ScoreboardTemplateManager.listRuntimeScoreboardIds();
-        } catch (RuntimeException failure) {
-            return List.of();
-        }
     }
 
     private boolean handleTab(CommandSender sender, String[] args) {
@@ -2196,7 +2262,7 @@ public class ReSyncCommand implements TabExecutor {
             if (ids.isEmpty()) {
                 sendInfo(sender, "No Tabs Found");
             } else {
-                sendInfo(sender, "Tabs", String.join(", ", ids));
+                sendInfo(sender, "Tabs", String.join(", ", resourceNames().labels(ReSyncResourceCatalog.TAB, ids)));
             }
             return true;
         }
@@ -2206,7 +2272,7 @@ public class ReSyncCommand implements TabExecutor {
                 if (defaultId == null || defaultId.isBlank()) {
                     sendInfo(sender, "Default Tab", "None");
                 } else {
-                    sendInfo(sender, "Default Tab", defaultId + " · Papi " + TabListService.isDefaultTabUsePapi());
+                    sendInfo(sender, "Default Tab", resourceName(ReSyncResourceCatalog.TAB, defaultId) + " · Papi " + TabListService.isDefaultTabUsePapi());
                 }
                 return true;
             }
@@ -2223,9 +2289,9 @@ public class ReSyncCommand implements TabExecutor {
             boolean usePapi = args.length < 4 || Boolean.parseBoolean(args[3]);
             boolean changed = TabListService.setDefaultTab(id, usePapi);
             if (changed) {
-                sendSuccess(sender, "Default Tab", id + " · Papi " + usePapi);
+                sendSuccess(sender, "Default Tab", resourceName(ReSyncResourceCatalog.TAB, id) + " · Papi " + usePapi);
             } else {
-                sendError(sender, "Default Tab Set Failed", id);
+                sendError(sender, "Default Tab Set Failed", resourceName(ReSyncResourceCatalog.TAB, id));
             }
             return true;
         }
@@ -2255,7 +2321,7 @@ public class ReSyncCommand implements TabExecutor {
             String tabId = args[2];
             TabDefinition tab = storage.getTab(tabId);
             if (tab == null) {
-                sendError(sender, "Tab Not Found", tabId);
+                sendError(sender, "Tab Not Found", resourceName(ReSyncResourceCatalog.TAB, tabId));
                 return true;
             }
             Player target = null;
@@ -2274,13 +2340,13 @@ public class ReSyncCommand implements TabExecutor {
             if (target != null) {
                 boolean applied = TabListService.applyTemplate(target, tab, usePapi);
                 if (applied) {
-                    sendSuccess(sender, "Tab Applied", tabId + " -> " + target.getName());
+                    sendSuccess(sender, "Tab Applied", resourceName(ReSyncResourceCatalog.TAB, tabId) + " -> " + target.getName());
                 } else {
-                    sendError(sender, "Tab Apply Failed", tabId);
+                    sendError(sender, "Tab Apply Failed", resourceName(ReSyncResourceCatalog.TAB, tabId));
                 }
             } else {
                 TabListService.applyTemplateToAll(tab, usePapi);
-                sendSuccess(sender, "Tab Applied", tabId + " -> All Players");
+                sendSuccess(sender, "Tab Applied", resourceName(ReSyncResourceCatalog.TAB, tabId) + " -> All Players");
             }
             return true;
         }
@@ -3481,14 +3547,6 @@ public class ReSyncCommand implements TabExecutor {
         }
         names.sort(String.CASE_INSENSITIVE_ORDER);
         return names;
-    }
-
-    private List<String> customContentIds() {
-        CustomContentStorage storage = getCustomContentStorage();
-        if (storage == null) {
-            return List.of();
-        }
-        return storage.listIds();
     }
 
     private List<String> filter(List<String> values, String input) {

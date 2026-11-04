@@ -696,6 +696,7 @@ public class FlowModule implements Module {
         this.collaboration = new FlowCollaborationService(subscribedSessions, sender);
         FlowResourceRegistry resources = resourceRegistry != null ? resourceRegistry : new FlowResourceRegistry();
         this.resources = resources;
+        resources.setResourceNames(storage::resourceNames);
         this.workspaces = new FlowWorkspaceService(storage, customContentStorage, sender, collaboration, resources);
         resources.setWorkspaceService(workspaces);
         resources.setCommitListener(new FlowResourceCommitListener() {
@@ -2993,6 +2994,14 @@ public class FlowModule implements Module {
         if (sourceId != null && !sourceId.isBlank()) {
             providerOptionQuerySourceChange.accept(sourceId);
             optionCatalogHandler.broadcastCatalog(sourceId);
+            if ("server:resync:project_metadata".equals(sourceId) && optionCatalogRegistry != null) {
+                optionCatalogRegistry.providers().stream().map(OptionCatalogProvider::sourceId)
+                    .filter(source -> source.startsWith("server:resync:") && !source.equals(sourceId))
+                    .forEach(source -> {
+                        providerOptionQuerySourceChange.accept(source);
+                        optionCatalogHandler.broadcastCatalog(source);
+                    });
+            }
         }
     }
 

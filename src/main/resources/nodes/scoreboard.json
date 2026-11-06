@@ -1,5 +1,118 @@
 [
   {
+    "id": "event.scoreboard.tick",
+    "displayName": "Scoreboard Tick",
+    "description": "Starts a Flow for each displayed scoreboard and player when its data refreshes. Set Player Variable values appear through %resync_name% on later refreshes. Animation-only frames do not trigger it.",
+    "domain": "scoreboard",
+    "family": "scoreboard",
+    "lifecycle": "active",
+    "handlerCapability": "flow.event",
+    "selectorIntent": "none",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "SCOREBOARD",
+    "schemaVersion": 1,
+    "kind": "EVENT",
+    "tags": [
+      "scoreboard",
+      "tick",
+      "refresh",
+      "player",
+      "event"
+    ],
+    "examples": [
+      "Connect Player to Set Player Variable, set Name to score and provide a computed Value. Put %resync_score% in the scoreboard title or a line.",
+      "Use Scoreboard ID to filter a shared Flow to one template. Flows may finish asynchronously, and the next refresh uses the latest player values.",
+      "The event fires on first display, normal data refresh and explicit template refresh. Showing the same template again does not create another activation tick."
+    ],
+    "trigger": true,
+    "eventType": "restudio.resync.flow.event.ScoreboardTickEvent",
+    "handlerConfig": {
+      "priority": "NORMAL",
+      "ignoreCancelled": false,
+      "playerEvent": true
+    },
+    "inputs": [],
+    "outputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "pinType": "FLOW",
+        "direction": "output",
+        "dataType": "execution",
+        "description": "Runs the connected actions for this scoreboard and player refresh."
+      },
+      {
+        "id": "event.player",
+        "displayName": "Player",
+        "name": "event.player",
+        "pinType": "DATA",
+        "direction": "output",
+        "dataType": "player",
+        "description": "Player viewing this scoreboard. Connect to Set Player Variable to supply player-specific text values."
+      },
+      {
+        "id": "event.scoreboard_id",
+        "displayName": "Scoreboard ID",
+        "name": "event.scoreboard_id",
+        "pinType": "DATA",
+        "direction": "output",
+        "dataType": "string",
+        "description": "Stable ID of the displayed scoreboard template. Use it to limit a Flow to the intended template."
+      },
+      {
+        "id": "event.scoreboard",
+        "displayName": "Scoreboard",
+        "name": "event.scoreboard",
+        "pinType": "DATA",
+        "direction": "output",
+        "dataType": "scoreboard_definition",
+        "description": "Isolated snapshot of this scoreboard definition with up to 15 visible lines. Changing this snapshot does not save or replace the displayed template."
+      },
+      {
+        "id": "event.tick_number",
+        "displayName": "Tick Number",
+        "name": "event.tick_number",
+        "pinType": "DATA",
+        "direction": "output",
+        "dataType": "number",
+        "description": "Server tick number when this scoreboard data refresh started."
+      },
+      {
+        "id": "event.interval_ticks",
+        "displayName": "Interval Ticks",
+        "name": "event.interval_ticks",
+        "pinType": "DATA",
+        "direction": "output",
+        "dataType": "number",
+        "description": "Configured data refresh interval in server ticks. Animation-only frames do not dispatch this event."
+      }
+    ],
+    "outputMappings": [
+      {
+        "source": "event.player",
+        "target": "event.player"
+      },
+      {
+        "source": "event.scoreboard_id",
+        "target": "event.scoreboard_id"
+      },
+      {
+        "source": "event.scoreboard",
+        "target": "event.scoreboard"
+      },
+      {
+        "source": "event.tick_number",
+        "target": "event.tick_number"
+      },
+      {
+        "source": "event.interval_ticks",
+        "target": "event.interval_ticks"
+      }
+    ]
+  },
+  {
     "id": "scoreboard_create",
     "displayName": "Create Objective",
     "description": "Create a scoreboard objective with a stable ID, name, and criteria.",

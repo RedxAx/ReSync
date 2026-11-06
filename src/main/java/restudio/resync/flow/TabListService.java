@@ -257,7 +257,7 @@ public final class TabListService {
             }
         }
         if (regularRefresh || ScoreboardTemplateManager.hasAnimatedTemplates(storage)) {
-            ScoreboardTemplateManager.refreshActiveTemplates(storage);
+            ScoreboardTemplateManager.refreshActiveTemplates(storage, regularRefresh);
         }
     }
 

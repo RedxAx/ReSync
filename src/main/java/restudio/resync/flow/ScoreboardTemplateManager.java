@@ -15,6 +15,7 @@ import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import restudio.flow.data.ScoreboardDefinition;
 import restudio.resync.core.Session;
+import restudio.resync.flow.event.ScoreboardTickEvent;
 import restudio.resync.flow.util.ReSyncPlaceholderUtil;
 import restudio.resync.flow.util.TextFormatter;
 import restudio.resync.player.PlayerSessionLinkService;
@@ -22,6 +23,7 @@ import restudio.resync.player.PlayerSessionLinkService;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
@@ -31,6 +33,7 @@ public final class ScoreboardTemplateManager {
     private static final Pattern ANIMATION_PATTERN = Pattern.compile("%resync_animation[:_][^%]+%", Pattern.CASE_INSENSITIVE);
     private static final Map<UUID, ActiveScoreboardState> ACTIVE_SCOREBOARDS = new ConcurrentHashMap<>();
     private static final Map<UUID, PacketScoreboardState> PACKET_SCOREBOARDS = new ConcurrentHashMap<>();
+    private static final Set<UUID> TICKING_SCOREBOARDS = ConcurrentHashMap.newKeySet();
     private static volatile EditTargetStateSender editTargetStateSender;
     private static volatile PlayerSessionLinkService sessionLinkService;
     private static volatile ScoreboardRuntimeCapability runtimeCapability = ScoreboardRuntimeCapability.unavailable();
@@ -120,31 +123,28 @@ public final class ScoreboardTemplateManager {
     }
 
     public static void refreshActiveTemplates(FlowStorage storage) {
+        refreshActiveTemplates(storage, true);
+    }
+
+    public static void refreshActiveTemplates(FlowStorage storage, boolean tickFlows) {
         if (storage == null) {
             return;
         }
         refreshResident(storage);
+        String defaultId = residentDefaultId;
+        ScoreboardDefinition defaultDefinition = defaultId == null || defaultId.isBlank() ? null : residentScoreboard(defaultId);
+        int interval = Math.max(1, storage.getTabRefreshIntervalTicks());
         for (Player player : Bukkit.getOnlinePlayers()) {
             ActiveScoreboardState state = ACTIVE_SCOREBOARDS.get(player.getUniqueId());
             if (state != null) {
                 ScoreboardDefinition definition = residentScoreboard(state.scoreboardId());
                 if (definition != null && definition.isEnabled()) {
-                    applyTemplate(player, definition, state.usePapi());
+                    refreshTemplate(player, definition, state, tickFlows, interval);
                 } else {
                     hideActive(player);
                 }
-            }
-        }
-        String defaultId = residentDefaultId;
-        if (defaultId != null && !defaultId.isBlank()) {
-            boolean usePapi = residentDefaultUsePapi;
-            ScoreboardDefinition definition = residentScoreboard(defaultId);
-            if (definition != null && definition.isEnabled()) {
-                for (Player player : Bukkit.getOnlinePlayers()) {
-                    if (!ACTIVE_SCOREBOARDS.containsKey(player.getUniqueId())) {
-                        activateTemplate(player, definition, usePapi);
-                    }
-                }
+            } else if (defaultDefinition != null && defaultDefinition.isEnabled()) {
+                activateTemplate(player, defaultDefinition, residentDefaultUsePapi);
             }
         }
     }
@@ -165,19 +165,17 @@ public final class ScoreboardTemplateManager {
             }
             return;
         }
+        String defaultId = storage.getDefaultScoreboardId();
+        int interval = Math.max(1, storage.getTabRefreshIntervalTicks());
         for (Player player : Bukkit.getOnlinePlayers()) {
             ActiveScoreboardState state = ACTIVE_SCOREBOARDS.get(player.getUniqueId());
             if (state != null && scoreboardId.equalsIgnoreCase(state.scoreboardId())) {
-                applyTemplate(player, definition, state.usePapi());
-            }
-        }
-        String defaultId = storage.getDefaultScoreboardId();
-        if (scoreboardId.equalsIgnoreCase(defaultId)) {
-            boolean usePapi = storage.isDefaultScoreboardUsePapi();
-            for (Player player : Bukkit.getOnlinePlayers()) {
-                if (!ACTIVE_SCOREBOARDS.containsKey(player.getUniqueId())) {
-                    activateTemplate(player, definition, usePapi);
+                ActiveScoreboardState refreshed = new ActiveScoreboardState(state.scoreboardId(), state.usePapi());
+                if (ACTIVE_SCOREBOARDS.replace(player.getUniqueId(), state, refreshed)) {
+                    refreshTemplate(player, definition, refreshed, true, interval);
                 }
+            } else if (state == null && scoreboardId.equalsIgnoreCase(defaultId)) {
+                activateTemplate(player, definition, storage.isDefaultScoreboardUsePapi());
             }
         }
     }
@@ -249,13 +247,41 @@ public final class ScoreboardTemplateManager {
     }
 
     private static boolean activateTemplate(Player player, ScoreboardDefinition definition, boolean usePapi) {
-        if (player == null || definition == null || !definition.isEnabled()
-            || !applyTemplate(player, definition, usePapi)) {
+        if (player == null || definition == null || !definition.isEnabled() || !packetsAvailable()) {
             return false;
         }
-        ACTIVE_SCOREBOARDS.put(player.getUniqueId(), new ActiveScoreboardState(definition.getId(), usePapi));
+        UUID playerId = player.getUniqueId();
+        ActiveScoreboardState previous = ACTIVE_SCOREBOARDS.get(playerId);
+        ActiveScoreboardState state = new ActiveScoreboardState(definition.getId(), usePapi);
+        ACTIVE_SCOREBOARDS.put(playerId, state);
+        FlowStorage storage = getFlowStorage();
+        int interval = storage == null ? 1 : Math.max(1, storage.getTabRefreshIntervalTicks());
+        boolean first = previous == null || !previous.scoreboardId().equals(definition.getId());
+        if (!refreshTemplate(player, definition, state, first, interval)) {
+            if (ACTIVE_SCOREBOARDS.remove(playerId, state) && previous != null && player.isOnline()) {
+                ACTIVE_SCOREBOARDS.putIfAbsent(playerId, previous);
+            }
+            return false;
+        }
         publishState(player, definition.getId());
         return true;
+    }
+
+    private static boolean refreshTemplate(Player player, ScoreboardDefinition definition, ActiveScoreboardState state, boolean tickFlows, int interval) {
+        UUID playerId = player.getUniqueId();
+        if (!player.isOnline() || !packetsAvailable() || ACTIVE_SCOREBOARDS.get(playerId) != state) {
+            return false;
+        }
+        ScoreboardRuntimeCapability capability = runtimeCapability;
+        if (tickFlows && ScoreboardTickEvent.getHandlerList().getRegisteredListeners().length != 0 && TICKING_SCOREBOARDS.add(playerId)) {
+            try {
+                Bukkit.getPluginManager().callEvent(new ScoreboardTickEvent(player, definition, Bukkit.getCurrentTick(), interval));
+            } finally {
+                TICKING_SCOREBOARDS.remove(playerId);
+            }
+        }
+        return player.isOnline() && runtimeCapability == capability && ACTIVE_SCOREBOARDS.get(playerId) == state
+            && applyTemplate(player, definition, state.usePapi());
     }
 
     static boolean hasAnimatedTemplates(FlowStorage storage) {
@@ -443,7 +469,22 @@ public final class ScoreboardTemplateManager {
         void send(Session session, boolean editable, String type, String resourceId, String flowId);
     }
 
-    private record ActiveScoreboardState(String scoreboardId, boolean usePapi) {
+    private static final class ActiveScoreboardState {
+        private final String scoreboardId;
+        private final boolean usePapi;
+
+        private ActiveScoreboardState(String scoreboardId, boolean usePapi) {
+            this.scoreboardId = scoreboardId;
+            this.usePapi = usePapi;
+        }
+
+        private String scoreboardId() {
+            return scoreboardId;
+        }
+
+        private boolean usePapi() {
+            return usePapi;
+        }
     }
 
     private record ResidentScoreboard(ScoreboardDefinition definition) {

@@ -132,12 +132,14 @@ public final class GraphCompiler {
         Map<NodeInstanceId, List<GraphConnection>> outgoing = graph.connections().stream()
             .sorted(Comparator.comparing(GraphConnection::connectionId))
             .collect(Collectors.groupingBy(connection -> connection.source().nodeId(), LinkedHashMap::new, Collectors.toList()));
+        Map<NodeInstanceId, Set<PinId>> linkedInputs = PropertyFamilyPins.linkedInputs(graph);
         ArrayList<CompiledExecutionStep> steps = new ArrayList<>();
         for (GraphNode node : graph.nodes().stream().sorted(Comparator.comparing(GraphNode::instanceId)).toList()) {
             CatalogOwned<CatalogNodeDescriptor> owned = catalog.definition(node.definition()).orElseThrow();
             CatalogNodeDescriptor definition = owned.descriptor();
-            Map<PinId, FunctionBoundaryPins.EffectivePin> pins = FunctionBoundaryPins.resolve(owned, functionSignature, node);
-            Map<PinId, TypedValue> inputs = inputBindings(node, pins);
+            Map<PinId, FunctionBoundaryPins.EffectivePin> pins = FunctionBoundaryPins.resolve(owned, functionSignature, node,
+                linkedInputs.getOrDefault(node.instanceId(), Set.of()));
+            Map<PinId, TypedValue> inputs = inputBindings(node, pins, PropertyFamilyPins.enabled(definition.metadata()));
             Map<PinId, List<GraphEndpoint>> outputs = new LinkedHashMap<>();
             pins.values().stream()
                 .filter(pin -> pin.direction() == CatalogNodeDescriptor.Direction.OUTPUT)
@@ -157,7 +159,7 @@ public final class GraphCompiler {
         ConversionGraph conversionGraph = conversionGraph(catalog);
         List<ConversionRoute> conversionRoutes = graph.connections().stream()
             .sorted(Comparator.comparing(GraphConnection::connectionId))
-            .map(connection -> conversionRoute(connection, catalog, graph, conversionGraph, functionSignature))
+            .map(connection -> conversionRoute(connection, catalog, graph, conversionGraph, functionSignature, linkedInputs))
             .filter(Objects::nonNull)
             .toList();
         List<StructuralRoute> structuralRoutes = structuralRoutes(graph);
@@ -170,14 +172,16 @@ public final class GraphCompiler {
     }
 
     private static Map<PinId, TypedValue> inputBindings(GraphNode node,
-                                                        Map<PinId, FunctionBoundaryPins.EffectivePin> pins) {
+                                                        Map<PinId, FunctionBoundaryPins.EffectivePin> pins, boolean propertyFamily) {
         LinkedHashMap<PinId, TypedValue> values = new LinkedHashMap<>();
         pins.values().stream()
             .filter(pin -> pin.direction() == CatalogNodeDescriptor.Direction.INPUT)
             .forEach(pin -> {
                 PinValue configured = node.configuredValues().get(pin.id());
                 if (configured != null) {
-                    values.put(pin.id(), configured.value());
+                    TypedValue value = configured.value();
+                    if (propertyFamily && PropertyFamilyPins.valuePin(pin.id().canonicalText())) value = PropertyFamilyPins.specialize(pin.type(), value);
+                    values.put(pin.id(), value);
                 } else if (pin.defaultValue() != null) {
                     values.put(pin.id(), pin.defaultValue());
                 } else {
@@ -194,14 +198,17 @@ public final class GraphCompiler {
     }
 
     private static ConversionRoute conversionRoute(GraphConnection connection, CatalogSnapshot catalog, GraphDocument graph,
-                                                   ConversionGraph conversionGraph, FunctionSignature functionSignature) {
+                                                   ConversionGraph conversionGraph, FunctionSignature functionSignature,
+                                                   Map<NodeInstanceId, Set<PinId>> linkedInputs) {
         GraphNode sourceNode = graph.nodes().stream().filter(node -> node.instanceId().equals(connection.source().nodeId())).findFirst().orElseThrow();
         GraphNode targetNode = graph.nodes().stream().filter(node -> node.instanceId().equals(connection.target().nodeId())).findFirst().orElseThrow();
         CatalogOwned<CatalogNodeDescriptor> sourceDefinition = catalog.definition(sourceNode.definition()).orElseThrow();
         CatalogOwned<CatalogNodeDescriptor> targetDefinition = catalog.definition(targetNode.definition()).orElseThrow();
-        FunctionBoundaryPins.EffectivePin source = FunctionBoundaryPins.resolve(sourceDefinition, functionSignature, sourceNode)
+        FunctionBoundaryPins.EffectivePin source = FunctionBoundaryPins.resolve(sourceDefinition, functionSignature, sourceNode,
+                linkedInputs.getOrDefault(sourceNode.instanceId(), Set.of()))
             .get(connection.source().pinId());
-        FunctionBoundaryPins.EffectivePin target = FunctionBoundaryPins.resolve(targetDefinition, functionSignature, targetNode)
+        FunctionBoundaryPins.EffectivePin target = FunctionBoundaryPins.resolve(targetDefinition, functionSignature, targetNode,
+                linkedInputs.getOrDefault(targetNode.instanceId(), Set.of()))
             .get(connection.target().pinId());
         if (source == null || target == null) {
             throw new IllegalStateException("Validated graph connection pin is unavailable");

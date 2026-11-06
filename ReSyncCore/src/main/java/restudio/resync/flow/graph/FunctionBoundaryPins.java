@@ -14,6 +14,7 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 public final class FunctionBoundaryPins {
     private static final String INPUT_PREFIX = "function-output-";
@@ -38,8 +39,21 @@ public final class FunctionBoundaryPins {
 
     public static Map<PinId, EffectivePin> resolve(CatalogOwned<CatalogNodeDescriptor> owned,
                                                    FunctionSignature signature, GraphNode node) {
+        return resolve(owned, signature, node, Set.of());
+    }
+
+    public static Map<PinId, EffectivePin> resolve(CatalogOwned<CatalogNodeDescriptor> owned,
+                                                   FunctionSignature signature, GraphNode node, Set<PinId> linkedInputs) {
         LinkedHashMap<PinId, EffectivePin> pins = new LinkedHashMap<>();
         owned.descriptor().pins().forEach(pin -> pins.put(pin.id(), EffectivePin.from(pin)));
+        TypeExpr selectedType = PropertyFamilyPins.selectedType(owned.descriptor(), node, linkedInputs);
+        if (selectedType != null) pins.replaceAll((id, pin) -> {
+            if (pin.direction() != CatalogNodeDescriptor.Direction.INPUT || !PropertyFamilyPins.valuePin(id.canonicalText())) return pin;
+            TypedValue value = pin.defaultValue();
+            if (value != null && !value.type().equals(selectedType)) value = value.state() == TypedValue.State.NULL
+                ? TypedValue.nullValue(selectedType) : TypedValue.absent(selectedType);
+            return new EffectivePin(pin.id(), pin.direction(), selectedType, value, pin.repeatable());
+        });
         if (signature != null) {
             BoundaryRole role = role(owned);
             if (role == BoundaryRole.INPUTS) {

@@ -91,6 +91,7 @@ public final class GraphValidator {
 
         Map<NodeInstanceId, GraphNode> nodes = new LinkedHashMap<>();
         Map<NodeInstanceId, NodeContext> contexts = new LinkedHashMap<>();
+        Map<NodeInstanceId, Set<PinId>> linkedInputs = PropertyFamilyPins.linkedInputs(graph);
         for (GraphNode node : graph.nodes()) {
             if (nodes.putIfAbsent(node.instanceId(), node) != null) {
                 diagnostics.add(error("GRAPH.DUPLICATE_NODE", node.instanceId(), null));
@@ -108,10 +109,10 @@ public final class GraphValidator {
             }
             Map<PinId, FunctionBoundaryPins.EffectivePin> endpointPins;
             try {
-                endpointPins = FunctionBoundaryPins.resolve(owned, functionSignature, node);
+                endpointPins = FunctionBoundaryPins.resolve(owned, functionSignature, node, linkedInputs.getOrDefault(node.instanceId(), Set.of()));
             } catch (IllegalArgumentException failure) {
                 diagnostics.add(error("GRAPH.PIN_UNRESOLVED", node.instanceId(), null));
-                endpointPins = FunctionBoundaryPins.resolve(owned, null, node);
+                endpointPins = FunctionBoundaryPins.resolve(owned, null, node, linkedInputs.getOrDefault(node.instanceId(), Set.of()));
             }
             contexts.put(node.instanceId(), new NodeContext(node, definition, owned, endpointPins));
             validateNode(node, definition, owned, catalog, runtimeManifest, endpointPins, diagnostics);
@@ -195,7 +196,8 @@ public final class GraphValidator {
                 if (pin.direction() != CatalogNodeDescriptor.Direction.INPUT) {
                     diagnostics.add(error("GRAPH.OUTPUT_VALUE", node.instanceId(), pinId));
                 }
-                if (!pin.type().equals(value.value().type())) {
+                if (!pin.type().equals(value.value().type()) && !(PropertyFamilyPins.enabled(definition.metadata())
+                    && PropertyFamilyPins.valuePin(pinId.canonicalText()) && PropertyFamilyPins.accepts(pin.type(), value.value()))) {
                     diagnostics.add(error("GRAPH.PIN_VALUE_TYPE", node.instanceId(), pinId));
                 }
             }

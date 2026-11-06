@@ -7,7 +7,6 @@ import org.bukkit.Bukkit;
 import org.bukkit.NamespacedKey;
 import org.bukkit.Registry;
 import org.bukkit.entity.EntityType;
-import org.bukkit.entity.Villager;
 import restudio.resync.advancement.AdvancementTreeValidator;
 import restudio.resync.customcontent.CustomContentService;
 import restudio.resync.customcontent.ComponentBuilderDefinition;
@@ -35,6 +34,9 @@ import java.util.function.Function;
 public final class JsonRuntimeResourceValidator implements ReSyncJsonResourceStorage.ResourceMutationInterceptor {
     private static final Set<String> RECIPE_TYPES = Set.of("shaped", "shapeless", "furnace", "smelting", "blasting", "blast", "smoking", "smoker",
         "campfire", "campfire_cooking", "stonecutting", "stonecutter", "smithing", "smithing_transform", "smithing_trim", "trim");
+    private static final Set<String> VILLAGER_PROFESSIONS = Set.of("none", "armorer", "butcher", "cartographer", "cleric", "farmer", "fisherman", "fletcher",
+        "leatherworker", "librarian", "mason", "nitwit", "shepherd", "toolsmith", "weaponsmith");
+    private static final Set<String> VILLAGER_TYPES = Set.of("desert", "jungle", "plains", "savanna", "snow", "swamp", "taiga");
     private final CustomContentService customContentService;
     private final AdvancementTreeValidator advancementTreeValidator = new AdvancementTreeValidator();
     private final FlowValueCodecRegistry valueCodecs;
@@ -772,16 +774,11 @@ public final class JsonRuntimeResourceValidator implements ReSyncJsonResourceSto
             normalized = normalized.substring(namespace + 1);
         }
         if (Bukkit.getServer() == null) {
-            try {
-                if (profession) {
-                    Villager.Profession.valueOf(normalized.replace('-', '_').toUpperCase(Locale.ROOT));
-                } else {
-                    Villager.Type.valueOf(normalized.replace('-', '_').toUpperCase(Locale.ROOT));
-                }
-                return;
-            } catch (IllegalArgumentException exception) {
-                throw new IllegalArgumentException("Unknown villager " + key + ": " + raw, exception);
+            Set<String> values = profession ? VILLAGER_PROFESSIONS : VILLAGER_TYPES;
+            if (!values.contains(normalized.replace('-', '_').toLowerCase(Locale.ROOT))) {
+                throw new IllegalArgumentException("Unknown villager " + key + ": " + raw);
             }
+            return;
         }
         Registry<?> registry = profession ? Registry.VILLAGER_PROFESSION : Registry.VILLAGER_TYPE;
         NamespacedKey namespacedKey = NamespacedKey.minecraft(normalized.replace('_', '-').toLowerCase(Locale.ROOT));

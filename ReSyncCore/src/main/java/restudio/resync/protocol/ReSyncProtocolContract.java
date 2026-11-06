@@ -121,6 +121,7 @@ public final class ReSyncProtocolContract {
     public static final byte FLOW_PACKET_CATALOG_PUBLICATION_CHUNK = (byte) 0x7A;
     public static final byte FLOW_PACKET_OPTION_CATALOG_REQUEST = (byte) 0x37;
     public static final byte FLOW_PACKET_OPTION_CATALOG = (byte) 0x38;
+    public static final int FLOW_TEXT_PREVIEW_OPTIONS_LIMIT = 262144;
     public static final byte FLOW_PACKET_PLACEHOLDER_PREVIEW_REQUEST = (byte) 0x27;
     public static final byte FLOW_PACKET_PLACEHOLDER_PREVIEW = (byte) 0x28;
     public static final byte FLOW_PACKET_TRACE_TOGGLE = (byte) 0x40;
@@ -591,8 +592,8 @@ public final class ReSyncProtocolContract {
         ),
         new ResourceContract(
             "nametag_definition",
-            "Nametag Definition",
-            "Content/Nametags",
+            "Hologram Definition",
+            "Content/Holograms",
             true,
             null
         ),

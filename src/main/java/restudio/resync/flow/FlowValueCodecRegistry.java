@@ -23,7 +23,7 @@ import restudio.flow.data.TabDefinition;
 import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
 import restudio.resync.api.ExtensionRegistryActivation;
 import restudio.resync.flow.util.TextFormatter;
-import restudio.resync.nametag.NametagDefinition;
+import restudio.resync.hologram.HologramDefinition;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -66,7 +66,7 @@ public final class FlowValueCodecRegistry {
         register(codec("permission", FlowPermission.class, this::encodePermission, this::decodePermission));
         register(codec("resource_reference", FlowResourceReference.class, this::encodeResourceReference, this::decodeResourceReference));
         register(codec("job_reference", FlowJobReference.class, this::encodeJobReference, this::decodeJobReference));
-        register(codec("nametag_definition", NametagDefinition.class, NametagDefinition::value, NametagDefinition::fromValue));
+        register(codec("nametag_definition", HologramDefinition.class, HologramDefinition::value, HologramDefinition::fromValue));
         register(codec("npc_handle", FlowNpcHandle.class, this::encodeNpcHandle, this::decodeNpcHandle));
         register(codec("structured_value", Map.class, this::objectMap, this::objectMap));
         register(codec("structured_list", List.class, this::objectList, this::objectList));

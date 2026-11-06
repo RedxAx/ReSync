@@ -32,6 +32,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class ProtocolRequestAuthority {
     private static final String OPERATOR_PREFIX = "resync.qa/";
+    private static final String ADMIN_PREFIX = "resync.admin/";
 
     private ProtocolRequestAuthority() {
     }
@@ -45,7 +46,7 @@ public final class ProtocolRequestAuthority {
         String connectionClientId = connection.getClientId();
         String sessionClientId = session.getClientId();
         String identityClientId = identity != null ? identity.clientId() : null;
-        if (connectionClientId == null || connectionClientId.isBlank() || connectionClientId.startsWith(OPERATOR_PREFIX)
+        if (connectionClientId == null || connectionClientId.isBlank() || (connectionClientId.startsWith(OPERATOR_PREFIX) || connectionClientId.startsWith(ADMIN_PREFIX))
             || sessionClientId == null || sessionClientId.isBlank()
             || identityClientId == null || identityClientId.isBlank()) {
             return null;
@@ -82,6 +83,19 @@ public final class ProtocolRequestAuthority {
             throw new IllegalArgumentException("A typed resource request is required");
         }
         return new OperatorGrant(actorId, envelope);
+    }
+
+    public static OperatorGrant admitAdmin(CommandSender actor, ProtocolEnvelope<Map<String, Object>> envelope) {
+        if (!Bukkit.isPrimaryThread() || actor == null || !actor.hasPermission("resync.admin")) {
+            throw new SecurityException("ReSync admin permission and server thread admission are required");
+        }
+        if (envelope == null || envelope.kind() != ProtocolEnvelope.Kind.REQUEST || envelope.requestId() == null
+            || envelope.authorityEpoch() < 1L || !owns(envelope.serverId(), envelope)) {
+            throw new IllegalArgumentException("A typed resource request is required");
+        }
+        String identity = actor instanceof Player player ? "player/" + player.getUniqueId()
+            : actor instanceof ConsoleCommandSender ? "console" : "sender/" + actor.getName();
+        return new OperatorGrant(ADMIN_PREFIX + identity, envelope);
     }
 
     public static final class OperatorGrant {

@@ -1,0 +1,5173 @@
+[
+  {
+    "id": "hologram_properties",
+    "displayName": "Hologram Properties",
+    "description": "Read or check one live hologram property. Choose Property and Action. Reads include retained runtime edits and current page state.",
+    "domain": "runtime",
+    "family": "hologram_properties",
+    "lifecycle": "active",
+    "handlerCapability": "resync.hologram.properties",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "QUERY",
+    "tags": [
+      "hologram",
+      "nametag",
+      "property",
+      "query"
+    ],
+    "examples": [
+      "Connect the click Function hologram UUID to Hologram. Set Section ID and Object ID only for object properties.",
+      "Runtime edits affect every viewer of this instance and clear on reset, detach, restart or saved-definition changes.",
+      "Get page returns the selected destination. Get page_state also reports the visible page and transition progress."
+    ],
+    "authorizationPolicy": "trusted_server_flow",
+    "auditPolicy": "hologram_read",
+    "handler": "hologram",
+    "handlerConfig": {
+      "operation": "properties",
+      "action": "get",
+      "propertyFamily": true
+    },
+    "inputs": [
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true,
+        "pinType": "DATA",
+        "direction": "input"
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true,
+        "pinType": "DATA",
+        "direction": "input"
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty.",
+        "pinType": "DATA",
+        "direction": "input"
+      },
+      {
+        "id": "section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Local section ID for object properties. Leave empty for page properties and Reset Edits.",
+        "pinType": "DATA",
+        "direction": "input",
+        "optional": true,
+        "defaultValue": ""
+      },
+      {
+        "id": "line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Local line ID within Section ID. Leave empty to target the entire section.",
+        "optional": true,
+        "defaultValue": "",
+        "pinType": "DATA",
+        "direction": "input"
+      },
+      {
+        "id": "action",
+        "displayName": "Action",
+        "name": "action",
+        "pinType": "DATA",
+        "dataType": "string",
+        "direction": "input",
+        "description": "Get reads the selected property. Has checks whether its value is present.",
+        "widget": "DROPDOWN",
+        "options": [
+          "get",
+          "has"
+        ],
+        "defaultValue": "get"
+      },
+      {
+        "id": "property",
+        "displayName": "Property",
+        "name": "property",
+        "pinType": "DATA",
+        "dataType": "string",
+        "direction": "input",
+        "description": "Live section, object or page property to read or inspect.",
+        "widget": "SEARCHABLE_LIST",
+        "options": [
+          "object",
+          "text",
+          "item",
+          "block",
+          "projection",
+          "position",
+          "rotation",
+          "scale",
+          "transform",
+          "style",
+          "animation",
+          "text_animation",
+          "interaction",
+          "visible",
+          "edited",
+          "page",
+          "page_mode",
+          "page_state"
+        ],
+        "defaultValue": "object"
+      }
+    ],
+    "outputs": [
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure.",
+        "pinType": "DATA",
+        "direction": "output"
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded.",
+        "pinType": "DATA",
+        "direction": "output"
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code.",
+        "pinType": "DATA",
+        "direction": "output"
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery.",
+        "pinType": "DATA",
+        "direction": "output"
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment or world instance UUID.",
+        "pinType": "DATA",
+        "direction": "output"
+      },
+      {
+        "id": "output_section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Returns the selected section ID.",
+        "pinType": "DATA",
+        "direction": "output"
+      },
+      {
+        "id": "output_line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Returns the selected line ID, or empty when targeting a section.",
+        "pinType": "DATA",
+        "direction": "output"
+      },
+      {
+        "id": "output_value",
+        "displayName": "Value",
+        "name": "value",
+        "pinType": "DATA",
+        "dataType": "any",
+        "direction": "output",
+        "description": "Selected property value after this operation, or its current value for Get.",
+        "visibleWhen": {
+          "action": "get"
+        }
+      },
+      {
+        "id": "has",
+        "displayName": "Has",
+        "name": "has",
+        "pinType": "DATA",
+        "dataType": "boolean",
+        "direction": "output",
+        "description": "True when the selected property exists. False and zero values are still present.",
+        "visibleWhen": {
+          "action": "has"
+        }
+      },
+      {
+        "id": "object",
+        "displayName": "Object",
+        "name": "object",
+        "pinType": "DATA",
+        "dataType": "map<string,any>",
+        "direction": "output",
+        "description": "Effective section or object properties, including retained runtime edits.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "object"
+        }
+      },
+      {
+        "id": "text",
+        "displayName": "Text",
+        "name": "text",
+        "pinType": "DATA",
+        "dataType": "string",
+        "direction": "output",
+        "description": "Current authored text with formatting and placeholders, or empty for a section.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "text"
+        }
+      },
+      {
+        "id": "item",
+        "displayName": "Item",
+        "name": "item",
+        "pinType": "DATA",
+        "dataType": "string",
+        "direction": "output",
+        "description": "Current vanilla, ReSync or provider item reference.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "item"
+        }
+      },
+      {
+        "id": "block",
+        "displayName": "Block",
+        "name": "block",
+        "pinType": "DATA",
+        "dataType": "string",
+        "direction": "output",
+        "description": "Current Minecraft block-data string for this object.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "block"
+        }
+      },
+      {
+        "id": "projection",
+        "displayName": "Projection",
+        "name": "projection",
+        "pinType": "DATA",
+        "dataType": "string",
+        "direction": "output",
+        "description": "Current projection kind, such as text_display or item_display.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "projection"
+        }
+      },
+      {
+        "id": "position",
+        "displayName": "Position",
+        "name": "position",
+        "pinType": "DATA",
+        "dataType": "vector",
+        "direction": "output",
+        "description": "Current local position in blocks relative to the section or attachment.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "position"
+        }
+      },
+      {
+        "id": "rotation",
+        "displayName": "Rotation",
+        "name": "rotation",
+        "pinType": "DATA",
+        "dataType": "vector",
+        "direction": "output",
+        "description": "Current local rotation in degrees around X, Y and Z.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "rotation"
+        }
+      },
+      {
+        "id": "scale",
+        "displayName": "Scale",
+        "name": "scale",
+        "pinType": "DATA",
+        "dataType": "vector",
+        "direction": "output",
+        "description": "Current local scale multiplier along X, Y and Z.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "scale"
+        }
+      },
+      {
+        "id": "transform",
+        "displayName": "Transform",
+        "name": "transform",
+        "pinType": "DATA",
+        "dataType": "map<string,any>",
+        "direction": "output",
+        "description": "Current translation, rotation in degrees and scale maps.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "transform"
+        }
+      },
+      {
+        "id": "style",
+        "displayName": "Style",
+        "name": "style",
+        "pinType": "DATA",
+        "dataType": "map<string,any>",
+        "direction": "output",
+        "description": "Current billboard, item pose, text appearance and supported glow settings.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "style"
+        }
+      },
+      {
+        "id": "animation",
+        "displayName": "Animation",
+        "name": "animation",
+        "pinType": "DATA",
+        "dataType": "map<string,any>",
+        "direction": "output",
+        "description": "Current transform animation with duration, mode, easing and frames.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "animation"
+        }
+      },
+      {
+        "id": "text_animation",
+        "displayName": "Text Animation",
+        "name": "text_animation",
+        "pinType": "DATA",
+        "dataType": "map<string,any>",
+        "direction": "output",
+        "description": "Current inline text animation and per-character motion settings.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "text_animation"
+        }
+      },
+      {
+        "id": "interaction",
+        "displayName": "Interaction",
+        "name": "interaction",
+        "pinType": "DATA",
+        "dataType": "map<string,any>",
+        "direction": "output",
+        "description": "Current click area, permission, playerOnly, page links and left/right action bindings.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "interaction"
+        }
+      },
+      {
+        "id": "visible",
+        "displayName": "Visible",
+        "name": "visible",
+        "pinType": "DATA",
+        "dataType": "boolean",
+        "direction": "output",
+        "description": "Authored runtime visibility. Hidden sections also hide their objects.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "visible"
+        }
+      },
+      {
+        "id": "edited",
+        "displayName": "Edited",
+        "name": "edited",
+        "pinType": "DATA",
+        "dataType": "boolean",
+        "direction": "output",
+        "description": "True when this instance retains runtime property or visibility edits.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "edited"
+        }
+      },
+      {
+        "id": "page",
+        "displayName": "Page",
+        "name": "page",
+        "pinType": "DATA",
+        "dataType": "string",
+        "direction": "output",
+        "description": "Selected destination page ID, including the destination during a transition.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "page"
+        }
+      },
+      {
+        "id": "page_mode",
+        "displayName": "Page Mode",
+        "name": "page_mode",
+        "pinType": "DATA",
+        "dataType": "string",
+        "direction": "output",
+        "description": "Current playback mode: manual keeps the page, automatic rotates pages on the interval.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "page_mode"
+        }
+      },
+      {
+        "id": "page_state",
+        "displayName": "Page State",
+        "name": "page_state",
+        "pinType": "DATA",
+        "dataType": "map<string,any>",
+        "direction": "output",
+        "description": "Page state with page_id, target_page_id, automatic, transitioning and transition_progress.",
+        "visibleWhen": {
+          "action": "get",
+          "property": "page_state"
+        }
+      }
+    ],
+    "propertyFamily": true
+  },
+  {
+    "id": "hologram_action",
+    "displayName": "Hologram Action",
+    "description": "Set a live hologram property or run page navigation and Reset Edits. Choose Property and Action. Saved definitions remain unchanged.",
+    "domain": "runtime",
+    "family": "hologram_action",
+    "lifecycle": "active",
+    "handlerCapability": "resync.hologram.action",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "tags": [
+      "hologram",
+      "nametag",
+      "property",
+      "action"
+    ],
+    "examples": [
+      "Connect the click Function hologram UUID to Hologram. Set Section ID and Object ID only for object properties.",
+      "Runtime edits affect every viewer of this instance and clear on reset, detach, restart or saved-definition changes.",
+      "Set page to a page ID, set page_mode to manual or automatic, or use Do with next_page, previous_page or reset_edits.",
+      "Set interaction with permission and playerOnly to restrict clicks. Nametags require sneaking. World holograms ignore playerOnly."
+    ],
+    "authorizationPolicy": "trusted_server_flow",
+    "auditPolicy": "hologram_mutation",
+    "handler": "hologram",
+    "handlerConfig": {
+      "operation": "properties",
+      "action": "set",
+      "propertyFamily": true
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW",
+        "direction": "input"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true,
+        "pinType": "DATA",
+        "direction": "input"
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true,
+        "pinType": "DATA",
+        "direction": "input"
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty.",
+        "pinType": "DATA",
+        "direction": "input"
+      },
+      {
+        "id": "section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Local section ID for object properties. Leave empty for page properties and Reset Edits.",
+        "pinType": "DATA",
+        "direction": "input",
+        "optional": true,
+        "defaultValue": ""
+      },
+      {
+        "id": "line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Local line ID within Section ID. Leave empty to target the entire section.",
+        "optional": true,
+        "defaultValue": "",
+        "pinType": "DATA",
+        "direction": "input"
+      },
+      {
+        "id": "action",
+        "displayName": "Action",
+        "name": "action",
+        "pinType": "DATA",
+        "dataType": "string",
+        "direction": "input",
+        "description": "Set updates the selected property. Do runs page navigation or resets runtime edits.",
+        "widget": "DROPDOWN",
+        "options": [
+          "set",
+          "do"
+        ],
+        "defaultValue": "set"
+      },
+      {
+        "id": "property",
+        "displayName": "Property",
+        "name": "property",
+        "pinType": "DATA",
+        "dataType": "string",
+        "direction": "input",
+        "description": "Property to change, or page navigation and Reset Edits to run with Do.",
+        "widget": "SEARCHABLE_LIST",
+        "options": [
+          "object",
+          "text",
+          "item",
+          "block",
+          "projection",
+          "position",
+          "rotation",
+          "scale",
+          "transform",
+          "style",
+          "animation",
+          "text_animation",
+          "interaction",
+          "visible",
+          "page",
+          "page_mode",
+          "next_page",
+          "previous_page",
+          "reset_edits"
+        ],
+        "defaultValue": "text"
+      },
+      {
+        "id": "value",
+        "displayName": "Value",
+        "name": "value",
+        "pinType": "DATA",
+        "dataType": "any",
+        "direction": "input",
+        "description": "New value using the selected property's type. Nested maps merge, arrays replace and null resets a field. Page Mode accepts manual or automatic.",
+        "optional": true,
+        "visibleWhen": {
+          "action": "set"
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW",
+        "direction": "output"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW",
+        "direction": "output"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure.",
+        "pinType": "DATA",
+        "direction": "output"
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded.",
+        "pinType": "DATA",
+        "direction": "output"
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code.",
+        "pinType": "DATA",
+        "direction": "output"
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery.",
+        "pinType": "DATA",
+        "direction": "output"
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment or world instance UUID.",
+        "pinType": "DATA",
+        "direction": "output"
+      },
+      {
+        "id": "output_section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Returns the selected section ID.",
+        "pinType": "DATA",
+        "direction": "output"
+      },
+      {
+        "id": "output_line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Returns the selected line ID, or empty when targeting a section.",
+        "pinType": "DATA",
+        "direction": "output"
+      },
+      {
+        "id": "output_value",
+        "displayName": "Value",
+        "name": "value",
+        "pinType": "DATA",
+        "dataType": "any",
+        "direction": "output",
+        "description": "Selected property value after this operation, or its current value for Get."
+      },
+      {
+        "id": "applied",
+        "displayName": "Applied",
+        "name": "applied",
+        "pinType": "DATA",
+        "dataType": "boolean",
+        "direction": "output",
+        "description": "True when this call changed retained instance state, including an edit whose rendering is still pending."
+      },
+      {
+        "id": "object",
+        "displayName": "Object",
+        "name": "object",
+        "pinType": "DATA",
+        "dataType": "map<string,any>",
+        "direction": "output",
+        "description": "Effective section or object properties, including retained runtime edits.",
+        "visibleWhen": {
+          "action": "set",
+          "property": "object"
+        }
+      },
+      {
+        "id": "text",
+        "displayName": "Text",
+        "name": "text",
+        "pinType": "DATA",
+        "dataType": "string",
+        "direction": "output",
+        "description": "Current authored text with formatting and placeholders, or empty for a section.",
+        "visibleWhen": {
+          "action": "set",
+          "property": "text"
+        }
+      },
+      {
+        "id": "item",
+        "displayName": "Item",
+        "name": "item",
+        "pinType": "DATA",
+        "dataType": "string",
+        "direction": "output",
+        "description": "Current vanilla, ReSync or provider item reference.",
+        "visibleWhen": {
+          "action": "set",
+          "property": "item"
+        }
+      },
+      {
+        "id": "block",
+        "displayName": "Block",
+        "name": "block",
+        "pinType": "DATA",
+        "dataType": "string",
+        "direction": "output",
+        "description": "Current Minecraft block-data string for this object.",
+        "visibleWhen": {
+          "action": "set",
+          "property": "block"
+        }
+      },
+      {
+        "id": "projection",
+        "displayName": "Projection",
+        "name": "projection",
+        "pinType": "DATA",
+        "dataType": "string",
+        "direction": "output",
+        "description": "Current projection kind, such as text_display or item_display.",
+        "visibleWhen": {
+          "action": "set",
+          "property": "projection"
+        }
+      },
+      {
+        "id": "position",
+        "displayName": "Position",
+        "name": "position",
+        "pinType": "DATA",
+        "dataType": "vector",
+        "direction": "output",
+        "description": "Current local position in blocks relative to the section or attachment.",
+        "visibleWhen": {
+          "action": "set",
+          "property": "position"
+        }
+      },
+      {
+        "id": "rotation",
+        "displayName": "Rotation",
+        "name": "rotation",
+        "pinType": "DATA",
+        "dataType": "vector",
+        "direction": "output",
+        "description": "Current local rotation in degrees around X, Y and Z.",
+        "visibleWhen": {
+          "action": "set",
+          "property": "rotation"
+        }
+      },
+      {
+        "id": "scale",
+        "displayName": "Scale",
+        "name": "scale",
+        "pinType": "DATA",
+        "dataType": "vector",
+        "direction": "output",
+        "description": "Current local scale multiplier along X, Y and Z.",
+        "visibleWhen": {
+          "action": "set",
+          "property": "scale"
+        }
+      },
+      {
+        "id": "transform",
+        "displayName": "Transform",
+        "name": "transform",
+        "pinType": "DATA",
+        "dataType": "map<string,any>",
+        "direction": "output",
+        "description": "Current translation, rotation in degrees and scale maps.",
+        "visibleWhen": {
+          "action": "set",
+          "property": "transform"
+        }
+      },
+      {
+        "id": "style",
+        "displayName": "Style",
+        "name": "style",
+        "pinType": "DATA",
+        "dataType": "map<string,any>",
+        "direction": "output",
+        "description": "Current billboard, item pose, text appearance and supported glow settings.",
+        "visibleWhen": {
+          "action": "set",
+          "property": "style"
+        }
+      },
+      {
+        "id": "animation",
+        "displayName": "Animation",
+        "name": "animation",
+        "pinType": "DATA",
+        "dataType": "map<string,any>",
+        "direction": "output",
+        "description": "Current transform animation with duration, mode, easing and frames.",
+        "visibleWhen": {
+          "action": "set",
+          "property": "animation"
+        }
+      },
+      {
+        "id": "text_animation",
+        "displayName": "Text Animation",
+        "name": "text_animation",
+        "pinType": "DATA",
+        "dataType": "map<string,any>",
+        "direction": "output",
+        "description": "Current inline text animation and per-character motion settings.",
+        "visibleWhen": {
+          "action": "set",
+          "property": "text_animation"
+        }
+      },
+      {
+        "id": "interaction",
+        "displayName": "Interaction",
+        "name": "interaction",
+        "pinType": "DATA",
+        "dataType": "map<string,any>",
+        "direction": "output",
+        "description": "Current click area, permission, playerOnly, page links and left/right action bindings.",
+        "visibleWhen": {
+          "action": "set",
+          "property": "interaction"
+        }
+      },
+      {
+        "id": "visible",
+        "displayName": "Visible",
+        "name": "visible",
+        "pinType": "DATA",
+        "dataType": "boolean",
+        "direction": "output",
+        "description": "Authored runtime visibility. Hidden sections also hide their objects.",
+        "visibleWhen": {
+          "action": "set",
+          "property": "visible"
+        }
+      },
+      {
+        "id": "page",
+        "displayName": "Page",
+        "name": "page",
+        "pinType": "DATA",
+        "dataType": "string",
+        "direction": "output",
+        "description": "Selected destination page ID, including the destination during a transition.",
+        "visibleWhen": {
+          "action": "set",
+          "property": "page"
+        }
+      },
+      {
+        "id": "page_mode",
+        "displayName": "Page Mode",
+        "name": "page_mode",
+        "pinType": "DATA",
+        "dataType": "string",
+        "direction": "output",
+        "description": "Current playback mode: manual keeps the page, automatic rotates pages on the interval.",
+        "visibleWhen": {
+          "action": "set",
+          "property": "page_mode"
+        }
+      }
+    ],
+    "propertyFamily": true
+  },
+  {
+    "id": "nametag.apply",
+    "displayName": "Apply Hologram",
+    "description": "Attach a hologram to a Player, Entity or NPC, or place it at Location. World placement returns Target ID for later queries and removal. Definitions can also contain saved world placements.",
+    "domain": "runtime",
+    "family": "hologram",
+    "lifecycle": "active",
+    "handlerCapability": "resync.nametag.apply",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "tags": [
+      "nametag",
+      "text",
+      "entity",
+      "npc"
+    ],
+    "examples": [
+      "Connect the inputs, then handle Flow or Failed and inspect Result."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "apply"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects a real Player or Entity. Uses the current player when both target inputs are empty.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "nametag",
+        "displayName": "Hologram Definition",
+        "name": "nametag",
+        "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
+        "description": "Selects a committed Hologram Definition on this server.",
+        "widget": "SEARCHABLE_LIST",
+        "optionsSource": "server:resync:nametag_definition",
+        "resourceRole": "reference"
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Instance ID",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Identifies a world instance. Apply creates an ID when Location is connected and this input is empty."
+      },
+      {
+        "id": "location",
+        "displayName": "Location",
+        "name": "location",
+        "dataType": "location",
+        "optional": true,
+        "description": "Places a runtime hologram here. Leave Entity and NPC empty. Saved world placements are configured in the definition."
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the real entity UUID or packet NPC profile UUID."
+      },
+      {
+        "id": "status",
+        "displayName": "Status",
+        "name": "status",
+        "dataType": "string",
+        "description": "Returns visible, suspended, not_attached or unavailable."
+      },
+      {
+        "id": "attached",
+        "displayName": "Attached",
+        "name": "attached",
+        "dataType": "boolean",
+        "description": "Reports whether the service retains an attachment, including suspended attachments."
+      },
+      {
+        "id": "reference",
+        "displayName": "Reference",
+        "name": "reference",
+        "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
+        "description": "Returns the attached definition reference when one exists.",
+        "resourceRole": "reference"
+      },
+      {
+        "id": "visible",
+        "displayName": "Visible",
+        "name": "visible",
+        "dataType": "boolean",
+        "description": "Reports whether the custom hologram is visible."
+      },
+      {
+        "id": "native_name_suppressed",
+        "displayName": "Native Name Suppressed",
+        "name": "native_name_suppressed",
+        "dataType": "boolean",
+        "description": "Reports actual native-name suppression. Real player names are not suppressed by this service."
+      },
+      {
+        "id": "failure",
+        "displayName": "Failure",
+        "name": "failure",
+        "dataType": "string",
+        "description": "Returns the current attachment failure or NONE."
+      }
+    ]
+  },
+  {
+    "id": "nametag.remove",
+    "displayName": "Remove Hologram",
+    "description": "Remove the target attachment through the hologram service and restore any native name it suppressed. A target without an attachment follows Failed.",
+    "domain": "runtime",
+    "family": "hologram",
+    "lifecycle": "active",
+    "handlerCapability": "resync.nametag.remove",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "tags": [
+      "nametag",
+      "text",
+      "entity",
+      "npc"
+    ],
+    "examples": [
+      "Connect the inputs, then handle Flow or Failed and inspect Result."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "remove"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects a real Player or Entity. Uses the current player when both target inputs are empty.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Instance ID",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Identifies a world instance. Apply creates an ID when Location is connected and this input is empty."
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the real entity UUID or packet NPC profile UUID."
+      },
+      {
+        "id": "status",
+        "displayName": "Status",
+        "name": "status",
+        "dataType": "string",
+        "description": "Returns visible, suspended, not_attached or unavailable."
+      },
+      {
+        "id": "attached",
+        "displayName": "Attached",
+        "name": "attached",
+        "dataType": "boolean",
+        "description": "Reports whether the service retains an attachment, including suspended attachments."
+      },
+      {
+        "id": "reference",
+        "displayName": "Reference",
+        "name": "reference",
+        "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
+        "description": "Returns the attached definition reference when one exists.",
+        "resourceRole": "reference"
+      },
+      {
+        "id": "visible",
+        "displayName": "Visible",
+        "name": "visible",
+        "dataType": "boolean",
+        "description": "Reports whether the custom hologram is visible."
+      },
+      {
+        "id": "native_name_suppressed",
+        "displayName": "Native Name Suppressed",
+        "name": "native_name_suppressed",
+        "dataType": "boolean",
+        "description": "Reports actual native-name suppression. Real player names are not suppressed by this service."
+      },
+      {
+        "id": "failure",
+        "displayName": "Failure",
+        "name": "failure",
+        "dataType": "string",
+        "description": "Returns the current attachment failure or NONE."
+      }
+    ]
+  },
+  {
+    "id": "nametag.get",
+    "displayName": "Get Hologram",
+    "description": "Read the target attachment, definition reference, visibility and actual native-name suppression. Missing or suspended attachments expose their precise failure.",
+    "domain": "runtime",
+    "family": "hologram",
+    "lifecycle": "active",
+    "handlerCapability": "resync.nametag.get",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "QUERY",
+    "tags": [
+      "nametag",
+      "text",
+      "entity",
+      "npc"
+    ],
+    "examples": [
+      "Connect the inputs, then handle Flow or Failed and inspect Result."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "get"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects a real Player or Entity. Uses the current player when both target inputs are empty.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Instance ID",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Identifies a world instance. Apply creates an ID when Location is connected and this input is empty."
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the real entity UUID or packet NPC profile UUID."
+      },
+      {
+        "id": "status",
+        "displayName": "Status",
+        "name": "status",
+        "dataType": "string",
+        "description": "Returns visible, suspended, not_attached or unavailable."
+      },
+      {
+        "id": "attached",
+        "displayName": "Attached",
+        "name": "attached",
+        "dataType": "boolean",
+        "description": "Reports whether the service retains an attachment, including suspended attachments."
+      },
+      {
+        "id": "reference",
+        "displayName": "Reference",
+        "name": "reference",
+        "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
+        "description": "Returns the attached definition reference when one exists.",
+        "resourceRole": "reference"
+      },
+      {
+        "id": "visible",
+        "displayName": "Visible",
+        "name": "visible",
+        "dataType": "boolean",
+        "description": "Reports whether the custom hologram is visible."
+      },
+      {
+        "id": "native_name_suppressed",
+        "displayName": "Native Name Suppressed",
+        "name": "native_name_suppressed",
+        "dataType": "boolean",
+        "description": "Reports actual native-name suppression. Real player names are not suppressed by this service."
+      },
+      {
+        "id": "failure",
+        "displayName": "Failure",
+        "name": "failure",
+        "dataType": "string",
+        "description": "Returns the current attachment failure or NONE."
+      }
+    ]
+  },
+  {
+    "id": "nametag.reference",
+    "displayName": "Hologram Reference",
+    "description": "Resolve a typed reference to an existing Hologram Definition on this server. Disabled definitions remain available for inspection.",
+    "domain": "runtime",
+    "family": "hologram",
+    "lifecycle": "active",
+    "handlerCapability": "resync.nametag.reference",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "QUERY",
+    "tags": [
+      "nametag",
+      "text",
+      "entity",
+      "npc"
+    ],
+    "examples": [
+      "Connect the inputs, then handle Flow or Failed and inspect Result."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "reference"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "nametag",
+        "displayName": "Hologram Definition",
+        "name": "nametag",
+        "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
+        "description": "Selects a committed Hologram Definition on this server.",
+        "widget": "SEARCHABLE_LIST",
+        "optionsSource": "server:resync:nametag_definition",
+        "resourceRole": "reference"
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<resource_reference<restudio.resync:nametag_definition>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "reference",
+        "displayName": "Reference",
+        "name": "reference",
+        "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
+        "description": "Returns the resolved definition reference.",
+        "resourceRole": "reference"
+      }
+    ]
+  },
+  {
+    "id": "nametag.get_definition",
+    "displayName": "Get Hologram Definition",
+    "description": "Read the immutable committed Hologram Definition already held by the service. Returns Pending while the resource view refreshes.",
+    "domain": "runtime",
+    "family": "hologram",
+    "lifecycle": "active",
+    "handlerCapability": "resync.nametag.get-definition",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "QUERY",
+    "tags": [
+      "nametag",
+      "text",
+      "entity",
+      "npc"
+    ],
+    "examples": [
+      "Connect the inputs, then handle Flow or Failed and inspect Result."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "get_definition"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "nametag",
+        "displayName": "Hologram Definition",
+        "name": "nametag",
+        "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
+        "description": "Selects a committed Hologram Definition on this server.",
+        "widget": "SEARCHABLE_LIST",
+        "optionsSource": "server:resync:nametag_definition",
+        "resourceRole": "reference"
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<nametag_definition>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "reference",
+        "displayName": "Reference",
+        "name": "reference",
+        "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
+        "description": "Returns the definition reference.",
+        "resourceRole": "reference"
+      },
+      {
+        "id": "value",
+        "displayName": "Value",
+        "name": "value",
+        "dataType": "nametag_definition",
+        "description": "Returns the immutable definition value."
+      }
+    ]
+  },
+  {
+    "id": "nametag.read_definition",
+    "displayName": "Read Hologram Definition",
+    "description": "Expose the sections, pages, page playback mode, enabled state and fields from a loaded Hologram Definition.",
+    "domain": "runtime",
+    "family": "hologram",
+    "lifecycle": "active",
+    "handlerCapability": "resync.nametag.read-definition",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "QUERY",
+    "tags": [
+      "nametag",
+      "text",
+      "entity",
+      "npc"
+    ],
+    "examples": [
+      "Connect the inputs, then handle Flow or Failed and inspect Result."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "read_definition"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "value",
+        "displayName": "Value",
+        "name": "value",
+        "dataType": "nametag_definition",
+        "description": "Connects the value from Get Hologram Definition."
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "reference",
+        "displayName": "Reference",
+        "name": "reference",
+        "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
+        "description": "Returns the definition reference.",
+        "resourceRole": "reference"
+      },
+      {
+        "id": "details",
+        "displayName": "Details",
+        "name": "details",
+        "dataType": "map<string,any>",
+        "description": "Returns the complete definition fields."
+      },
+      {
+        "id": "lines",
+        "displayName": "Lines",
+        "name": "lines",
+        "dataType": "list<string>",
+        "description": "Returns the configured text lines."
+      },
+      {
+        "id": "enabled",
+        "displayName": "Enabled",
+        "name": "enabled",
+        "dataType": "boolean",
+        "description": "Returns whether the definition is enabled."
+      },
+      {
+        "id": "sections",
+        "displayName": "Sections",
+        "name": "sections",
+        "dataType": "list<map<string,any>>",
+        "description": "Returns sections with independently configured line objects, transforms, animations and interactions."
+      },
+      {
+        "id": "pages",
+        "displayName": "Pages",
+        "name": "pages",
+        "dataType": "list<map<string,any>>",
+        "description": "Returns page IDs, assigned sections, hold times and transitions in playback order."
+      },
+      {
+        "id": "page_mode",
+        "displayName": "Page Mode",
+        "name": "page_mode",
+        "dataType": "string",
+        "description": "Returns automatic or manual as the initial page playback mode."
+      }
+    ]
+  },
+  {
+    "id": "nametag.integrations",
+    "displayName": "Get Hologram Integrations",
+    "description": "Report ReText support and whether PlaceholderAPI and LuckPerms are enabled. Player placeholders require a real player subject and available plugin data. Packet NPCs do not impersonate a player.",
+    "domain": "runtime",
+    "family": "hologram",
+    "lifecycle": "active",
+    "handlerCapability": "resync.nametag.integrations",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "QUERY",
+    "tags": [
+      "nametag",
+      "text",
+      "entity",
+      "npc"
+    ],
+    "examples": [
+      "Connect the inputs, then handle Flow or Failed and inspect Result."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "integrations"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "retext",
+        "displayName": "ReText",
+        "name": "retext",
+        "dataType": "boolean",
+        "description": "Reports ReText formatting, animations, text resources and target tokens."
+      },
+      {
+        "id": "placeholder_api_enabled",
+        "displayName": "PlaceholderAPI Enabled",
+        "name": "placeholder_api_enabled",
+        "dataType": "boolean",
+        "description": "Reports whether PlaceholderAPI is enabled. Individual placeholders require their installed expansion and player context."
+      },
+      {
+        "id": "luckperms_enabled",
+        "displayName": "LuckPerms Enabled",
+        "name": "luckperms_enabled",
+        "dataType": "boolean",
+        "description": "Reports whether LuckPerms is enabled. Prefix, suffix and primary group require a cached player user."
+      },
+      {
+        "id": "player_context_required",
+        "displayName": "Player Context Required",
+        "name": "player_context_required",
+        "dataType": "boolean",
+        "description": "Reports that player integrations require a real player subject."
+      }
+    ]
+  },
+  {
+    "id": "nametag.apply_value",
+    "displayName": "Apply Loaded Hologram",
+    "description": "Apply the current committed definition value to the current player. Rejects a changed or stale value. Use Apply Hologram for another Player, Entity or NPC.",
+    "domain": "runtime",
+    "family": "hologram",
+    "lifecycle": "active",
+    "handlerCapability": "resync.nametag.apply-value",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "tags": [
+      "nametag",
+      "text",
+      "entity",
+      "npc"
+    ],
+    "examples": [
+      "Connect the inputs, then handle Flow or Failed and inspect Result."
+    ],
+    "handler": "ReSyncRuntimeResourceHandler",
+    "handlerConfig": {
+      "operation": "resource_apply_value",
+      "resource_type": "nametag_definition",
+      "value_pin": "applied"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "value",
+        "displayName": "Value",
+        "name": "value",
+        "dataType": "nametag_definition",
+        "description": "Connects a loaded committed Hologram Definition."
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<boolean>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "applied",
+        "displayName": "Applied",
+        "name": "applied",
+        "dataType": "boolean",
+        "description": "Reports whether the attachment was applied."
+      }
+    ]
+  },
+  {
+    "id": "hologram.switch_page",
+    "displayName": "Switch Hologram Page",
+    "description": "Transition an attachment or world instance to a page ID and enter manual playback. Unassigned sections stay visible. Page state is shared by its viewers. In click Functions connect the hologram UUID to Hologram, not the clicking player to Entity.",
+    "domain": "runtime",
+    "family": "hologram_action",
+    "lifecycle": "active",
+    "handlerCapability": "resync.hologram.switch-page",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "tags": [
+      "hologram",
+      "page",
+      "text",
+      "entity",
+      "npc",
+      "nametag"
+    ],
+    "examples": [
+      "From a hologram click Function, connect the hologram UUID input to Hologram and set Page to a configured page ID. Leave Entity and NPC empty. Handle Failed for a missing instance or page.",
+      "For a player nametag outside a click Function, connect its owning Player to Entity. The clicking player is not necessarily the nametag owner."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "switch_page"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+      },
+      {
+        "id": "page_id",
+        "displayName": "Page",
+        "name": "page_id",
+        "dataType": "string",
+        "description": "Selects the page ID configured in the hologram definition. Switching enters manual playback.",
+        "widget": "TEXT",
+        "defaultValue": ""
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment target UUID or world instance UUID."
+      },
+      {
+        "id": "status",
+        "displayName": "Status",
+        "name": "status",
+        "dataType": "string",
+        "description": "Reports manual, automatic or transitioning playback, or the attachment state while unavailable."
+      },
+      {
+        "id": "attached",
+        "displayName": "Attached",
+        "name": "attached",
+        "dataType": "boolean",
+        "description": "Reports whether the service retains an attachment, including suspended attachments."
+      },
+      {
+        "id": "reference",
+        "displayName": "Reference",
+        "name": "reference",
+        "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
+        "description": "Returns the attached definition reference when one exists.",
+        "resourceRole": "reference"
+      },
+      {
+        "id": "visible",
+        "displayName": "Visible",
+        "name": "visible",
+        "dataType": "boolean",
+        "description": "Reports whether the custom hologram is visible."
+      },
+      {
+        "id": "native_name_suppressed",
+        "displayName": "Native Name Suppressed",
+        "name": "native_name_suppressed",
+        "dataType": "boolean",
+        "description": "Reports actual native-name suppression. Real player names are not suppressed by this service."
+      },
+      {
+        "id": "failure",
+        "displayName": "Failure",
+        "name": "failure",
+        "dataType": "string",
+        "description": "Returns the current attachment failure or NONE."
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns this hologram for other page nodes or as the Hologram input of a Function."
+      },
+      {
+        "id": "output_page_id",
+        "displayName": "Page",
+        "name": "page_id",
+        "dataType": "string",
+        "description": "Returns the current page ID. During a transition this is the page being left."
+      },
+      {
+        "id": "target_page_id",
+        "displayName": "Target Page",
+        "name": "target_page_id",
+        "dataType": "string",
+        "description": "Returns the page being entered, or the current page while holding."
+      },
+      {
+        "id": "automatic",
+        "displayName": "Automatic",
+        "name": "automatic",
+        "dataType": "boolean",
+        "description": "Reports whether pages advance automatically after their hold times."
+      },
+      {
+        "id": "transitioning",
+        "displayName": "Transitioning",
+        "name": "transitioning",
+        "dataType": "boolean",
+        "description": "Reports whether pages are currently blending into another page."
+      },
+      {
+        "id": "transition_progress",
+        "displayName": "Transition Progress",
+        "name": "transition_progress",
+        "dataType": "number",
+        "description": "Returns transition progress from zero to one."
+      }
+    ],
+    "hidden": true,
+    "hiddenReason": "Compatibility descriptor retained behind the canonical hologram family.",
+    "canonicalId": "hologram_action"
+  },
+  {
+    "id": "hologram.next_page",
+    "displayName": "Next Hologram Page",
+    "description": "Transition an attachment or world instance to its next page and enter manual playback. The last page wraps to the first. Page state is shared by its viewers. In click Functions connect the hologram UUID to Hologram.",
+    "domain": "runtime",
+    "family": "hologram_action",
+    "lifecycle": "active",
+    "handlerCapability": "resync.hologram.next-page",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "tags": [
+      "hologram",
+      "page",
+      "text",
+      "entity",
+      "npc",
+      "nametag"
+    ],
+    "examples": [
+      "To cycle pages on right click, create a Function with hologram:uuid and left_click:boolean inputs. Connect Function In to this node, hologram to Hologram, and Flow to Function Out. Bind that Function to interaction.rightClick.",
+      "For simple navigation without a Function, set interaction.rightPage to $next on the section or line."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "next_page"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment target UUID or world instance UUID."
+      },
+      {
+        "id": "status",
+        "displayName": "Status",
+        "name": "status",
+        "dataType": "string",
+        "description": "Reports manual, automatic or transitioning playback, or the attachment state while unavailable."
+      },
+      {
+        "id": "attached",
+        "displayName": "Attached",
+        "name": "attached",
+        "dataType": "boolean",
+        "description": "Reports whether the service retains an attachment, including suspended attachments."
+      },
+      {
+        "id": "reference",
+        "displayName": "Reference",
+        "name": "reference",
+        "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
+        "description": "Returns the attached definition reference when one exists.",
+        "resourceRole": "reference"
+      },
+      {
+        "id": "visible",
+        "displayName": "Visible",
+        "name": "visible",
+        "dataType": "boolean",
+        "description": "Reports whether the custom hologram is visible."
+      },
+      {
+        "id": "native_name_suppressed",
+        "displayName": "Native Name Suppressed",
+        "name": "native_name_suppressed",
+        "dataType": "boolean",
+        "description": "Reports actual native-name suppression. Real player names are not suppressed by this service."
+      },
+      {
+        "id": "failure",
+        "displayName": "Failure",
+        "name": "failure",
+        "dataType": "string",
+        "description": "Returns the current attachment failure or NONE."
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns this hologram for other page nodes or as the Hologram input of a Function."
+      },
+      {
+        "id": "page_id",
+        "displayName": "Page",
+        "name": "page_id",
+        "dataType": "string",
+        "description": "Returns the current page ID. During a transition this is the page being left."
+      },
+      {
+        "id": "target_page_id",
+        "displayName": "Target Page",
+        "name": "target_page_id",
+        "dataType": "string",
+        "description": "Returns the page being entered, or the current page while holding."
+      },
+      {
+        "id": "automatic",
+        "displayName": "Automatic",
+        "name": "automatic",
+        "dataType": "boolean",
+        "description": "Reports whether pages advance automatically after their hold times."
+      },
+      {
+        "id": "transitioning",
+        "displayName": "Transitioning",
+        "name": "transitioning",
+        "dataType": "boolean",
+        "description": "Reports whether pages are currently blending into another page."
+      },
+      {
+        "id": "transition_progress",
+        "displayName": "Transition Progress",
+        "name": "transition_progress",
+        "dataType": "number",
+        "description": "Returns transition progress from zero to one."
+      }
+    ],
+    "hidden": true,
+    "hiddenReason": "Compatibility descriptor retained behind the canonical hologram family.",
+    "canonicalId": "hologram_action"
+  },
+  {
+    "id": "hologram.previous_page",
+    "displayName": "Previous Hologram Page",
+    "description": "Transition an attachment or world instance to its previous page and enter manual playback. The first page wraps to the last. Page state is shared by its viewers. In click Functions connect the hologram UUID to Hologram.",
+    "domain": "runtime",
+    "family": "hologram_action",
+    "lifecycle": "active",
+    "handlerCapability": "resync.hologram.previous-page",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "tags": [
+      "hologram",
+      "page",
+      "text",
+      "entity",
+      "npc",
+      "nametag"
+    ],
+    "examples": [
+      "Connect the click Function hologram:uuid input to Hologram and run this node from the left-click branch. The first page wraps to the last.",
+      "For simple navigation without a Function, set interaction.leftPage to $previous on the section or line."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "previous_page"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment target UUID or world instance UUID."
+      },
+      {
+        "id": "status",
+        "displayName": "Status",
+        "name": "status",
+        "dataType": "string",
+        "description": "Reports manual, automatic or transitioning playback, or the attachment state while unavailable."
+      },
+      {
+        "id": "attached",
+        "displayName": "Attached",
+        "name": "attached",
+        "dataType": "boolean",
+        "description": "Reports whether the service retains an attachment, including suspended attachments."
+      },
+      {
+        "id": "reference",
+        "displayName": "Reference",
+        "name": "reference",
+        "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
+        "description": "Returns the attached definition reference when one exists.",
+        "resourceRole": "reference"
+      },
+      {
+        "id": "visible",
+        "displayName": "Visible",
+        "name": "visible",
+        "dataType": "boolean",
+        "description": "Reports whether the custom hologram is visible."
+      },
+      {
+        "id": "native_name_suppressed",
+        "displayName": "Native Name Suppressed",
+        "name": "native_name_suppressed",
+        "dataType": "boolean",
+        "description": "Reports actual native-name suppression. Real player names are not suppressed by this service."
+      },
+      {
+        "id": "failure",
+        "displayName": "Failure",
+        "name": "failure",
+        "dataType": "string",
+        "description": "Returns the current attachment failure or NONE."
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns this hologram for other page nodes or as the Hologram input of a Function."
+      },
+      {
+        "id": "page_id",
+        "displayName": "Page",
+        "name": "page_id",
+        "dataType": "string",
+        "description": "Returns the current page ID. During a transition this is the page being left."
+      },
+      {
+        "id": "target_page_id",
+        "displayName": "Target Page",
+        "name": "target_page_id",
+        "dataType": "string",
+        "description": "Returns the page being entered, or the current page while holding."
+      },
+      {
+        "id": "automatic",
+        "displayName": "Automatic",
+        "name": "automatic",
+        "dataType": "boolean",
+        "description": "Reports whether pages advance automatically after their hold times."
+      },
+      {
+        "id": "transitioning",
+        "displayName": "Transitioning",
+        "name": "transitioning",
+        "dataType": "boolean",
+        "description": "Reports whether pages are currently blending into another page."
+      },
+      {
+        "id": "transition_progress",
+        "displayName": "Transition Progress",
+        "name": "transition_progress",
+        "dataType": "number",
+        "description": "Returns transition progress from zero to one."
+      }
+    ],
+    "hidden": true,
+    "hiddenReason": "Compatibility descriptor retained behind the canonical hologram family.",
+    "canonicalId": "hologram_action"
+  },
+  {
+    "id": "hologram.get_page",
+    "displayName": "Get Hologram Page",
+    "description": "Read current and target page IDs, transition progress and automatic playback for one attachment or world instance. State is shared by its viewers. In click Functions connect the hologram UUID to Hologram.",
+    "domain": "runtime",
+    "family": "hologram_properties",
+    "lifecycle": "active",
+    "handlerCapability": "resync.hologram.get-page",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "QUERY",
+    "tags": [
+      "hologram",
+      "page",
+      "text",
+      "entity",
+      "npc",
+      "nametag"
+    ],
+    "examples": [
+      "Connect the click Function hologram:uuid input to Hologram to inspect Page, Target Page and Transition Progress for the clicked attachment. Handle Failed when the attachment no longer exists."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "get_page"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment target UUID or world instance UUID."
+      },
+      {
+        "id": "status",
+        "displayName": "Status",
+        "name": "status",
+        "dataType": "string",
+        "description": "Reports manual, automatic or transitioning playback, or the attachment state while unavailable."
+      },
+      {
+        "id": "attached",
+        "displayName": "Attached",
+        "name": "attached",
+        "dataType": "boolean",
+        "description": "Reports whether the service retains an attachment, including suspended attachments."
+      },
+      {
+        "id": "reference",
+        "displayName": "Reference",
+        "name": "reference",
+        "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
+        "description": "Returns the attached definition reference when one exists.",
+        "resourceRole": "reference"
+      },
+      {
+        "id": "visible",
+        "displayName": "Visible",
+        "name": "visible",
+        "dataType": "boolean",
+        "description": "Reports whether the custom hologram is visible."
+      },
+      {
+        "id": "native_name_suppressed",
+        "displayName": "Native Name Suppressed",
+        "name": "native_name_suppressed",
+        "dataType": "boolean",
+        "description": "Reports actual native-name suppression. Real player names are not suppressed by this service."
+      },
+      {
+        "id": "failure",
+        "displayName": "Failure",
+        "name": "failure",
+        "dataType": "string",
+        "description": "Returns the current attachment failure or NONE."
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns this hologram for other page nodes or as the Hologram input of a Function."
+      },
+      {
+        "id": "page_id",
+        "displayName": "Page",
+        "name": "page_id",
+        "dataType": "string",
+        "description": "Returns the current page ID. During a transition this is the page being left."
+      },
+      {
+        "id": "target_page_id",
+        "displayName": "Target Page",
+        "name": "target_page_id",
+        "dataType": "string",
+        "description": "Returns the page being entered, or the current page while holding."
+      },
+      {
+        "id": "automatic",
+        "displayName": "Automatic",
+        "name": "automatic",
+        "dataType": "boolean",
+        "description": "Reports whether pages advance automatically after their hold times."
+      },
+      {
+        "id": "transitioning",
+        "displayName": "Transitioning",
+        "name": "transitioning",
+        "dataType": "boolean",
+        "description": "Reports whether pages are currently blending into another page."
+      },
+      {
+        "id": "transition_progress",
+        "displayName": "Transition Progress",
+        "name": "transition_progress",
+        "dataType": "number",
+        "description": "Returns transition progress from zero to one."
+      }
+    ],
+    "hidden": true,
+    "hiddenReason": "Compatibility descriptor retained behind the canonical hologram family.",
+    "canonicalId": "hologram_properties"
+  },
+  {
+    "id": "hologram.page_playback",
+    "displayName": "Set Automatic Hologram Pages",
+    "description": "Control timed page cycling for one attachment or world instance, shared by its viewers. Enabling starts a fresh hold. Disabling finishes a transition and holds its target. In click Functions connect the hologram UUID to Hologram.",
+    "domain": "runtime",
+    "family": "hologram_action",
+    "lifecycle": "active",
+    "handlerCapability": "resync.hologram.page-playback",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "tags": [
+      "hologram",
+      "page",
+      "text",
+      "entity",
+      "npc",
+      "nametag"
+    ],
+    "examples": [
+      "Connect the click Function hologram:uuid input to Hologram and set Automatic to false to hold the selected page. Set true to resume timed page cycling."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "page_playback"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+      },
+      {
+        "id": "automatic",
+        "displayName": "Automatic",
+        "name": "automatic",
+        "dataType": "boolean",
+        "description": "Enables timed page cycling when true. False keeps the selected page after its transition.",
+        "widget": "TOGGLE",
+        "defaultValue": true
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment target UUID or world instance UUID."
+      },
+      {
+        "id": "status",
+        "displayName": "Status",
+        "name": "status",
+        "dataType": "string",
+        "description": "Reports manual, automatic or transitioning playback, or the attachment state while unavailable."
+      },
+      {
+        "id": "attached",
+        "displayName": "Attached",
+        "name": "attached",
+        "dataType": "boolean",
+        "description": "Reports whether the service retains an attachment, including suspended attachments."
+      },
+      {
+        "id": "reference",
+        "displayName": "Reference",
+        "name": "reference",
+        "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
+        "description": "Returns the attached definition reference when one exists.",
+        "resourceRole": "reference"
+      },
+      {
+        "id": "visible",
+        "displayName": "Visible",
+        "name": "visible",
+        "dataType": "boolean",
+        "description": "Reports whether the custom hologram is visible."
+      },
+      {
+        "id": "native_name_suppressed",
+        "displayName": "Native Name Suppressed",
+        "name": "native_name_suppressed",
+        "dataType": "boolean",
+        "description": "Reports actual native-name suppression. Real player names are not suppressed by this service."
+      },
+      {
+        "id": "failure",
+        "displayName": "Failure",
+        "name": "failure",
+        "dataType": "string",
+        "description": "Returns the current attachment failure or NONE."
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns this hologram for other page nodes or as the Hologram input of a Function."
+      },
+      {
+        "id": "page_id",
+        "displayName": "Page",
+        "name": "page_id",
+        "dataType": "string",
+        "description": "Returns the current page ID. During a transition this is the page being left."
+      },
+      {
+        "id": "target_page_id",
+        "displayName": "Target Page",
+        "name": "target_page_id",
+        "dataType": "string",
+        "description": "Returns the page being entered, or the current page while holding."
+      },
+      {
+        "id": "output_automatic",
+        "displayName": "Automatic",
+        "name": "automatic",
+        "dataType": "boolean",
+        "description": "Reports whether pages advance automatically after their hold times."
+      },
+      {
+        "id": "transitioning",
+        "displayName": "Transitioning",
+        "name": "transitioning",
+        "dataType": "boolean",
+        "description": "Reports whether pages are currently blending into another page."
+      },
+      {
+        "id": "transition_progress",
+        "displayName": "Transition Progress",
+        "name": "transition_progress",
+        "dataType": "number",
+        "description": "Returns transition progress from zero to one."
+      }
+    ],
+    "hidden": true,
+    "hiddenReason": "Compatibility descriptor retained behind the canonical hologram family.",
+    "canonicalId": "hologram_action"
+  },
+  {
+    "id": "hologram.get_object",
+    "displayName": "Get Hologram Object",
+    "description": "Read effective properties and visibility of one live hologram section or object, including retained runtime edits. Connect the clicked hologram UUID to Hologram.",
+    "domain": "runtime",
+    "family": "hologram_properties",
+    "lifecycle": "active",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "handlerCapability": "resync.hologram.get-object",
+    "tags": [
+      "hologram",
+      "nametag",
+      "read",
+      "inspect"
+    ],
+    "examples": [
+      "Edits affect all viewers of this instance. They clear on reset, detach, restart or saved-definition change. Saved templates stay unchanged.",
+      "In a click Function connect its hologram UUID to Hologram. The invocation player is the clicking player, so do not rely on its default target."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "get_object"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+      },
+      {
+        "id": "section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Local section ID from the saved hologram definition, for example main."
+      },
+      {
+        "id": "line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Local line ID within Section ID. Leave empty to target the entire section.",
+        "optional": true,
+        "defaultValue": ""
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment target UUID or world instance UUID."
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment or world instance UUID."
+      },
+      {
+        "id": "applied",
+        "displayName": "Applied",
+        "name": "applied",
+        "dataType": "boolean",
+        "description": "Reports whether this call changed the retained instance state, including a change awaiting successful rendering."
+      },
+      {
+        "id": "output_section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Returns the selected section ID."
+      },
+      {
+        "id": "output_line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Returns the selected line ID, or empty when targeting a section."
+      },
+      {
+        "id": "object",
+        "displayName": "Object",
+        "name": "object",
+        "dataType": "map<string,any>",
+        "description": "Returns the effective object properties and effective visible value after this operation."
+      },
+      {
+        "id": "edited",
+        "displayName": "Edited",
+        "name": "edited",
+        "dataType": "boolean",
+        "description": "Reports whether this instance retains any runtime object or visibility edits."
+      },
+      {
+        "id": "object_visible",
+        "displayName": "Object Visible",
+        "name": "object_visible",
+        "dataType": "boolean",
+        "description": "Reports authored runtime visibility. A hidden section also hides its objects. Page state may further hide the object."
+      },
+      {
+        "id": "output_text",
+        "displayName": "Text",
+        "name": "text",
+        "dataType": "string",
+        "description": "Returns current authored text, or empty for a section."
+      },
+      {
+        "id": "output_item",
+        "displayName": "Item",
+        "name": "item",
+        "dataType": "string",
+        "description": "Returns the current item reference."
+      },
+      {
+        "id": "output_block",
+        "displayName": "Block",
+        "name": "block",
+        "dataType": "string",
+        "description": "Returns current Minecraft block data."
+      },
+      {
+        "id": "projection",
+        "displayName": "Projection",
+        "name": "projection",
+        "dataType": "string",
+        "description": "Returns the object projection kind."
+      },
+      {
+        "id": "transform",
+        "displayName": "Transform",
+        "name": "transform",
+        "dataType": "map<string,any>",
+        "description": "Returns translation, rotation in degrees and scale vectors."
+      },
+      {
+        "id": "style",
+        "displayName": "Style",
+        "name": "style",
+        "dataType": "map<string,any>",
+        "description": "Returns the current appearance properties."
+      },
+      {
+        "id": "animation",
+        "displayName": "Animation",
+        "name": "animation",
+        "dataType": "map<string,any>",
+        "description": "Returns the current transform animation."
+      },
+      {
+        "id": "text_animation",
+        "displayName": "Text Animation",
+        "name": "text_animation",
+        "dataType": "map<string,any>",
+        "description": "Returns current inline text animation, or an empty map."
+      },
+      {
+        "id": "interaction",
+        "displayName": "Interaction",
+        "name": "interaction",
+        "dataType": "map<string,any>",
+        "description": "Returns click area, permission, Player Only restriction, page links and left/right action bindings."
+      }
+    ],
+    "hidden": true,
+    "hiddenReason": "Compatibility descriptor retained behind the canonical hologram family.",
+    "canonicalId": "hologram_properties"
+  },
+  {
+    "id": "hologram.edit_object",
+    "displayName": "Edit Hologram Object",
+    "description": "Merge a property map into one live hologram section or object. Missing fields stay unchanged. Null resets a field to its default. IDs and object structure cannot be edited. Runtime edits are temporary.",
+    "domain": "runtime",
+    "family": "hologram_action",
+    "lifecycle": "active",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "handlerCapability": "resync.hologram.edit-object",
+    "tags": [
+      "hologram",
+      "nametag",
+      "edit",
+      "dynamic",
+      "patch"
+    ],
+    "examples": [
+      "Edits affect all viewers of this instance. They clear on reset, detach, restart or saved-definition change. Saved templates stay unchanged.",
+      "In a click Function connect its hologram UUID to Hologram. The invocation player is the clicking player, so do not rely on its default target.",
+      "With Section ID main and Object ID title, Changes {\"text\":\"Welcome {player_name}\",\"style\":{\"billboard\":\"center\"}} updates that line without replacing its other properties."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "edit_object"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+      },
+      {
+        "id": "section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Local section ID from the saved hologram definition, for example main."
+      },
+      {
+        "id": "line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Local line ID within Section ID. Leave empty to target the entire section.",
+        "optional": true,
+        "defaultValue": ""
+      },
+      {
+        "id": "changes",
+        "displayName": "Changes",
+        "name": "changes",
+        "dataType": "map<string,any>",
+        "description": "Object fields: text, item, block, projection, transform, style, animation, textAnimation, interaction, visible. Sections support transform, animation, interaction and visible."
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment target UUID or world instance UUID."
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment or world instance UUID."
+      },
+      {
+        "id": "applied",
+        "displayName": "Applied",
+        "name": "applied",
+        "dataType": "boolean",
+        "description": "Reports whether this call changed the retained instance state, including a change awaiting successful rendering."
+      },
+      {
+        "id": "output_section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Returns the selected section ID."
+      },
+      {
+        "id": "output_line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Returns the selected line ID, or empty when targeting a section."
+      },
+      {
+        "id": "object",
+        "displayName": "Object",
+        "name": "object",
+        "dataType": "map<string,any>",
+        "description": "Returns the effective object properties and effective visible value after this operation."
+      },
+      {
+        "id": "edited",
+        "displayName": "Edited",
+        "name": "edited",
+        "dataType": "boolean",
+        "description": "Reports whether this instance retains any runtime object or visibility edits."
+      },
+      {
+        "id": "object_visible",
+        "displayName": "Object Visible",
+        "name": "object_visible",
+        "dataType": "boolean",
+        "description": "Reports authored runtime visibility. A hidden section also hides its objects. Page state may further hide the object."
+      }
+    ],
+    "hidden": true,
+    "hiddenReason": "Compatibility descriptor retained behind the canonical hologram family.",
+    "canonicalId": "hologram_action"
+  },
+  {
+    "id": "hologram.set_text",
+    "displayName": "Set Hologram Text",
+    "description": "Change one live object’s text. Existing text display or entity-name projection is preserved. Other projections become text displays with glow disabled. Supports ReText placeholders and formatting.",
+    "domain": "runtime",
+    "family": "hologram_action",
+    "lifecycle": "active",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "handlerCapability": "resync.hologram.set-text",
+    "tags": [
+      "hologram",
+      "nametag",
+      "text",
+      "dynamic",
+      "player-info"
+    ],
+    "examples": [
+      "Edits affect all viewers of this instance. They clear on reset, detach, restart or saved-definition change. Saved templates stay unchanged.",
+      "In a click Function connect its hologram UUID to Hologram. The invocation player is the clicking player, so do not rely on its default target."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "set_text"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+      },
+      {
+        "id": "section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Local section ID from the saved hologram definition, for example main."
+      },
+      {
+        "id": "line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Local line ID within Section ID. Leave empty to target the entire section.",
+        "optional": true,
+        "defaultValue": ""
+      },
+      {
+        "id": "text",
+        "displayName": "Text",
+        "name": "text",
+        "dataType": "string",
+        "description": "New text. Empty text clears the line. ReText values use the attached subject context.",
+        "defaultValue": ""
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment target UUID or world instance UUID."
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment or world instance UUID."
+      },
+      {
+        "id": "applied",
+        "displayName": "Applied",
+        "name": "applied",
+        "dataType": "boolean",
+        "description": "Reports whether this call changed the retained instance state, including a change awaiting successful rendering."
+      },
+      {
+        "id": "output_section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Returns the selected section ID."
+      },
+      {
+        "id": "output_line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Returns the selected line ID, or empty when targeting a section."
+      },
+      {
+        "id": "object",
+        "displayName": "Object",
+        "name": "object",
+        "dataType": "map<string,any>",
+        "description": "Returns the effective object properties and effective visible value after this operation."
+      },
+      {
+        "id": "edited",
+        "displayName": "Edited",
+        "name": "edited",
+        "dataType": "boolean",
+        "description": "Reports whether this instance retains any runtime object or visibility edits."
+      },
+      {
+        "id": "object_visible",
+        "displayName": "Object Visible",
+        "name": "object_visible",
+        "dataType": "boolean",
+        "description": "Reports authored runtime visibility. A hidden section also hides its objects. Page state may further hide the object."
+      }
+    ],
+    "hidden": true,
+    "hiddenReason": "Compatibility descriptor retained behind the canonical hologram family.",
+    "canonicalId": "hologram_action"
+  },
+  {
+    "id": "hologram.set_item",
+    "displayName": "Set Hologram Item",
+    "description": "Change one live object’s vanilla, ReSync or provider item. Existing item projections are preserved. Other projections become item displays. Clears incompatible inline text animation.",
+    "domain": "runtime",
+    "family": "hologram_action",
+    "lifecycle": "active",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "handlerCapability": "resync.hologram.set-item",
+    "tags": [
+      "hologram",
+      "nametag",
+      "item",
+      "dynamic",
+      "provider"
+    ],
+    "examples": [
+      "Edits affect all viewers of this instance. They clear on reset, detach, restart or saved-definition change. Saved templates stay unchanged.",
+      "In a click Function connect its hologram UUID to Hologram. The invocation player is the clicking player, so do not rely on its default target."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "set_item"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+      },
+      {
+        "id": "section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Local section ID from the saved hologram definition, for example main."
+      },
+      {
+        "id": "line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Local line ID within Section ID. Leave empty to target the entire section.",
+        "optional": true,
+        "defaultValue": ""
+      },
+      {
+        "id": "item",
+        "displayName": "Item",
+        "name": "item",
+        "dataType": "string",
+        "description": "Vanilla, content:ID or provider:PROVIDER:ID item reference. The item must resolve before the edit is admitted."
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment target UUID or world instance UUID."
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment or world instance UUID."
+      },
+      {
+        "id": "applied",
+        "displayName": "Applied",
+        "name": "applied",
+        "dataType": "boolean",
+        "description": "Reports whether this call changed the retained instance state, including a change awaiting successful rendering."
+      },
+      {
+        "id": "output_section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Returns the selected section ID."
+      },
+      {
+        "id": "output_line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Returns the selected line ID, or empty when targeting a section."
+      },
+      {
+        "id": "object",
+        "displayName": "Object",
+        "name": "object",
+        "dataType": "map<string,any>",
+        "description": "Returns the effective object properties and effective visible value after this operation."
+      },
+      {
+        "id": "edited",
+        "displayName": "Edited",
+        "name": "edited",
+        "dataType": "boolean",
+        "description": "Reports whether this instance retains any runtime object or visibility edits."
+      },
+      {
+        "id": "object_visible",
+        "displayName": "Object Visible",
+        "name": "object_visible",
+        "dataType": "boolean",
+        "description": "Reports authored runtime visibility. A hidden section also hides its objects. Page state may further hide the object."
+      }
+    ],
+    "hidden": true,
+    "hiddenReason": "Compatibility descriptor retained behind the canonical hologram family.",
+    "canonicalId": "hologram_action"
+  },
+  {
+    "id": "hologram.set_block",
+    "displayName": "Set Hologram Block",
+    "description": "Change one live object to a block display using Minecraft block data. Clears incompatible inline text animation. State such as minecraft:oak_log[axis=x] is supported.",
+    "domain": "runtime",
+    "family": "hologram_action",
+    "lifecycle": "active",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "handlerCapability": "resync.hologram.set-block",
+    "tags": [
+      "hologram",
+      "nametag",
+      "block",
+      "dynamic"
+    ],
+    "examples": [
+      "Edits affect all viewers of this instance. They clear on reset, detach, restart or saved-definition change. Saved templates stay unchanged.",
+      "In a click Function connect its hologram UUID to Hologram. The invocation player is the clicking player, so do not rely on its default target."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "set_block"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+      },
+      {
+        "id": "section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Local section ID from the saved hologram definition, for example main."
+      },
+      {
+        "id": "line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Local line ID within Section ID. Leave empty to target the entire section.",
+        "optional": true,
+        "defaultValue": ""
+      },
+      {
+        "id": "block",
+        "displayName": "Block",
+        "name": "block",
+        "dataType": "string",
+        "description": "Minecraft block data, for example minecraft:stone or minecraft:oak_log[axis=x]."
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment target UUID or world instance UUID."
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment or world instance UUID."
+      },
+      {
+        "id": "applied",
+        "displayName": "Applied",
+        "name": "applied",
+        "dataType": "boolean",
+        "description": "Reports whether this call changed the retained instance state, including a change awaiting successful rendering."
+      },
+      {
+        "id": "output_section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Returns the selected section ID."
+      },
+      {
+        "id": "output_line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Returns the selected line ID, or empty when targeting a section."
+      },
+      {
+        "id": "object",
+        "displayName": "Object",
+        "name": "object",
+        "dataType": "map<string,any>",
+        "description": "Returns the effective object properties and effective visible value after this operation."
+      },
+      {
+        "id": "edited",
+        "displayName": "Edited",
+        "name": "edited",
+        "dataType": "boolean",
+        "description": "Reports whether this instance retains any runtime object or visibility edits."
+      },
+      {
+        "id": "object_visible",
+        "displayName": "Object Visible",
+        "name": "object_visible",
+        "dataType": "boolean",
+        "description": "Reports authored runtime visibility. A hidden section also hides its objects. Page state may further hide the object."
+      }
+    ],
+    "hidden": true,
+    "hiddenReason": "Compatibility descriptor retained behind the canonical hologram family.",
+    "canonicalId": "hologram_action"
+  },
+  {
+    "id": "hologram.set_transform",
+    "displayName": "Set Hologram Transform",
+    "description": "Change position, rotation or scale of one live section or object. Only connected vectors change. Position is relative to its section or attachment. Rotation uses degrees. Entity names and dropped items require unit scale.",
+    "domain": "runtime",
+    "family": "hologram_action",
+    "lifecycle": "active",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "handlerCapability": "resync.hologram.set-transform",
+    "tags": [
+      "hologram",
+      "nametag",
+      "transform",
+      "position",
+      "rotation",
+      "scale",
+      "dynamic"
+    ],
+    "examples": [
+      "Edits affect all viewers of this instance. They clear on reset, detach, restart or saved-definition change. Saved templates stay unchanged.",
+      "In a click Function connect its hologram UUID to Hologram. The invocation player is the clicking player, so do not rely on its default target."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "set_transform"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+      },
+      {
+        "id": "section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Local section ID from the saved hologram definition, for example main."
+      },
+      {
+        "id": "line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Local line ID within Section ID. Leave empty to target the entire section.",
+        "optional": true,
+        "defaultValue": ""
+      },
+      {
+        "id": "translation",
+        "displayName": "Position",
+        "name": "translation",
+        "dataType": "vector",
+        "description": "Relative position in blocks. Leave unconnected to preserve it.",
+        "optional": true
+      },
+      {
+        "id": "rotation",
+        "displayName": "Rotation",
+        "name": "rotation",
+        "dataType": "vector",
+        "description": "Rotation around X, Y and Z in degrees. Leave unconnected to preserve it.",
+        "optional": true
+      },
+      {
+        "id": "scale",
+        "displayName": "Scale",
+        "name": "scale",
+        "dataType": "vector",
+        "description": "Scale along X, Y and Z. Leave unconnected to preserve it.",
+        "optional": true
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment target UUID or world instance UUID."
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment or world instance UUID."
+      },
+      {
+        "id": "applied",
+        "displayName": "Applied",
+        "name": "applied",
+        "dataType": "boolean",
+        "description": "Reports whether this call changed the retained instance state, including a change awaiting successful rendering."
+      },
+      {
+        "id": "output_section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Returns the selected section ID."
+      },
+      {
+        "id": "output_line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Returns the selected line ID, or empty when targeting a section."
+      },
+      {
+        "id": "object",
+        "displayName": "Object",
+        "name": "object",
+        "dataType": "map<string,any>",
+        "description": "Returns the effective object properties and effective visible value after this operation."
+      },
+      {
+        "id": "edited",
+        "displayName": "Edited",
+        "name": "edited",
+        "dataType": "boolean",
+        "description": "Reports whether this instance retains any runtime object or visibility edits."
+      },
+      {
+        "id": "object_visible",
+        "displayName": "Object Visible",
+        "name": "object_visible",
+        "dataType": "boolean",
+        "description": "Reports authored runtime visibility. A hidden section also hides its objects. Page state may further hide the object."
+      }
+    ],
+    "hidden": true,
+    "hiddenReason": "Compatibility descriptor retained behind the canonical hologram family.",
+    "canonicalId": "hologram_action"
+  },
+  {
+    "id": "hologram.set_style",
+    "displayName": "Set Hologram Style",
+    "description": "Merge appearance fields into one live object. Supports billboard, alignment, backgroundColor, textShadow, seeThrough, lineWidth, itemTransform, glow and glowColor. Text projections cannot glow.",
+    "domain": "runtime",
+    "family": "hologram_action",
+    "lifecycle": "active",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "handlerCapability": "resync.hologram.set-style",
+    "tags": [
+      "hologram",
+      "nametag",
+      "appearance",
+      "billboard",
+      "glow",
+      "dynamic"
+    ],
+    "examples": [
+      "Edits affect all viewers of this instance. They clear on reset, detach, restart or saved-definition change. Saved templates stay unchanged.",
+      "In a click Function connect its hologram UUID to Hologram. The invocation player is the clicking player, so do not rely on its default target."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "set_style"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+      },
+      {
+        "id": "section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Local section ID from the saved hologram definition, for example main."
+      },
+      {
+        "id": "line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Local line ID within Section ID. Leave empty to target the entire section.",
+        "optional": true,
+        "defaultValue": ""
+      },
+      {
+        "id": "style",
+        "displayName": "Style",
+        "name": "style",
+        "dataType": "map<string,any>",
+        "description": "Changed appearance fields only. backgroundColor uses #AARRGGBB. glowColor uses #RRGGBB. Billboard values are center, vertical, horizontal and fixed."
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment target UUID or world instance UUID."
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment or world instance UUID."
+      },
+      {
+        "id": "applied",
+        "displayName": "Applied",
+        "name": "applied",
+        "dataType": "boolean",
+        "description": "Reports whether this call changed the retained instance state, including a change awaiting successful rendering."
+      },
+      {
+        "id": "output_section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Returns the selected section ID."
+      },
+      {
+        "id": "output_line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Returns the selected line ID, or empty when targeting a section."
+      },
+      {
+        "id": "object",
+        "displayName": "Object",
+        "name": "object",
+        "dataType": "map<string,any>",
+        "description": "Returns the effective object properties and effective visible value after this operation."
+      },
+      {
+        "id": "edited",
+        "displayName": "Edited",
+        "name": "edited",
+        "dataType": "boolean",
+        "description": "Reports whether this instance retains any runtime object or visibility edits."
+      },
+      {
+        "id": "object_visible",
+        "displayName": "Object Visible",
+        "name": "object_visible",
+        "dataType": "boolean",
+        "description": "Reports authored runtime visibility. A hidden section also hides its objects. Page state may further hide the object."
+      }
+    ],
+    "hidden": true,
+    "hiddenReason": "Compatibility descriptor retained behind the canonical hologram family.",
+    "canonicalId": "hologram_action"
+  },
+  {
+    "id": "hologram.set_animation",
+    "displayName": "Set Hologram Animation",
+    "description": "Change a live section or object’s transform animation, or an object’s inline text animation. Connect at least one animation map. Other fields and current page playback are preserved.",
+    "domain": "runtime",
+    "family": "hologram_action",
+    "lifecycle": "active",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "handlerCapability": "resync.hologram.set-animation",
+    "tags": [
+      "hologram",
+      "nametag",
+      "animation",
+      "text",
+      "dynamic"
+    ],
+    "examples": [
+      "Edits affect all viewers of this instance. They clear on reset, detach, restart or saved-definition change. Saved templates stay unchanged.",
+      "In a click Function connect its hologram UUID to Hologram. The invocation player is the clicking player, so do not rely on its default target."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "set_animation"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+      },
+      {
+        "id": "section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Local section ID from the saved hologram definition, for example main."
+      },
+      {
+        "id": "line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Local line ID within Section ID. Leave empty to target the entire section.",
+        "optional": true,
+        "defaultValue": ""
+      },
+      {
+        "id": "animation",
+        "displayName": "Animation",
+        "name": "animation",
+        "dataType": "map<string,any>",
+        "description": "Transform animation fields: durationTicks, mode, easing and frames. Modes are once, loop and ping_pong. An empty frames array disables transform animation.",
+        "optional": true
+      },
+      {
+        "id": "text_animation",
+        "displayName": "Text Animation",
+        "name": "text_animation",
+        "dataType": "map<string,any>",
+        "description": "Object-only inline animation fields: mode, frameMillis, width, colors and motion. mode none with motion none disables inline text animation.",
+        "optional": true
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment target UUID or world instance UUID."
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment or world instance UUID."
+      },
+      {
+        "id": "applied",
+        "displayName": "Applied",
+        "name": "applied",
+        "dataType": "boolean",
+        "description": "Reports whether this call changed the retained instance state, including a change awaiting successful rendering."
+      },
+      {
+        "id": "output_section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Returns the selected section ID."
+      },
+      {
+        "id": "output_line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Returns the selected line ID, or empty when targeting a section."
+      },
+      {
+        "id": "object",
+        "displayName": "Object",
+        "name": "object",
+        "dataType": "map<string,any>",
+        "description": "Returns the effective object properties and effective visible value after this operation."
+      },
+      {
+        "id": "edited",
+        "displayName": "Edited",
+        "name": "edited",
+        "dataType": "boolean",
+        "description": "Reports whether this instance retains any runtime object or visibility edits."
+      },
+      {
+        "id": "object_visible",
+        "displayName": "Object Visible",
+        "name": "object_visible",
+        "dataType": "boolean",
+        "description": "Reports authored runtime visibility. A hidden section also hides its objects. Page state may further hide the object."
+      }
+    ],
+    "hidden": true,
+    "hiddenReason": "Compatibility descriptor retained behind the canonical hologram family.",
+    "canonicalId": "hologram_action"
+  },
+  {
+    "id": "hologram.set_interaction",
+    "displayName": "Set Hologram Interaction",
+    "description": "Merge click bindings and click-area settings into one live section or object. Supports direct page links and Function, Flow, Command, Menu, Trade, Dialog or Custom Event actions.",
+    "domain": "runtime",
+    "family": "hologram_action",
+    "lifecycle": "active",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "handlerCapability": "resync.hologram.set-interaction",
+    "tags": [
+      "hologram",
+      "nametag",
+      "interaction",
+      "click",
+      "binding",
+      "dynamic"
+    ],
+    "examples": [
+      "Edits affect all viewers of this instance. They clear on reset, detach, restart or saved-definition change. Saved templates stay unchanged.",
+      "In a click Function connect its hologram UUID to Hologram. The invocation player is the clicking player, so do not rely on its default target.",
+      "Interaction {\"rightPage\":\"$next\",\"leftPage\":\"$previous\"} adds page navigation without a Function."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "set_interaction"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+      },
+      {
+        "id": "section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Local section ID from the saved hologram definition, for example main."
+      },
+      {
+        "id": "line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Local line ID within Section ID. Leave empty to target the entire section.",
+        "optional": true,
+        "defaultValue": ""
+      },
+      {
+        "id": "interaction",
+        "displayName": "Interaction",
+        "name": "interaction",
+        "dataType": "map<string,any>",
+        "description": "Set width, height, cooldownTicks, permission, playerOnly, leftPage/rightPage and leftClick/rightClick. Nametags require sneaking. Player Only restricts nametags to their owner. World holograms ignore Player Only."
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment target UUID or world instance UUID."
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment or world instance UUID."
+      },
+      {
+        "id": "applied",
+        "displayName": "Applied",
+        "name": "applied",
+        "dataType": "boolean",
+        "description": "Reports whether this call changed the retained instance state, including a change awaiting successful rendering."
+      },
+      {
+        "id": "output_section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Returns the selected section ID."
+      },
+      {
+        "id": "output_line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Returns the selected line ID, or empty when targeting a section."
+      },
+      {
+        "id": "object",
+        "displayName": "Object",
+        "name": "object",
+        "dataType": "map<string,any>",
+        "description": "Returns the effective object properties and effective visible value after this operation."
+      },
+      {
+        "id": "edited",
+        "displayName": "Edited",
+        "name": "edited",
+        "dataType": "boolean",
+        "description": "Reports whether this instance retains any runtime object or visibility edits."
+      },
+      {
+        "id": "object_visible",
+        "displayName": "Object Visible",
+        "name": "object_visible",
+        "dataType": "boolean",
+        "description": "Reports authored runtime visibility. A hidden section also hides its objects. Page state may further hide the object."
+      }
+    ],
+    "hidden": true,
+    "hiddenReason": "Compatibility descriptor retained behind the canonical hologram family.",
+    "canonicalId": "hologram_action"
+  },
+  {
+    "id": "hologram.set_visible",
+    "displayName": "Set Hologram Visibility",
+    "description": "Show or hide one live section or object without deleting it. Hidden sections hide their objects. Hidden objects and sections cannot receive clicks. Page visibility is still respected.",
+    "domain": "runtime",
+    "family": "hologram_action",
+    "lifecycle": "active",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "handlerCapability": "resync.hologram.set-visible",
+    "tags": [
+      "hologram",
+      "nametag",
+      "visibility",
+      "show",
+      "hide",
+      "dynamic"
+    ],
+    "examples": [
+      "Edits affect all viewers of this instance. They clear on reset, detach, restart or saved-definition change. Saved templates stay unchanged.",
+      "In a click Function connect its hologram UUID to Hologram. The invocation player is the clicking player, so do not rely on its default target."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "set_visible"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+      },
+      {
+        "id": "section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Local section ID from the saved hologram definition, for example main."
+      },
+      {
+        "id": "line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Local line ID within Section ID. Leave empty to target the entire section.",
+        "optional": true,
+        "defaultValue": ""
+      },
+      {
+        "id": "visible",
+        "displayName": "Visible",
+        "name": "visible",
+        "dataType": "boolean",
+        "description": "True shows the section or object when its page is visible. False hides its text, item, block and click targets.",
+        "defaultValue": true
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment target UUID or world instance UUID."
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment or world instance UUID."
+      },
+      {
+        "id": "applied",
+        "displayName": "Applied",
+        "name": "applied",
+        "dataType": "boolean",
+        "description": "Reports whether this call changed the retained instance state, including a change awaiting successful rendering."
+      },
+      {
+        "id": "output_section_id",
+        "displayName": "Section ID",
+        "name": "section_id",
+        "dataType": "string",
+        "description": "Returns the selected section ID."
+      },
+      {
+        "id": "output_line_id",
+        "displayName": "Object ID",
+        "name": "line_id",
+        "dataType": "string",
+        "description": "Returns the selected line ID, or empty when targeting a section."
+      },
+      {
+        "id": "object",
+        "displayName": "Object",
+        "name": "object",
+        "dataType": "map<string,any>",
+        "description": "Returns the effective object properties and effective visible value after this operation."
+      },
+      {
+        "id": "edited",
+        "displayName": "Edited",
+        "name": "edited",
+        "dataType": "boolean",
+        "description": "Reports whether this instance retains any runtime object or visibility edits."
+      },
+      {
+        "id": "object_visible",
+        "displayName": "Object Visible",
+        "name": "object_visible",
+        "dataType": "boolean",
+        "description": "Reports authored runtime visibility. A hidden section also hides its objects. Page state may further hide the object."
+      }
+    ],
+    "hidden": true,
+    "hiddenReason": "Compatibility descriptor retained behind the canonical hologram family.",
+    "canonicalId": "hologram_action"
+  },
+  {
+    "id": "hologram.reset_edits",
+    "displayName": "Reset Hologram Edits",
+    "description": "Discard all temporary object and visibility edits on one instance and restore its current saved definition. Keeps current page playback. Does not detach the instance or save resource changes.",
+    "domain": "runtime",
+    "family": "hologram_action",
+    "lifecycle": "active",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "TEXT",
+    "schemaVersion": 1,
+    "kind": "ACTION",
+    "handlerCapability": "resync.hologram.reset-edits",
+    "tags": [
+      "hologram",
+      "nametag",
+      "reset",
+      "restore",
+      "dynamic"
+    ],
+    "examples": [
+      "Edits affect all viewers of this instance. They clear on reset, detach, restart or saved-definition change. Saved templates stay unchanged.",
+      "In a click Function connect its hologram UUID to Hologram. The invocation player is the clicking player, so do not rely on its default target."
+    ],
+    "handler": "HologramHandler",
+    "handlerConfig": {
+      "operation": "reset_edits"
+    },
+    "inputs": [
+      {
+        "id": "flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Starts the hologram operation.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "entity",
+        "displayName": "Entity",
+        "name": "entity",
+        "dataType": "entity",
+        "description": "Connects the Player or Entity that owns the attachment. Defaults to the invocation player only when Entity, NPC and Hologram are empty. In a click Function the invocation player is the clicking player, so connect Hologram instead.",
+        "optional": true
+      },
+      {
+        "id": "npc",
+        "displayName": "NPC",
+        "name": "npc",
+        "dataType": "npc_handle",
+        "description": "Connects the current NPC handle. Works with entity NPCs and packet NPCs. Connect only one target input.",
+        "optional": true
+      },
+      {
+        "id": "instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "optional": true,
+        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+      }
+    ],
+    "outputs": [
+      {
+        "id": "output_flow",
+        "displayName": "Flow",
+        "name": "flow",
+        "dataType": "execution",
+        "description": "Continues when the operation succeeds.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "failed",
+        "displayName": "Failed",
+        "name": "failed",
+        "dataType": "execution",
+        "description": "Continues when the operation fails.",
+        "pinType": "FLOW"
+      },
+      {
+        "id": "result",
+        "displayName": "Result",
+        "name": "result",
+        "dataType": "result<map<string,any>>",
+        "description": "Returns the operation value or its precise failure."
+      },
+      {
+        "id": "success",
+        "displayName": "Success",
+        "name": "success",
+        "dataType": "boolean",
+        "description": "Reports whether the operation succeeded."
+      },
+      {
+        "id": "error_code",
+        "displayName": "Error Code",
+        "name": "error_code",
+        "dataType": "string",
+        "description": "Returns the stable failure code."
+      },
+      {
+        "id": "message",
+        "displayName": "Message",
+        "name": "message",
+        "dataType": "string",
+        "description": "Explains the result and any required recovery."
+      },
+      {
+        "id": "target_id",
+        "displayName": "Target ID",
+        "name": "target_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment target UUID or world instance UUID."
+      },
+      {
+        "id": "output_instance_id",
+        "displayName": "Hologram",
+        "name": "instance_id",
+        "dataType": "uuid",
+        "description": "Returns the attachment or world instance UUID."
+      },
+      {
+        "id": "applied",
+        "displayName": "Applied",
+        "name": "applied",
+        "dataType": "boolean",
+        "description": "Reports whether this call changed the retained instance state, including a change awaiting successful rendering."
+      }
+    ],
+    "hidden": true,
+    "hiddenReason": "Compatibility descriptor retained behind the canonical hologram family.",
+    "canonicalId": "hologram_action"
+  }
+]

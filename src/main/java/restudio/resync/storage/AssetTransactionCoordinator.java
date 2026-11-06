@@ -271,16 +271,17 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                         ? intent.getAsJsonObject("scope") : null;
                     if (scope == null || !scope.has("operation")
                         || !"startup-adoption".equals(scope.get("operation").getAsString())
-                        || !intent.has("adoptions")) continue;
+                        || !adoptionProof(intent).has("adoptions")) continue;
+                    JsonObject proof = adoptionProof(intent);
                     Map<AssetKey, AdoptionChange> changes = new LinkedHashMap<>();
-                    for (JsonElement value : intent.getAsJsonArray("adoptions")) {
+                    for (JsonElement value : proof.getAsJsonArray("adoptions")) {
                         JsonObject item = value.getAsJsonObject();
                         AssetKey key = new AssetKey(requiredString(item, "type"), requiredString(item, "id"));
                         AdoptionChange change = new AdoptionChange(adoptionStamp(item.getAsJsonObject("before")),
                             adoptionStamp(item.getAsJsonObject("after")));
                         if (changes.putIfAbsent(key, change) != null) throw new IllegalStateException("Duplicate startup adoption key");
                     }
-                    JsonObject project = intent.getAsJsonObject("projectAdoption");
+                    JsonObject project = proof.getAsJsonObject("projectAdoption");
                     adoptions.add(new StartupAdoption(mutation.result().rootSequence(), mutation.result().mutationId(), changes,
                         expectedProject(project.getAsJsonObject("before")), optionalMutation(project, "beforeMutation"),
                         mutation.result().project(), optionalMutation(project, "afterMutation"), mutation.projectAfter()));
@@ -292,6 +293,13 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         } finally {
             lifecycle.readLock().unlock();
         }
+    }
+
+    private static JsonObject adoptionProof(JsonObject intent) {
+        if (intent.has("adoptions")) return intent;
+        JsonObject scope = intent.has("scope") && intent.get("scope").isJsonObject() ? intent.getAsJsonObject("scope") : null;
+        return scope != null && scope.has("operation") && "startup-adoption".equals(scope.get("operation").getAsString())
+            ? scope : intent;
     }
 
     private static AdoptionStamp adoptionStamp(JsonObject value) {
@@ -754,7 +762,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             values.values().forEach(entry -> entry.mutationId().uuid().ifPresent(current::add));
             if (lineage != null) lineage.uuid().ifPresent(current::add);
             for (Map.Entry<UUID, MutationRecord> receipt : receipts.entrySet()) {
-                JsonArray adoptions = receipt.getValue().intent().getAsJsonArray("adoptions");
+                JsonArray adoptions = adoptionProof(receipt.getValue().intent()).getAsJsonArray("adoptions");
                 if (adoptions == null) continue;
                 for (JsonElement value : adoptions) {
                     JsonObject change = value.getAsJsonObject();
@@ -1389,6 +1397,9 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             if (!project.equals(request.expectedProject())) {
                 throw new StateConflictException("Asset project metadata changed", Map.of(), project);
             }
+            if (request.assets().isEmpty() && request.projectDeltas().isEmpty()) {
+                validateAdoptionRecord(intentScope);
+            }
             Map<Path, byte[]> writes = new LinkedHashMap<>();
             Set<Path> deletes = new LinkedHashSet<>();
             Map<AssetKey, ResourceEntry> nextResources = new LinkedHashMap<>(resources);
@@ -1720,7 +1731,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         }
 
         private NormalizedRequest normalize(TransactionRequest request, JsonObject intentScope) throws IOException {
-            if (request.assets().isEmpty() && request.projectDeltas().isEmpty()) {
+            if (request.assets().isEmpty() && request.projectDeltas().isEmpty() && !isAdoptionRecord(intentScope)) {
                 throw new IllegalArgumentException("Asset transaction must contain at least one delta");
             }
             if (request.assets().size() > MAX_ENTRIES || request.projectDeltas().size() > MAX_ENTRIES) {
@@ -1825,6 +1836,54 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             intent.add("projectDeltas", projectArray);
             String intentHash = StorageSafety.sha256(AssetProjectMetadata.of(intent).canonicalJson());
             return new NormalizedRequest(intentHash, intent.deepCopy(), List.copyOf(assets), List.copyOf(projectDeltas));
+        }
+
+        private boolean isAdoptionRecord(JsonObject scope) {
+            return scope != null && scope.has("operation") && "startup-adoption".equals(scope.get("operation").getAsString())
+                && scope.has("dataFix") && !scope.get("dataFix").getAsString().isBlank()
+                && scope.has("adoptions") && scope.get("adoptions").isJsonArray() && !scope.getAsJsonArray("adoptions").isEmpty()
+                && scope.getAsJsonArray("adoptions").size() <= MAX_ENTRIES
+                && scope.has("projectAdoption") && scope.get("projectAdoption").isJsonObject();
+        }
+
+        private void validateAdoptionRecord(JsonObject scope) throws IOException {
+            JsonObject projectProof = scope.getAsJsonObject("projectAdoption");
+            if (!project.equals(expectedProject(projectProof.getAsJsonObject("before")))
+                || !Objects.equals(projectLineage, optionalMutation(projectProof, "beforeMutation"))
+                || !Objects.equals(projectLineage, optionalMutation(projectProof, "afterMutation"))) {
+                throw new IOException("Data fix adoption does not match the committed project metadata");
+            }
+            Set<AssetKey> keys = new LinkedHashSet<>();
+            for (JsonElement value : scope.getAsJsonArray("adoptions")) {
+                JsonObject change = value.getAsJsonObject();
+                AssetKey key = new AssetKey(requiredString(change, "type"), requiredString(change, "id"));
+                AdoptionStamp before = adoptionStamp(change.getAsJsonObject("before"));
+                AdoptionStamp after = adoptionStamp(change.getAsJsonObject("after"));
+                ResourceEntry current = resources.get(key);
+                if (!keys.add(key) || current == null || !(before.state() instanceof Live) || !(after.state() instanceof Live)
+                    || after.state().revision() != Math.addExact(before.state().revision(), 1L)
+                    || before.payloadHash().isBlank() || after.payloadHash().isBlank()
+                    || Objects.equals(before.mutationId(), after.mutationId())
+                    || !after.equals(new AdoptionStamp(current.state(), current.mutationId(), current.payloadHash()))) {
+                    throw new IOException("Data fix adoption does not match its committed resource: " + key.canonical());
+                }
+                ExpectedState observed = discover(requireAssetPath(root.resolve(current.path())));
+                if (!(observed instanceof Live) || !observed.hash().equals(current.state().hash())) {
+                    throw new IOException("Data fix adoption asset changed outside its committed state: " + key.canonical());
+                }
+                UUID mutationId = after.mutationId().uuid().orElseThrow(() -> new IOException("Data fix mutation ID is missing"));
+                MutationRecord mutation = mutations.get(mutationId);
+                if (mutation == null || !current.state().equals(mutation.result().states().get(key))) {
+                    throw new IOException("Data fix adoption requires its original committed receipt: " + key.canonical());
+                }
+                List<JsonObject> writes = mutation.intent().getAsJsonArray("assets").asList().stream().map(JsonElement::getAsJsonObject)
+                    .filter(asset -> key.type().equals(requiredString(asset, "type")) && key.id().equals(requiredString(asset, "id"))).toList();
+                if (writes.size() != 1 || !"WRITE".equals(requiredString(writes.getFirst(), "operation"))
+                    || !before.state().equals(expectedState(writes.getFirst().getAsJsonObject("expected")))
+                    || !current.state().hash().equals(requiredString(writes.getFirst(), "payloadHash"))) {
+                    throw new IOException("Data fix adoption differs from its original committed write: " + key.canonical());
+                }
+            }
         }
 
         private static int comparePaths(List<String> left, List<String> right) {

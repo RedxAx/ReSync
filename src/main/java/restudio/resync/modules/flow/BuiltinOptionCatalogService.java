@@ -569,14 +569,18 @@ public final class BuiltinOptionCatalogService {
         aliases.add(terminalValue);
         aliases.add(terminalValue.replace('_', ' '));
         aliases.add(label);
-        Map<String, Object> metadata = Map.of(
+        Map<String, Object> metadata = new LinkedHashMap<>(Map.of(
             "aliases", aliases.stream().filter(alias -> alias != null && !alias.isBlank()).toList(),
             "available", true,
             "owner", "builtin",
             "provider", definition.providerId(),
             "source", definition.sourceId(),
             "catalog", definition.key()
-        );
+        ));
+        if (definition.key().equals("material") || definition.key().equals("block")) {
+            Material material = Material.matchMaterial(value);
+            if (material != null && material.isBlock()) metadata.put("defaultState", material.createBlockData().getAsString());
+        }
         return new OptionCatalogItem(value, label, catalogName + " provided by " + group + ".", "", group, metadata);
     }
 

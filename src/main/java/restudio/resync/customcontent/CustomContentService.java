@@ -210,6 +210,19 @@ public class CustomContentService implements Listener {
         return residentItemCatalog().recipe();
     }
 
+    public synchronized ItemRevision itemRevision() {
+        ItemCatalogIdentity identity = itemCatalogIdentity();
+        Map<String, ProviderRevision> revisions = new LinkedHashMap<>();
+        identity.providers().forEach(state -> revisions.put(state.provider().getId(), new ProviderRevision(state.available(), state.revision())));
+        return new ItemRevision(identity.storage(), identity.generation(), Map.copyOf(revisions));
+    }
+
+    public record ProviderRevision(boolean available, long revision) {
+    }
+
+    public record ItemRevision(CustomContentStorage.ItemCatalogStamp storage, long generation, Map<String, ProviderRevision> providers) {
+    }
+
     public synchronized void invalidateItemCatalog() {
         providerGeneration++;
         itemCatalog = null;

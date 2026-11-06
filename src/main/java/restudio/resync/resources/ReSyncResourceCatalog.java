@@ -27,7 +27,7 @@ public final class ReSyncResourceCatalog {
     public static final String DIALOG = "dialog";
     public static final String TRADE_PROFILE = "trade_profile";
     public static final String NPC_DEFINITION = "npc_definition";
-    public static final String NAMETAG_DEFINITION = "nametag_definition";
+    public static final String HOLOGRAM_DEFINITION = "nametag_definition";
     public static final String HISTORY_TYPE_DEFINITION = "history_type_definition";
     public static final String LOOT_TABLE = "loot_table";
     public static final String VARIABLE_DEFINITION = "variable_definition";

@@ -15,6 +15,7 @@ import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import restudio.resync.migration.MigrationPaths;
 import restudio.resync.storage.AssetProjectMetadata;
 import restudio.resync.storage.AssetTransactionCoordinator;
+import restudio.resync.storage.AssetTransactionCoordinator.AssetPathConflictException;
 import restudio.resync.storage.AssetTransactionCoordinator.AssetDelta;
 import restudio.resync.storage.AssetTransactionCoordinator.AssetKey;
 import restudio.resync.storage.AssetTransactionCoordinator.CommittedAsset;
@@ -1437,7 +1438,7 @@ public class JsonAssetStore<T> implements AutoCloseable {
                 }
             }
             throw coordinatedFailure("commit", mutationId.toString(), conflict);
-        } catch (AssetTransactionCoordinator.AssetPathConflictException conflict) {
+        } catch (AssetPathConflictException conflict) {
             if (classifyPreCommitConflicts) {
                 throw new PreCommitConflictException(conflict.getMessage(), conflict);
             }
@@ -1718,7 +1719,7 @@ public class JsonAssetStore<T> implements AutoCloseable {
             if (!edit.remove() && resources.asList().stream().filter(JsonElement::isJsonObject)
                 .map(JsonElement::getAsJsonObject).anyMatch(resource -> edit.path().equals(text(resource, "path"))
                     && (!edit.type().equals(text(resource, "type")) || !edit.id().equals(text(resource, "id"))))) {
-                throw new IOException("Project metadata resource path is already in use: " + edit.path());
+                throw new AssetPathConflictException("Project metadata resource path is already in use: " + edit.path());
             }
             resources.asList().removeIf(element -> element != null && element.isJsonObject()
                 && edit.type().equals(text(element.getAsJsonObject(), "type")) && edit.id().equals(text(element.getAsJsonObject(), "id")));

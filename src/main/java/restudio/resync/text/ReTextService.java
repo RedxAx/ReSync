@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.kyori.adventure.text.minimessage.tag.resolver.TagResolver;
+import net.kyori.adventure.text.minimessage.tag.standard.StandardTags;
 import net.kyori.adventure.text.object.PlayerHeadObjectContents;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import org.bukkit.Bukkit;
@@ -109,6 +110,15 @@ public class ReTextService {
             }
         }
         return legacySerializer.deserialize(text);
+    }
+
+    public String miniMessage(String input) {
+        String value = normalize(input);
+        return MINIMESSAGE_PATTERN.matcher(value).find() ? value : miniMessage.serialize(legacySerializer.deserialize(value));
+    }
+
+    public Component parseMiniMessage(String input, TagResolver... resolvers) {
+        return miniMessage.deserialize(normalize(input), resolvers);
     }
 
     public String escapeMiniMessage(String input) {
@@ -326,6 +336,8 @@ public class ReTextService {
     }
 
     public static class ReTextTemplate {
+        private static final MiniMessage COLOR_TAGS = MiniMessage.builder().tags(TagResolver.resolver(StandardTags.color(), StandardTags.gradient(),
+            StandardTags.rainbow(), StandardTags.transition(), StandardTags.pride())).build();
         private final String id;
         private final List<String> frames;
         private final long frameMillis;
@@ -334,6 +346,15 @@ public class ReTextService {
         private final int visibleCharacters;
         private final List<String> colors;
         private final String text;
+        private final List<TextPart> parts;
+        private final List<TextPart> colorParts;
+        private final String rainbowText;
+        private final boolean overrideColors;
+        private final boolean continuous;
+        private final long holdMillis;
+        private final long gapMillis;
+        private final List<VisibleChar> chars;
+        private final int length;
         private final String color;
         private final String secondaryColor;
 
@@ -346,14 +367,36 @@ public class ReTextService {
         }
 
         public ReTextTemplate(String id, List<String> frames, long frameMillis, String mode, int width, int visibleCharacters, List<String> colors, String text, String color, String secondaryColor) {
+            this(id, frames, frameMillis, mode, width, visibleCharacters, colors, text, color, secondaryColor, false, false, 0, 0);
+        }
+
+        private ReTextTemplate(String id, List<String> frames, long frameMillis, String mode, int width, int visibleCharacters, List<String> colors, String text, String color, String secondaryColor, boolean overrideColors, boolean continuous, long holdMillis, long gapMillis) {
             this.id = id;
             this.frames = frames == null || frames.isEmpty() ? List.of("") : List.copyOf(frames);
             this.frameMillis = Math.max(1L, frameMillis);
-            this.mode = mode == null || mode.isBlank() ? "frames" : mode;
+            this.mode = mode == null || mode.isBlank() ? "frames" : mode.toLowerCase(Locale.ROOT);
             this.width = Math.max(1, width);
             this.visibleCharacters = Math.max(0, visibleCharacters);
             this.colors = colors == null ? List.of() : List.copyOf(colors);
-            this.text = text == null ? "" : text;
+            this.text = text == null || text.isBlank() ? this.frames.getFirst() : text;
+            this.parts = List.copyOf(textParts(this.text));
+            this.overrideColors = overrideColors;
+            this.continuous = continuous;
+            this.holdMillis = Math.clamp(holdMillis, 0L, 60000L);
+            this.gapMillis = Math.clamp(gapMillis, 0L, 60000L);
+            this.rainbowText = overrideColors && this.mode.equals("rainbow") ? COLOR_TAGS.stripTags(this.text) : this.text;
+            List<TextPart> colored = new ArrayList<>();
+            if (overrideColors && this.mode.equals("wave")) for (TextPart part : this.parts) {
+                if (part.tag()) colored.add(part);
+                else for (int offset = 0; offset < part.text().length();) {
+                    int next = characterEnd(part.text(), offset);
+                    colored.add(new TextPart(false, part.text().substring(offset, next)));
+                    offset = next;
+                }
+            }
+            this.colorParts = List.copyOf(colored);
+            this.chars = List.copyOf(visibleChars(this.parts));
+            this.length = this.chars.size();
             this.color = color == null || color.isBlank() ? "yellow" : color;
             this.secondaryColor = secondaryColor == null || secondaryColor.isBlank() ? "white" : secondaryColor;
         }
@@ -363,8 +406,7 @@ public class ReTextService {
         }
 
         public String frame(Player subject, Player viewer, long timeMillis) {
-            String normalizedMode = mode.toLowerCase(Locale.ROOT);
-            return switch (normalizedMode) {
+            return switch (mode) {
                 case "blink" -> blinkFrame(timeMillis);
                 case "typing" -> typingFrame(timeMillis);
                 case "scroll", "scrolling" -> scrollingFrame(timeMillis);
@@ -384,60 +426,66 @@ public class ReTextService {
         }
 
         private String blinkFrame(long timeMillis) {
-            String value = !text.isBlank() ? text : frames.getFirst();
-            return Math.floorMod(timeMillis / frameMillis, 2) == 0 ? value : "";
+            return Math.floorMod(timeMillis / frameMillis, 2) == 0 ? text : "";
         }
 
         private String typingFrame(long timeMillis) {
-            String value = !text.isBlank() ? text : frames.getFirst();
-            int length = visibleLength(value);
+            if (holdMillis > 0 || gapMillis > 0) {
+                int cap = visibleCharacters > 0 ? Math.min(visibleCharacters, length) : length;
+                if (cap == 0) return "";
+                long stepMillis = Math.min(frameMillis, 60000L);
+                long typingMillis = (cap - 1L) * stepMillis;
+                long phase = Math.floorMod(timeMillis, gapMillis + typingMillis + Math.max(1L, holdMillis));
+                if (phase < gapMillis) return "";
+                int visible = (int) Math.min(cap, 1 + (phase - gapMillis) / stepMillis);
+                return formattedSlice(0, visible);
+            }
             int visible = (int) Math.floorMod(timeMillis / frameMillis, length + 1);
             int maxVisible = visibleCharacters > 0 ? Math.min(visibleCharacters, visible) : visible;
-            return formattedSlice(value, 0, Math.min(length, maxVisible));
+            return formattedSlice(0, Math.min(length, maxVisible));
         }
 
         private String scrollingFrame(long timeMillis) {
-            String value = !text.isBlank() ? text : frames.getFirst();
-            int length = visibleLength(value);
-            if (length <= width) {
-                return value;
+            if (!continuous && length <= width) {
+                return text;
             }
             int span = length + width;
-            int start = (int) Math.floorMod(timeMillis / frameMillis, span);
-            return formattedWindow(value, start, width);
+            int start = (int) Math.floorMod(timeMillis / frameMillis, span) - (continuous ? width : 0);
+            return formattedWindow(start, width);
         }
 
         private String bounceFrame(long timeMillis) {
-            String value = !text.isBlank() ? text : frames.getFirst();
-            int length = visibleLength(value);
             if (length <= width) {
-                return value;
+                return text;
             }
             int maxStart = length - width;
             int cycle = Math.max(1, maxStart * 2);
             int step = (int) Math.floorMod(timeMillis / frameMillis, cycle);
             int start = step <= maxStart ? step : cycle - step;
-            return formattedSlice(value, start, start + width);
+            return formattedSlice(start, start + width);
         }
 
         private String pulseFrame(long timeMillis) {
-            String value = !text.isBlank() ? text : frames.getFirst();
             String active = Math.floorMod(timeMillis / frameMillis, 2) == 0 ? color : secondaryColor;
-            return tag(active, value);
+            return tag(active, text);
         }
 
         private String rainbowFrame(long timeMillis) {
-            String value = !text.isBlank() ? text : frames.getFirst();
-            double phase = Math.floorMod(timeMillis / frameMillis, 32) / 32.0;
-            return "<rainbow:" + String.format(Locale.ROOT, "%.3f", phase) + ">" + value + "</rainbow>";
+            int phase = (int) Math.floorMod(timeMillis / frameMillis, 10);
+            return "<rainbow:" + phase + ">" + rainbowText + "</rainbow>";
         }
 
         private String waveFrame(long timeMillis) {
-            String value = !text.isBlank() ? text : frames.getFirst();
             List<String> palette = colors.isEmpty() ? List.of(color, secondaryColor) : colors;
             int phase = (int) Math.floorMod(timeMillis / frameMillis, palette.size());
             StringBuilder out = new StringBuilder();
-            for (VisibleChar visible : visibleChars(value)) {
+            if (overrideColors) {
+                int index = 0;
+                for (TextPart part : colorParts) {
+                    if (part.tag()) out.append(part.text());
+                    else out.append(tag(palette.get(Math.floorMod(index++ + phase, palette.size())), part.text()));
+                }
+            } else for (VisibleChar visible : chars) {
                 String active = palette.get(Math.floorMod(visible.index() + phase, palette.size()));
                 out.append(tag(active, visible.text()));
             }
@@ -445,18 +493,14 @@ public class ReTextService {
         }
 
         private String wipeFrame(long timeMillis) {
-            String value = !text.isBlank() ? text : frames.getFirst();
-            int length = visibleLength(value);
             int cap = visibleCharacters > 0 ? Math.min(visibleCharacters, length) : length;
             int visible = (int) Math.floorMod(timeMillis / frameMillis, cap + 1);
-            return formattedSlice(value, 0, visible);
+            return formattedSlice(0, visible);
         }
 
         private String sparkleFrame(long timeMillis) {
-            String value = !text.isBlank() ? text : frames.getFirst();
-            List<VisibleChar> chars = visibleChars(value);
             if (chars.isEmpty()) {
-                return value;
+                return text;
             }
             int active = (int) Math.floorMod(timeMillis / frameMillis, chars.size());
             StringBuilder out = new StringBuilder();
@@ -466,25 +510,24 @@ public class ReTextService {
             return out.toString();
         }
 
-        private String formattedWindow(String value, int start, int size) {
+        private String formattedWindow(int start, int size) {
             StringBuilder out = new StringBuilder();
             int textStart = Math.max(0, start);
-            int textEnd = Math.min(visibleLength(value), start + size);
+            int textEnd = Math.min(length, start + size);
             int leftPad = Math.max(0, -start);
-            int rightPad = Math.max(0, start + size - visibleLength(value));
+            int rightPad = Math.max(0, start + size - length);
             out.append(" ".repeat(leftPad));
             if (textEnd > textStart) {
-                out.append(formattedSlice(value, textStart, textEnd));
+                out.append(formattedSlice(textStart, textEnd));
             }
             out.append(" ".repeat(rightPad));
             return out.toString();
         }
 
-        private String formattedSlice(String value, int start, int end) {
-            if (value == null || value.isEmpty() || end <= start) {
+        private String formattedSlice(int start, int end) {
+            if (text.isEmpty() || end <= start) {
                 return "";
             }
-            List<TextPart> parts = textParts(value);
             StringBuilder out = new StringBuilder();
             List<String> openTags = new ArrayList<>();
             int visible = 0;
@@ -507,7 +550,7 @@ public class ReTextService {
                     continue;
                 }
                 for (int offset = 0; offset < part.text().length();) {
-                    int codePoint = part.text().codePointAt(offset);
+                    int next = characterEnd(part.text(), offset);
                     if (visible == start && !startTagsEmitted) {
                         for (String tag : openTags) {
                             out.append(tag);
@@ -515,9 +558,9 @@ public class ReTextService {
                         startTagsEmitted = true;
                     }
                     if (visible >= start && visible < end) {
-                        out.appendCodePoint(codePoint);
+                        out.append(part.text(), offset, next);
                     }
-                    offset += Character.charCount(codePoint);
+                    offset = next;
                     visible++;
                     if (visible >= end) {
                         break;
@@ -533,27 +576,17 @@ public class ReTextService {
             return out.toString();
         }
 
-        private int visibleLength(String value) {
-            int length = 0;
-            for (TextPart part : textParts(value)) {
-                if (!part.tag()) {
-                    length += part.text().codePointCount(0, part.text().length());
-                }
-            }
-            return length;
-        }
-
-        private List<VisibleChar> visibleChars(String value) {
+        private List<VisibleChar> visibleChars(List<TextPart> parts) {
             List<VisibleChar> chars = new ArrayList<>();
             int index = 0;
-            for (TextPart part : textParts(value)) {
+            for (TextPart part : parts) {
                 if (part.tag()) {
                     continue;
                 }
                 for (int offset = 0; offset < part.text().length();) {
-                    int codePoint = part.text().codePointAt(offset);
-                    chars.add(new VisibleChar(index, new String(Character.toChars(codePoint))));
-                    offset += Character.charCount(codePoint);
+                    int next = characterEnd(part.text(), offset);
+                    chars.add(new VisibleChar(index, part.text().substring(offset, next)));
+                    offset = next;
                     index++;
                 }
             }
@@ -568,6 +601,9 @@ public class ReTextService {
             Matcher matcher = MINIMESSAGE_PATTERN.matcher(value);
             int index = 0;
             while (matcher.find()) {
+                int escapes = 0;
+                for (int before = matcher.start() - 1; before >= 0 && value.charAt(before) == '\\'; before--) escapes++;
+                if (escapes % 2 != 0) continue;
                 if (matcher.start() > index) {
                     parts.add(new TextPart(false, value.substring(index, matcher.start())));
                 }
@@ -578,6 +614,12 @@ public class ReTextService {
                 parts.add(new TextPart(false, value.substring(index)));
             }
             return parts;
+        }
+
+        private int characterEnd(String value, int offset) {
+            if (value.charAt(offset) == '\\' && offset + 1 < value.length()
+                && (value.charAt(offset + 1) == '\\' || value.charAt(offset + 1) == '<')) return offset + 2;
+            return offset + Character.charCount(value.codePointAt(offset));
         }
 
         private void applyTagState(List<String> openTags, String tag) {
@@ -618,6 +660,10 @@ public class ReTextService {
         }
 
         public static ReTextTemplate fromJson(JsonObject json) {
+            return fromJson(json, false);
+        }
+
+        public static ReTextTemplate fromJson(JsonObject json, boolean overrideColors) {
             if (json == null || !json.has("id") || json.get("id").isJsonNull()) {
                 return null;
             }
@@ -653,7 +699,10 @@ public class ReTextService {
             String text = json.has("text") && !json.get("text").isJsonNull() ? json.get("text").getAsString() : frames.getFirst();
             String color = json.has("color") && !json.get("color").isJsonNull() ? json.get("color").getAsString() : "yellow";
             String secondaryColor = json.has("secondaryColor") && !json.get("secondaryColor").isJsonNull() ? json.get("secondaryColor").getAsString() : "white";
-            return new ReTextTemplate(json.get("id").getAsString(), frames, frameMillis, mode, width, visibleCharacters, colors, text, color, secondaryColor);
+            boolean continuous = json.has("continuous") && !json.get("continuous").isJsonNull() && json.get("continuous").getAsBoolean();
+            long holdMillis = json.has("holdMillis") && !json.get("holdMillis").isJsonNull() ? json.get("holdMillis").getAsLong() : 0;
+            long gapMillis = json.has("gapMillis") && !json.get("gapMillis").isJsonNull() ? json.get("gapMillis").getAsLong() : 0;
+            return new ReTextTemplate(json.get("id").getAsString(), frames, frameMillis, mode, width, visibleCharacters, colors, text, color, secondaryColor, overrideColors, continuous, holdMillis, gapMillis);
         }
 
         private record TextPart(boolean tag, String text) {

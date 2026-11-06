@@ -17,6 +17,7 @@ import restudio.resync.network.paper.state.NetworkPlayerStateCoordinator;
 import restudio.resync.migration.MigrationPaths;
 import restudio.resync.storage.ReSyncLayout;
 import restudio.resync.migration.ReSyncDataFixer;
+import restudio.resync.migration.HologramDataFix;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
 import restudio.resync.selection.InteractiveSelectionManager;
 import restudio.resync.server.ReSyncServer;
@@ -44,7 +45,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class ReSync extends JavaPlugin {
-    private static final ReSyncDataFixer DATA_FIXER = new ReSyncDataFixer(1, List.of());
+    private static final ReSyncDataFixer DATA_FIXER = new ReSyncDataFixer(3, List.of(new HologramDataFix(), new HologramDataFix(2)));
     private static ReSync instance;
     private ReSyncWebSocketListener wsServer;
     private ReSyncTlsIdentity.Prepared tlsIdentity;

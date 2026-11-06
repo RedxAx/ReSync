@@ -1,6 +1,22 @@
 package restudio.resync.server;
 
 import com.google.gson.Gson;
+import java.util.function.UnaryOperator;
+import restudio.resync.flow.resource.ResourcePayloadCodecs;
+import restudio.resync.flow.protocol.ResourceOperation;
+import restudio.resync.flow.protocol.ResourceSaveRequest;
+import restudio.resync.flow.protocol.ResourceLoadRequest;
+import restudio.resync.flow.protocol.ProtocolEnvelopeCodec;
+import restudio.resync.flow.protocol.CanonicalPayload;
+import restudio.resync.flow.identity.CapabilityId;
+import restudio.resync.flow.identity.OperationId;
+import restudio.resync.flow.identity.ContentHash;
+import restudio.resync.flow.identity.ServerResourceLocator;
+import restudio.resync.flow.identity.ResourceTypeId;
+import restudio.resync.flow.identity.ContractRef;
+import restudio.resync.flow.identity.OwnerId;
+import restudio.resync.flow.catalog.CatalogSnapshot;
+import org.bukkit.command.CommandSender;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import org.bukkit.Bukkit;
@@ -275,6 +291,7 @@ public class ReSyncServer {
     private final AtomicBoolean unownedAssetCleanupStarted = new AtomicBoolean();
     private final AtomicBoolean shutdownStarted = new AtomicBoolean();
     private final AtomicBoolean coreShutdownPrepared = new AtomicBoolean();
+    private final Set<CompletableFuture<ProtocolEnvelopeDispatchResult>> pendingResourceEdits = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean coreShutdownPipelineStarted = new AtomicBoolean();
     private final AtomicBoolean protocolShutdownAwaiting = new AtomicBoolean();
     private final AtomicBoolean coreShutdownFinalized = new AtomicBoolean();
@@ -3553,6 +3570,130 @@ public class ReSyncServer {
         return identity;
     }
 
+    public synchronized CompletionStage<ProtocolEnvelopeDispatchResult> editResource(CommandSender actor, String type, String id,
+                                                                        UnaryOperator<Map<String, Object>> edit) {
+        if (!Bukkit.isPrimaryThread()) throw new IllegalStateException("Resource edits require the server thread");
+        if (actor == null || !actor.hasPermission("resync.admin")) return CompletableFuture.completedFuture(
+            ProtocolEnvelopeDispatchResult.rejected(ProtocolRejectionCode.AUTHORIZATION_DENIED, "ReSync admin permission is required"));
+        if (coreShutdownPrepared.get() || shutdownStarted.get()) return CompletableFuture.completedFuture(
+            ProtocolEnvelopeDispatchResult.rejected(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE, "Resource edit admission is closed"));
+        if (pendingResourceEdits.size() >= 64) return CompletableFuture.completedFuture(
+            ProtocolEnvelopeDispatchResult.rejected(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE, "Too many resource edits are awaiting admission"));
+        FlowModule flow = moduleContext.getRequiredService(FlowModule.class);
+        CatalogSnapshot catalog = flow.activeCatalogSnapshot();
+        ServerId server = moduleContext.getRequiredService(ServerIdentityStore.class).serverId();
+        FlowResourceRegistry resources = moduleContext.getRequiredService(FlowResourceRegistry.class);
+        String owner = resources.protocolOwner(type);
+        if (catalog == null || owner == null || resourceProtocolHandler == null) {
+            return CompletableFuture.completedFuture(ProtocolEnvelopeDispatchResult.rejected(
+                ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE, "Resource authority is not ready"));
+        }
+        OwnerId namespace = OwnerId.of("builtin".equals(owner) ? "restudio.resync" : owner);
+        ServerResourceLocator locator = new ServerResourceLocator(server, ContractRef.of(namespace, ResourceTypeId.of(type)), id);
+        FlowResourceProtocolEnvelopeHandler handler = resourceProtocolHandler;
+        long epoch = authorityEpoch.current();
+        UUID correlation = UUID.randomUUID();
+        ProtocolEnvelope<Map<String, Object>> load = operatorRequest(locator, new ResourceLoadRequest(locator), 0, null, catalog, epoch, correlation);
+        CompletableFuture<ProtocolEnvelopeDispatchResult> result = new CompletableFuture<>();
+        pendingResourceEdits.add(result);
+        result.whenComplete((ignored, failure) -> pendingResourceEdits.remove(result));
+        try {
+            submitAdmin(actor, load, handler).whenComplete((loaded, failure) -> {
+                if (result.isDone()) return;
+                if (failure != null) {
+                    result.completeExceptionally(failure);
+                    return;
+                }
+                try {
+                    Bukkit.getScheduler().runTask(moduleContext.getPlugin(), () -> {
+                        synchronized (ReSyncServer.this) {
+                            try {
+                                if (result.isDone()) return;
+                                if (coreShutdownPrepared.get() || shutdownStarted.get()) {
+                                    result.complete(ProtocolEnvelopeDispatchResult.rejected(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE,
+                                        "Resource edit stopped before save admission"));
+                                    return;
+                                }
+                                if (!loaded.handled()) {
+                                    result.complete(loaded);
+                                    return;
+                                }
+                                if (loaded.response() == null || !(loaded.response().body() instanceof ProtocolBody.ResourceDocumentResponse body)) {
+                                    result.complete(ProtocolEnvelopeDispatchResult.rejected(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE,
+                                        "The authoritative resource document was not returned"));
+                                    return;
+                                }
+                                if (flow.activeCatalogSnapshot() != catalog || resourceProtocolHandler != handler || !authorityEpoch.acceptsTyped(epoch)) {
+                                    result.complete(ProtocolEnvelopeDispatchResult.rejected(ProtocolRejectionCode.RESOURCE_REVISION_CONFLICT,
+                                        "Resource authority changed during the edit"));
+                                    return;
+                                }
+                                Map<String, Object> payload = new LinkedHashMap<>();
+                                if (!(body.document().payload() instanceof Map<?, ?> object)) throw new IllegalStateException("Resource payload must be an object");
+                                for (Map.Entry<?, ?> entry : object.entrySet()) {
+                                    if (!(entry.getKey() instanceof String key)) throw new IllegalStateException("Resource field must be text");
+                                    payload.put(key, entry.getValue());
+                                }
+                                CanonicalPayload<Map<String, Object>> changed = ResourcePayloadCodecs.json().canonicalize(edit.apply(payload));
+                                if (result.isDone()) return;
+                                if (coreShutdownPrepared.get() || shutdownStarted.get()) {
+                                    result.complete(ProtocolEnvelopeDispatchResult.rejected(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE,
+                                        "Resource edit stopped before save admission"));
+                                    return;
+                                }
+                                UUID mutation = UUID.randomUUID();
+                                ResourceSaveRequest<Map<String, Object>> save = new ResourceSaveRequest<>(locator, body.document().revision(), changed, mutation);
+                                ProtocolEnvelope<Map<String, Object>> request = operatorRequest(locator, save, body.document().revision(), mutation, catalog, epoch, correlation);
+                                CompletionStage<ProtocolEnvelopeDispatchResult> saving = submitAdmin(actor, request, handler);
+                                pendingResourceEdits.remove(result);
+                                saving.whenComplete((saved, saveFailure) -> {
+                                    if (saveFailure == null) result.complete(saved); else result.completeExceptionally(saveFailure);
+                                });
+                            } catch (RuntimeException editFailure) {
+                                result.completeExceptionally(editFailure);
+                            }
+                        }
+                    });
+                } catch (RuntimeException schedulingFailure) {
+                    result.completeExceptionally(schedulingFailure);
+                }
+            });
+        } catch (RuntimeException admissionFailure) {
+            result.completeExceptionally(admissionFailure);
+        }
+        return result.minimalCompletionStage();
+    }
+
+    private CompletionStage<ProtocolEnvelopeDispatchResult> submitAdmin(CommandSender actor, ProtocolEnvelope<Map<String, Object>> request,
+                                                                        FlowResourceProtocolEnvelopeHandler handler) {
+        ProtocolRequestAuthority.OperatorGrant grant = ProtocolRequestAuthority.admitAdmin(actor, request);
+        CompletableFuture<ProtocolEnvelopeDispatchResult> outcome = new CompletableFuture<>();
+        int bytes = new ProtocolEnvelopeCodec<>(ResourcePayloadCodecs.json()).encodeBytes(request).length;
+        CompletionStage<Void> physical = protocolEnvelopeMailbox.submitOperator(bytes, () -> {
+            try {
+                outcome.complete(handler == resourceProtocolHandler && authorityEpoch.acceptsTyped(request.authorityEpoch())
+                    ? handler.handleOperator(grant, request)
+                    : ProtocolEnvelopeDispatchResult.rejected(ProtocolRejectionCode.RESOURCE_REVISION_CONFLICT, "Resource authority changed"));
+            } catch (RuntimeException failure) {
+                outcome.completeExceptionally(failure);
+            }
+        });
+        return physical.thenCompose(ignored -> outcome);
+    }
+
+    private ProtocolEnvelope<Map<String, Object>> operatorRequest(ServerResourceLocator locator, ResourceOperation operation,
+                                                                  long revision, UUID mutation, CatalogSnapshot catalog, long epoch, UUID correlation) {
+        OwnerId owner = OwnerId.of("restudio.resync");
+        String name = operation instanceof ResourceSaveRequest<?> ? "save" : "load";
+        ContentHash hash = operation instanceof ResourceSaveRequest<?> save ? save.payloadHash() : null;
+        return new ProtocolEnvelope<>(ProtocolEnvelope.Kind.REQUEST, ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION,
+            UUID.randomUUID(), UUID.randomUUID(), correlation, correlation, locator.serverId(), locator, revision, epoch, mutation,
+            ContractRef.of(owner, OperationId.of("resource." + name)), Set.of(ContractRef.of(owner, CapabilityId.of("resources")),
+                ReSyncProtocolContract.RESOURCE_ACTIVATION_CAPABILITY), ContractRef.of(owner, ResourceTypeId.of("resource.document")),
+            null, hash, false, null, catalog.contentChecksum(), catalog.bindingManifestHash(), null, null,
+            0L, ProtocolEnvelope.Status.ACCEPTED, List.of(), Map.of(), new ProtocolBody.ResourceRequest(operation));
+    }
+
     public void setProtocolEnvelopeHandler(ProtocolEnvelopeHandler handler) {
         resourceProtocolHandler = handler instanceof FlowResourceProtocolEnvelopeHandler resources ? resources : null;
         if (resourceProtocolHandler != null) resourceProtocolHandler.qaService(this::getQaService, action -> {
@@ -3641,6 +3782,11 @@ public class ReSyncServer {
         if (!coreShutdownPrepared.compareAndSet(false, true)) {
             return;
         }
+        protocolEnvelopeMailbox.closeAdmission();
+        for (CompletableFuture<ProtocolEnvelopeDispatchResult> edit : List.copyOf(pendingResourceEdits)) {
+            edit.complete(ProtocolEnvelopeDispatchResult.rejected(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE,
+                "Resource edit stopped before save admission"));
+        }
         bridgeHandshakes.values().forEach(attempt -> attempt.cancelProbe(handshakeProbes));
         bridgeHandshakes.clear();
         authoringHandshakes.values().forEach(handshake -> handshake.cancel(false));
@@ -3648,7 +3794,6 @@ public class ReSyncServer {
         handshakeExecutor.shutdownNow();
         ServerQaService qa = qaService;
         if (qa != null) qa.close();
-        protocolEnvelopeMailbox.closeAdmission();
         if (Bukkit.getServer() == null || Bukkit.isPrimaryThread()) {
             FlowRuntimeModule runtime = moduleContext.getService(FlowRuntimeModule.class);
             if (runtime != null) runtime.closeLiveRefreshAdmission();

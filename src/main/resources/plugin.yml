@@ -18,6 +18,9 @@ permissions:
   resync.command:
     description: Allows use of /resync command
     default: op
+  resync.admin:
+    description: Allows managing holograms and saved world placements
+    default: op
   resync.qa:
     description: Allows inspecting resources, running flows, and dispatching event fixtures
     default: op
@@ -36,4 +39,4 @@ permissions:
 commands:
   resync:
     description: Manage ReSync systems
-    usage: /resync <status|qa|network|authority|scoreboard|tab|world|portal|flow|item|resource|npc|trade|metadata> ...
+    usage: /resync <status|qa|network|authority|scoreboard|tab|world|portal|flow|item|resource|npc|hologram|trade|metadata> ...

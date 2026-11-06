@@ -5,6 +5,7 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import org.bukkit.plugin.java.JavaPlugin;
 import restudio.resync.Log;
 import restudio.resync.flow.automation.ScheduleDefinition;
@@ -15,7 +16,7 @@ import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import restudio.resync.migration.MigrationPaths;
 import restudio.resync.modules.flow.FlowResourceMutationStamp;
 import restudio.resync.modules.flow.FlowResourceAdapter;
-import restudio.resync.nametag.NametagDefinition;
+import restudio.resync.hologram.HologramDefinition;
 import restudio.resync.player.HistoryTypeDefinition;
 import restudio.resync.resources.AssetFileFormat;
 import restudio.resync.resources.JsonAssetInventory;
@@ -436,9 +437,8 @@ public class ReSyncJsonResourceStorage {
                 "equipment.offHand", "equipment.helmet", "equipment.chestplate", "equipment.leggings", "equipment.boots", "hooks",
                 "hooks.spawnAction", "hooks.interactAction", "hooks.rightClickAction", "hooks.leftClickAction", "hooks.damageAction",
                 "hooks.deathAction", "hooks.despawnAction");
-            case ReSyncResourceCatalog.NAMETAG_DEFINITION -> Set.of(
-                "id", "folder", "schemaVersion", "enabled", "lines", "offsetY", "scale", "lineWidth", "backgroundColor",
-                "textShadow", "seeThrough", "billboard", "alignment", "viewRange", "refreshTicks", "permission", "priority");
+            case ReSyncResourceCatalog.HOLOGRAM_DEFINITION -> Set.of(
+                "id", "folder", "schemaVersion", "enabled", "sections", "pages", "pageMode", "fonts", "placements", "offsetY", "viewRange", "refreshTicks", "permission", "priority");
             case ReSyncResourceCatalog.HISTORY_TYPE_DEFINITION -> Set.of("id", "folder", "displayName", "description", "enabled");
             case ReSyncResourceCatalog.LOOT_TABLE -> Set.of(
                 "id", "folder", "displayName", "enabled", "trigger", "trigger.event", "trigger.target", "trigger.entity", "trigger.tool",
@@ -586,6 +586,11 @@ public class ReSyncJsonResourceStorage {
     public void save(String type, JsonObject value, UUID mutationId, long expectedRevision) {
         requireMutationRequest(mutationId, expectedRevision);
         saveMutation(type, value, mutationId, expectedRevision, true);
+    }
+
+    public void save(String type, JsonObject value, UUID mutationId, long expectedRevision, String expectedPayloadHash) {
+        requireMutationRequest(mutationId, expectedRevision);
+        saveMutation(type, value, mutationId, expectedRevision, true, Objects.requireNonNull(expectedPayloadHash, "expectedPayloadHash"));
     }
 
     public void save(String type, JsonObject value, long expectedRevision, UUID mutationId) {
@@ -758,6 +763,14 @@ public class ReSyncJsonResourceStorage {
         if (previous == null || requested == null) {
             return false;
         }
+        if (ReSyncResourceCatalog.HOLOGRAM_DEFINITION.equals(type)) {
+            JsonObject normalized = legacyPlacementNumbers(requested, actual);
+            if (normalized != null) {
+                JsonObject merged = JsonAssetStore.mergePayload(previous, normalized, ownedFieldPaths(type));
+                if (ResourcePayloadCodecs.json().hashPayload(gson.fromJson(merged, Map.class))
+                    .equals(ResourcePayloadCodecs.json().hashPayload(gson.fromJson(actual, Map.class)))) return true;
+            }
+        }
         if (!ReSyncResourceCatalog.MOTD_PROFILE.equals(type)) {
             return JsonAssetStore.matchesLegacyMergedPayload(previous, requested, actual, ownedFieldPaths(type));
         }
@@ -768,6 +781,37 @@ public class ReSyncJsonResourceStorage {
             return false;
         }
         return JsonAssetStore.matchesLegacyMergedPayload(previous, normalized, actual, ownedFieldPaths(type));
+    }
+
+    private JsonObject legacyPlacementNumbers(JsonObject requested, JsonObject actual) {
+        if (actual == null || !requested.has("placements") || !requested.get("placements").isJsonArray()
+            || !actual.has("placements") || !actual.get("placements").isJsonArray()
+            || requested.getAsJsonArray("placements").size() != actual.getAsJsonArray("placements").size()) return null;
+        try {
+            HologramDefinition.from(requested);
+            HologramDefinition.from(actual);
+        } catch (IllegalArgumentException invalid) {
+            return null;
+        }
+        JsonObject normalized = requested.deepCopy();
+        boolean changed = false;
+        for (int index = 0; index < requested.getAsJsonArray("placements").size(); index++) {
+            JsonElement expected = normalized.getAsJsonArray("placements").get(index), saved = actual.getAsJsonArray("placements").get(index);
+            if (!expected.isJsonObject() || !saved.isJsonObject()) return null;
+            for (String key : List.of("yaw", "pitch")) {
+                JsonElement before = expected.getAsJsonObject().get(key), after = saved.getAsJsonObject().get(key);
+                if (Objects.equals(before, after)) continue;
+                if (before == null || after == null || !before.isJsonPrimitive() || !after.isJsonPrimitive()
+                    || !before.getAsJsonPrimitive().isNumber() || !after.getAsJsonPrimitive().isNumber()) return null;
+                double number = before.getAsDouble();
+                float legacy = (float) number;
+                double rounded = Double.parseDouble(Float.toString(legacy));
+                if (!Double.isFinite(number) || number != (double) legacy || Double.compare(after.getAsDouble(), rounded) != 0) return null;
+                expected.getAsJsonObject().add(key, new JsonPrimitive(rounded));
+                changed = true;
+            }
+        }
+        return changed ? normalized : null;
     }
 
     public JsonObject reload(String type, String id) {
@@ -835,6 +879,11 @@ public class ReSyncJsonResourceStorage {
 
     private void saveMutation(String type, JsonObject value, UUID mutationId, long expectedRevision,
                               boolean authoritative) {
+        saveMutation(type, value, mutationId, expectedRevision, authoritative, null);
+    }
+
+    private void saveMutation(String type, JsonObject value, UUID mutationId, long expectedRevision,
+                              boolean authoritative, String expectedPayloadHash) {
         JsonAssetStore<JsonObject> store = requireStore(type);
         JsonObject working = value == null ? null : value.deepCopy();
         String safeId = id(working);
@@ -880,7 +929,16 @@ public class ReSyncJsonResourceStorage {
                 if (!Objects.equals(before, afterCallbacks) || beforeGeneration != store.cacheGeneration()) {
                     throw new IllegalStateException("JSON resource changed during save callbacks: " + safeId);
                 }
-                if (authoritative) {
+                if (authoritative && expectedPayloadHash != null) {
+                    Snapshot snapshot = store.coordinatorSnapshot();
+                    JsonAssetStore.PreparedMutation prepared;
+                    try {
+                        prepared = store.prepareSave(snapshot, working, binaryWrites, mutationId, expectedRevision, expectedPayloadHash);
+                    } catch (IllegalArgumentException rejection) {
+                        throw new FlowResourceAdapter.PreCommitRejection(rejection);
+                    }
+                    store.commitPrepared(mutationId, snapshot, List.of(prepared));
+                } else if (authoritative) {
                     store.save(working, binaryWrites, mutationId, expectedRevision);
                 } else {
                     store.save(working, binaryWrites);
@@ -1010,8 +1068,8 @@ public class ReSyncJsonResourceStorage {
         if (ReSyncResourceCatalog.HISTORY_TYPE_DEFINITION.equals(type)) {
             HistoryTypeDefinition.from(value);
         }
-        if (ReSyncResourceCatalog.NAMETAG_DEFINITION.equals(type)) {
-            NametagDefinition.from(value);
+        if (ReSyncResourceCatalog.HOLOGRAM_DEFINITION.equals(type)) {
+            HologramDefinition.from(value);
         }
         if (ReSyncResourceCatalog.SCHEDULE_DEFINITION.equals(type)) {
             ScheduleDefinition.from(value, id(value));

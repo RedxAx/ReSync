@@ -3508,6 +3508,10 @@ public class FlowModule implements Module {
         sender.sendGuiState(session, editable, guiId, flowId);
     }
 
+    public void setTextPreview(FlowPlaceholderPreviewHandler.Renderer renderer, Consumer<Runnable> main) {
+        placeholderPreviewHandler.configure(sessionLinkService, renderer, main);
+    }
+
     public void setTraceService(FlowTraceService traceService) {
         this.traceService = traceService;
     }

@@ -26,7 +26,7 @@ import org.bukkit.util.Vector;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextDecoration;
-import restudio.resync.nametag.NametagDefinition;
+import restudio.resync.hologram.HologramDefinition;
 
 import java.util.Deque;
 import java.util.List;
@@ -126,7 +126,7 @@ public final class FlowDataType {
     public static final FlowDataType LOOT_TABLE_DEFINITION = new FlowDataType("loot_table_definition", null, JsonObject.class, null, 0xE87948);
     public static final FlowDataType LOOT_POOL_DEFINITION = new FlowDataType("loot_pool_definition", null, JsonObject.class, null, 0xD9683C);
     public static final FlowDataType LOOT_ENTRY_DEFINITION = new FlowDataType("loot_entry_definition", null, JsonObject.class, null, 0xC95A34);
-    public static final FlowDataType NAMETAG_DEFINITION = new FlowDataType("nametag_definition", null, NametagDefinition.class, null, 0xE5A5FF);
+    public static final FlowDataType HOLOGRAM_DEFINITION = new FlowDataType("nametag_definition", null, HologramDefinition.class, null, 0xE5A5FF);
     public static final FlowDataType NPC_DEFINITION = new FlowDataType("npc_definition", null, JsonObject.class, null, 0xBF7A4A);
     public static final FlowDataType ADVANCEMENT_TREE_DEFINITION = new FlowDataType("advancement_tree_definition", null, JsonObject.class, null, 0xFFD34E);
     public static final FlowDataType RECIPE_DEFINITION = new FlowDataType("recipe_definition", null, JsonObject.class, null, 0x71C76F);

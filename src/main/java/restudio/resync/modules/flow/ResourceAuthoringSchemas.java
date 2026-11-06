@@ -7,7 +7,7 @@ import restudio.flow.data.ScoreboardDefinition;
 import restudio.flow.data.TabDefinition;
 import restudio.resync.flow.GuiManager;
 import restudio.resync.flow.canonical.CanonicalJson;
-import restudio.resync.nametag.NametagDefinition;
+import restudio.resync.hologram.HologramDefinition;
 import restudio.resync.resources.ReSyncResourceCatalog;
 
 import java.util.LinkedHashMap;
@@ -81,14 +81,63 @@ public final class ResourceAuthoringSchemas {
             "{\"id\":\"$id\",\"enabled\":true,\"displayName\":\"History Event\",\"description\":\"\"}",
             fields("displayName:string", "description:string"),
             "displayName requires 1 to 64 characters without control characters. description permits at most 512 characters.");
-        Map<String, Object> nametag = object(CanonicalJson.parse(NametagDefinition.defaults("$id").toString()));
-        Map<String, Object> nametagFields = fields("schemaVersion:integer", "lines:strings", "offsetY:number", "scale:number", "lineWidth:integer",
-            "backgroundColor:string", "textShadow:boolean", "seeThrough:boolean", "billboard:string", "alignment:string", "viewRange:number", "refreshTicks:integer",
-            "permission:string", "priority:integer");
-        nametagFields.put("billboard", choice("center", "vertical", "horizontal", "fixed"));
-        nametagFields.put("alignment", choice("left", "center", "right"));
-        json(schemas, ReSyncResourceCatalog.NAMETAG_DEFINITION, nametag, nametagFields,
-            "schemaVersion is 1. lines contains 1 to 16 strings, at most 4096 characters each and 16384 total. offsetY ranges from -8 to 16, scale from 0.1 to 8, lineWidth from 1 to 2048, viewRange from 1 to 128 and refreshTicks from 1 to 1200. backgroundColor uses #AARRGGBB. permission optionally selects players with that node. Highest priority wins, then the first ID in alphabetical order. Explicit player assignments override permission selection. priority ranges from -1000000 to 1000000. Text uses ReText and available player integrations.");
+        Map<String, Object> hologram = object(CanonicalJson.parse(HologramDefinition.defaults("$id").toString()));
+        Map<String, Object> hologramFields = fields("schemaVersion:integer", "offsetY:number", "viewRange:number", "refreshTicks:integer", "permission:string", "priority:integer");
+        Map<String, Object> pageMode = new LinkedHashMap<>(choice("manual", "automatic"));
+        pageMode.put("default", "manual");
+        pageMode.put("description", "Manual keeps the selected page until a click or Flow page node changes it. Automatic advances after each page's holdTicks. Playback belongs to the attachment or world instance and is shared by its viewers");
+        hologramFields.put("pageMode", pageMode);
+        Map<String, Object> vector = objectSchema(fields("x:number", "y:number", "z:number"), List.of());
+        Map<String, Object> transform = objectSchema(Map.of("translation", vector, "rotation", vector, "scale", vector), List.of());
+        Map<String, Object> animation = objectSchema(Map.of("durationTicks", Map.of("type", "integer"), "mode", choice("once", "loop", "ping_pong"),
+            "easing", choice("linear", "smooth", "step"), "frames", array(objectSchema(Map.of("tick", Map.of("type", "integer"), "transform", transform), List.of("tick")))), List.of());
+        Map<String, Object> clickFields = fields("functionId:string", "target:string", "console:boolean", "inputs:object");
+        clickFields.put("type", choice("function", "flow", "command", "menu", "trade", "dialog", "event"));
+        clickFields.put("target", Map.of("type", "string", "description", "Resource ID for Flow, Menu, Trade or Dialog. Command text for command. Event ID for event. Function uses functionId instead, or type function with target"));
+        clickFields.put("console", Map.of("type", "boolean", "default", false, "description", "Only command actions support console. Commands otherwise run as the clicking player and retain that player's permissions. Command context tokens use {player}, {hologram} or $(name)"));
+        clickFields.put("inputs", Map.of("type", "object", "additionalProperties", true, "description", "Function arguments keyed by parameter UUID or name. Flow, Command and Custom Event actions receive these as context values, with original click context taking precedence. Values such as $hologram, $left_click, $player, $location and $hologram_owner resolve from the click"));
+        Map<String, Object> clickAction = objectSchema(clickFields, List.of());
+        clickAction.put("description", "Runs a Flow, Function or Command, opens a Menu, Trade Profile or Dialog, or emits a Custom Event. Omit unused actions. Function actions preserve the shape functionId/inputs. Declare Function inputs hologram:uuid, left_click:boolean, player:player and location:location to receive click context automatically, or use explicit $tokens. player is the clicking player, not the nametag owner. Connect hologram to the Hologram input of Hologram Properties or Hologram Action. hologram_owner is the attached entity UUID and is absent for world placements");
+        Map<String, Object> interaction = objectSchema(Map.of("width", Map.of("type", "number"), "height", Map.of("type", "number"),
+            "cooldownTicks", Map.of("type", "integer"), "leftClick", clickAction, "rightClick", clickAction,
+            "permission", Map.of("type", "string", "default", "", "description", "Permission required by the clicking player for either click. Empty allows every player. Checked before navigation, actions or cooldown"),
+            "playerOnly", Map.of("type", "boolean", "default", false, "description", "For an entity-attached nametag, only its owner UUID may click. World holograms ignore this setting"),
+            "leftPage", Map.of("type", "string", "description", "Page ID, $next or $previous on left click. Empty disables navigation. Navigation runs before leftClick and enters manual playback"),
+            "rightPage", Map.of("type", "string", "description", "Page ID, $next or $previous on right click. Empty disables navigation. Navigation runs before rightClick and enters manual playback")), List.of());
+        interaction.put("description", "Attach to a section or an individual line to make it clickable. Entity-attached nametags require the clicking player to sneak for either click. World holograms do not require sneaking. width and height are the interaction hit area in blocks. cooldownTicks limits repeat clicks. permission requires a permission from the clicking player for both click buttons. playerOnly limits entity-attached nametags to their owner and does not limit world holograms. Sneaking, permission and ownership checks run before page navigation, actions or cooldown. leftClick and rightClick use standard action bindings. Direct page links need no Function. Function actions can branch on left_click and use hologram_action with Action set and Property page or page_mode, or Action do and Property next_page or previous_page. hologram_properties reads page, page_mode and page_state");
+        interaction.put("examples", List.of(Map.of("leftPage", "$previous", "rightPage", "$next"),
+            Map.of("rightClick", Map.of("functionId", "YourFunction", "inputs", Map.of("hologram", "$hologram", "left_click", "$left_click", "player", "$player", "location", "$location"))),
+            Map.of("rightClick", Map.of("type", "menu", "target", "YourMenu", "inputs", Map.of()))));
+        Map<String, Object> style = fields("lineWidth:integer", "backgroundColor:string", "textShadow:boolean", "seeThrough:boolean", "glow:boolean", "glowColor:string", "itemTransform:string");
+        style.put("alignment", choice("left", "center", "right"));
+        style.put("billboard", choice("center", "vertical", "horizontal", "fixed"));
+        Map<String, Object> line = fields("id:string", "text:string", "item:string", "block:string");
+        line.put("projection", choice("text_display", "entity_name", "item_entity", "item_display", "block_display"));
+        line.put("transform", transform);
+        line.put("animation", animation);
+        line.put("textAnimation", objectSchema(Map.of("mode", choice("none", "typing", "rainbow", "scroll", "wave"),
+            "frameMillis", Map.of("type", "integer"), "width", Map.of("type", "integer"), "colors", array(Map.of("type", "string")), "motion", choice("none", "bounce", "wave")), List.of()));
+        line.put("interaction", interaction);
+        line.put("style", objectSchema(style, List.of()));
+        hologramFields.put("sections", array(objectSchema(Map.of("id", Map.of("type", "string"), "transform", transform, "animation", animation,
+            "interaction", interaction, "lines", array(objectSchema(line, List.of("id")))), List.of("id", "lines"))));
+        hologramFields.put("pages", array(objectSchema(Map.of("id", Map.of("type", "string"), "sections", array(Map.of("type", "string")),
+            "holdTicks", Map.of("type", "integer"), "transitionTicks", Map.of("type", "integer"), "transition", choice("none", "fade", "depth", "slide")), List.of("id", "sections"))));
+        hologramFields.put("fonts", array(objectSchema(Map.of("font", Map.of("type", "string"), "stamp", Map.of("type", "string"),
+            "glyphs", Map.of("type", "object", "additionalProperties", objectSchema(fields("advance:number", "boldOffset:number"),
+                List.of("advance", "boldOffset")))), List.of("font", "stamp", "glyphs"))));
+        hologramFields.put("placements", array(objectSchema(fields("id:string", "world:string", "x:number", "y:number", "z:number", "yaw:number", "pitch:number"), List.of("id", "world", "x", "y", "z"))));
+        json(schemas, ReSyncResourceCatalog.HOLOGRAM_DEFINITION, hologram, hologramFields,
+            "schemaVersion is 2. Each section and line has a unique local id, transform, keyframe animation and optional standard leftClick and rightClick actions. Actions support function, flow, command, menu, trade, dialog and event types. Functions retain functionId/inputs. Other types use type/target/inputs with optional console true for commands. "
+                + "Lines independently select text_display, entity_name, item_entity, item_display or block_display. Text uses ReText resources and optional inline textAnimation presets without a separate resource. textAnimation mode is none, typing, rainbow, scroll or wave, with frameMillis, width, optional hex colors and per-character bounce or wave motion. Pages assign sections and use fade, depth or slide transitions. Pages default to manual navigation. pageMode automatic enables timed rotation. Interactions may use leftPage and rightPage with a page ID, $next or $previous, alongside Functions. Function context includes hologram UUID, left_click boolean, clicking player and location. Connect hologram to the Hologram input of hologram_properties or hologram_action. Set Property page to choose a destination, set page_mode to manual or automatic, or use Action do with next_page or previous_page. Page state is shared by all viewers of that attachment or world instance. Unassigned sections remain visible on every page. "
+                + "Item references accept vanilla, content:ID and provider:PROVIDER:ID. Blocks use Minecraft block data. Displays support scale, rotation and facing. Item and block projections support colored glow. "
+                + "Entity name and dropped item projections require unit scale. Rotation uses degrees. Animation modes are once, loop and ping_pong, with linear, smooth or step easing. "
+                + "Runtime editing uses the hologram_properties and hologram_action property families. Choose Property and Action instead of separate setter nodes. Connect the attachment or world instance UUID to Hologram, the local section id to Section ID and a line id to Object ID. Leave Object ID empty for a section. Page properties and reset_edits need no Section ID or Object ID. Click Functions should connect their hologram context UUID rather than defaulting to the clicking player. "
+                + "hologram_properties supports get and has. Readable properties are object, text, item, block, projection, position, rotation, scale, transform, style, animation, text_animation, interaction, visible, edited, page, page_mode and page_state. page returns the selected destination even during a transition. page_state returns page_id, target_page_id, automatic, transitioning and transition_progress. hologram_action supports set for writable properties and do for next_page, previous_page and reset_edits. The Value input follows the selected property's type, including vectors, strings, booleans and property maps. edited and page_state are read-only. "
+                + "Runtime edits affect every viewer of that instance, remain separate from this saved resource and clear on reset, detach, restart or committed definition changes. Same-definition refresh and suspension retain edits. Current page playback is preserved. The Applied output reports whether an edit was retained, including an admitted change whose rendering failed. "
+                + "Setting object accepts a partial map. Objects allow text, item, block, projection, transform, style, animation, textAnimation, interaction and visible. Sections allow transform, animation, interaction and visible. Nested maps merge, arrays replace and null restores a field default. IDs, saved pages, section membership and line structure cannot change through this operation. visible is a runtime property rather than a saved field. Hidden sections hide their children and hidden objects cannot receive clicks. position, rotation and scale use vectors. Setting text preserves text projections or selects text_display and disables glow. Setting item preserves item projections or selects item_display. Setting block selects block_display. Item and block setters clear inline text animation. "
+                + "For dynamic player information, use hologram_action with Section ID main, Object ID title, Action set, Property text and Value containing the new formatted text. Property object with Value {\"text\":\"Welcome {player_name}\",\"style\":{\"billboard\":\"center\"}} updates both properties atomically. Property interaction with Value {\"rightPage\":\"$next\",\"leftPage\":\"$previous\",\"permission\":\"hologram.pages\",\"playerOnly\":true} adds restricted navigation. Player Only limits nametags to their wearer and world holograms ignore it. Nametag clicks require sneaking. Action do with Property reset_edits restores the saved template without saving or detaching the instance. "
+                + "Saved placements restore in loaded worlds and chunks. Permission selection attaches above players, with highest priority winning. Explicit player assignments override permission selection.");
 
         Map<String, Object> tradeFields = fields("displayName:string", "profession:string", "villagerType:string", "level:integer", "maxUses:integer",
             "restockTicks:integer", "lootTable:string", "offers:objects", "hooks:object");
@@ -110,7 +159,7 @@ public final class ResourceAuthoringSchemas {
         npcFields.put("hooks", hooks("spawnAction", "interactAction", "rightClickAction", "leftClickAction", "damageAction", "deathAction", "despawnAction"));
         json(schemas, ReSyncResourceCatalog.NPC_DEFINITION,
             "{\"id\":\"$id\",\"enabled\":true,\"displayName\":\"NPC\",\"entityType\":\"VILLAGER\",\"ai\":false,\"gravity\":true,\"invulnerable\":true,\"followPlayer\":false,\"followRange\":12,\"equipment\":{},\"hooks\":{}}",
-            npcFields, "entityType is PLAYER or a spawnable entity type. PLAYER NPCs require invulnerable true and ai false. skin selects one of username, uuid or texture, with signature only alongside texture. dialog and tradeProfile are mutually exclusive interaction bindings. Equipment values are item references. nametag identifies a committed Nametag Definition. Hooks use Function actions.");
+            npcFields, "entityType is PLAYER or a spawnable entity type. PLAYER NPCs require invulnerable true and ai false. skin selects one of username, uuid or texture, with signature only alongside texture. dialog and tradeProfile are mutually exclusive interaction bindings. Equipment values are item references. nametag identifies a committed Hologram Definition. Hooks use Function actions.");
 
         Map<String, Object> recipeFields = fields("type:string", "output:object", "shape:strings", "keys:object", "ingredients:objects", "template:object",
             "base:object", "addition:object", "experience:number", "cookingTime:integer", "conditions:object");
@@ -225,7 +274,7 @@ public final class ResourceAuthoringSchemas {
         schema.put("defaultFolder", ReSyncResourceCatalog.defaultFolder(type));
         schema.put("placement", "Set the plan presentation path beneath defaultFolder. Replace template.id with the requested ID. Keep the complete template defaults. Do not add folder to typed GUI, scoreboard, tab or custom-content documents. Preserve existing fields during edits");
         schema.put("editing", "Read the server schema, choose the template and replace declared template inputs. Use graph.plan with operation create, expectedRevision 0 and a presentation path. Validate before apply. For an existing resource, read its current document and revision, preserve unrelated fields, then plan save and validate. The durable mutation receipt identifies the original outcome");
-        schemas.put(type, new FlowResourceAdapter.AuthoringSchema(ReSyncResourceCatalog.GUI.equals(type) ? 2L : 1L, CanonicalJson.canonicalize(schema)));
+        schemas.put(type, new FlowResourceAdapter.AuthoringSchema(ReSyncResourceCatalog.HOLOGRAM_DEFINITION.equals(type) ? 3L : ReSyncResourceCatalog.GUI.equals(type) ? 2L : 1L, CanonicalJson.canonicalize(schema)));
     }
 
     private static Map<String, Object> fields(String... definitions) {

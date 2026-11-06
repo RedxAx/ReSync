@@ -52,7 +52,7 @@ import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 import restudio.resync.Log;
-import restudio.resync.api.Nametag;
+import restudio.resync.api.Hologram;
 import restudio.resync.diagnostics.BoundedDiagnosticDeduplicator;
 import restudio.resync.customcontent.CustomContentAccess;
 import restudio.resync.customcontent.CustomContentService;
@@ -94,7 +94,7 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
     private final HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private final PacketListenerCommon packetListener;
     private final int followTaskId;
-    private Nametag nametags;
+    private Hologram nametags;
 
     public PlayerNpcPacketRuntime(JavaPlugin plugin, PacketEventsAPI<Plugin> packetEvents, InteractionDispatcher dispatcher) {
         this.plugin = plugin;
@@ -222,7 +222,7 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
     }
 
     @Override
-    public void setNametags(Nametag nametags) {
+    public void setHolograms(Hologram nametags) {
         if (this.nametags != null) {
             for (PacketNpc npc : List.copyOf(npcs.values())) {
                 this.nametags.detach(npc.profile().getUUID());
@@ -249,7 +249,7 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
     }
 
     @Override
-    public Nametag.Target nametagTarget(String id) {
+    public Hologram.Target nametagTarget(String id) {
         PacketNpc npc = npcs.get(id);
         if (npc == null) {
             return null;
@@ -259,7 +259,7 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
         }
         String name = PlainTextComponentSerializer.plainText().serialize(nameComponent(npc));
         UUID targetId = npc.profile().getUUID();
-        npc.nametagTarget = new Nametag.Target() {
+        npc.nametagTarget = new Hologram.Target() {
             @Override
             public UUID id() {
                 return targetId;
@@ -286,14 +286,14 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
             }
 
             @Override
-            public Nametag.Position position() {
-                return npcs.get(npc.id()) == npc && npc.nametagTarget == this ? new Nametag.Position(npc.location(), 1.8) : null;
+            public Hologram.Position position() {
+                return npcs.get(npc.id()) == npc && npc.nametagTarget == this ? new Hologram.Position(npc.location(), 1.8) : null;
             }
 
             @Override
-            public Nametag.State capture() {
+            public Hologram.State capture() {
                 return npcs.get(npc.id()) == npc && npc.nametagTarget == this
-                    ? new Nametag.State(name, "", Double.NaN, Double.NaN, null) : null;
+                    ? new Hologram.State(name, "", Double.NaN, Double.NaN, null) : null;
             }
 
             @Override
@@ -317,7 +317,7 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
 
     @Override
     public void shutdown() {
-        setNametags(null);
+        setHolograms(null);
         for (PacketNpc npc : List.copyOf(npcs.values())) {
             hideFromAll(npc);
         }
@@ -1013,7 +1013,7 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
         private JsonObject definition;
         private double verticalVelocity;
         private boolean nametagVisible;
-        private Nametag.Target nametagTarget;
+        private Hologram.Target nametagTarget;
         private Component name;
 
         private PacketNpc(String id, int entityId, UserProfile profile, Location location, JsonObject definition) {

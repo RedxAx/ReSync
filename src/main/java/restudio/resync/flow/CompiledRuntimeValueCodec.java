@@ -25,7 +25,7 @@ import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
 import restudio.resync.flow.type.TypedValue;
-import restudio.resync.nametag.NametagDefinition;
+import restudio.resync.hologram.HologramDefinition;
 
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
@@ -191,8 +191,8 @@ public final class CompiledRuntimeValueCodec {
 
         private Object scalar(String id, Object raw, int depth) {
             if ("nametag_definition".equals(id)) {
-                NametagDefinition definition = encoding && raw instanceof JsonObject json
-                    ? NametagDefinition.from(json) : NametagDefinition.fromValue(raw);
+                HologramDefinition definition = encoding && raw instanceof JsonObject json
+                    ? HologramDefinition.from(json) : HologramDefinition.fromValue(raw);
                 return encoding ? portable(definition.value(), depth) : definition;
             }
             if (List.of("player", "living_entity", "entity", "world", "block", "location", "vector", "item", "itemstack", "inventory", "npc_handle").contains(id)) {

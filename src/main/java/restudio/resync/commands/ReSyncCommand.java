@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
+import com.google.gson.JsonParser;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.command.Command;
@@ -16,7 +17,7 @@ import org.bukkit.inventory.ItemStack;
 import restudio.flow.data.CustomContentDefinition;
 import restudio.flow.data.TabDefinition;
 import restudio.resync.ReSync;
-import restudio.resync.api.Nametag;
+import restudio.resync.api.Hologram;
 import restudio.resync.customization.ReSyncJsonResourceStorage;
 import restudio.resync.customcontent.CustomContentService;
 import restudio.resync.customcontent.ItemAttributeSchemaService;
@@ -33,7 +34,7 @@ import restudio.resync.migration.AuthorityUseGrant;
 import restudio.resync.migration.ProductionAuthorityBundle;
 import restudio.resync.modules.FlowRuntimeModule;
 import restudio.resync.modules.FlowModule;
-import restudio.resync.nametag.NametagDefinition;
+import restudio.resync.hologram.HologramDefinition;
 import restudio.resync.runtime.LootTableService;
 import restudio.resync.runtime.NpcService;
 import restudio.resync.runtime.TradeProfileService;
@@ -67,8 +68,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
@@ -111,7 +114,7 @@ public class ReSyncCommand implements TabExecutor {
         register("quickedit", "Quick Item Editing", (sender, args) -> handleQuickEdit(sender), args -> List.of());
         register("item", "Custom Items", this::handleItem, this::tabCompleteItem);
         register("npc", "NPCs", this::handleNpc, this::tabCompleteNpc);
-        register("nametag", "Nametags", this::handleNametag, this::tabCompleteNametag);
+        register("hologram", "Holograms", this::handleHologram, this::tabCompleteHologram);
         register("trade", "Trades", this::handleTrade, this::tabCompleteTrade);
         register("resource", "Shared Resources", this::handleResource, this::tabCompleteResource);
         register("metadata", "Metadata Extraction", this::handleMetadata, args ->
@@ -208,8 +211,8 @@ public class ReSyncCommand implements TabExecutor {
             case "scoreboard" -> "show".equals(action) ? List.of(new ResourceArgument(ReSyncResourceCatalog.SCOREBOARD, 3))
                 : "default".equals(action) ? List.of(new ResourceArgument(ReSyncResourceCatalog.SCOREBOARD, 2)) : List.of();
             case "tab" -> List.of("apply", "default").contains(action) ? List.of(new ResourceArgument(ReSyncResourceCatalog.TAB, 2)) : List.of();
-            case "nametag" -> List.of("apply", "place", "list").contains(action)
-                ? List.of(new ResourceArgument(ReSyncResourceCatalog.NAMETAG_DEFINITION, 2)) : List.of();
+            case "hologram" -> List.of("apply", "place", "list").contains(action)
+                ? List.of(new ResourceArgument(ReSyncResourceCatalog.HOLOGRAM_DEFINITION, 2)) : List.of();
             default -> List.of();
         };
     }
@@ -960,7 +963,7 @@ public class ReSyncCommand implements TabExecutor {
             sendError(sender, "Resource Not Found", id);
             return true;
         }
-        if (ReSyncResourceCatalog.NAMETAG_DEFINITION.equals(type)) {
+        if (ReSyncResourceCatalog.HOLOGRAM_DEFINITION.equals(type)) {
             return applyNametagResource(sender, id, args);
         }
         if (ReSyncResourceCatalog.DIALOG.equals(type)) {
@@ -979,80 +982,217 @@ public class ReSyncCommand implements TabExecutor {
         return true;
     }
 
-    private boolean handleNametag(CommandSender sender, String[] args) {
+    private boolean handleHologram(CommandSender sender, String[] args) {
         if (args.length < 2) {
-            sendUsageLine(sender, "/resync nametag apply <id> [target]");
-            sendUsageLine(sender, "/resync nametag remove [target]");
-            sendUsageLine(sender, "/resync nametag auto [player]");
-            sendUsageLine(sender, "/resync nametag info [target]");
+            sendUsageLine(sender, "/resync hologram apply <name> [target]");
+            sendUsageLine(sender, "/resync hologram place <name> [placement name]");
+            sendUsageLine(sender, "/resync hologram list [name]");
+            sendUsageLine(sender, "/resync hologram move <placement name, UUID or nearest>");
+            sendUsageLine(sender, "/resync hologram remove [target, placement name, UUID or nearest]");
+            sendUsageLine(sender, "/resync hologram auto [player]");
+            sendUsageLine(sender, "/resync hologram info [target or instance UUID]");
             return true;
         }
         String action = args[1].toLowerCase(Locale.ROOT);
-        if ("apply".equals(action)) {
-            String id = requiredArg(sender, args, 2, "/resync nametag apply <id> [target]");
-            if (id == null) return true;
-            String[] resourceArgs = args.length > 3
-                ? new String[]{"resource", "apply", ReSyncResourceCatalog.NAMETAG_DEFINITION, id, args[3]}
-                : new String[]{"resource", "apply", ReSyncResourceCatalog.NAMETAG_DEFINITION, id};
-            return handleResourceApply(sender, getJsonResourceStorage(), resourceArgs);
-        }
-        if (!"remove".equals(action) && !"info".equals(action) && !"auto".equals(action)) {
-            sendError(sender, "Unknown Nametag Action", action);
+        Hologram service = plugin.getReSyncServer().getModuleContext().getService(Hologram.class);
+        if (service == null) {
+            sendError(sender, "Hologram Service Unavailable");
             return true;
         }
-        Nametag nametags = plugin.getReSyncServer().getModuleContext().getService(Nametag.class);
-        if (nametags == null) {
-            sendError(sender, "Nametag Service Unavailable");
+        Map<String, String> names = hologramNames();
+        if ("apply".equals(action) || "place".equals(action)) {
+            String name = requiredArg(sender, args, 2, "/resync hologram " + action + " <name> [target]");
+            if (name == null) return true;
+            String id = args[2];
+            if ("apply".equals(action)) {
+                String[] resourceArgs = args.length > 3
+                    ? new String[]{"resource", "apply", ReSyncResourceCatalog.HOLOGRAM_DEFINITION, id, args[3]}
+                    : new String[]{"resource", "apply", ReSyncResourceCatalog.HOLOGRAM_DEFINITION, id};
+                return handleResourceApply(sender, getJsonResourceStorage(), resourceArgs);
+            }
+            if (!(sender instanceof Player player)) {
+                sendError(sender, "Player Required");
+                return true;
+            }
+            Location location = player.getLocation();
+            location.setPitch(0);
+            String placement = args.length > 3 ? args[3] : "";
+            if (!placement.isEmpty() && !placement.matches("[A-Za-z0-9_.-]{1,64}")) {
+                sendError(sender, "Invalid Placement Name", "Use Up To 64 Letters, Digits, Dots, Underscores Or Hyphens");
+                return true;
+            }
+            placeWorldHologram(sender, id, names.getOrDefault(id, id), placement, location);
             return true;
         }
-        List<Entity> targets = nametagTargets(sender, args.length > 2 ? args[2] : "", "/resync nametag " + action + " [target]");
-        if (targets.isEmpty()) return true;
-        if ("auto".equals(action)) {
-            for (Entity target : targets) {
-                if (!(target instanceof Player player)) {
-                    sendError(sender, "Player Required", target.getName());
-                    continue;
-                }
-                Nametag.Result result = nametags.automatic(player);
-                if (result.successful()) {
-                    sendSuccess(sender, "Automatic Nametag", player.getName() + (result.detail().isBlank() ? "" : " · " + result.detail()));
+        if ("list".equals(action)) {
+            String definition = args.length > 2 ? args[2] : null;
+            if (args.length > 2 && definition == null) return true;
+            int count = 0;
+            for (Hologram.WorldPlacement placement : service.placements()) {
+                if (definition != null && !definition.equals(placement.definitionId())) continue;
+                if (count++ >= 64) continue;
+                sendInfo(sender, names.getOrDefault(placement.definitionId(), placement.definitionId()), (placement.saved() ? placement.placementId() + " · " : "") + placement.instanceId() + " · "
+                    + placement.world() + " " + Math.round(placement.x()) + ", " + Math.round(placement.y()) + ", " + Math.round(placement.z())
+                    + (placement.saved() ? " · Saved" : " · Session"));
+            }
+            sendInfo(sender, "World Holograms", count > 64 ? "Showing 64 Of " + count : Integer.toString(count));
+            return true;
+        }
+        if (!List.of("move", "remove", "info", "auto").contains(action)) {
+            sendError(sender, "Unknown Hologram Action", action);
+            return true;
+        }
+        if (args.length > 2 && !"auto".equals(action)) {
+            Hologram.WorldPlacement placement = worldHologram(sender, args[2], service.placements());
+            if (placement != null) {
+                if ("info".equals(action)) {
+                    sendInfo(sender, names.getOrDefault(placement.definitionId(), placement.definitionId()), placement.instanceId() + " · "
+                        + placement.world() + " " + placement.x() + ", " + placement.y() + ", " + placement.z());
+                } else if ("move".equals(action) && !(sender instanceof Player)) {
+                    sendError(sender, "Player Required");
                 } else {
-                    sendError(sender, "Nametag Selection Failed", player.getName() + ": " + result.detail());
+                    Location location = "move".equals(action) ? ((Player) sender).getLocation() : null;
+                    if (location != null) location.setPitch(0);
+                    if (placement.saved()) editWorldHologram(sender, placement, location, names.getOrDefault(placement.definitionId(), placement.definitionId()));
+                    else {
+                        Hologram.Result result = location == null ? service.detach(placement.instanceId())
+                            : service.place(placement.instanceId(), location, placement.definitionId());
+                        if (result.successful()) sendSuccess(sender, location == null ? "Hologram Removed" : "Hologram Moved",
+                            names.getOrDefault(placement.definitionId(), placement.definitionId()) + " · " + placement.instanceId());
+                        else sendError(sender, "Hologram Update Failed", result.detail());
+                    }
                 }
+                return true;
             }
-        } else if ("remove".equals(action)) {
-            int removed = 0;
-            for (Entity target : targets) {
-                Nametag.Result result = nametags.detach(target.getUniqueId());
-                if (result.successful()) {
-                    removed++;
-                } else {
-                    sendError(sender, "Nametag Remove Failed", target.getName() + ": " + result.detail());
+            if ("move".equals(action) || "nearest".equalsIgnoreCase(args[2])) {
+                sendError(sender, "World Hologram Not Found", "Use /resync hologram list To Find An Instance");
+                return true;
+            }
+        }
+        if ("move".equals(action)) {
+            sendUsageLine(sender, "/resync hologram move <instance UUID or nearest>");
+            return true;
+        }
+        List<Entity> targets = nametagTargets(sender, args.length > 2 ? args[2] : "", "/resync hologram " + action + " [target]");
+        for (Entity target : targets) {
+            if ("info".equals(action)) {
+                var attachment = service.query(target.getUniqueId());
+                if (attachment.isEmpty()) sendInfo(sender, target.getName(), "No Hologram");
+                else {
+                    Hologram.Attachment value = attachment.get();
+                    sendInfo(sender, target.getName(), names.getOrDefault(value.definitionId(), value.definitionId()) + " · "
+                        + (value.failure() != Hologram.Failure.NONE ? value.detail() : value.visible() ? "Visible" : value.detail()));
                 }
+                continue;
             }
-            sendInfo(sender, "Nametags Removed", Integer.toString(removed));
-        } else {
-            int shown = 0;
-            for (Entity target : targets) {
-                if (shown++ >= 32) break;
-                var attachment = nametags.query(target.getUniqueId());
-                if (attachment.isEmpty()) {
-                    sendInfo(sender, target.getName(), "No Nametag");
-                    continue;
-                }
-                Nametag.Attachment value = attachment.get();
-                String state = value.visible() ? "Visible" : value.detail();
-                sendInfo(sender, target.getName(), value.definitionId() + " · " + state);
+            if ("auto".equals(action) && !(target instanceof Player)) {
+                sendError(sender, "Player Required", target.getName());
+                continue;
             }
-            if (targets.size() > 32) sendInfo(sender, "More Targets", Integer.toString(targets.size() - 32));
+            Hologram.Result result = "auto".equals(action) ? service.automatic((Player) target) : service.detach(target.getUniqueId());
+            if (result.successful()) sendSuccess(sender, "auto".equals(action) ? "Automatic Hologram" : "Hologram Removed", target.getName());
+            else sendError(sender, "Hologram Update Failed", target.getName() + ": " + result.detail());
         }
         return true;
     }
 
+    private Map<String, String> hologramNames() {
+        ResourceNames names = resourceNames();
+        Map<String, String> labels = new LinkedHashMap<>();
+        for (String id : resourceIds(getJsonResourceStorage(), ReSyncResourceCatalog.HOLOGRAM_DEFINITION)) {
+            labels.put(id, names.label(ReSyncResourceCatalog.HOLOGRAM_DEFINITION, id));
+        }
+        return Map.copyOf(labels);
+    }
+
+    private Hologram.WorldPlacement worldHologram(CommandSender sender, String value, List<Hologram.WorldPlacement> placements) {
+        if ("nearest".equalsIgnoreCase(value) && sender instanceof Player player) {
+            Location position = player.getLocation();
+            return placements.stream().filter(entry -> entry.world().equals(player.getWorld().getName()))
+                .filter(entry -> placementDistance(entry, position) <= 1024)
+                .min(Comparator.comparingDouble(entry -> placementDistance(entry, position))).orElse(null);
+        }
+        try {
+            UUID id = UUID.fromString(value);
+            Hologram.WorldPlacement placement = placements.stream().filter(entry -> entry.instanceId().equals(id)).findFirst().orElse(null);
+            if (placement != null) return placement;
+        } catch (IllegalArgumentException ignored) { }
+        List<Hologram.WorldPlacement> matches = placements.stream().filter(entry -> entry.saved() && entry.placementId().equalsIgnoreCase(value)).toList();
+        return matches.size() == 1 ? matches.getFirst() : null;
+    }
+
+    private double placementDistance(Hologram.WorldPlacement entry, Location position) {
+        double x = entry.x() - position.getX(), y = entry.y() - position.getY(), z = entry.z() - position.getZ();
+        return x * x + y * y + z * z;
+    }
+
+    private void editWorldHologram(CommandSender sender, Hologram.WorldPlacement placement, Location location, String name) {
+        plugin.getReSyncServer().editResource(sender, ReSyncResourceCatalog.HOLOGRAM_DEFINITION, placement.definitionId(), payload -> {
+            if (!(payload.get("placements") instanceof List<?> placements)) throw new IllegalStateException("Saved placement is no longer available");
+            List<Object> changed = new ArrayList<>();
+            boolean found = false;
+            for (Object value : placements) {
+                if (!(value instanceof Map<?, ?> entry) || !placement.placementId().equals(entry.get("id"))) {
+                    changed.add(value);
+                    continue;
+                }
+                found = true;
+                if (location == null) continue;
+                Map<String, Object> moved = new LinkedHashMap<>();
+                for (Map.Entry<?, ?> field : entry.entrySet()) moved.put((String) field.getKey(), field.getValue());
+                moved.put("world", location.getWorld().getName());
+                moved.put("x", location.getX()); moved.put("y", location.getY()); moved.put("z", location.getZ());
+                moved.put("yaw", location.getYaw()); moved.put("pitch", location.getPitch());
+                changed.add(moved);
+            }
+            if (!found) throw new IllegalStateException("Saved placement changed. List holograms again");
+            Map<String, Object> edited = new LinkedHashMap<>(payload);
+            edited.put("placements", changed);
+            return edited;
+        }).whenComplete((result, failure) -> Bukkit.getScheduler().runTask(plugin, () -> {
+            if (failure != null) sendError(sender, "Hologram Update Failed", failure.getMessage());
+            else if (!result.handled()) sendError(sender, "Hologram Update Failed", result.message());
+            else sendSuccess(sender, location == null ? "Hologram Removed" : "Hologram Moved", name + " · " + placement.instanceId());
+        }));
+    }
+
+    private void placeWorldHologram(CommandSender sender, String definition, String name, String requested, Location location) {
+        AtomicReference<HologramDefinition.Placement> placed = new AtomicReference<>();
+        plugin.getReSyncServer().editResource(sender, ReSyncResourceCatalog.HOLOGRAM_DEFINITION, definition, payload -> {
+            List<Object> changed = new ArrayList<>();
+            if (payload.get("placements") instanceof List<?> existing) changed.addAll(existing);
+            Set<String> ids = changed.stream().filter(Map.class::isInstance).map(value -> ((Map<?, ?>) value).get("id"))
+                .filter(String.class::isInstance).map(String.class::cast).collect(Collectors.toSet());
+            String key = requested;
+            if (key.isEmpty()) {
+                int suffix = 1;
+                while (ids.contains("placement_" + suffix)) suffix++;
+                key = "placement_" + suffix;
+            }
+            if (ids.contains(key)) throw new IllegalStateException("Placement Already Exists. Use Move To Change Its Position");
+            if (changed.size() >= 128) throw new IllegalStateException("A Hologram Supports Up To 128 World Placements");
+            HologramDefinition.Placement placement = new HologramDefinition.Placement(key, location.getWorld().getName(),
+                location.getX(), location.getY(), location.getZ(), location.getYaw(), location.getPitch());
+            changed.add(Map.of("id", placement.id(), "world", placement.world(), "x", placement.x(), "y", placement.y(), "z", placement.z(),
+                "yaw", placement.yaw(), "pitch", placement.pitch()));
+            Map<String, Object> edited = new LinkedHashMap<>(payload);
+            edited.put("placements", changed);
+            placed.set(placement);
+            return edited;
+        }).whenComplete((result, failure) -> Bukkit.getScheduler().runTask(plugin, () -> {
+            if (failure != null) sendError(sender, "Hologram Placement Failed", failure.getMessage());
+            else if (!result.handled()) sendError(sender, "Hologram Placement Failed", result.message());
+            else {
+                HologramDefinition.Placement placement = placed.get();
+                sendSuccess(sender, "Hologram Placed", name + " · " + placement.id() + " · " + placement.instanceId(definition));
+            }
+        }));
+    }
+
     private boolean applyNametagResource(CommandSender sender, String id, String[] args) {
-        Nametag nametags = plugin.getReSyncServer().getModuleContext().getService(Nametag.class);
+        Hologram nametags = plugin.getReSyncServer().getModuleContext().getService(Hologram.class);
         if (nametags == null) {
-            sendError(sender, "Nametag Service Unavailable", id);
+            sendError(sender, "Hologram Service Unavailable", id);
             return true;
         }
         List<Entity> targets = nametagTargets(sender, args.length > 4 ? args[4] : "", "/resync resource apply nametag_definition " + id + " [target]");
@@ -1061,18 +1201,19 @@ public class ReSyncCommand implements TabExecutor {
         int pending = 0;
         String failure = "";
         for (Entity target : targets) {
-            Nametag.Result result = nametags.attach(target, id);
+            Hologram.Result result = nametags.attach(target, id);
             if (result.successful()) {
                 applied++;
-            } else if (result.attached() && result.failure() == Nametag.Failure.RESOURCES_PENDING) {
+            } else if (result.attached() && result.failure() == Hologram.Failure.RESOURCES_PENDING) {
                 pending++;
             } else if (failure.isEmpty()) {
                 failure = target.getName() + ": " + result.detail();
             }
         }
-        if (applied > 0) sendSuccess(sender, "Nametag Applied", id + " · " + applied);
-        if (pending > 0) sendInfo(sender, "Nametag Pending", id + " · " + pending + " targets are waiting for definitions to finish loading");
-        if (!failure.isEmpty()) sendError(sender, "Nametag Apply Failed", failure);
+        String displayName = hologramNames().getOrDefault(id, id);
+        if (applied > 0) sendSuccess(sender, "Hologram Applied", displayName + " · " + applied);
+        if (pending > 0) sendInfo(sender, "Hologram Pending", displayName + " · " + pending + " targets are waiting for definitions to finish loading");
+        if (!failure.isEmpty()) sendError(sender, "Hologram Apply Failed", failure);
         return true;
     }
 
@@ -1107,15 +1248,20 @@ public class ReSyncCommand implements TabExecutor {
         return List.of();
     }
 
-    private List<String> tabCompleteNametag(String[] args) {
-        if (args.length == 2) return filter(List.of("apply", "remove", "auto", "info"), args[1]);
-        if (args.length == 3 && "apply".equalsIgnoreCase(args[1])) {
-            return filter(resourceIds(getJsonResourceStorage(), ReSyncResourceCatalog.NAMETAG_DEFINITION), args[2]);
+    private List<String> tabCompleteHologram(String[] args) {
+        if (args.length == 2) return filter(List.of("apply", "place", "list", "move", "remove", "auto", "info"), args[1]);
+        if (args.length == 4 && "apply".equalsIgnoreCase(args[1])) return filter(nametagTargetOptions(), args[3]);
+        if (args.length == 3 && List.of("move", "remove", "info").contains(args[1].toLowerCase(Locale.ROOT))) {
+            List<String> options = new ArrayList<>(nametagTargetOptions());
+            options.add("nearest");
+            Hologram service = plugin.getReSyncServer().getModuleContext().getService(Hologram.class);
+            if (service != null) for (Hologram.WorldPlacement placement : service.placements()) {
+                options.add(placement.instanceId().toString());
+                if (placement.saved()) options.add(placement.placementId());
+            }
+            return filter(options, args[2]);
         }
-        if (args.length == 4 && "apply".equalsIgnoreCase(args[1])
-            || args.length == 3 && ("remove".equalsIgnoreCase(args[1]) || "auto".equalsIgnoreCase(args[1]) || "info".equalsIgnoreCase(args[1]))) {
-            return filter(nametagTargetOptions(), args[args.length - 1]);
-        }
+        if (args.length == 3 && "auto".equalsIgnoreCase(args[1])) return filter(nametagTargetOptions(), args[2]);
         return List.of();
     }
 
@@ -1285,8 +1431,8 @@ public class ReSyncCommand implements TabExecutor {
         if (args.length == 6 && "set".equalsIgnoreCase(args[1])) {
             return filter(resourceValueOptions(resourceTypeAlias(args[2]), args[4]), args[5]);
         }
-        if (args.length == 5 && "apply".equalsIgnoreCase(args[1]) && List.of(ReSyncResourceCatalog.DIALOG, ReSyncResourceCatalog.LOOT_TABLE, ReSyncResourceCatalog.NPC_DEFINITION, ReSyncResourceCatalog.NAMETAG_DEFINITION).contains(resourceTypeAlias(args[2]))) {
-            List<String> targets = ReSyncResourceCatalog.NAMETAG_DEFINITION.equals(resourceTypeAlias(args[2]))
+        if (args.length == 5 && "apply".equalsIgnoreCase(args[1]) && List.of(ReSyncResourceCatalog.DIALOG, ReSyncResourceCatalog.LOOT_TABLE, ReSyncResourceCatalog.NPC_DEFINITION, ReSyncResourceCatalog.HOLOGRAM_DEFINITION).contains(resourceTypeAlias(args[2]))) {
+            List<String> targets = ReSyncResourceCatalog.HOLOGRAM_DEFINITION.equals(resourceTypeAlias(args[2]))
                 ? nametagTargetOptions() : Bukkit.getOnlinePlayers().stream().map(Player::getName).toList();
             return filter(targets, args[4]);
         }
@@ -1320,7 +1466,7 @@ public class ReSyncCommand implements TabExecutor {
             case "dialog", "dialogs" -> ReSyncResourceCatalog.DIALOG;
             case "trade", "trade_profile" -> ReSyncResourceCatalog.TRADE_PROFILE;
             case "npc", "npcs", "npc_definition" -> ReSyncResourceCatalog.NPC_DEFINITION;
-            case "nametag", "nametags", "nametag_definition" -> ReSyncResourceCatalog.NAMETAG_DEFINITION;
+            case "hologram", "holograms", "hologram_definition", "nametag", "nametags", "nametag_definition" -> ReSyncResourceCatalog.HOLOGRAM_DEFINITION;
             case "loot", "loot_table" -> ReSyncResourceCatalog.LOOT_TABLE;
             default -> type.toLowerCase(Locale.ROOT);
         };
@@ -1381,14 +1527,14 @@ public class ReSyncCommand implements TabExecutor {
             case ReSyncResourceCatalog.DIALOG -> List.of("displayName", "enabled", "type", "title", "external_title", "pause", "can_close_with_escape", "after_action", "columns", "body", "inputs", "actions");
             case ReSyncResourceCatalog.TRADE_PROFILE -> List.of("displayName", "enabled", "profession", "villagerType", "level", "maxUses", "restockTicks", "lootTable", "offers", "hooks.openAction", "hooks.completeAction", "hooks.deniedAction");
             case ReSyncResourceCatalog.NPC_DEFINITION -> List.of("displayName", "enabled", "entityType", "nametag", "skin.username", "ai", "gravity", "invulnerable", "followPlayer", "followRange", "dialog", "tradeProfile", "lootTable", "equipment.mainHand", "equipment.offHand", "equipment.helmet", "equipment.chestplate", "equipment.leggings", "equipment.boots", "hooks.spawnAction", "hooks.interactAction", "hooks.rightClickAction", "hooks.leftClickAction", "hooks.damageAction", "hooks.deathAction", "hooks.despawnAction");
-            case ReSyncResourceCatalog.NAMETAG_DEFINITION -> List.of("schemaVersion", "enabled", "permission", "priority", "lines", "offsetY", "scale", "lineWidth", "backgroundColor", "textShadow", "seeThrough", "billboard", "alignment", "viewRange", "refreshTicks");
+            case ReSyncResourceCatalog.HOLOGRAM_DEFINITION -> List.of("schemaVersion", "enabled", "permission", "priority", "sections", "placements", "offsetY", "viewRange", "refreshTicks");
             case ReSyncResourceCatalog.LOOT_TABLE -> List.of("displayName", "enabled", "trigger", "trigger.event", "trigger.target", "trigger.entity", "trigger.tool", "trigger.overrideDrops", "pools", "pools.0.rolls", "pools.0.entries.0.item", "pools.0.entries.0.minAmount", "pools.0.entries.0.maxAmount", "pools.0.entries.0.weight", "pools.0.entries.0.chance", "hooks.beforeRollAction", "hooks.afterRollAction", "hooks.deniedRollAction");
             default -> List.of("enabled", "priority", "displayName", "template", "prefix", "format");
         };
     }
 
     private List<String> resourceValueOptions(String type, String field) {
-        if (ReSyncResourceCatalog.NAMETAG_DEFINITION.equals(type)) {
+        if (ReSyncResourceCatalog.HOLOGRAM_DEFINITION.equals(type)) {
             if ("billboard".equalsIgnoreCase(field)) {
                 return List.of("center", "vertical", "horizontal", "fixed");
             }
@@ -1442,8 +1588,8 @@ public class ReSyncCommand implements TabExecutor {
     }
 
     private JsonObject defaultResource(String type, String id) {
-        if (ReSyncResourceCatalog.NAMETAG_DEFINITION.equals(type)) {
-            JsonObject resource = NametagDefinition.defaults(id);
+        if (ReSyncResourceCatalog.HOLOGRAM_DEFINITION.equals(type)) {
+            JsonObject resource = HologramDefinition.defaults(id);
             resource.addProperty("folder", ReSyncResourceCatalog.defaultFolder(type));
             return resource;
         }
@@ -4158,7 +4304,7 @@ public class ReSyncCommand implements TabExecutor {
             case "flow" -> List.of("reload", "registry", "clients", "diagnostics");
             case "item" -> List.of("list", "give");
             case "npc" -> List.of("list", "info", "spawn", "remove");
-            case "nametag" -> List.of("apply", "remove", "auto", "info");
+            case "hologram" -> List.of("apply", "place", "list", "move", "remove", "auto", "info");
             case "trade" -> List.of("list", "info", "spawn", "open");
             case "resource" -> List.of("types", "list", "info", "create", "enable", "disable", "set", "apply", "delete");
             default -> List.of();

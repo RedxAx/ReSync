@@ -17,7 +17,7 @@ import restudio.flow.data.FlowResourceReference;
 import restudio.flow.data.FlowTypeRef;
 import restudio.resync.ReSync;
 import restudio.resync.Log;
-import restudio.resync.api.Nametag;
+import restudio.resync.api.Hologram;
 import restudio.resync.api.OptionCatalogItem;
 import restudio.resync.api.OptionCatalogCapture;
 import restudio.resync.api.OptionCatalogQuery;
@@ -116,7 +116,7 @@ import restudio.resync.flow.handler.generic.LogicHandler;
 import restudio.resync.flow.handler.generic.ResultHandler;
 import restudio.resync.flow.handler.generic.ResourceValueHandler;
 import restudio.resync.flow.handler.generic.MenuHandler;
-import restudio.resync.flow.handler.generic.NametagHandler;
+import restudio.resync.flow.handler.generic.HologramHandler;
 import restudio.resync.flow.handler.generic.MiscHandler;
 import restudio.resync.flow.handler.generic.NetworkFlowHandler;
 import restudio.resync.flow.handler.generic.ParticleHandler;
@@ -222,12 +222,13 @@ import restudio.resync.worldgen.WorldGenOperationService;
 import restudio.resync.worldgen.registry.WorldGenFlowCatalogContribution;
 import restudio.resync.runtime.LootTableService;
 import restudio.resync.runtime.JsonRuntimeResourceValidator;
-import restudio.resync.runtime.NametagService;
+import restudio.resync.runtime.HologramService;
 import restudio.resync.runtime.NpcService;
 import restudio.resync.runtime.PlayerNpcRuntime;
 import restudio.resync.runtime.ToastRuntime;
 import restudio.resync.runtime.ReSyncRuntimeContentAccess;
 import restudio.resync.runtime.RuntimeFlowDispatcher;
+import restudio.resync.runtime.RuntimeActionDispatcher;
 import restudio.resync.runtime.TradeProfileService;
 import restudio.resync.runtime.data.CustomContentItemDataAdapter;
 import restudio.resync.runtime.data.ExternalItemDataAdapter;
@@ -292,7 +293,7 @@ public class FlowRuntimeModule implements Module {
     private LootTableService lootTableService;
     private TradeProfileService tradeProfileService;
     private NpcService npcService;
-    private NametagService nametagService;
+    private HologramService hologramService;
     private FlowTraceService traceService;
     private FlowDebugService debugService;
     private BukkitTask tickTask;
@@ -732,10 +733,13 @@ public class FlowRuntimeModule implements Module {
             legacyRuntimeGate
         );
         context.registerService(DialogService.class, dialogService);
-        nametagService = new NametagService(context.getPlugin(), jsonResourceStorage, context.getRequiredService(ReTextService.class),
-            context.getScheduler(), PacketEvents.getAPI());
-        context.registerService(Nametag.class, nametagService);
-        context.registerService(NametagService.class, nametagService);
+        RuntimeActionDispatcher runtimeActions = new RuntimeActionDispatcher(runtimeFlowDispatcher, storage, guiManager, tradeProfileService, dialogService);
+        context.registerService(RuntimeActionDispatcher.class, runtimeActions);
+        hologramService = new HologramService(context.getPlugin(), jsonResourceStorage, context.getRequiredService(ReTextService.class),
+            context.getScheduler(), customContentService, runtimeActions, PacketEvents.getAPI());
+        delegate.setTextPreview(hologramService::preview, action -> Bukkit.getScheduler().runTask(context.getPlugin(), action));
+        context.registerService(Hologram.class, hologramService);
+        context.registerService(HologramService.class, hologramService);
         npcService = new NpcService(context.getPlugin(), jsonResourceStorage, customContentService, runtimeFlowDispatcher, tradeProfileService, lootTableService, dialogService,
             context.getRequiredService(PlayerNpcRuntime.class), legacyRuntimeGate, dataRoot);
         context.registerService(NpcService.class, npcService);
@@ -1069,10 +1073,10 @@ public class FlowRuntimeModule implements Module {
             Bukkit.getPluginManager().registerEvents(lootTableService, context.getPlugin());
             Bukkit.getPluginManager().registerEvents(tradeProfileService, context.getPlugin());
             Bukkit.getPluginManager().registerEvents(npcService, context.getPlugin());
-            Bukkit.getPluginManager().registerEvents(nametagService, context.getPlugin());
-            nametagService.start();
-            Bukkit.getServicesManager().register(Nametag.class, nametagService, context.getPlugin(), ServicePriority.Normal);
-            npcService.setNametags(nametagService);
+            Bukkit.getPluginManager().registerEvents(hologramService, context.getPlugin());
+            hologramService.start();
+            Bukkit.getServicesManager().register(Hologram.class, hologramService, context.getPlugin(), ServicePriority.Normal);
+            npcService.setHolograms(hologramService);
             if (customContentService != null) {
                 customContentService.reconcileAllItems();
             }
@@ -1114,9 +1118,9 @@ public class FlowRuntimeModule implements Module {
             }
         });
         failure = cleanupFailure(failure, () -> {
-            if (nametagService != null) {
-                Bukkit.getServicesManager().unregister(Nametag.class, nametagService);
-                nametagService.shutdown();
+            if (hologramService != null) {
+                Bukkit.getServicesManager().unregister(Hologram.class, hologramService);
+                hologramService.shutdown();
             }
         });
         failure = cleanupFailure(failure, TabListService::stopUpdater);
@@ -2577,7 +2581,7 @@ public class FlowRuntimeModule implements Module {
         new BlockActionHandler().registerTo(handlerRegistry);
         new InventoryActionHandler(customContentService, jsonResourceStorage, serverId).registerTo(handlerRegistry);
         new ReSyncRuntimeResourceHandler(resourceRegistry, serverId).registerTo(handlerRegistry);
-        new NametagHandler(() -> moduleContext.getService(Nametag.class), () -> npcService, serverId).registerTo(handlerRegistry);
+        new HologramHandler(() -> moduleContext.getService(Hologram.class), () -> npcService, serverId).registerTo(handlerRegistry, propertyRegistry);
         new MiscHandler().registerTo(handlerRegistry);
         new RestoredNodeHandler().registerTo(handlerRegistry);
         JsonFamilyHandler.registerFamilies(handlerRegistry, propertyRegistry);
@@ -2752,9 +2756,9 @@ public class FlowRuntimeModule implements Module {
             if (task != null) task.cancel();
         });
         failure = cleanupFailure(failure, () -> {
-            if (nametagService != null) {
-                Bukkit.getServicesManager().unregister(Nametag.class, nametagService);
-                nametagService.shutdown();
+            if (hologramService != null) {
+                Bukkit.getServicesManager().unregister(Hologram.class, hologramService);
+                hologramService.shutdown();
             }
         });
         failure = cleanupFailure(failure, TabListService::stopUpdater);

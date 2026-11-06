@@ -30,7 +30,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 import restudio.flow.data.FlowNpcHandle;
 import restudio.resync.Log;
-import restudio.resync.api.Nametag;
+import restudio.resync.api.Hologram;
 import restudio.resync.customcontent.CustomContentService;
 import restudio.resync.customization.ReSyncJsonResourceStorage;
 import restudio.resync.customization.ReSyncJsonResourceStorage.ResourceSnapshotValue;
@@ -69,7 +69,7 @@ public class NpcService implements Listener {
     private final PlayerNpcInstanceStorage playerNpcInstances;
     private final NamespacedKey npcIdKey;
     private final LegacyRuntimeActivationGate legacyRuntimeGate;
-    private Nametag nametags;
+    private Hologram nametags;
     private BukkitTask followTask;
     private BukkitTask restoreTask;
 
@@ -130,7 +130,7 @@ public class NpcService implements Listener {
         return storage != null ? storage.get(ReSyncResourceCatalog.NPC_DEFINITION, id) : null;
     }
 
-    public void setNametags(Nametag nametags) {
+    public void setHolograms(Hologram nametags) {
         if (this.nametags != null) {
             for (NativeNpc npc : activeNpcs.values()) {
                 this.nametags.detach(npc.entityUuid());
@@ -138,7 +138,7 @@ public class NpcService implements Listener {
         }
         this.nametags = nametags;
         if (playerNpcRuntime != null) {
-            playerNpcRuntime.setNametags(nametags);
+            playerNpcRuntime.setHolograms(nametags);
         }
         if (nametags != null) {
             for (Map.Entry<String, NativeNpc> entry : activeNpcs.entrySet()) {
@@ -301,7 +301,7 @@ public class NpcService implements Listener {
     }
 
     public void shutdown() {
-        setNametags(null);
+        setHolograms(null);
         if (followView != null) {
             followView.reset();
         }
@@ -588,7 +588,7 @@ public class NpcService implements Listener {
         return List.copyOf(handles);
     }
 
-    public Nametag.Target nametagTarget(FlowNpcHandle handle) {
+    public Hologram.Target nametagTarget(FlowNpcHandle handle) {
         if (handle == null || !handle.active() || !handle.packetBacked() || playerNpcRuntime == null) {
             return null;
         }

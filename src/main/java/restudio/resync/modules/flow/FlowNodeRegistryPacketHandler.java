@@ -1168,7 +1168,7 @@ public class FlowNodeRegistryPacketHandler {
             case "advancement_tree_id" -> "Advancement Tree";
             case "dialog_id" -> "Dialog";
             case "trade_profile_id" -> "Trade Profile";
-            case "nametag_id" -> "Nametag";
+            case "nametag_id" -> "Hologram";
             case "npc_id" -> "NPC";
             case "loot_table_id" -> "Loot Table";
             case "worldgen_id" -> "Worldgen Project";
@@ -1181,7 +1181,7 @@ public class FlowNodeRegistryPacketHandler {
             case "sidebar_session" -> "Active Scoreboard";
             case "tab_definition" -> "Tab List";
             case "dialog_definition" -> "Dialog";
-            case "nametag_definition" -> "Nametag Definition";
+            case "nametag_definition" -> "Hologram Definition";
             case "npc_definition" -> "NPC";
             case "npc_handle" -> "Active NPC";
             case "chat_profile" -> "Chat Profile";

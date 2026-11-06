@@ -191,6 +191,14 @@ public final class CatalogCachePublicationCodec implements CanonicalCodec<Catalo
             authoring == null ? null : validated.canonicalBytes(authoring));
     }
 
+    public ValidatedPublication decodeValidatedPublication(CanonicalCodec.ValidatedJson validated, JsonValue subtree) {
+        Objects.requireNonNull(validated, "Validated publication input is required").requireSubtree(subtree);
+        CatalogCachePublication publication = decode(subtree, validated);
+        JsonValue authoring = ((JsonValue.JsonObject) subtree).value("authoringPublication");
+        return new ValidatedPublication(publication, validated.canonicalBytes(subtree),
+            authoring == null ? null : validated.canonicalBytes(authoring));
+    }
+
     public static final class ValidatedPublication {
         private final CatalogCachePublication publication;
         private final byte[] canonicalBytes;
@@ -199,11 +207,11 @@ public final class CatalogCachePublicationCodec implements CanonicalCodec<Catalo
         private ValidatedPublication(CatalogCachePublication publication, byte[] canonicalBytes,
                                      byte[] authoringCanonicalBytes) {
             this.publication = Objects.requireNonNull(publication, "Catalog publication is required");
-            this.canonicalBytes = Objects.requireNonNull(canonicalBytes, "Canonical publication bytes are required").clone();
+            this.canonicalBytes = Objects.requireNonNull(canonicalBytes, "Canonical publication bytes are required");
             if ((publication.authoringPublication() == null) != (authoringCanonicalBytes == null)) {
                 throw new IllegalArgumentException("Canonical authoring bytes do not match the publication");
             }
-            this.authoringCanonicalBytes = authoringCanonicalBytes == null ? null : authoringCanonicalBytes.clone();
+            this.authoringCanonicalBytes = authoringCanonicalBytes;
         }
 
         public CatalogCachePublication publication() {

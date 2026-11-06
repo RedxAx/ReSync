@@ -206,6 +206,10 @@ public interface CanonicalCodec<T> {
             return parsed.value();
         }
 
+        public void requireSubtree(JsonValue subtree) {
+            parsed.requireSubtree(subtree);
+        }
+
         public String canonicalText() {
             return canonicalText(value());
         }

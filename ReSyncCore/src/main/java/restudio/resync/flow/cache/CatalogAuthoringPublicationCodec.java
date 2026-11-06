@@ -54,9 +54,9 @@ public final class CatalogAuthoringPublicationCodec implements CanonicalCodec<Ca
         return decode(validated.value(), validated);
     }
 
-    CatalogAuthoringPublication decodeValidated(CanonicalCodec.ValidatedJson validated, JsonValue value) {
-        return decode(Objects.requireNonNull(value, "catalog authoring validated value"),
-            Objects.requireNonNull(validated, "catalog authoring validated JSON"));
+    public CatalogAuthoringPublication decodeValidated(CanonicalCodec.ValidatedJson validated, JsonValue value) {
+        Objects.requireNonNull(validated, "catalog authoring validated JSON").requireSubtree(value);
+        return decode(value, validated);
     }
 
     private CatalogAuthoringPublication decode(JsonValue value, CanonicalCodec.ValidatedJson validated) {

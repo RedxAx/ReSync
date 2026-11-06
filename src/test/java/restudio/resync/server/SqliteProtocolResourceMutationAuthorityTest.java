@@ -806,11 +806,17 @@ class FileProtocolResourceMutationAuthorityTest {
 
         try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
             assertTrue(mutate(authority, create(resource, "Draft")).handled());
-            ProtocolEnvelopeDispatchResult saved = mutate(authority, save(resource, 1, "Updated"));
+            float yaw = -19.63736f;
+            CanonicalPayload<Map<String, Object>> payload = ResourcePayloadCodecs.json().canonicalize(
+                Map.of("id", resource.id(), "name", "Updated", "yaw", yaw));
+            ProtocolEnvelope<Map<String, Object>> request = envelope(resource, new ResourceSaveRequest<>(resource, 1, payload, UUID.randomUUID()));
+            ProtocolEnvelopeDispatchResult saved = mutate(authority, request);
             assertTrue(saved.handled(), saved.code() + ": " + saved.message());
             ProtocolBody.ResourceDocumentResponse body = assertInstanceOf(ProtocolBody.ResourceDocumentResponse.class, saved.response().body());
             assertEquals(2, body.document().revision());
             assertEquals("Updated", ((Map<?, ?>) body.document().payload()).get("name"));
+            assertEquals((double) yaw, ((Number) ((Map<?, ?>) body.document().payload()).get("yaw")).doubleValue());
+            assertTrue(mutate(authority, request).handled());
         }
         assertEquals(2, adapter.saves);
     }

@@ -11,6 +11,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -66,6 +67,24 @@ final class CanonicalJsonTest {
 
         LinkedHashSet<Object> set = new LinkedHashSet<>(List.of(Map.of("b", 2), Map.of("a", 1)));
         assertEquals("[{\"a\":1},{\"b\":2}]", CanonicalJson.canonicalize(set));
+    }
+
+    @Test
+    void byteWriterPreservesTextEncodingAcrossBlocksAndLimits() {
+        CanonicalLimits limits = CanonicalLimits.catalog();
+        String text = "a".repeat(8158) + "😀é中\n\u0001";
+        assertArrayEquals(CanonicalJson.canonicalize(text, limits).getBytes(StandardCharsets.UTF_8),
+            CanonicalJson.canonicalBytes(text, limits));
+        Object value = List.of(Map.of("text", text, "number", new BigDecimal("1.2300")),
+            new LinkedHashSet<>(List.of("😀", "é", "a")), CanonicalJson.prepare(Map.of("fragment", text), limits));
+        assertArrayEquals(CanonicalJson.canonicalize(value, limits).getBytes(StandardCharsets.UTF_8),
+            CanonicalJson.canonicalBytes(value, limits));
+        CanonicalLimits boundary = new CanonicalLimits(256, 10, 2, 8, 64, 64, 16, 16, 64, 16, 8, true);
+        assertArrayEquals("[\"é\",\"a\"]".getBytes(StandardCharsets.UTF_8),
+            CanonicalJson.canonicalBytes(List.of(CanonicalJson.prepare("é", boundary), "a"), boundary));
+        assertThrows(IllegalArgumentException.class,
+            () -> CanonicalJson.canonicalBytes(List.of(CanonicalJson.prepare("é", boundary), "aa"), boundary));
+        assertThrows(IllegalArgumentException.class, () -> CanonicalJson.canonicalBytes("\ud800", limits));
     }
 
     @Test

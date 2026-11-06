@@ -790,7 +790,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     if (adapter == null) throw new IllegalArgumentException("The resource type has no registered adapter");
                     Object value;
                     try {
-                        value = adapter.deserializeNetwork(gson.toJson(query.payload().value()));
+                        value = adapter.deserializeNetwork(CanonicalJson.canonicalize(query.payload().value()));
                     } catch (RuntimeException failure) {
                         throw new IllegalArgumentException("Resource document could not be decoded: " + boundedAuthoringText(failure.getMessage()), failure);
                     }
@@ -4344,7 +4344,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             if (adapter == null) {
                 throw new IllegalStateException("Resource adapter is unavailable");
             }
-            Object value = adapter.deserialize(gson.toJson(command.payload()));
+            Object value = adapter.deserialize(CanonicalJson.canonicalize(command.payload()));
             String payloadId = value == null ? null : adapter.id(value);
             if (!command.responseResource().id().equals(payloadId)) {
                 throw new IllegalArgumentException("Resource payload ID does not match its typed locator");
@@ -5264,7 +5264,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         if (command.payload() == null) {
             throw new IllegalArgumentException("Resource payload is required");
         }
-        Object value = adapter.deserialize(gson.toJson(command.payload()));
+        Object value = adapter.deserialize(CanonicalJson.canonicalize(command.payload()));
         String payloadId = value == null ? null : adapter.id(value);
         if (payloadId == null || !command.responseResource().id().equals(payloadId)) {
             throw new IllegalArgumentException("Resource payload ID does not match its typed locator");
@@ -5308,7 +5308,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
 
     private ExternalPayload deserializeExternalPayload(Command command, Outcome outcome) {
         try {
-            return new ExternalPayload(adapter(command.responseResource()).deserialize(gson.toJson(outcome.resultPayload())), null);
+            return new ExternalPayload(adapter(command.responseResource()).deserialize(CanonicalJson.canonicalize(outcome.resultPayload())), null);
         } catch (RuntimeException failure) {
             return new ExternalPayload(null, FlowOperationResult.failure("RESOURCE_PAYLOAD_INVALID", safeMessage(failure),
                 Map.of("failureType", failure.getClass().getSimpleName())));

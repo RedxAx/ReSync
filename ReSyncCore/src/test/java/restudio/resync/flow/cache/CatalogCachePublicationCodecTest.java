@@ -2,7 +2,9 @@ package restudio.resync.flow.cache;
 
 import org.junit.jupiter.api.Test;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
+import restudio.resync.contract.canonical.CanonicalCodec;
 import restudio.resync.contract.canonical.JsonValue;
+import restudio.resync.flow.canonical.CanonicalLimits;
 import restudio.resync.contract.identity.IdentityCodec;
 import restudio.resync.flow.catalog.CatalogVersion;
 import restudio.resync.flow.identity.CapabilityId;
@@ -70,7 +72,17 @@ class CatalogCachePublicationCodecTest {
         CatalogCachePublication publication = new CatalogCachePublication(CatalogCachePublication.Kind.FULL, key,
             binding, 1, List.of(), authoring, Map.of());
         byte[] input = codec.encodeBytes(publication);
-        byte[] expected = new CatalogAuthoringPublicationCodec().encodeBytes(authoring);
+        CatalogAuthoringPublicationCodec authoringCodec = new CatalogAuthoringPublicationCodec();
+        byte[] expected = authoringCodec.encodeBytes(authoring);
+        CanonicalCodec.ValidatedJson wrapper = CanonicalCodec.decodeValidated(
+            JsonValue.object(Map.of("publication", codec.encode(publication))).canonicalBytes(CanonicalLimits.catalog()), CanonicalLimits.catalog());
+        JsonValue subtree = ((JsonValue.JsonObject) wrapper.value()).value("publication");
+        JsonValue authoringSubtree = ((JsonValue.JsonObject) subtree).value("authoringPublication");
+        assertEquals(publication, codec.decodeValidatedPublication(wrapper, subtree).publication());
+        assertArrayEquals(input, codec.decodeValidatedPublication(wrapper, subtree).canonicalBytes());
+        assertEquals(authoring, authoringCodec.decodeValidated(wrapper, authoringSubtree));
+        assertThrows(IllegalArgumentException.class, () -> codec.decodeValidatedPublication(wrapper, codec.encode(publication)));
+        assertThrows(IllegalArgumentException.class, () -> authoringCodec.decodeValidated(wrapper, authoringCodec.encode(authoring)));
 
         CatalogCachePublicationCodec.ValidatedPublication validated = codec.decodeValidatedPublication(input);
         byte[] exposed = validated.authoringCanonicalBytes();

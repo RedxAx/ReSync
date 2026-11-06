@@ -155,7 +155,14 @@ class FlowCatalogPublicationPacketHandlerTest {
         String offer = CanonicalJson.canonicalize(Map.of("catalogCache",
             Map.of("key", previous.key().canonicalText(), "revision", cachedRevision)));
         try {
+            assertTrue(handler.enqueueInitial(session));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (handler.diagnosticSnapshot().outboxEntries() == 0 && System.nanoTime() < deadline) Thread.yield();
             assertTrue(handler.enqueueInitial(session, offer));
+            deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (handler.diagnosticSnapshot().queuedWork() != 0 && System.nanoTime() < deadline) Thread.yield();
+            assertEquals(CatalogCachePublication.Kind.FULL, drainPublication(handler, sender).kind());
+            sender.payload = new byte[0];
             CatalogCachePublication resumed = drainPublication(handler, sender);
             assertEquals(CatalogCachePublication.Kind.DELTA, resumed.kind());
             assertTrue(resumed.entries().isEmpty());

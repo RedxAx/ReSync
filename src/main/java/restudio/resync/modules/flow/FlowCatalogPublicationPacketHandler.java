@@ -324,7 +324,9 @@ public final class FlowCatalogPublicationPacketHandler {
                 return false;
             }
             if (!reserveAdmission(work)) {
-                return true;
+                DispatchWork admitted = work.type() == DispatchType.INITIAL ? queuedInitialSessions.get(work.session())
+                    : work.type() == DispatchType.REQUEST ? queuedRequestSessions.get(work.session()) : null;
+                return admitted == null || sameWork(admitted, work) || defer(work, TRANSIENT_RETRY_DELAY_MS);
             }
             try {
                 dispatchExecutor.execute(() -> executeWork(work));
@@ -409,7 +411,7 @@ public final class FlowCatalogPublicationPacketHandler {
         if (session == null || !isCurrentSessionFast(session)) {
             return;
         }
-        if (hasEquivalentOutbox(session, work.expectedKey())) {
+        if (work.cacheOffer() == null && hasEquivalentOutbox(session, work.expectedKey())) {
             return;
         }
         if (hasOutboxForSession(session)) {
@@ -897,7 +899,8 @@ public final class FlowCatalogPublicationPacketHandler {
 
     private static boolean sameWork(DispatchWork first, DispatchWork second) {
         return first.type() == second.type() && first.session() == second.session()
-            && Objects.equals(first.expectedKey(), second.expectedKey());
+            && Objects.equals(first.expectedKey(), second.expectedKey())
+            && Objects.equals(first.cacheOffer(), second.cacheOffer());
     }
 
     private static long retryDelay(int attempts) {

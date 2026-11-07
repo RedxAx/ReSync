@@ -1274,7 +1274,7 @@ public final class FlowWorkspaceService {
                 }
                 current = next;
             } else if (current.isJsonArray()) {
-                current = current.getAsJsonArray().get(Integer.parseInt(segment));
+                current = current.getAsJsonArray().get(arrayIndex(current.getAsJsonArray(), segment));
             } else {
                 throw new IllegalArgumentException("Invalid workspace path");
             }
@@ -1286,7 +1286,7 @@ public final class FlowWorkspaceService {
         if (parent.isJsonObject()) {
             parent.getAsJsonObject().add(leaf, copy(value));
         } else if (parent.isJsonArray()) {
-            parent.getAsJsonArray().set(Integer.parseInt(leaf), copy(value));
+            parent.getAsJsonArray().set(arrayIndex(parent.getAsJsonArray(), leaf), copy(value));
         } else {
             throw new IllegalArgumentException("Invalid workspace path");
         }
@@ -1296,16 +1296,31 @@ public final class FlowWorkspaceService {
         if (parent.isJsonObject()) {
             parent.getAsJsonObject().remove(leaf);
         } else if (parent.isJsonArray()) {
-            parent.getAsJsonArray().remove(Integer.parseInt(leaf));
+            parent.getAsJsonArray().remove(arrayIndex(parent.getAsJsonArray(), leaf));
         }
     }
 
     private JsonArray array(JsonElement parent, String leaf) {
-        JsonElement value = parent.isJsonObject() ? parent.getAsJsonObject().get(leaf) : parent.getAsJsonArray().get(Integer.parseInt(leaf));
+        JsonElement value = parent.isJsonObject() ? parent.getAsJsonObject().get(leaf) : parent.getAsJsonArray().get(arrayIndex(parent.getAsJsonArray(), leaf));
         if (value == null || !value.isJsonArray()) {
             throw new IllegalArgumentException("Invalid workspace array");
         }
         return value.getAsJsonArray();
+    }
+
+    private int arrayIndex(JsonArray array, String selector) {
+        if (!selector.startsWith("@entry:")) return Integer.parseInt(selector);
+        String id = selector.substring(7);
+        int found = -1;
+        for (int index = 0; index < array.size(); index++) {
+            JsonElement member = array.get(index);
+            JsonElement identity = member.isJsonObject() ? member.getAsJsonObject().get("id") : null;
+            if (identity == null || !identity.isJsonPrimitive() || !identity.getAsJsonPrimitive().isString() || !id.equals(identity.getAsString())) continue;
+            if (found >= 0) throw new IllegalArgumentException("Workspace Member Identity Is Ambiguous");
+            found = index;
+        }
+        if (found < 0) throw new IllegalArgumentException("Workspace Member Is Unavailable");
+        return found;
     }
 
     private void addArrayValue(JsonArray array, JsonElement value) {

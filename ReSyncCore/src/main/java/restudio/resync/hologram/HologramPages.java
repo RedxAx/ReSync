@@ -21,6 +21,25 @@ public final class HologramPages {
         }
     }
 
+    public record Playback(List<String> pages, boolean automatic, int page, int next, int cyclePage, double cycleStart,
+                           double switchStart, double switchDuration, String switchStyle, List<State> departing, List<State> destinations) {
+        public Playback {
+            pages = List.copyOf(pages);
+            departing = List.copyOf(departing);
+            destinations = List.copyOf(destinations);
+            switchStyle = Objects.requireNonNullElse(switchStyle, "none");
+            int size = pages.size();
+            if (size > 16 || page < (size == 0 ? -1 : 0) || page >= size || next < (size == 0 ? -1 : 0) || next >= size
+                || cyclePage < 0 || cyclePage >= Math.max(1, size) || !Double.isFinite(cycleStart) || !Double.isFinite(switchStart)
+                || !Double.isFinite(switchDuration) || switchDuration < 0 || switchDuration > 1200
+                || !List.of("none", "fade", "depth", "slide").contains(switchStyle)
+                || departing.isEmpty() != destinations.isEmpty()
+                || !departing.isEmpty() && (size < 2 || departing.size() != size || destinations.size() != size || switchDuration == 0)) {
+                throw new IllegalArgumentException("Invalid Hologram Playback");
+            }
+        }
+    }
+
     private final List<Page> pages;
     private final Map<String, Integer> sections;
     private final Map<String, Integer> indices;
@@ -41,6 +60,7 @@ public final class HologramPages {
     private int page = -1;
     private int next = -1;
     private double progress;
+    private Playback playback;
 
     public HologramPages(HologramDefinition definition) {
         Objects.requireNonNull(definition);
@@ -85,10 +105,38 @@ public final class HologramPages {
         return index == null ? State.VISIBLE : states[index];
     }
 
+    public Playback playback() {
+        if (playback == null) playback = new Playback(pages.stream().map(Page::id).toList(), automatic, page, next, cyclePage, cycleStart,
+            switching ? switchStart : 0, switching ? switchDuration : 0, switching ? switchStyle : "none",
+            switching ? List.of(departing) : List.of(), switching ? List.of(destinations) : List.of());
+        return playback;
+    }
+
+    public void restore(Playback value, double tick) {
+        Objects.requireNonNull(value);
+        if (!Double.isFinite(tick) || !pages.stream().map(Page::id).toList().equals(value.pages())) throw new IllegalArgumentException("Hologram Playback Pages Changed");
+        automatic = value.automatic();
+        page = value.page();
+        next = value.next();
+        cyclePage = value.cyclePage();
+        cycleStart = value.cycleStart();
+        switchStart = value.switchStart();
+        switchDuration = value.switchDuration();
+        switchStyle = value.switchStyle();
+        switching = !value.departing().isEmpty();
+        departing = switching ? value.departing().toArray(State[]::new) : null;
+        destinations = switching ? value.destinations().toArray(State[]::new) : null;
+        if (!switching && page >= 0) hold(page);
+        sampledTick = Double.NaN;
+        playback = value;
+        update(tick);
+    }
+
     public void switchTo(String id, double tick) {
         Integer selected = id == null ? null : indices.get(id);
         if (selected == null) throw new IllegalArgumentException("Hologram page does not exist: " + id);
         update(tick);
+        playback = null;
         boolean active = transitioning();
         int source = active ? next : page;
         boolean same = selected == source;
@@ -128,6 +176,7 @@ public final class HologramPages {
     public void automatic(boolean enabled, double tick) {
         update(tick);
         if (automatic == enabled) return;
+        playback = null;
         boolean active = transitioning();
         automatic = enabled;
         if (enabled) {
@@ -147,6 +196,7 @@ public final class HologramPages {
         if (!Double.isFinite(tick)) throw new IllegalArgumentException("Page time must be finite");
         Integer selected = id == null ? null : indices.get(id);
         if (selected == null && !pages.isEmpty()) throw new IllegalArgumentException("Hologram page does not exist: " + id);
+        playback = null;
         this.automatic = automatic;
         cycleStart = tick;
         cyclePage = selected == null ? 0 : selected;

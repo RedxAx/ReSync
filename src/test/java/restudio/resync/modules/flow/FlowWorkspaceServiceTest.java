@@ -65,6 +65,25 @@ class FlowWorkspaceServiceTest {
     }
 
     @Test
+    void hologramEditsKeepTheirObjectsAfterReordering() {
+        JsonObject document = object("""
+            {"sections":[{"id":"main","lines":[{"id":"second","text":"Second"},{"id":"first","text":"First"}]}]}
+            """);
+
+        service.apply(document, new WorkspacePatch<>("set", "/sections/@entry:main/lines/@entry:first/text", JsonParser.parseString("\"Edited First\"")));
+        service.apply(document, new WorkspacePatch<>("set", "/sections/@entry:main/lines/@entry:second/text", JsonParser.parseString("\"Edited Second\"")));
+
+        assertEquals(object("""
+            {"sections":[{"id":"main","lines":[{"id":"second","text":"Edited Second"},{"id":"first","text":"Edited First"}]}]}
+            """), document);
+        service.apply(document, new WorkspacePatch<>("remove", "/sections/@entry:main/lines/@entry:first", null));
+        JsonObject remaining = document.deepCopy();
+        assertThrows(IllegalArgumentException.class, () -> service.apply(document,
+            new WorkspacePatch<>("set", "/sections/@entry:main/lines/@entry:first/text", JsonParser.parseString("\"Stale Edit\""))));
+        assertEquals(remaining, document);
+    }
+
+    @Test
     void rejectsClientChangesToServerOwnedIdentity() {
         assertFalse(service.validClientPatch(new WorkspacePatch<>("set", "/id", JsonParser.parseString("\"other\""))));
         assertFalse(service.validClientPatch(new WorkspacePatch<>("set", "/worldName", JsonParser.parseString("\"other\""))));

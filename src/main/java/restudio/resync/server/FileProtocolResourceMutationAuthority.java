@@ -2100,17 +2100,19 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 try {
                     coreAuthority.validateCatalogBinding(resource, candidate);
                 } catch (RuntimeException incompatible) {
+                    registration = CoreStringHandles.applies(CoreCatalogCompatibilityRebind.graph(source))
+                        ? CoreCatalogCompatibilityRebind.STRING_HANDLE_REGISTRATION
+                        : CoreCatalogCompatibilityRebind.RESOURCE_REGISTRATION;
                     try {
-                        mutationId = CoreCatalogCompatibilityRebind.mutationId(resource, source, target, dependencies, true);
-                        candidate = CoreCatalogCompatibilityRebind.project(source, target, mutationId, dependencies, true);
+                        mutationId = CoreCatalogCompatibilityRebind.mutationId(resource, source, target, dependencies, registration);
+                        candidate = CoreCatalogCompatibilityRebind.project(source, target, mutationId, dependencies, registration);
+                        coreAuthority.validateCatalogBinding(resource, candidate);
                     } catch (RuntimeException unsupported) {
-                        IllegalStateException failure = new IllegalStateException("Legacy resource reference upgrade failed: "
-                            + unsupported.getMessage(), unsupported);
-                        failure.addSuppressed(incompatible);
+                        IllegalStateException failure = new IllegalStateException(incompatible.getMessage()
+                            + " | Legacy catalog projection: " + unsupported.getMessage(), incompatible);
+                        failure.addSuppressed(unsupported);
                         throw failure;
                     }
-                    coreAuthority.validateCatalogBinding(resource, candidate);
-                    registration = CoreCatalogCompatibilityRebind.RESOURCE_REGISTRATION;
                 }
             } catch (RuntimeException incompatible) {
                 CatalogBinding currentTarget = coreAuthority.activeCatalogBinding().orElse(null);
@@ -2507,9 +2509,9 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             CatalogBinding target = CatalogBinding.parseCanonicalText(evidence.targetBinding());
             CoreState before = coreState(source);
             Map<ServerResourceLocator, Long> dependencies = compatibleCatalogDependencies(source, target, row.sequence(), requireActive, path);
-            boolean resourceReferences = CoreCatalogCompatibilityRebind.RESOURCE_REGISTRATION.equals(evidence.registrationHash());
-            UUID expectedId = CoreCatalogCompatibilityRebind.mutationId(resource, source, target, dependencies, resourceReferences);
-            CoreGraphStorageBoundary.Decoded projected = CoreCatalogCompatibilityRebind.project(source, target, expectedId, dependencies, resourceReferences);
+            String registration = evidence.registrationHash();
+            UUID expectedId = CoreCatalogCompatibilityRebind.mutationId(resource, source, target, dependencies, registration);
+            CoreGraphStorageBoundary.Decoded projected = CoreCatalogCompatibilityRebind.project(source, target, expectedId, dependencies, registration);
             CoreState expected = coreState(projected);
             MutationRow sourceReceipt = mutation(before.mutationId());
             if (!CoreCatalogCompatibilityRebind.registered(evidence.registrationHash())

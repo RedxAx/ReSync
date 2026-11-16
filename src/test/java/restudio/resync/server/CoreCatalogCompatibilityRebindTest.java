@@ -9,13 +9,22 @@ import restudio.resync.flow.function.FunctionSignature;
 import restudio.resync.flow.function.FunctionSourceDocument;
 import restudio.resync.flow.graph.FunctionBinding;
 import restudio.resync.flow.graph.FunctionParameter;
+import restudio.resync.flow.graph.GraphConnection;
 import restudio.resync.flow.graph.GraphDocument;
+import restudio.resync.flow.graph.GraphEndpoint;
+import restudio.resync.flow.graph.GraphNode;
 import restudio.resync.flow.graph.OpaqueData;
+import restudio.resync.flow.graph.PinValue;
+import restudio.resync.flow.graph.StringTemplatePins;
 import restudio.resync.flow.identity.CatalogBinding;
+import restudio.resync.flow.identity.ConnectionId;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.FunctionParameterId;
+import restudio.resync.flow.identity.NodeId;
+import restudio.resync.flow.identity.NodeInstanceId;
 import restudio.resync.flow.identity.OwnerId;
+import restudio.resync.flow.identity.PinId;
 import restudio.resync.flow.identity.ResourceTypeId;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
@@ -161,6 +170,42 @@ class CoreCatalogCompatibilityRebindTest {
 
         assertThrows(IllegalArgumentException.class, () -> CoreCatalogCompatibilityRebind.project(source, TARGET,
             REBIND_MUTATION, Map.of(child, 6L)));
+    }
+
+    @Test
+    void upgradesScoreboardObjectiveHandleWithTheSameNodeAndConnection() {
+        ServerResourceLocator resource = resource("flow", "scoreboard");
+        PinId objective = PinId.of("objective_id");
+        NodeInstanceId scoreboardId = NodeInstanceId.random();
+        NodeInstanceId startId = NodeInstanceId.random();
+        OwnerId owner = OwnerId.of("restudio.resync");
+        GraphNode start = new GraphNode(startId, ContractRef.of(owner, NodeId.of("function_start")), 2, Map.of());
+        GraphConnection flow = new GraphConnection(ConnectionId.random(), new GraphEndpoint(startId, PinId.of("flow")),
+            new GraphEndpoint(scoreboardId, PinId.of("flow")));
+        var scoreboard = ContractRef.of(owner, NodeId.of("scoreboard_add_score"));
+        TypeExpr oldType = TypeExpr.resource(TypeReference.of("restudio.resync", "scoreboard"));
+        var sources = List.of(SERVER, ServerId.deterministic("foreign-scoreboard"));
+        String registration = CoreCatalogCompatibilityRebind.STRING_HANDLE_REGISTRATION;
+        for (ServerId server : sources) {
+            ServerResourceLocator locator = new ServerResourceLocator(server, ContractRef.of(owner, ResourceTypeId.of("scoreboard")), "points");
+            GraphNode node = new GraphNode(scoreboardId, scoreboard, 2,
+                Map.of(objective, new PinValue(objective, TypedValue.locator(oldType, locator))));
+            GraphDocument graph = new GraphDocument(new CatalogVersion(1, 0), resource, 1L, SOURCE, Set.of(),
+                List.of(start, node), List.of(flow), List.of(), List.of(), OpaqueData.empty());
+            var source = decoded(graph, "flow", SOURCE_MUTATION);
+            UUID mutationId = CoreCatalogCompatibilityRebind.mutationId(resource, source, TARGET, Map.of(), registration);
+            if (!SERVER.equals(server)) {
+                assertThrows(IllegalArgumentException.class, () ->
+                    CoreCatalogCompatibilityRebind.project(source, TARGET, mutationId, Map.of(), registration));
+                continue;
+            }
+            GraphDocument projected = CoreCatalogCompatibilityRebind.project(source, TARGET, mutationId, Map.of(), registration).graphDocument();
+            GraphNode updated = projected.nodes().stream().filter(value -> scoreboardId.equals(value.instanceId())).findFirst().orElseThrow();
+            assertEquals(3, updated.definitionVersion());
+            assertEquals(TypedValue.value(StringTemplatePins.STRING, "points"), updated.values().get(objective).value());
+            assertEquals(List.of(flow), projected.connections());
+            assertNotEquals(CoreCatalogCompatibilityRebind.mutationId(resource, source, TARGET), mutationId);
+        }
     }
 
     private static CoreGraphStorageBoundary.Decoded decoded(GraphDocument graph, String type, UUID mutationId) {

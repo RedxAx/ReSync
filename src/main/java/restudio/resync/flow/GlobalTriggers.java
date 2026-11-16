@@ -848,8 +848,17 @@ public class GlobalTriggers implements Listener {
             }
             return;
         }
-        CommandTrigger next = resource.source() == null || !resource.binding().enabled() ? null : new CommandTrigger(resource, authority);
-        if (next != null && execution != null) next.prepare(execution);
+        CommandTrigger candidate = resource.source() == null || !resource.binding().enabled() ? null : new CommandTrigger(resource, authority);
+        if (candidate != null && execution != null) {
+            try {
+                candidate.prepare(execution);
+            } catch (RuntimeException failure) {
+                Log.warn("Rejected typed command graph " + change.id() + ": " + failure.getMessage(), failure);
+                execution.retire("command", change.id());
+                candidate = null;
+            }
+        }
+        CommandTrigger next = candidate;
         synchronized (this) {
             requireCommandUpdate(commands, previous, generation, execution, resource, authority);
             boolean sameBinding = previous == null ? next == null : next != null && previous.binding.equals(next.binding);
@@ -949,10 +958,10 @@ public class GlobalTriggers implements Listener {
             primaryRefresh.accept(() -> {
                 synchronized (this) {
                     FlowStorage.CommandRecovery recovery = storage.hasCoreGraphAuthority() ? storage.commandRecovery() : null;
-                    if (runtimeBindingsActive) refreshBindingsNow();
-                    if (requiredCommand != null) requireCommandInstalled(requiredCommand);
+                    Map<String, CommandTrigger> rejected = runtimeBindingsActive ? refreshBindingsNow() : Map.of();
+                    if (requiredCommand != null) requireCommandInstalled(requiredCommand, rejected.get(requiredCommand));
                     if (recovery != null) {
-                        for (String id : recovery.ids()) requireCommandInstalled(id);
+                        for (String id : recovery.ids()) requireCommandInstalled(id, rejected.get(id));
                         storage.commandRecoveryComplete(recovery);
                     }
                 }
@@ -968,7 +977,7 @@ public class GlobalTriggers implements Listener {
                 "queueWaitMs", queued ? elapsedMillis(started) : 0L)));
     }
 
-    private void requireCommandInstalled(String id) {
+    private void requireCommandInstalled(String id, CommandTrigger rejected) {
         if (!runtimeBindingsActive || !commandIndexReady) throw new IllegalStateException("Committed command runtime is unavailable");
         FlowStorage.CommandResource resource = storage.readCommittedCommand(id);
         CommandTrigger current = commandTriggers.get(id);
@@ -976,6 +985,14 @@ public class GlobalTriggers implements Listener {
         if (resource.source() == null || !resource.binding().enabled()) {
             if (current != null || runtimeCommands.values().stream().anyMatch(command -> command.trigger.flowId.equals(id))) {
                 throw new IllegalStateException("Inactive command registration was not retired");
+            }
+            return;
+        }
+        if (rejected != null && rejected.resource != null
+            && Objects.equals(rejected.resource.stamp(), resource.stamp())
+            && sameCommandAuthority(rejected.authority, currentCommandAuthority())) {
+            if (current != null || runtimeCommands.values().stream().anyMatch(command -> command.trigger.flowId.equals(id))) {
+                throw new IllegalStateException("Rejected command registration was not retired");
             }
             return;
         }
@@ -989,9 +1006,9 @@ public class GlobalTriggers implements Listener {
         }
     }
 
-    private synchronized void refreshBindingsNow() {
+    private synchronized Map<String, CommandTrigger> refreshBindingsNow() {
         if (!runtimeBindingsActive) {
-            return;
+            return Map.of();
         }
         commandGeneration++;
         commandIndexReady = false;
@@ -1000,6 +1017,7 @@ public class GlobalTriggers implements Listener {
         TypedCommandGraphAdapter.Snapshot commandSnapshot = storage.getTypedCommandGraphSnapshot();
         commandSnapshot.rejections().forEach(rejection -> Log.warn("Rejected typed command graph " + rejection.graphId() + ": " + rejection.detail()));
         Map<String, CommandTrigger> nextCommands = new LinkedHashMap<>();
+        Map<String, CommandTrigger> rejected = new LinkedHashMap<>();
         for (TypedCommandGraphAdapter.CommandBinding binding : commandSnapshot.activeBindings()) {
             CompiledTriggerExecution execution = triggerDispatcher.getCompiledExecution();
             CommandTrigger trigger;
@@ -1023,6 +1041,7 @@ public class GlobalTriggers implements Listener {
                 } catch (RuntimeException exception) {
                     Log.warn("Rejected typed command graph " + binding.graphId() + ": " + exception.getMessage(), exception);
                     execution.retire("command", binding.graphId());
+                    rejected.put(binding.graphId(), trigger);
                     continue;
                 }
             }
@@ -1036,7 +1055,7 @@ public class GlobalTriggers implements Listener {
                 TemporaryLifecycleDiagnostics.with(Map.of("operation", "refreshBindings", "activeCount", commandSnapshot.activeBindings().size(),
                     "rejectionCount", commandSnapshot.rejections().size(), "runtimeCount", runtimeCommands.size(),
                     "outcome", "noTriggerRegistry")));
-            return;
+            return Map.copyOf(rejected);
         }
 
         for (TriggerBinding binding : triggerRegistry.getBindings(TriggerType.EVENT)) {
@@ -1060,6 +1079,7 @@ public class GlobalTriggers implements Listener {
                 "rejectionCount", commandSnapshot.rejections().size(), "runtimeCount", runtimeCommands.size(),
                 "eventCount", triggerRegistry.getBindings(TriggerType.EVENT).size(),
                 "systemCount", triggerRegistry.getBindings(TriggerType.SYSTEM).size(), "outcome", "complete")));
+        return Map.copyOf(rejected);
     }
 
     private static long elapsedMillis(long started) {

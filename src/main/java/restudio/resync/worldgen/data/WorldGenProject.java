@@ -3,11 +3,13 @@ package restudio.resync.worldgen.data;
 import com.google.gson.JsonObject;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 public class WorldGenProject {
-    public static final int CURRENT_VERSION = 2;
+    public static final int CURRENT_VERSION = 3;
     private String id;
     private int version;
     private WorldGenGraph terrainGraph;
@@ -17,6 +19,7 @@ public class WorldGenProject {
     private WorldGenGraph featureGraph;
     private WorldGenGraph structureGraph;
     private WorldGenGraph spawnGraph;
+    private Map<String, WorldGenGraph> fields;
     private WorldGenProjectSettings settings;
     private List<WorldGenBiomeProfile> biomeProfiles;
     private transient JsonObject opaquePayload;
@@ -31,6 +34,7 @@ public class WorldGenProject {
         this.featureGraph = new WorldGenGraph();
         this.structureGraph = new WorldGenGraph();
         this.spawnGraph = new WorldGenGraph();
+        this.fields = new LinkedHashMap<>();
         this.settings = new WorldGenProjectSettings();
         this.biomeProfiles = new ArrayList<>();
     }
@@ -43,6 +47,7 @@ public class WorldGenProject {
         if (featureGraph != null) featureGraph.rebuildIndices();
         if (structureGraph != null) structureGraph.rebuildIndices();
         if (spawnGraph != null) spawnGraph.rebuildIndices();
+        if (fields != null) fields.values().forEach(graph -> { if (graph != null) graph.rebuildIndices(); });
     }
 
     public WorldGenGraph graph(WorldGenStage stage) {
@@ -75,6 +80,8 @@ public class WorldGenProject {
     public void setStructureGraph(WorldGenGraph structureGraph) { this.structureGraph = structureGraph; }
     public WorldGenGraph getSpawnGraph() { return spawnGraph; }
     public void setSpawnGraph(WorldGenGraph spawnGraph) { this.spawnGraph = spawnGraph; }
+    public Map<String, WorldGenGraph> getFields() { return fields; }
+    public void setFields(Map<String, WorldGenGraph> fields) { this.fields = fields != null ? fields : new LinkedHashMap<>(); }
     public WorldGenProjectSettings getSettings() { return settings; }
     public void setSettings(WorldGenProjectSettings settings) { this.settings = settings; }
     public List<WorldGenBiomeProfile> getBiomeProfiles() { return biomeProfiles; }

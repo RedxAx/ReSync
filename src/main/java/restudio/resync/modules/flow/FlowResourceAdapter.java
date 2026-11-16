@@ -9,6 +9,7 @@ import restudio.resync.resources.ReSyncManagedResource;
 import restudio.resync.server.AggregateResourceCreateStorage;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -161,6 +162,10 @@ public interface FlowResourceAdapter<T> {
         return false;
     }
 
+    default String projectedSavePayload(String previous, String requested) {
+        return null;
+    }
+
     default FlowResourceMutationStamp recoverProjectMetadataLineage(UUID sourceMutationId, String sourceType,
                                                                      String sourceId, long sourceRevision,
                                                                      String sourceHash, long previousMetadataRevision,
@@ -180,6 +185,18 @@ public interface FlowResourceAdapter<T> {
 
     default void validateAuthoring(T value) {
         validate(value);
+    }
+
+    record AuthoringValidation(boolean valid, String message, Map<String, Object> details) {
+        public AuthoringValidation {
+            message = message == null ? "" : message;
+            details = details == null ? Map.of() : Map.copyOf(details);
+        }
+    }
+
+    default AuthoringValidation inspectAuthoring(T value) {
+        validateAuthoring(value);
+        return new AuthoringValidation(true, "", Map.of());
     }
 
     default Set<String> supportedOperations() {

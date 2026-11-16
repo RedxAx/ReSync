@@ -4,6 +4,7 @@ import restudio.flow.data.FlowDataType;
 import restudio.resync.flow.identity.PinId;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -18,6 +19,7 @@ public class WorldGenNodeDefinition {
     private final int priority;
     private final String description;
     private final boolean hidden;
+    private final Map<String, Object> metadata;
 
     private WorldGenNodeDefinition(Builder builder) {
         this.id = builder.id;
@@ -29,6 +31,7 @@ public class WorldGenNodeDefinition {
         this.priority = builder.priority;
         this.description = builder.description;
         this.hidden = builder.hidden;
+        this.metadata = Map.copyOf(builder.metadata);
     }
 
     public String getId() {
@@ -61,6 +64,10 @@ public class WorldGenNodeDefinition {
 
     public String getDescription() {
         return description;
+    }
+
+    public Map<String, Object> getMetadata() {
+        return metadata;
     }
 
     public boolean isHidden() {
@@ -97,6 +104,7 @@ public class WorldGenNodeDefinition {
         private int priority = 2000;
         private String description = "";
         private boolean hidden;
+        private final Map<String, Object> metadata = new LinkedHashMap<>();
 
         private Builder(String id, String displayName) {
             this.id = id;
@@ -167,6 +175,36 @@ public class WorldGenNodeDefinition {
                 || outputs.stream().anyMatch(pin -> pin.id().equals(id));
         }
 
+        String id() {
+            return id;
+        }
+
+        public Builder metadata(String name, Object value) {
+            metadata.put(name, value);
+            return this;
+        }
+
+        public Builder inputInfo(String name, String description, Map<String, Object> constraints) {
+            describePin(inputs, name, description, constraints);
+            return this;
+        }
+
+        public Builder outputInfo(String name, String description, Map<String, Object> constraints) {
+            describePin(outputs, name, description, constraints);
+            return this;
+        }
+
+        private void describePin(List<PinDefinition> pins, String name, String description, Map<String, Object> constraints) {
+            for (int index = 0; index < pins.size(); index++) {
+                PinDefinition pin = pins.get(index);
+                if (pin.name().equals(name)) {
+                    pins.set(index, new PinDefinition(pin.id(), pin.name(), pin.dataType(), pin.direction(), pin.defaultValue(),
+                        pin.widgetType(), constraints, description, pin.visibleWhen(), pin.options()));
+                    return;
+                }
+            }
+        }
+
         public Builder color(int color) {
             this.color = color;
             return this;
@@ -194,6 +232,7 @@ public class WorldGenNodeDefinition {
             if (description == null || description.isBlank()) {
                 description = inferDescription(id);
             }
+            WorldGenExtendedNodes.describe(this);
             return new WorldGenNodeDefinition(this);
         }
 
@@ -250,6 +289,8 @@ public class WorldGenNodeDefinition {
         public PinDefinition {
             id = Objects.requireNonNull(id, "Pin ID is required");
             name = name != null && !name.isBlank() ? name : id.value();
+            constraints = constraints == null ? Map.of() : Map.copyOf(constraints);
+            options = options == null ? List.of() : List.copyOf(options);
         }
 
         public PinId pinId() {

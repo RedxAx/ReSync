@@ -37,20 +37,34 @@ public class NodeGraphChunkGenerator extends ChunkGenerator {
         int minHeight = worldInfo.getMinHeight();
         int maxHeight = worldInfo.getMaxHeight();
         long seed = worldInfo.getSeed();
+        boolean[] solid = pipeline.hasDensityOutput() ? new boolean[maxHeight - minHeight] : null;
+        boolean caves = pipeline.hasCaveOutput();
+        boolean surfaceRules = pipeline.hasSurfaceRules();
         for (int localX = 0; localX < 16; localX++) {
             for (int localZ = 0; localZ < 16; localZ++) {
                 int worldX = chunkX * 16 + localX;
                 int worldZ = chunkZ * 16 + localZ;
-                if (pipeline.hasDensityOutput()) {
-                    generateDensityColumn(worldInfo, pipeline, seed, chunkData, localX, localZ, worldX, worldZ, minHeight, maxHeight);
+                TerrainPipeline.Column column = pipeline.column(worldX, worldZ, seed, worldInfo);
+                if (solid != null) {
+                    generateDensityColumn(pipeline, column, chunkData, localX, localZ, minHeight, maxHeight, solid, caves, surfaceRules);
                 } else {
-                    int height = Math.max(minHeight, Math.min(maxHeight - 1, Math.round(pipeline.getHeight(worldX, worldZ, seed, worldInfo))));
-                    for (int y = minHeight; y <= height; y++) {
-                        Material material = y == height ? pipeline.getBlock(worldX, y, worldZ, seed, height, worldInfo) : pipeline.getDefaultBlock();
-                        if (y < height - 3 && pipeline.getCaveDensity(worldX, y, worldZ, seed, worldInfo) < -0.38f) {
-                            material = Material.AIR;
+                    int height = Math.clamp(Math.round(column.height()), minHeight, maxHeight - 1);
+                    column.knownSurface(height);
+                    if (!caves && !surfaceRules) {
+                        if (minHeight < height) {
+                            chunkData.setRegion(localX, minHeight, localZ, localX + 1, height, localZ + 1, pipeline.getDefaultBlock());
                         }
-                        chunkData.setBlock(localX, y, localZ, material);
+                        chunkData.setBlock(localX, height, localZ, pipeline.defaultMaterial(height, height));
+                    } else {
+                        for (int y = minHeight; y <= height; y++) {
+                            if (caves && y < height - 3 && column.caveDensity(y) < -0.38f) {
+                                chunkData.setBlock(localX, y, localZ, Material.AIR);
+                            } else if (surfaceRules) {
+                                chunkData.setBlock(localX, y, localZ, column.blockData(y, height));
+                            } else {
+                                chunkData.setBlock(localX, y, localZ, pipeline.defaultMaterial(y, height));
+                            }
+                        }
                     }
                     fillSea(pipeline, chunkData, localX, localZ, height + 1, minHeight, maxHeight);
                 }
@@ -58,21 +72,25 @@ public class NodeGraphChunkGenerator extends ChunkGenerator {
         }
     }
 
-    private void generateDensityColumn(WorldInfo worldInfo, TerrainPipeline pipeline, long seed, ChunkData chunkData, int localX, int localZ, int worldX, int worldZ, int minHeight, int maxHeight) {
-        boolean[] solid = new boolean[maxHeight - minHeight];
+    private void generateDensityColumn(TerrainPipeline pipeline, TerrainPipeline.Column column, ChunkData chunkData, int localX, int localZ,
+                                       int minHeight, int maxHeight, boolean[] solid, boolean caves, boolean surfaceRules) {
         int surface = minHeight - 1;
         for (int y = minHeight; y < maxHeight; y++) {
-            float density = pipeline.getDensity(worldX, y, worldZ, seed, worldInfo);
-            boolean isSolid = density > 0f && pipeline.getCaveDensity(worldX, y, worldZ, seed, worldInfo) >= -0.38f;
+            float density = column.density(y);
+            boolean isSolid = density > 0f && (!caves || column.caveDensity(y) >= -0.38f);
             solid[y - minHeight] = isSolid;
             if (isSolid) {
                 surface = y;
             }
         }
+        column.knownSurface(surface);
         for (int y = minHeight; y < maxHeight; y++) {
             if (solid[y - minHeight]) {
-                Material material = y >= surface - 4 ? pipeline.getBlock(worldX, y, worldZ, seed, surface, worldInfo) : pipeline.getDefaultBlock();
-                chunkData.setBlock(localX, y, localZ, material);
+                if (surfaceRules) {
+                    chunkData.setBlock(localX, y, localZ, column.blockData(y, surface));
+                } else {
+                    chunkData.setBlock(localX, y, localZ, pipeline.defaultMaterial(y, surface));
+                }
             } else if (y <= pipeline.getSeaLevel() && y >= surface) {
                 chunkData.setBlock(localX, y, localZ, pipeline.getDefaultFluid());
             }
@@ -81,8 +99,9 @@ public class NodeGraphChunkGenerator extends ChunkGenerator {
 
     private void fillSea(TerrainPipeline pipeline, ChunkData chunkData, int localX, int localZ, int startY, int minHeight, int maxHeight) {
         int seaLevel = Math.min(pipeline.getSeaLevel(), maxHeight - 1);
-        for (int y = Math.max(startY, minHeight); y <= seaLevel; y++) {
-            chunkData.setBlock(localX, y, localZ, pipeline.getDefaultFluid());
+        int bottom = Math.max(startY, minHeight);
+        if (bottom <= seaLevel) {
+            chunkData.setRegion(localX, bottom, localZ, localX + 1, seaLevel + 1, localZ + 1, pipeline.getDefaultFluid());
         }
     }
 
@@ -100,16 +119,7 @@ public class NodeGraphChunkGenerator extends ChunkGenerator {
     }
 
     private int terrainSurface(TerrainPipeline pipeline, WorldInfo worldInfo, int x, int z, int minHeight, int maxHeight) {
-        long seed = worldInfo.getSeed();
-        if (!pipeline.hasDensityOutput()) {
-            return Math.clamp(Math.round(pipeline.getHeight(x, z, seed, worldInfo)), minHeight, maxHeight - 1);
-        }
-        for (int y = maxHeight - 1; y >= minHeight; y--) {
-            if (pipeline.getDensity(x, y, z, seed, worldInfo) > 0f && pipeline.getCaveDensity(x, y, z, seed, worldInfo) >= -0.38f) {
-                return y;
-            }
-        }
-        return minHeight;
+        return Math.max(minHeight, pipeline.column(x, z, worldInfo.getSeed(), worldInfo).surfaceHeight());
     }
 
     @Override
@@ -123,10 +133,11 @@ public class NodeGraphChunkGenerator extends ChunkGenerator {
             for (int localZ = 0; localZ < 16; localZ++) {
                 int worldX = chunkX * 16 + localX;
                 int worldZ = chunkZ * 16 + localZ;
-                int height = Math.round(pipeline.getHeight(worldX, worldZ, seed, worldInfo));
-                Material material = pipeline.getBlock(worldX, height, worldZ, seed, height, worldInfo);
+                TerrainPipeline.Column column = pipeline.column(worldX, worldZ, seed, worldInfo);
+                int height = Math.round(column.height());
                 if (height >= worldInfo.getMinHeight() && height < worldInfo.getMaxHeight()) {
-                    chunkData.setBlock(localX, height, localZ, material);
+                    column.knownSurface(height);
+                    chunkData.setBlock(localX, height, localZ, column.blockData(height, height));
                 }
             }
         }
@@ -196,7 +207,7 @@ public class NodeGraphChunkGenerator extends ChunkGenerator {
 
     @Override
     public List<BlockPopulator> getDefaultPopulators(World world) {
-        return List.of(new StructurePopulator(pipelineHolder));
+        return List.of(new FeaturePopulator(pipelineHolder), new StructurePopulator(pipelineHolder));
     }
 
 }

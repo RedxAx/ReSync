@@ -52,18 +52,15 @@ import restudio.resync.network.paper.PaperPlayerDataMutationAdmission;
 import restudio.resync.player.PlayerTrackingService;
 import restudio.resync.storage.AsyncStorageExecutor;
 import restudio.resync.worldgen.WorldGenProjectStorage;
+import restudio.resync.worldgen.WorldGenProjectStorage.RuntimeProject;
 import restudio.resync.worldgen.WorldGenGeneratedOutputController;
 import restudio.resync.worldgen.contract.WorldGenGenerationMode;
-import restudio.resync.worldgen.data.WorldGenProject;
-import restudio.resync.worldgen.datapack.WorldGenBuildRecipe;
 import restudio.resync.worldgen.datapack.WorldGenDatapackBuild;
 import restudio.resync.worldgen.datapack.WorldGenDatapackCompiler;
 import restudio.resync.worldgen.datapack.WorldGenDatapackInstaller;
 import restudio.resync.worldgen.datapack.WorldGenInstalledDatapackCapability;
 import restudio.resync.worldgen.generator.NodeGraphBiomeProvider;
 import restudio.resync.worldgen.generator.NodeGraphChunkGenerator;
-import restudio.resync.worldgen.pipeline.PipelineCompiler;
-import restudio.resync.worldgen.pipeline.TerrainPipeline;
 import restudio.resync.worldgen.pipeline.TerrainPipelineHolder;
 import restudio.resync.worldgen.runtime.WorldGenRuntimeRegistry;
 
@@ -132,7 +129,7 @@ public class WorldManagementManager implements WorldManagementService, Listener,
         }
         this.worldGenProjectStorage = worldGenProjectStorage;
         this.generatedOutput = Objects.requireNonNull(generatedOutput, "generatedOutput");
-        this.worldGenDatapackCompiler = new WorldGenDatapackCompiler(plugin);
+        this.worldGenDatapackCompiler = new WorldGenDatapackCompiler(plugin, worldGenProjectStorage.legacyCompatibilityEnabled());
         this.worldGenDatapackInstaller = Objects.requireNonNull(worldGenDatapackInstaller, "worldGenDatapackInstaller");
         this.mapService = new DefaultWorldMapService();
         replaceMetadata(storage.loadState());
@@ -1112,8 +1109,9 @@ public class WorldManagementManager implements WorldManagementService, Listener,
         TerrainPipelineHolder worldGenPipeline;
         WorldGenGeneratedOutputController.Handoff generatedHandoff = null;
         try {
-            worldGenPipeline = createWorldGenPipeline(generator, generatorConfig);
-            PreparedWorldGenDatapack prepared = compileWorldGenDatapack(generator, generatorConfig, normalizedName);
+            RuntimeProject runtime = "worldgen_project".equalsIgnoreCase(generator) ? worldGenProjectStorage.prepareRuntime(generatorConfig) : null;
+            worldGenPipeline = runtime == null || runtime.pipeline() == null ? null : new TerrainPipelineHolder(runtime.pipeline());
+            PreparedWorldGenDatapack prepared = runtime == null ? null : compileWorldGenDatapack(runtime, normalizedName);
             worldGenDatapack = prepared == null ? null : prepared.build();
             generatedHandoff = prepared == null ? null : prepared.handoff();
             if (generatedHandoff != null) {
@@ -2553,33 +2551,16 @@ public class WorldManagementManager implements WorldManagementService, Listener,
     }
 
     private TerrainPipelineHolder createWorldGenPipeline(String generator, String generatorConfig) {
-        if (!"worldgen_project".equalsIgnoreCase(generator) && !"WORLDGEN_PROJECT".equalsIgnoreCase(generator)) {
-            return null;
-        }
-        WorldGenProject project = worldGenProjectStorage.getProject(generatorConfig);
-        if (project == null) {
-            throw new IllegalArgumentException("WorldGen Project Missing");
-        }
-        if (WorldGenGenerationMode.resolve(project.getSettings().getGenerationMode()) == WorldGenGenerationMode.VANILLA) {
-            return null;
-        }
-        TerrainPipeline pipeline = PipelineCompiler.compileProject(project);
-        return new TerrainPipelineHolder(pipeline);
+        if (!"worldgen_project".equalsIgnoreCase(generator)) return null;
+        RuntimeProject runtime = worldGenProjectStorage.prepareRuntime(generatorConfig);
+        return runtime.pipeline() == null ? null : new TerrainPipelineHolder(runtime.pipeline());
     }
 
-    private PreparedWorldGenDatapack compileWorldGenDatapack(String generator, String generatorConfig, String worldName) {
-        if (!"worldgen_project".equalsIgnoreCase(generator) && !"WORLDGEN_PROJECT".equalsIgnoreCase(generator)) {
-            return null;
-        }
-        WorldGenProject project = worldGenProjectStorage.getProject(generatorConfig);
-        if (project == null) {
-            throw new IllegalArgumentException("WorldGen Project Missing");
-        }
-        WorldGenBuildRecipe recipe = WorldGenBuildRecipe.capture(project);
+    private PreparedWorldGenDatapack compileWorldGenDatapack(RuntimeProject runtime, String worldName) {
         WorldGenGeneratedOutputController.Handoff handoff = generatedOutput.acquireHandoff("world-management-worldgen-compile");
         try {
             WorldGenGeneratedOutputController.TransactionResult<WorldGenDatapackBuild> transaction = handoff.transact(
-                stage -> worldGenDatapackCompiler.compile(project, stage, recipe));
+                stage -> worldGenDatapackCompiler.compileForWorld(runtime, stage));
             WorldGenDatapackBuild build = transaction.value();
             build.setFolder(transaction.activePath(build.getFolder()));
             handoff.throwIfCancellationRequested();

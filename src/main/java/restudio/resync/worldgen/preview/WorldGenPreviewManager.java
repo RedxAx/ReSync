@@ -1,6 +1,8 @@
 package restudio.resync.worldgen.preview;
 
 import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
+import org.bukkit.HeightMap;
 import org.bukkit.Location;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
@@ -32,11 +34,15 @@ import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -47,15 +53,18 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 public class WorldGenPreviewManager {
     private final Plugin plugin;
+    private final Object previewOwnership = new Object();
     private final Map<PreviewKey, PreviewWorld> activePreviews = new ConcurrentHashMap<>();
     private final Map<PreviewKey, PreviewRequest> activeRequests = new ConcurrentHashMap<>();
     private final Map<String, OwnedPreview> ownedPreviews = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<Void>> previewCleanups = new ConcurrentHashMap<>();
+    private final Map<ChunkKey, ChunkTicket> chunkTickets = new HashMap<>();
     private final AtomicLong previewRevision = new AtomicLong();
     private final WorldGenDatapackCompiler datapackCompiler;
     private final WorldGenInstalledDatapackCapability datapackInstaller;
@@ -114,6 +123,8 @@ public class WorldGenPreviewManager {
                               Runnable onPhysicalComplete, Consumer<Throwable> onPhysicalError,
                               Consumer<PreviewTermination> onLogicalTermination) {
         try {
+            if (project == null || project.getSettings() == null) throw new IllegalArgumentException("WorldGen settings are required");
+            project.getSettings().validate();
             WorldGenGenerationMode generationMode = WorldGenGenerationMode.resolve(project.getSettings().getGenerationMode());
             TerrainPipeline pipeline = generationMode == WorldGenGenerationMode.HYBRID ? PipelineCompiler.compileProject(project, legacyCompatibility) : null;
             createPreview(previewId, playerUuid, project, pipeline, environment, seed, onSuccess, onError,
@@ -142,11 +153,15 @@ public class WorldGenPreviewManager {
                                Consumer<PreviewTermination> onLogicalTermination) {
         PreviewKey previewKey = requirePreviewKey(previewId);
         long revision = previewRevision.incrementAndGet();
-        PreviewWorld previous = activePreviews.get(previewKey);
+        PreviewWorld previous;
         String worldName = physicalWorldName(previewKey, revision);
         PreviewRequest request = new PreviewRequest(previewKey, revision, worldName,
             onPhysicalComplete, onPhysicalError, onLogicalTermination);
-        PreviewRequest replacedRequest = activeRequests.put(previewKey, request);
+        PreviewRequest replacedRequest;
+        synchronized (previewOwnership) {
+            previous = activePreviews.get(previewKey);
+            replacedRequest = activeRequests.put(previewKey, request);
+        }
         if (replacedRequest != null) {
             replacedRequest.cancel(PreviewTermination.REPLACED);
         }
@@ -159,50 +174,15 @@ public class WorldGenPreviewManager {
                 if (!request.markStarted()) {
                     return;
                 }
-                PreviewWorld previewWorld = null;
-                PreviewWorld replaced = null;
-                boolean activated = false;
-                CompletableFuture<Void> replacedCleanup = CompletableFuture.completedFuture(null);
                 try {
                     request.throwIfCancellationRequested();
-                    Map<String, Location> previousLocations = capturePreviewPlayerLocations(previous);
-                    previewWorld = createWorldSync(previewKey, playerUuid, pipeline, datapackBuild, worldName, environment, seed,
-                        previousLocations, handoff);
-                    if (request.isCancellationRequested() || activeRequests.get(previewKey) != request) {
-                        finishCancelled(request, deletePreviewWorld(previewWorld.worldName()));
-                        return;
-                    }
-                    replaced = activePreviews.put(previewKey, previewWorld);
-                    activated = true;
-                    if (replaced != null && !replaced.worldName().equals(previewWorld.worldName())) {
-                        replacedCleanup = deletePreviewWorld(replaced.worldName());
-                    }
-                    if (request.isCancellationRequested() || activeRequests.get(previewKey) != request) {
-                        CompletableFuture<Void> cleanup = combine(deleteActivePreview(previewKey, previewWorld), replacedCleanup);
-                        finishCancelled(request, cleanup);
-                        return;
-                    }
-                    if (onSuccess != null) {
-                        onSuccess.accept(previewWorld);
-                    }
-                    finishPhysical(request, replacedCleanup, null);
-                } catch (Throwable throwable) {
-                    boolean cancelled = request.isCancellationRequested() || throwable instanceof CancellationException;
-                    if (cancelled) {
-                        request.markCancellation(PreviewTermination.CANCELLED);
-                    }
-                    CompletableFuture<Void> cleanup = previewWorld == null
-                        ? deletePreviewWorld(worldName)
-                        : activated ? deleteActivePreview(previewKey, previewWorld) : deletePreviewWorld(previewWorld.worldName());
-                    if (activated) {
-                        cleanup = combine(cleanup, replacedCleanup);
-                    }
-                    if (cancelled) {
-                        finishCancelled(request, cleanup);
-                    } else {
-                        notifyError(onError, throwable);
-                        finishPhysical(request, cleanup, throwable);
-                    }
+                    PreviewWorld previewWorld = createWorldSync(previewKey, playerUuid, pipeline, datapackBuild, worldName, environment, seed, handoff);
+                    List<PlayerMove> moves = previewMoves(previewWorld.world(), previous, resolvePreviewPlayer(playerUuid));
+                    prepareChunks(moves.stream().map(PlayerMove::target).toList(), () ->
+                        !request.isCancellationRequested() && activeRequests.get(previewKey) == request).whenComplete((ready, failure) ->
+                        finishPreview(request, previewWorld, moves, ready, failure, onSuccess, onError));
+                } catch (Throwable failure) {
+                    failPreview(request, null, CompletableFuture.completedFuture(null), failure, onError);
                 }
             });
             request.setScheduled(task);
@@ -217,6 +197,60 @@ public class WorldGenPreviewManager {
                 notifyError(onError, throwable);
                 finishPhysical(request, deletePreviewWorld(worldName), throwable);
             }
+        }
+    }
+
+    private void finishPreview(PreviewRequest request, PreviewWorld preview, List<PlayerMove> moves, ReadyChunks ready,
+                               Throwable failure, Consumer<PreviewWorld> onSuccess, Consumer<Throwable> onError) {
+        CompletableFuture<Void> replacedCleanup = CompletableFuture.completedFuture(null);
+        try (ready) {
+            if (failure != null) {
+                throw new CompletionException(unwrap(failure));
+            }
+            requireCurrent(request, preview.world());
+            for (PlayerMove move : moves) {
+                requireCurrent(request, preview.world());
+                teleportPlayer(move, "worldgen-preview-restore");
+            }
+            PreviewWorld replaced;
+            synchronized (previewOwnership) {
+                requireCurrent(request, preview.world());
+                replaced = activePreviews.put(request.previewId(), preview);
+                request.activated.set(true);
+            }
+            if (replaced != null && !replaced.worldName().equals(preview.worldName())) {
+                replacedCleanup = deletePreviewWorld(replaced.worldName());
+            }
+            requireCurrent(request, preview.world());
+            if (onSuccess != null) {
+                onSuccess.accept(preview);
+            }
+        } catch (Throwable throwable) {
+            failPreview(request, preview, replacedCleanup, throwable, onError);
+            return;
+        }
+        finishPhysical(request, replacedCleanup, null);
+    }
+
+    private void requireCurrent(PreviewRequest request, World world) {
+        request.throwIfCancellationRequested();
+        if (activeRequests.get(request.previewId()) != request || Bukkit.getWorld(world.getUID()) != world) {
+            throw new CancellationException("WorldGen Preview Request Was Replaced");
+        }
+    }
+
+    private void failPreview(PreviewRequest request, PreviewWorld preview, CompletionStage<Void> replacedCleanup,
+                             Throwable failure, Consumer<Throwable> onError) {
+        failure = unwrap(failure);
+        boolean cancelled = request.isCancellationRequested() || failure instanceof CancellationException;
+        CompletableFuture<Void> cleanup = request.retainsActivatedPreview() ? CompletableFuture.completedFuture(null)
+            : preview == null ? deletePreviewWorld(request.worldName()) : deleteActivePreview(request.previewId(), preview);
+        cleanup = combine(cleanup, replacedCleanup);
+        if (cancelled) {
+            finishCancelled(request, cleanup);
+        } else {
+            notifyError(onError, unwrap(failure));
+            finishPhysical(request, cleanup, unwrap(failure));
         }
     }
 
@@ -248,10 +282,16 @@ public class WorldGenPreviewManager {
 
     public void stopPreview(String previewId, Runnable onComplete, Consumer<Throwable> onError) {
         PreviewKey previewKey = requirePreviewKey(previewId);
-        PreviewRequest request = activeRequests.get(previewKey);
+        PreviewRequest request;
+        synchronized (previewOwnership) {
+            request = activeRequests.get(previewKey);
+            if (request != null) {
+                request.stopRequested.set(true);
+            }
+        }
         if (request != null) {
             request.deferPhysicalNotification();
-            request.cancel(PreviewTermination.CANCELLED);
+            request.stop();
         }
         PreviewWorld current = activePreviews.get(previewKey);
         List<OwnedPreview> owned = ownedPreviews.values().stream()
@@ -270,7 +310,7 @@ public class WorldGenPreviewManager {
             targets.putIfAbsent(current.worldName(), new OwnedPreview(previewKey, current));
         }
         for (OwnedPreview entry : targets.values()) {
-            if (request == null || !request.worldName().equals(entry.preview().worldName())) {
+            if (request == null || request.physicalComplete.get() || !request.worldName().equals(entry.preview().worldName())) {
                 cleanup = combine(cleanup, deleteActivePreview(entry.key(), entry.preview()));
             }
         }
@@ -360,15 +400,18 @@ public class WorldGenPreviewManager {
     }
 
     public CompletableFuture<Void> stopAllPreviewsAsync() {
-        List<PreviewRequest> requests = new ArrayList<>(activeRequests.values());
-        activeRequests.clear();
+        List<PreviewRequest> requests;
+        synchronized (previewOwnership) {
+            requests = new ArrayList<>(activeRequests.values());
+            activeRequests.clear();
+        }
         Map<String, OwnedPreview> previewsByWorld = new LinkedHashMap<>();
         ownedPreviews.forEach((worldName, entry) -> previewsByWorld.put(worldName, entry));
         activePreviews.forEach((key, preview) -> previewsByWorld.putIfAbsent(preview.worldName(), new OwnedPreview(key, preview)));
         List<OwnedPreview> previews = new ArrayList<>(previewsByWorld.values());
         requests.forEach(PreviewRequest::deferPhysicalNotification);
-        requests.forEach(request -> request.cancel(PreviewTermination.CANCELLED));
-        List<String> requestWorlds = requests.stream().map(PreviewRequest::worldName).toList();
+        requests.forEach(PreviewRequest::stop);
+        List<String> requestWorlds = requests.stream().filter(request -> !request.physicalComplete.get()).map(PreviewRequest::worldName).toList();
         CompletableFuture<Void> cleanup = requests.stream().map(PreviewRequest::physicalCompletion)
             .reduce(CompletableFuture.completedFuture(null), this::combine);
         for (OwnedPreview entry : previews) {
@@ -393,13 +436,16 @@ public class WorldGenPreviewManager {
 
     private PreviewWorld createWorldSync(PreviewKey previewKey, String playerUuid, TerrainPipeline pipeline, WorldGenDatapackBuild datapackBuild,
                                          String worldName, World.Environment environment, long seed,
-                                         Map<String, Location> previousLocations,
                                          WorldGenGeneratedOutputController.Handoff handoff) {
         boolean vanilla = datapackBuild != null
             && WorldGenGenerationMode.resolve(datapackBuild.getGenerationMode()) == WorldGenGenerationMode.VANILLA;
         TerrainPipelineHolder pipelineHolder = pipeline == null ? null : new TerrainPipelineHolder(pipeline);
         WorldCreator creator;
+        Path installedFolder = null;
         if (vanilla) {
+            installedFolder = resolveWorldRoot().resolve(worldName).normalize();
+            PreviewWorld pending = new PreviewWorld(worldName, playerUuid, pipelineHolder, null, datapackBuild);
+            ownedPreviews.put(worldName, new OwnedPreview(previewKey, pending, installedFolder, installedFolder));
             WorldGenDatapackInstaller.InstallResult install = handoff == null
                 ? datapackInstaller.installPreview(datapackBuild, worldName)
                 : datapackInstaller.installPreviewWithHandoff(datapackBuild, worldName, handoff.mutationLease());
@@ -413,7 +459,14 @@ public class WorldGenPreviewManager {
             creator = WorldCreator.ofNameAndKey(worldName, dimensionKey);
         } else {
             creator = new WorldCreator(worldName);
-            creator.generator(new NodeGraphChunkGenerator(pipelineHolder));
+            creator.generator(new NodeGraphChunkGenerator(pipelineHolder) {
+                @Override
+                public Location getFixedSpawnLocation(World world, Random random) {
+                    int surface = getBaseHeight(world, random, 0, 0, HeightMap.MOTION_BLOCKING_NO_LEAVES);
+                    int y = Math.clamp(surface + 1, world.getMinHeight() + 1, world.getMaxHeight() - 2);
+                    return new Location(world, 0.5, y, 0.5);
+                }
+            });
             creator.biomeProvider(new NodeGraphBiomeProvider(pipelineHolder));
             creator.environment(environment);
         }
@@ -422,18 +475,16 @@ public class WorldGenPreviewManager {
         creator.generateStructures(vanilla || (pipeline != null && pipeline.hasAnyVanillaStructuresEnabled()));
         World world = creator.createWorld();
         if (world == null) throw new IllegalStateException("Preview World Failed");
+        Player player = resolvePreviewPlayer(playerUuid);
+        PreviewWorld preview = new PreviewWorld(worldName, player != null ? player.getUniqueId().toString() : playerUuid,
+            pipelineHolder, world, datapackBuild);
+        ownedPreviews.put(worldName, new OwnedPreview(previewKey, preview,
+            world.getWorldFolder().toPath().toAbsolutePath().normalize(), installedFolder));
         configurePreviewWorld(world);
         if (pipelineHolder != null) {
             WorldGenRuntimeRegistry.register(world, pipelineHolder);
         }
-        Player player = resolvePreviewPlayer(playerUuid);
-        PreviewWorld preview = new PreviewWorld(worldName, player != null ? player.getUniqueId().toString() : playerUuid,
-            pipelineHolder, world, datapackBuild);
-        ownedPreviews.put(worldName, new OwnedPreview(previewKey, preview));
-        restorePreviewPlayers(world, previousLocations, player);
-        if (player != null && !previousLocations.containsKey(player.getUniqueId().toString())) {
-            teleportPlayer(player, world.getSpawnLocation(), "worldgen-preview-player");
-        }
+        playerDataAdmission.refreshFromBukkit();
         return preview;
     }
 
@@ -472,33 +523,24 @@ public class WorldGenPreviewManager {
         return worldName != null && worldName.startsWith("resync_preview_");
     }
 
-    private Map<String, Location> capturePreviewPlayerLocations(PreviewWorld previous) {
-        Map<String, Location> locations = new ConcurrentHashMap<>();
-        if (previous == null || previous.world() == null) {
-            return locations;
-        }
-        for (Player player : previous.world().getPlayers()) {
-            locations.put(player.getUniqueId().toString(), player.getLocation().clone());
-        }
-        return locations;
-    }
-
-    private void restorePreviewPlayers(World world, Map<String, Location> previousLocations, Player fallbackPlayer) {
-        for (Map.Entry<String, Location> entry : previousLocations.entrySet()) {
-            try {
-                Player player = Bukkit.getPlayer(UUID.fromString(entry.getKey()));
-                if (player == null) {
-                    continue;
-                }
-                Location previousLocation = entry.getValue();
-                Location target = new Location(world, previousLocation.getX(), previousLocation.getY(), previousLocation.getZ(), previousLocation.getYaw(), previousLocation.getPitch());
-                teleportPlayer(player, target, "worldgen-preview-restore");
-            } catch (Exception ignored) {
+    private List<PlayerMove> previewMoves(World world, PreviewWorld previous, Player fallbackPlayer) {
+        List<PlayerMove> moves = new ArrayList<>();
+        Set<UUID> players = new LinkedHashSet<>();
+        if (previous != null && previous.world() != null && Bukkit.getWorld(previous.world().getUID()) == previous.world()) {
+            for (Player player : previous.world().getPlayers()) {
+                Location location = player.getLocation();
+                moves.add(new PlayerMove(player.getUniqueId(), previous.world().getUID(),
+                    new Location(world, location.getX(), location.getY(), location.getZ(), location.getYaw(), location.getPitch())));
+                players.add(player.getUniqueId());
             }
         }
-        if (previousLocations.isEmpty() && fallbackPlayer != null) {
-            teleportPlayer(fallbackPlayer, world.getSpawnLocation(), "worldgen-preview-fallback");
+        if (fallbackPlayer != null && players.add(fallbackPlayer.getUniqueId())) {
+            Location spawn = world.getSpawnLocation();
+            spawn.setX(spawn.getBlockX() + 0.5);
+            spawn.setZ(spawn.getBlockZ() + 0.5);
+            moves.add(new PlayerMove(fallbackPlayer.getUniqueId(), fallbackPlayer.getWorld().getUID(), spawn));
         }
+        return moves;
     }
 
     private Player resolvePreviewPlayer(String playerUuid) {
@@ -517,36 +559,106 @@ public class WorldGenPreviewManager {
         return null;
     }
 
-    private void unloadWorldSync(String worldName) {
-        World world = Bukkit.getWorld(worldName);
-        if (world != null) {
-            World fallbackWorld = findFallbackWorld(worldName);
-            if (fallbackWorld != null) {
-                Location fallbackLocation = fallbackWorld.getSpawnLocation();
-                for (Player player : new ArrayList<>(world.getPlayers())) {
-                    teleportPlayer(player, fallbackLocation, "worldgen-preview-unload");
-                }
-            }
-            if (!Bukkit.unloadWorld(world, true)) {
-                throw new IllegalStateException("WorldGen Preview World Could Not Be Unloaded: " + worldName);
-            }
-            if (Bukkit.getWorld(worldName) != null) {
-                throw new IllegalStateException("WorldGen Preview World Remains Loaded: " + worldName);
+    private CompletableFuture<Void> unloadWorld(String worldName, OwnedPreview owned) {
+        World world = owned == null || owned.preview().world() == null
+            ? Bukkit.getWorld(worldName) : Bukkit.getWorld(owned.preview().world().getUID());
+        if (world == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        List<PlayerMove> moves = new ArrayList<>();
+        World fallbackWorld = findFallbackWorld(world);
+        if (!world.getPlayers().isEmpty() && fallbackWorld == null) {
+            return CompletableFuture.failedFuture(new IllegalStateException("WorldGen Preview Fallback World Is Unavailable"));
+        }
+        if (fallbackWorld != null) {
+            Location fallback = fallbackWorld.getSpawnLocation();
+            fallback.setX(fallback.getBlockX() + 0.5);
+            fallback.setZ(fallback.getBlockZ() + 0.5);
+            for (Player player : world.getPlayers()) {
+                moves.add(new PlayerMove(player.getUniqueId(), world.getUID(), fallback.clone()));
             }
         }
+        return prepareChunks(moves.stream().map(PlayerMove::target).toList(), () -> Bukkit.getWorld(world.getUID()) == world).thenAccept(ready -> {
+            try (ready) {
+                if (Bukkit.getWorld(world.getUID()) != world) {
+                    throw new IllegalStateException("WorldGen Preview World Changed Before Unload: " + worldName);
+                }
+                playerDataAdmission.refreshFromBukkit();
+                for (PlayerMove move : moves) {
+                    teleportPlayer(move, "worldgen-preview-unload");
+                }
+                if (!world.getPlayers().isEmpty() || !Bukkit.unloadWorld(world, true)) {
+                    throw new IllegalStateException("WorldGen Preview World Could Not Be Unloaded: " + worldName);
+                }
+                if (Bukkit.getWorld(world.getUID()) != null) {
+                    throw new IllegalStateException("WorldGen Preview World Remains Loaded: " + worldName);
+                }
+                playerDataAdmission.refreshFromBukkit();
+            }
+        });
     }
 
-    private World findFallbackWorld(String excludedWorldName) {
+    private World findFallbackWorld(World excludedWorld) {
         for (World world : Bukkit.getWorlds()) {
-            if (!world.getName().equals(excludedWorldName) && !isPreviewWorldName(world.getName())) {
+            if (!world.getUID().equals(excludedWorld.getUID()) && !isPreviewWorldName(world.getName())) {
                 return world;
             }
         }
         return null;
     }
 
-    private void teleportPlayer(Player player, Location target, String operation) {
-        playerDataAdmission.mutatePlayer(operation, player, () -> player.teleport(target));
+    private void teleportPlayer(PlayerMove move, String operation) {
+        Player player = Bukkit.getPlayer(move.playerId());
+        if (player == null || !player.isOnline() || !player.getWorld().getUID().equals(move.sourceWorld())) {
+            return;
+        }
+        World target = move.target().getWorld();
+        if (target == null || Bukkit.getWorld(target.getUID()) != target) {
+            throw new IllegalStateException("WorldGen Preview Destination World Is Unavailable");
+        }
+        if (!playerDataAdmission.mutatePlayer(operation, player, () -> player.teleport(move.target()))) {
+            throw new IllegalStateException("WorldGen Preview Player Could Not Be Teleported");
+        }
+    }
+
+    private CompletableFuture<ReadyChunks> prepareChunks(List<Location> locations, BooleanSupplier current) {
+        ReadyChunks ready = new ReadyChunks();
+        Set<ChunkKey> keys = new LinkedHashSet<>();
+        for (Location location : locations) {
+            World world = Objects.requireNonNull(location.getWorld(), "world");
+            ready.worlds.put(world.getUID(), world);
+            int centerX = location.getBlockX() >> 4;
+            int centerZ = location.getBlockZ() >> 4;
+            for (int x = centerX - 1; x <= centerX + 1; x++) {
+                for (int z = centerZ - 1; z <= centerZ + 1; z++) {
+                    keys.add(new ChunkKey(world.getUID(), x, z));
+                }
+            }
+        }
+        CompletableFuture<Void> loads = CompletableFuture.completedFuture(null);
+        for (ChunkKey key : keys) {
+            loads = loads.thenCompose(unused -> {
+                if (!current.getAsBoolean()) {
+                    return CompletableFuture.failedFuture(new CancellationException("WorldGen Preview Chunk Preparation Was Cancelled"));
+                }
+                World world = ready.worlds.get(key.world());
+                if (Bukkit.getWorld(key.world()) != world) {
+                    return CompletableFuture.failedFuture(new IllegalStateException("WorldGen Preview Destination World Is Unavailable"));
+                }
+                return world.getChunkAtAsync(key.x(), key.z(), true, false).thenAccept(chunk -> ready.retain(key, chunk));
+            });
+        }
+        return loads.handle((unused, failure) -> {
+            if (failure != null) {
+                try {
+                    ready.close();
+                } catch (Throwable closeFailure) {
+                    failure.addSuppressed(closeFailure);
+                }
+                throw new CompletionException(unwrap(failure));
+            }
+            return ready;
+        });
     }
 
     private CompletableFuture<Void> deleteActivePreview(PreviewKey previewKey, PreviewWorld expected) {
@@ -572,20 +684,43 @@ public class WorldGenPreviewManager {
         cleanup.whenComplete((unused, failure) -> previewCleanups.remove(worldName, cleanup));
         Runnable unload = () -> {
             try {
-                unloadWorldSync(worldName);
-            } catch (Throwable failure) {
-                cleanup.completeExceptionally(failure);
-                return;
-            }
-            Path root = resolveWorldRoot();
-            Path folder = resolveWorldFolder(root, worldName);
-            try {
-                Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
-                    try {
-                        deleteWorldFolder(root, folder);
-                        WorldGenRuntimeRegistry.unregister(worldName);
-                        ownedPreviews.remove(worldName);
+                OwnedPreview owned = ownedPreviews.get(worldName);
+                if (owned == null) {
+                    World world = Bukkit.getWorld(worldName);
+                    if (world != null) {
+                        PreviewWorld preview = new PreviewWorld(worldName, null, null, world, null);
+                        OwnedPreview discovered = new OwnedPreview(new PreviewKey(worldName), preview);
+                        OwnedPreview existingOwner = ownedPreviews.putIfAbsent(worldName, discovered);
+                        owned = existingOwner == null ? discovered : existingOwner;
+                    }
+                }
+                OwnedPreview target = owned;
+                unloadWorld(worldName, target).whenComplete((unused, unloadFailure) -> {
+                    if (unloadFailure != null) {
+                        cleanup.completeExceptionally(unwrap(unloadFailure));
+                        return;
+                    }
+                    if (target == null) {
                         cleanup.complete(null);
+                        return;
+                    }
+                    try {
+                        Path root = resolveWorldRoot();
+                        Path folder = target.folder();
+                        Path installedFolder = target.installedFolder();
+                        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                            try {
+                                deleteWorldFolder(root, folder);
+                                if (installedFolder != null && !installedFolder.equals(folder)) {
+                                    deleteWorldFolder(root, installedFolder);
+                                }
+                                WorldGenRuntimeRegistry.unregister(worldName);
+                                ownedPreviews.remove(worldName, target);
+                                cleanup.complete(null);
+                            } catch (Throwable failure) {
+                                cleanup.completeExceptionally(failure);
+                            }
+                        });
                     } catch (Throwable failure) {
                         cleanup.completeExceptionally(failure);
                     }
@@ -613,34 +748,46 @@ public class WorldGenPreviewManager {
 
     private void finishPhysical(PreviewRequest request, CompletionStage<Void> cleanup, Throwable failure) {
         CompletionStage<Void> physicalCleanup = cleanup == null ? CompletableFuture.completedFuture(null) : cleanup;
-        if (failure == null && request.isCancellationRequested()) {
-            PreviewWorld current = activePreviews.get(request.previewId());
-            if (current != null && request.worldName().equals(current.worldName())) {
-                physicalCleanup = combine(physicalCleanup, deleteActivePreview(request.previewId(), current));
-            }
-        }
-        physicalCleanup.whenComplete((unused, cleanupFailure) -> {
-            Throwable terminalFailure = failure;
-            if (cleanupFailure != null) {
-                terminalFailure = appendFailure(terminalFailure, cleanupFailure);
-            }
-            Throwable handoffFailure = request.closeHandoff();
-            if (handoffFailure != null) {
-                terminalFailure = appendFailure(terminalFailure, handoffFailure);
-            }
-            if (!request.complete(terminalFailure)) {
+        physicalCleanup.whenComplete((unused, cleanupFailure) ->
+            completePhysical(request, cleanupFailure == null ? failure : appendFailure(failure, unwrap(cleanupFailure)), false));
+    }
+
+    private void completePhysical(PreviewRequest request, Throwable failure, boolean cancellationCleaned) {
+        PreviewWorld cancelledPreview = null;
+        synchronized (request) {
+            if (request.physicalComplete.get()) {
                 return;
             }
-            activeRequests.remove(request.previewId(), request);
-            if (terminalFailure != null && !request.physicalNotificationDeferred()) {
-                request.notifyPhysicalFailure(terminalFailure);
-            } else if (terminalFailure == null && !request.physicalNotificationDeferred()) {
-                request.notifyPhysicalComplete();
+            if (!cancellationCleaned && request.isCancellationRequested() && !request.retainsActivatedPreview()) {
+                PreviewWorld current = activePreviews.get(request.previewId());
+                if (current != null && request.worldName().equals(current.worldName())) {
+                    cancelledPreview = current;
+                }
             }
-            if (!request.physicalNotificationDeferred()) {
-                request.notifyLogicalTermination();
+            if (cancelledPreview == null) {
+                request.physicalComplete.set(true);
             }
-        });
+        }
+        if (cancelledPreview != null) {
+            deleteActivePreview(request.previewId(), cancelledPreview).whenComplete((unused, cleanupFailure) ->
+                completePhysical(request, cleanupFailure == null ? failure : appendFailure(failure, unwrap(cleanupFailure)), true));
+            return;
+        }
+        Throwable terminalFailure = failure;
+        Throwable handoffFailure = request.closeHandoff();
+        if (handoffFailure != null) {
+            terminalFailure = appendFailure(terminalFailure, handoffFailure);
+        }
+        activeRequests.remove(request.previewId(), request);
+        request.complete(terminalFailure);
+        if (terminalFailure != null && !request.physicalNotificationDeferred()) {
+            request.notifyPhysicalFailure(terminalFailure);
+        } else if (terminalFailure == null && !request.physicalNotificationDeferred()) {
+            request.notifyPhysicalComplete();
+        }
+        if (!request.physicalNotificationDeferred()) {
+            request.notifyLogicalTermination();
+        }
     }
 
     private Throwable appendFailure(Throwable current, Throwable next) {
@@ -689,10 +836,6 @@ public class WorldGenPreviewManager {
         return Bukkit.getWorldContainer().toPath().toAbsolutePath().normalize();
     }
 
-    private Path resolveWorldFolder(Path root, String worldName) {
-        return root.resolve(worldName).normalize();
-    }
-
     private void deleteWorldFolder(Path root, Path folder) throws IOException {
         if (!folder.startsWith(root) || folder.equals(root)) {
             throw new IllegalArgumentException("WorldGen Preview Folder Escapes World Root");
@@ -711,6 +854,69 @@ public class WorldGenPreviewManager {
         }
     }
 
+    private record PlayerMove(UUID playerId, UUID sourceWorld, Location target) {
+    }
+
+    private record ChunkKey(UUID world, int x, int z) {
+    }
+
+    private static final class ChunkTicket {
+        private final World world;
+        private final boolean owned;
+        private int uses = 1;
+
+        private ChunkTicket(World world, boolean owned) {
+            this.world = world;
+            this.owned = owned;
+        }
+    }
+
+    private final class ReadyChunks implements AutoCloseable {
+        private final Map<UUID, World> worlds = new HashMap<>();
+        private final Set<ChunkKey> retained = new LinkedHashSet<>();
+
+        private void retain(ChunkKey key, Chunk chunk) {
+            World world = worlds.get(key.world());
+            if (!Bukkit.isPrimaryThread() || chunk == null || chunk.getWorld() != world
+                || Bukkit.getWorld(key.world()) != world || !world.isChunkLoaded(key.x(), key.z())) {
+                throw new IllegalStateException("WorldGen Preview Chunk Is Unavailable");
+            }
+            ChunkTicket ticket = chunkTickets.get(key);
+            if (ticket != null && ticket.world != world) {
+                throw new IllegalStateException("WorldGen Preview Chunk World Changed");
+            }
+            if (ticket == null) {
+                ticket = new ChunkTicket(world, world.addPluginChunkTicket(key.x(), key.z(), plugin));
+                chunkTickets.put(key, ticket);
+            } else {
+                ticket.uses++;
+            }
+            retained.add(key);
+        }
+
+        @Override
+        public void close() {
+            Throwable failure = null;
+            for (ChunkKey key : retained) {
+                ChunkTicket ticket = chunkTickets.get(key);
+                if (ticket != null && --ticket.uses == 0) {
+                    chunkTickets.remove(key);
+                    if (ticket.owned && Bukkit.getWorld(key.world()) == ticket.world) {
+                        try {
+                            ticket.world.removePluginChunkTicket(key.x(), key.z(), plugin);
+                        } catch (Throwable throwable) {
+                            failure = appendFailure(failure, throwable);
+                        }
+                    }
+                }
+            }
+            retained.clear();
+            if (failure != null) {
+                throw new CompletionException(failure);
+            }
+        }
+    }
+
     private record PreviewKey(String value) {
         private PreviewKey {
             if (value == null || value.isBlank()) {
@@ -719,7 +925,10 @@ public class WorldGenPreviewManager {
         }
     }
 
-    private record OwnedPreview(PreviewKey key, PreviewWorld preview) {
+    private record OwnedPreview(PreviewKey key, PreviewWorld preview, Path folder, Path installedFolder) {
+        private OwnedPreview(PreviewKey key, PreviewWorld preview) {
+            this(key, preview, preview.world().getWorldFolder().toPath().toAbsolutePath().normalize(), null);
+        }
     }
 
     public record PreviewWorld(String worldName, String creatorPlayerUuid, TerrainPipelineHolder pipelineHolder, World world, WorldGenDatapackBuild datapackBuild) {
@@ -738,6 +947,8 @@ public class WorldGenPreviewManager {
         private final AtomicReference<BukkitTask> scheduled = new AtomicReference<>();
         private final AtomicReference<WorldGenGeneratedOutputController.Handoff> handoff = new AtomicReference<>();
         private final AtomicBoolean taskStarted = new AtomicBoolean();
+        private final AtomicBoolean activated = new AtomicBoolean();
+        private final AtomicBoolean stopRequested = new AtomicBoolean();
         private final AtomicBoolean cancellationRequested = new AtomicBoolean();
         private final AtomicReference<PreviewTermination> cancellationReason = new AtomicReference<>();
         private final AtomicBoolean physicalNotificationDeferred = new AtomicBoolean();
@@ -771,7 +982,7 @@ public class WorldGenPreviewManager {
 
         private void throwIfCancellationRequested() {
             WorldGenGeneratedOutputController.Handoff current = handoff.get();
-            if (cancellationRequested.get() || current != null && current.isCancellationRequested()) {
+            if (cancellationRequested.get() || stopRequested.get() || current != null && current.isCancellationRequested()) {
                 throw new CancellationException("WorldGen Preview Creation Was Cancelled");
             }
         }
@@ -796,13 +1007,26 @@ public class WorldGenPreviewManager {
             handoff.compareAndSet(value, null);
         }
 
+        private boolean retainsActivatedPreview() {
+            return activated.get() && !stopRequested.get();
+        }
+
+        private void stop() {
+            synchronized (this) {
+                stopRequested.set(true);
+            }
+            cancel(PreviewTermination.CANCELLED);
+        }
+
         private void cancel() {
             cancel(PreviewTermination.CANCELLED);
         }
 
         private void cancel(PreviewTermination reason) {
-            cancellationRequested.set(true);
-            markCancellation(reason);
+            synchronized (this) {
+                cancellationRequested.set(true);
+                markCancellation(reason);
+            }
             WorldGenGeneratedOutputController.Handoff current = handoff.get();
             if (current != null && !current.isCancellationRequested()) {
                 try {
@@ -841,16 +1065,12 @@ public class WorldGenPreviewManager {
             return physicalCompletion;
         }
 
-        private boolean complete(Throwable failure) {
-            if (!physicalComplete.compareAndSet(false, true)) {
-                return false;
-            }
+        private void complete(Throwable failure) {
             if (failure == null) {
                 physicalCompletion.complete(null);
             } else {
                 physicalCompletion.completeExceptionally(failure);
             }
-            return true;
         }
 
         private Throwable closeHandoff() {

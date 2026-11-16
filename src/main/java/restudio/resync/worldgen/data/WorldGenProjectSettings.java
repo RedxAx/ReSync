@@ -1,12 +1,15 @@
 package restudio.resync.worldgen.data;
 
+import org.bukkit.Material;
 import restudio.resync.worldgen.contract.WorldGenGenerationMode;
 import restudio.resync.worldgen.contract.WorldGenTargetVersion;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 public class WorldGenProjectSettings {
+    private static final Pattern NAMESPACE = Pattern.compile("[a-z0-9_.-]+");
     private String seedPolicy = "preview";
     private int minY = -64;
     private int maxY = 320;
@@ -29,6 +32,25 @@ public class WorldGenProjectSettings {
     private Map<String, Boolean> biomeVanillaFeatureOverrides = new HashMap<>();
     private String previewEnvironment = "NORMAL";
     private String activePreviewPlayer = "";
+
+    public void validate() {
+        if (minY >= maxY) throw new IllegalArgumentException("settings.minY must be less than settings.maxY");
+        if (seaLevel < minY || seaLevel >= maxY) throw new IllegalArgumentException("settings.seaLevel must be within minY and maxY, with maxY exclusive");
+        if (!WorldGenGenerationMode.VANILLA.id().equals(generationMode) && !WorldGenGenerationMode.HYBRID.id().equals(generationMode)) {
+            throw new IllegalArgumentException("settings.generationMode must be vanilla or hybrid");
+        }
+        if (datapackNamespace == null || !NAMESPACE.matcher(datapackNamespace).matches()) {
+            throw new IllegalArgumentException("settings.datapackNamespace must contain lowercase letters, digits, underscores, dots or hyphens");
+        }
+        validateMaterial(defaultBlock, "settings.defaultBlock");
+        validateMaterial(defaultFluid, "settings.defaultFluid");
+        if (!WorldGenTargetVersion.AUTOMATIC.equalsIgnoreCase(getTargetVersion())) WorldGenTargetVersion.require(getTargetVersion());
+    }
+
+    private static void validateMaterial(String value, String field) {
+        Material material = value == null ? null : Material.matchMaterial(value);
+        if (material == null || !material.isBlock()) throw new IllegalArgumentException(field + " requires an existing block material");
+    }
 
     public String getSeedPolicy() { return seedPolicy; }
     public void setSeedPolicy(String seedPolicy) { this.seedPolicy = seedPolicy; }

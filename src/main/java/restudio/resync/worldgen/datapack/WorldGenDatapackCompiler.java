@@ -7,6 +7,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import org.bukkit.Bukkit;
 import org.bukkit.plugin.Plugin;
+import restudio.resync.worldgen.WorldGenProjectStorage.RuntimeProject;
 import restudio.resync.worldgen.contract.WorldGenDatapackCapability;
 import restudio.resync.worldgen.contract.WorldGenGenerationMode;
 import restudio.resync.worldgen.contract.WorldGenPackMetadata;
@@ -52,6 +53,14 @@ public class WorldGenDatapackCompiler {
     }
 
     public WorldGenDatapackBuild compile(WorldGenProject project, Path outputRoot, long revision) {
+        return compile(project, outputRoot, revision, false);
+    }
+
+    public WorldGenDatapackBuild compileForWorld(RuntimeProject runtime, Path outputRoot) {
+        return compile(runtime.project(), outputRoot, runtime.recipe().revision(), runtime.pipeline() != null);
+    }
+
+    private WorldGenDatapackBuild compile(WorldGenProject project, Path outputRoot, long revision, boolean hybridValidated) {
         if (project == null) {
             throw new IllegalArgumentException("WorldGen Project Missing");
         }
@@ -60,7 +69,7 @@ public class WorldGenDatapackCompiler {
         WorldGenGenerationMode generationMode = WorldGenGenerationMode.resolve(settings.getGenerationMode());
         if (generationMode == WorldGenGenerationMode.VANILLA) {
             VanillaWorldGenValidator.validate(project, legacyCompatibility);
-        } else {
+        } else if (!hybridValidated) {
             PipelineCompiler.compileProject(project, legacyCompatibility);
         }
         project = PipelineCompiler.normalizeForRuntime(project, legacyCompatibility);

@@ -1,5 +1,7 @@
 package restudio.resync.worldgen.generator;
 
+import io.papermc.paper.registry.RegistryAccess;
+import io.papermc.paper.registry.RegistryKey;
 import org.bukkit.block.Biome;
 import org.bukkit.generator.BiomeProvider;
 import org.bukkit.generator.WorldInfo;
@@ -10,6 +12,7 @@ import java.util.List;
 
 public class NodeGraphBiomeProvider extends BiomeProvider {
     private final TerrainPipelineHolder pipelineHolder;
+    private final List<Biome> biomes;
 
     public NodeGraphBiomeProvider(TerrainPipeline pipeline) {
         this(new TerrainPipelineHolder(pipeline));
@@ -17,6 +20,7 @@ public class NodeGraphBiomeProvider extends BiomeProvider {
 
     public NodeGraphBiomeProvider(TerrainPipelineHolder pipelineHolder) {
         this.pipelineHolder = pipelineHolder;
+        this.biomes = RegistryAccess.registryAccess().getRegistry(RegistryKey.BIOME).stream().toList();
     }
 
     @Override
@@ -26,8 +30,6 @@ public class NodeGraphBiomeProvider extends BiomeProvider {
 
     @Override
     public List<Biome> getBiomes(WorldInfo worldInfo) {
-        return List.of(Biome.PLAINS, Biome.DESERT, Biome.FOREST, Biome.SAVANNA, Biome.TAIGA, Biome.SNOWY_PLAINS,
-            Biome.OCEAN, Biome.FROZEN_OCEAN, Biome.RIVER, Biome.STONY_PEAKS, Biome.WINDSWEPT_HILLS,
-            Biome.OLD_GROWTH_PINE_TAIGA, Biome.JUNGLE);
+        return biomes;
     }
 }

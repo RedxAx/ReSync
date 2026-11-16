@@ -431,7 +431,7 @@ public class WorldGenModule implements Module {
 
     private void handleSaveProject(Session session, MutationJson payload) {
         String projectId = requireProjectMutationIdentity(payload);
-        WorldGenProject project = WorldGenSerializer.deserializeProject(payload.json());
+        WorldGenProject project = WorldGenSerializer.deserializeProjectForAuthoring(payload.json());
         if (project == null || project.getId() == null || project.getId().isBlank() || !projectId.equals(project.getId())) {
             throw new IllegalArgumentException("WorldGen Project Identity Does Not Match Mutation Resource");
         }
@@ -702,10 +702,10 @@ public class WorldGenModule implements Module {
         try {
             WorldGenProject project = null;
             if (request.draftProject() != null) {
-                project = gson.fromJson(gson.toJson(request.draftProject()), WorldGenProject.class);
+                project = WorldGenSerializer.deserializeProjectForAuthoring(request.draftProject().toString());
             }
             if (project == null && request.project() != null) {
-                project = gson.fromJson(gson.toJson(request.project()), WorldGenProject.class);
+                project = WorldGenSerializer.deserializeProjectForAuthoring(request.project().toString());
             }
             if (project == null && request.projectId() != null && !request.projectId().isBlank()) {
                 project = projectStorage.getProject(request.projectId());
@@ -1702,7 +1702,7 @@ public class WorldGenModule implements Module {
     private record PreviewCreateRequest(WorldGenGraph graph, String previewId, String environment, long seed, String playerUuid) {
     }
 
-    private record PreviewApplyRequest(String projectId, WorldGenProject draftProject, WorldGenProject project, String previewId, String environment, long seed, String playerUuid) {
+    private record PreviewApplyRequest(String projectId, JsonObject draftProject, JsonObject project, String previewId, String environment, long seed, String playerUuid) {
     }
 
     private record PreviewStopRequest(String previewId) {

@@ -1119,19 +1119,33 @@ public class JsonAssetStore<T> implements AutoCloseable {
     }
 
     public AssetStamp readStamp(String id) {
+        return readStamp(id, false);
+    }
+
+    public AssetStamp readStamp(String id, boolean retainVerifiedPayload) {
         requireOpen();
         String safeId = safeId(id, "stamp");
         if (safeId == null) {
             throw new IllegalArgumentException("Invalid " + typeId + " id");
         }
         try {
-            Snapshot snapshot = coordinator.read(current -> current);
-            CoordinatorLineage lineage = coordinatorLineage(safeId, snapshot);
             CachedValue<T> cached = cacheGet(safeId);
-            if (cached != null && matches(cached.stamp(), lineage)) {
+            if (cached != null && matches(cached.stamp(), committedLineage(safeId))) {
                 return cached.stamp();
             }
-            return currentStamp(safeId, snapshot);
+            long generation = cacheGeneration.get();
+            CommittedRead read = readCommitted(safeId, coordinator.committedSnapshot());
+            if (retainVerifiedPayload && read.json() != null) {
+                synchronized (cacheLock) {
+                    requireOpen();
+                    if (generation != cacheGeneration.get() || !matches(read.stamp(), committedLineage(safeId))) {
+                        throw new IllegalStateException("JSON resource changed during stamp admission: " + safeId);
+                    }
+                    cache.compute(safeId, (key, current) -> current != null && current.stamp().equals(read.stamp())
+                        ? current : new CachedValue<>(read.json(), read.stamp(), null));
+                }
+            }
+            return read.stamp();
         } catch (IOException | RuntimeException exception) {
             if (exception instanceof IllegalArgumentException) {
                 throw (IllegalArgumentException) exception;

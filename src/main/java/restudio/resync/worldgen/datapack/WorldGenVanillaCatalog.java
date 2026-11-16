@@ -2,7 +2,9 @@ package restudio.resync.worldgen.datapack;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
+import org.bukkit.Bukkit;
 import restudio.resync.worldgen.contract.WorldGenTargetVersion;
+import restudio.resync.worldgen.data.WorldGenProject;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -90,6 +92,13 @@ public final class WorldGenVanillaCatalog {
         return CATALOGS.computeIfAbsent(target, WorldGenVanillaCatalog::read);
     }
 
+    public static WorldGenVanillaCatalog forProject(WorldGenProject project) {
+        String configured = project == null || project.getSettings() == null
+            ? WorldGenTargetVersion.AUTOMATIC : project.getSettings().getTargetVersion();
+        String detected = Bukkit.getServer() == null ? WorldGenTargetVersion.DEFAULT.id() : Bukkit.getMinecraftVersion();
+        return load(WorldGenTargetVersion.resolve(configured, detected));
+    }
+
     private static WorldGenVanillaCatalog read(WorldGenTargetVersion target) {
         String path = "/resync/worldgen/vanilla/" + target.id() + ".json";
         try (InputStream stream = WorldGenVanillaCatalog.class.getResourceAsStream(path)) {
@@ -156,7 +165,7 @@ public final class WorldGenVanillaCatalog {
         return feature;
     }
 
-    void requireBlock(String id) {
+    public void requireBlock(String id) {
         require(id, blocks, "Block");
     }
 
@@ -164,7 +173,7 @@ public final class WorldGenVanillaCatalog {
         require(id, entities, "Entity Type");
     }
 
-    void requireBiome(String id) {
+    public void requireBiome(String id) {
         require(id, biomes, "Biome");
     }
 

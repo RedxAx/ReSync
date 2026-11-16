@@ -2378,12 +2378,15 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
         }
         FlowResourceAdapter<Object> adapter = adapter(rawAdapter);
         try {
-            adapter.validateAuthoring(value);
+            FlowResourceAdapter.AuthoringValidation validation = adapter.inspectAuthoring(value);
+            if (!validation.valid()) {
+                return FlowOperationResult.failure("RESOURCE_VALIDATION_FAILED", validation.message(), validation.details());
+            }
             String id = adapter.id(value);
             if (id == null || id.isBlank()) {
                 return FlowOperationResult.failure("RESOURCE_ID_REQUIRED", "Resource ID is required", Map.of("resourceType", typeId));
             }
-            return FlowOperationResult.success(reference(registration, id, true));
+            return new FlowOperationResult<>(true, reference(registration, id, true), "", "", validation.details());
         } catch (RuntimeException exception) {
             return FlowOperationResult.failure("RESOURCE_VALIDATION_FAILED", failureMessage(exception), Map.of("resourceType", typeId));
         }
@@ -2565,7 +2568,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
         FlowResourceMutationContext createContext = new FlowResourceMutationContext(context.source(), context.flowId(),
             context.nodeId(), context.actor(), context.lease(), context.exactMutationId(), 0L,
             context.expectedPayloadHash());
-        String path = ReSyncResourceCatalog.defaultFolder(typeId) + '/' + AssetFileFormat.idOnlyFileName(targetId);
+        String path = AssetFileFormat.idOnlyFileName(targetId);
         ResourcePresentationIntent presentation = new ResourcePresentationIntent(targetId, path, 0);
         return () -> {
             AggregateResourceCreateStorage.Result result = createAdapterAggregate(resource, copy, createContext, presentation);

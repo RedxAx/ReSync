@@ -521,7 +521,7 @@ public class FlowResourcePacketRouter {
 
             @Override
             public WorldGenProject deserialize(String json) {
-                return WorldGenSerializer.deserializeProject(json);
+                return WorldGenSerializer.deserializeProjectForAuthoring(json);
             }
 
             @Override
@@ -594,6 +594,19 @@ public class FlowResourcePacketRouter {
             }
 
             @Override
+            public void save(WorldGenProject value, UUID mutationId, long expectedRevision, String expectedPayloadHash) {
+                storage.saveExactProject(value, mutationId, expectedRevision, expectedPayloadHash);
+            }
+
+            @Override
+            public String projectedSavePayload(String previous, String requested) {
+                WorldGenProject project = WorldGenSerializer.deserializeProjectForAuthoring(requested);
+                JsonObject baseline = previous == null ? new JsonObject() : JsonParser.parseString(previous).getAsJsonObject();
+                JsonObject serialized = JsonParser.parseString(WorldGenSerializer.serializeProjectOwned(project)).getAsJsonObject();
+                return WorldGenSerializer.mergeProjectPayload(project, baseline, serialized).toString();
+            }
+
+            @Override
             public boolean supportsAggregateCreate() {
                 return supportsAuthoritativeMutationIdentity();
             }
@@ -652,6 +665,14 @@ public class FlowResourcePacketRouter {
                     String message = diagnostics.getDiagnostics().isEmpty() ? "WorldGen Compile Failed" : diagnostics.getDiagnostics().getFirst().message();
                     throw new IllegalArgumentException(message);
                 }
+            }
+
+            @Override
+            public AuthoringValidation inspectAuthoring(WorldGenProject value) {
+                WorldGenCompileDiagnostics diagnostics = PipelineCompiler.diagnoseProject(value, storage.legacyCompatibilityEnabled());
+                String message = diagnostics.isSuccess() || diagnostics.getDiagnostics().isEmpty() ? ""
+                    : diagnostics.getDiagnostics().getFirst().message();
+                return new AuthoringValidation(diagnostics.isSuccess(), message, diagnostics.toMap());
             }
 
             @Override
@@ -1740,12 +1761,8 @@ public class FlowResourcePacketRouter {
         Objects.requireNonNull(resource, "WorldGen aggregate resource is required");
         Objects.requireNonNull(presentation, "WorldGen aggregate presentation is required");
         String fileName = AssetFileFormat.idOnlyFileName(resource.id());
-        String defaultPath = ReSyncResourceCatalog.defaultFolder(ReSyncResourceCatalog.WORLDGEN) + '/' + fileName;
         String path = presentation.path();
-        if (path.equals(fileName)) {
-            throw new IllegalArgumentException("WorldGen aggregate create default path must be " + defaultPath);
-        }
-        if (!path.endsWith('/' + fileName)) {
+        if (!path.equals(fileName) && !path.endsWith('/' + fileName)) {
             throw new IllegalArgumentException("WorldGen aggregate create path must end with " + fileName);
         }
     }

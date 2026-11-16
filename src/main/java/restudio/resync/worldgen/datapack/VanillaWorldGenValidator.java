@@ -4,6 +4,11 @@ import restudio.resync.worldgen.data.WorldGenGraph;
 import restudio.resync.worldgen.data.WorldGenNode;
 import restudio.resync.worldgen.data.WorldGenProject;
 import restudio.resync.worldgen.contract.WorldGenNodeIdentity;
+import restudio.resync.worldgen.data.WorldGenStage;
+import restudio.resync.worldgen.pipeline.PipelineValidator;
+import restudio.resync.worldgen.registry.WorldGenNodeDefinitions;
+import restudio.resync.worldgen.registry.WorldGenNodeRegistry;
+import restudio.resync.worldgen.registry.WorldGenNodeDefinition;
 
 import java.util.Map;
 import java.util.Set;
@@ -24,6 +29,23 @@ public final class VanillaWorldGenValidator {
         if (project == null) {
             throw new IllegalArgumentException("WorldGen Project Missing");
         }
+        if (project.getSettings() == null) throw new IllegalArgumentException("WorldGen settings are required");
+        project.getSettings().validate();
+        WorldGenNodeRegistry registry = WorldGenNodeRegistry.getInstance();
+        if (!registry.hasDefinitions()) WorldGenNodeDefinitions.registerDefaults(registry);
+        WorldGenVanillaCatalog catalog = WorldGenVanillaCatalog.forProject(project);
+        PipelineValidator.validateFields(project, legacyCompatibility, catalog);
+        if (project.getBiomeProfiles() != null) {
+            for (var profile : project.getBiomeProfiles()) {
+                if (profile != null && profile.getSurfaceReference() != null && !profile.getSurfaceReference().isBlank()) {
+                    throw new IllegalArgumentException("Biome Profile Surface References Require Hybrid Mode: " + profile.getId());
+                }
+            }
+        }
+        for (WorldGenStage stage : WorldGenStage.values()) {
+            PipelineValidator.validateStage(project.graph(stage), stage, Set.of(), true, legacyCompatibility, catalog);
+            validateExtensions(project.graph(stage), registry, stage, legacyCompatibility);
+        }
         requireEmpty(project.getTerrainGraph(), "Terrain", "Choose A Vanilla Terrain Preset In World Settings");
         requireEmpty(project.getSurfaceGraph(), "Surface", "Vanilla Surface Rules Come From The Selected Terrain Preset");
         requireEmpty(project.getCaveGraph(), "Caves", "Vanilla Caves Come From The Selected Terrain Preset");
@@ -33,6 +55,18 @@ public final class VanillaWorldGenValidator {
         validateFeatureRules(project.getFeatureGraph(), legacyCompatibility);
         validateStructureRules(project.getStructureGraph(), legacyCompatibility);
         validateSpawnRules(project.getSpawnGraph(), legacyCompatibility);
+    }
+
+    private static void validateExtensions(WorldGenGraph graph, WorldGenNodeRegistry registry, WorldGenStage stage, boolean legacyCompatibility) {
+        if (graph == null) return;
+        for (WorldGenNode node : graph.getNodes().values()) {
+            String type = WorldGenNodeIdentity.localId(node.getType(), legacyCompatibility);
+            WorldGenNodeDefinition definition = registry.getDefinitionByLocalId(type);
+            if ("Fields".equals(definition.getCategory()) || Set.of("surface_height", "surface_depth", "surface_slope", "surface_normal",
+                "surface_biome", "fluid_depth", "block_state").contains(type)) {
+                throw new IllegalArgumentException(type + " Requires Hybrid Mode In " + stage.name());
+            }
+        }
     }
 
     private static void requireEmpty(WorldGenGraph graph, String stage, String action) {

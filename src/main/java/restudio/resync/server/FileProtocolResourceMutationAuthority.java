@@ -568,7 +568,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     : synchronize(command.target());
                 String preconditionHash = preconditionHash(command, requestedState, sourceState, targetState);
                 Command appliedCommand = normalizeAggregateCoreCreate(command, requestedState);
-                Outcome outcome = outcome(appliedCommand, requestedState, sourceState, targetState);
+                Outcome outcome = projectWorldGenWrite(appliedCommand, requestedState, outcome(appliedCommand, requestedState, sourceState, targetState));
                 if (appliedCommand.presentation() != null && "DUPLICATE".equals(appliedCommand.operationName())
                     && outcome.status() == Status.PENDING) {
                     appliedCommand = new Command(appliedCommand.operationName(), appliedCommand.resource(), appliedCommand.source(),
@@ -1473,7 +1473,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             if (!matchesAdoption(before, chain.get(start).change().before())) {
                 MutationRow pending = startupAppliedPending(resource, before, chain.get(start).change().before());
                 if (pending == null && before != null) {
-                    throw new IOException("Startup adoption does not extend the saved protocol resource head: " + resource.canonicalText());
+                    long successor = worldGenSuccessor(before, baseline.state(), baseline.mutationId());
+                    if (successor == 0L || successor >= chain.get(start).rootSequence()) {
+                        throw new IOException("Startup adoption does not extend the saved protocol resource head: " + resource.canonicalText());
+                    }
                 }
                 if (pending != null) applied.put(pending.mutationId(), pending);
             }
@@ -1596,6 +1599,11 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             storage.commit();
         } catch (IOException | StorageFailure | RuntimeException failure) {
             rollback();
+                    if (plans.keySet().stream().anyMatch(resource -> ReSyncResourceCatalog.WORLDGEN.equals(resource.resourceType().value())
+                        && keys.contains(new FlowResourceKey(resource.resourceType().value(), resource.id())))
+                        && coordinator.mutation(row.mutationId()).isPresent()) {
+                        throw new IOException("A pending WorldGen mutation already has a coordinator receipt: " + row.mutationId());
+                    }
             throw failure;
         } finally {
             endTransaction();
@@ -1620,6 +1628,86 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 if (asset == null || !(asset.state() instanceof AssetTransactionCoordinator.Deleted)) return null;
                 try {
                     CoreGraphStorageBoundary.CoreGraphTombstone tombstone = coreBoundary.decodeTombstone(coordinator.evidenceAsset(
+    private StartupSettlement writeAdoptedHead(State before, State after, long coveredRevision, long rootSequence,
+                                               CoreTransitionProof publication) throws StorageFailure {
+        AuthorityState candidate = storage.read();
+        Set<UUID> covered = new LinkedHashSet<>();
+        StartupSettlement previous = candidate.startup.get(after.resource());
+        if (previous != null) covered.addAll(previous.covered());
+        for (MutationRow row : candidate.mutations.values()) {
+            if (row.status() == Status.APPLIED && row.sequence() > 0L
+                && after.resource().canonicalText().equals(row.responseResource())
+                && row.resultRevision() <= coveredRevision) covered.add(row.mutationId());
+        }
+        long sequence = Math.addExact(candidate.mutationSequence, 1L);
+        StartupSettlement settlement = new StartupSettlement(before, after, sequence, rootSequence,
+            Set.copyOf(covered), publication, false);
+        writeState(after);
+        storage.update(value -> {
+            value.startup.put(after.resource(), settlement);
+            value.mutationSequence = sequence;
+        });
+        return settlement;
+    }
+
+    private long worldGenSuccessor(State before, ExpectedState expectedHead, AssetMutationId headMutation) throws IOException {
+        if (coordinator == null || !ReSyncResourceCatalog.WORLDGEN.equals(before.resource().resourceType().value())
+            || expectedHead == null || expectedHead.revision() <= before.revision() || headMutation == null) return 0L;
+        AssetKey key = new AssetKey(ReSyncResourceCatalog.WORLDGEN, before.resource().id());
+        MutationView base = coordinator.mutation(before.mutationId()).orElse(null);
+        ExpectedState previous = base == null ? null : base.result().states().get(key);
+        long baseSequence = base == null ? 0L : base.result().rootSequence();
+        if (previous == null) {
+            for (StartupAdoption proof : coordinator.startupAdoptions()) {
+                AdoptionChange change = proof.assets().get(key);
+                if (change != null && matchesAdoption(before, change.after())) {
+                    previous = change.after().state();
+                    baseSequence = proof.rootSequence();
+                }
+            }
+        }
+        if (previous == null || previous.revision() != before.revision() || (previous instanceof Deleted) != before.deleted()) return 0L;
+        long baselineSequence = baseSequence;
+        List<MutationView> changes = coordinator.retainedMutations().stream()
+            .filter(receipt -> receipt.result().rootSequence() > baselineSequence
+                && receipt.result().states().containsKey(key))
+            .sorted(Comparator.comparingLong(receipt -> receipt.result().rootSequence()))
+            .toList();
+        for (MutationView receipt : changes) {
+            ExpectedState next = receipt.result().states().get(key);
+            JsonObject intent = receipt.intent();
+            JsonObject delta = null;
+            for (JsonElement element : intent.getAsJsonArray("assets")) {
+                JsonObject asset = element.getAsJsonObject();
+                if (key.canonical().equals(asset.get("key").getAsString())) {
+                    delta = asset;
+                    break;
+                }
+            }
+            if (delta == null) return 0L;
+            String assetOperation = delta.get("operation").getAsString();
+            JsonObject baseline = delta.getAsJsonObject("expected");
+            if (!previous.kind().equals(baseline.get("kind").getAsString())
+                || previous.revision() != baseline.get("revision").getAsLong()
+                || !previous.hash().equals(baseline.get("hash").getAsString())) return 0L;
+            if (next.equals(previous) && "RELOCATE".equals(assetOperation)) continue;
+            if (next.revision() > expectedHead.revision() || next.revision() != Math.addExact(previous.revision(), 1L)
+                || mutation(receipt.mutationId()) != null || !(next instanceof Deleted ? "DELETE" : "WRITE").equals(assetOperation)) return 0L;
+            JsonObject scope = intent.getAsJsonObject("scope");
+            if (scope == null || !scope.has("resourceSemantics")) return 0L;
+            String operation = next instanceof Deleted ? "delete" : "save";
+            JsonObject semantic = JsonAssetStore.semanticIntent(receipt, key);
+            if (!operation.equals(semantic.get("operation").getAsString())
+                || !key.type().equals(semantic.get("type").getAsString())
+                || ("save".equals(operation) && !key.id().equals(semantic.get("id").getAsString()))) return 0L;
+            if (next.equals(expectedHead) && headMutation.value().equals(receipt.mutationId().toString())) {
+                return receipt.result().rootSequence();
+            }
+            previous = next;
+        }
+        return 0L;
+    }
+
                         new AssetTransactionCoordinator.AssetKey(resource.resourceType().value() + ".tombstone", resource.id())), resource);
                     if (tombstone.revision() != asset.state().revision()
                         || !tombstone.mutationId().equals(asset.mutationId().uuid().orElse(null))) {
@@ -1638,9 +1726,8 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         FlowResourceMutationStamp stamp = readStamp(resource, adapter);
         if (stamp == null) return null;
         if (stamp.deleted()) return new State(resource, stamp.revision(), stamp.mutationId(), stamp.payloadHash(), true, null, null);
-        Object value = adapter.get(resource.id());
-        if (value == null) throw new IllegalStateException("Adopted resource payload is unavailable");
-        CanonicalPayload<Map<String, Object>> payload = canonical(adapter.serialize(value));
+        CanonicalPayload<Map<String, Object>> payload = adapterPayload(resource, adapter, stamp);
+        if (payload == null) throw new IllegalStateException("Adopted resource payload is unavailable");
         verifyStamp(resource, stamp, stamp.revision(), stamp.mutationId(), payload.checksum(), false);
         return new State(resource, stamp.revision(), stamp.mutationId(), stamp.payloadHash(), false, canonicalInput(payload),
             activationState(payload.value(), ResourceActivationState.ACTIVE));
@@ -1745,6 +1832,19 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             else {
                 CoreResourceMutationTransition transition = new CoreResourceMutationTransition(after.resource(), after.revision(),
                     after.mutationId(), after.deleted(), after.activationState(), STARTUP_ACTOR, proof.envelope());
+            ServerResourceLocator resource = settlement.after().resource();
+            if (coordinatedWorldGen(resource)) {
+                try {
+                    State current = synchronize(resource);
+                    if (!sameResourceState(settlement.after(), current)) {
+                        if (storage.read().startupPending.containsKey(resource)) return false;
+                        continue;
+                    }
+                } catch (RuntimeException failure) {
+                    Log.warn("WorldGen publication is awaiting recovery: " + safeMessage(failure));
+                    return false;
+                }
+            }
                 if (!transition.checkpoint().canonicalEnvelopeHash().canonicalText().equals(proof.hash())) {
                     throw new IllegalStateException("Adopted Core publication proof is invalid");
                 }
@@ -1752,7 +1852,8 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 if (result != CoreResourceMutationBus.Publication.PUBLISHED && result != CoreResourceMutationBus.Publication.REPLAY) return false;
             }
             if (!isProjectMetadata(after.resource()) && adapter(projectMetadataResource()) != null) {
-                State metadata = state(projectMetadataResource());
+                State metadata = coordinatedWorldGen(after.resource()) ? synchronizeProjectMetadata(projectMetadataResource())
+                    : state(projectMetadataResource());
                 if (metadata != null) publishGenericState(metadata);
             }
             if (epoch != authorityEpoch.current() || !sameResourceState(after, state(after.resource()))) {
@@ -3918,6 +4019,8 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     TemporaryLifecycleDiagnostics.with(diagnosticIdentity(row), "outcome", "rejected",
                         "failure", rejection.getClass().getSimpleName()));
                 return;
+        if (reconcileWorldGenRecovery(command.responseResource(), row)
+            || reconcileWorldGenRecovery(command.source(), row)) return;
             }
             verifyPostApplyPrecondition(command, row);
             publishAggregateCommitted(commitAggregateApplied(row, aggregate));
@@ -3932,7 +4035,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             return;
         }
         verifyExternalPrecondition(command, row, precondition);
-        Outcome outcome = recoveryOutcome(command, row, precondition);
+        Outcome outcome = projectWorldGenWrite(command, precondition, recoveryOutcome(command, row, precondition));
         FlowOperationResult<?> result = applyExternal(command, outcome, row.actorId(), lease);
         if (!result.success()) {
             if (!mayHaveAppliedExternally(result)) {
@@ -3964,8 +4067,20 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             State state = new State(resource, stamp.revision(), stamp.mutationId(), stamp.payloadHash(), true, null, null);
             return matchesOutcome(state, row) ? state : null;
         }
-        Object value = adapter.get(resource.id());
-        if (value == null) {
+        CanonicalPayload<Map<String, Object>> canonical = adapterPayload(resource, adapter, stamp);
+        if (canonical == null) {
+    private boolean reconcileWorldGenRecovery(ServerResourceLocator resource, MutationRow row) {
+        if (!coordinatedWorldGen(resource)) return false;
+        State before = state(resource);
+        if (before == null) return false;
+        FlowResourceAdapter<Object> adapter = adapter(resource);
+        if (adapter == null) return false;
+        FlowResourceMutationStamp stamp = readStamp(resource, adapter);
+        if (stamp == null || stamp.revision() <= before.revision() || row.mutationId().equals(stamp.mutationId())) return false;
+        State adopted = reconcileWorldGenHead(before, stamp, adapter);
+        return adopted != null && mutation(row.mutationId()).status() != Status.PENDING;
+    }
+
             return null;
         }
         CanonicalPayload<Map<String, Object>> canonical = canonical(adapter.serialize(value));
@@ -4005,12 +4120,29 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         }
         State precondition = "DUPLICATE".equals(command.operationName()) ? state(command.source()) : response;
         if ("CREATE".equals(command.operationName())) {
+        if (coordinatedWorldGen(state.resource()) && "SAVE".equals(row.operation())) {
+            CanonicalPayload<Map<String, Object>> requested = canonical(row.resultPayload());
+            if (!row.resultHash().equals(requested.checksum().canonicalText())) return false;
+            String projected = adapter.projectedSavePayload(precondition.payload(), row.resultPayload());
+            return projected != null && canonicalInput(canonical(projected)).equals(state.payload());
+        }
             if (row.expectedRevision() != 0
                 || !Objects.equals(precondition == null ? "" : precondition.payloadHash(), row.preconditionHash())) {
                 throw new IllegalStateException("The durable create precondition is invalid");
             }
         } else {
             if (precondition == null || precondition.deleted() || precondition.revision() != row.expectedRevision()
+    private Outcome projectWorldGenWrite(Command command, State before, Outcome outcome) {
+        if (!coordinatedWorldGen(outcome.resource()) || outcome.status() != Status.PENDING || command.presentation() != null
+            || !("SAVE".equals(command.operationName()) || "CREATE".equals(command.operationName()))) return outcome;
+        String projected = adapter(outcome.resource()).projectedSavePayload(before == null ? null : before.payload(),
+            payloadCodec.canonicalInput(outcome.resultPayload()));
+        if (projected == null) return outcome;
+        CanonicalPayload<Map<String, Object>> canonical = canonical(projected);
+        return new Outcome(outcome.status(), outcome.resource(), canonical.checksum(), false, canonical.value(), outcome.current(),
+            outcome.resultRevision(), activationState(canonical.value(), outcome.resultActivationState()));
+    }
+
                 || !Objects.equals(precondition.payloadHash(), row.preconditionHash())) {
                 throw new IllegalStateException("The durable mutation precondition no longer matches");
             }
@@ -4727,6 +4859,9 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             return bootstrap(resource, stamp, value, adapter);
         }
         verifyStamp(resource, stamp, persisted.revision(), persisted.mutationId(), new ContentHash(persisted.payloadHash()), persisted.deleted());
+            if (stamp != null && coordinatedWorldGen(resource)) {
+                return bootstrapState(authoritativeState(resource, adapter));
+            }
         if (persisted.deleted()) {
             return persisted;
         }
@@ -4743,7 +4878,14 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
 
     private State resourceState(ServerResourceLocator resource) {
         return isCoreResource(resource) ? coreStateOrNull(resource) : synchronize(resource);
+        if (stamp != null && stamp.revision() > persisted.revision() && coordinatedWorldGen(resource)) {
+            State adopted = reconcileWorldGenHead(persisted, stamp, adapter);
+            if (adopted != null) return adopted;
+        }
     }
+        if (coordinatedWorldGen(resource)) {
+            return persisted;
+        }
 
     private State coreStateOrNull(ServerResourceLocator resource) {
         CoreState current = synchronizeCore(resource);
@@ -4758,6 +4900,89 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         State persisted = state(resource);
         FlowResourceAdapter.MutationObservation observation = adapter.readMutationObservation(resource.id());
         ProjectMetadataCache cached = projectMetadataCache;
+    private State reconcileWorldGenHead(State before, FlowResourceMutationStamp stamp, FlowResourceAdapter<Object> adapter) {
+        ServerResourceLocator resource = before.resource();
+        AssetKey key = new AssetKey(resource.resourceType().value(), resource.id());
+        long epoch = authorityEpoch.current();
+        long generation = coordinator.committedSequence();
+        var asset = coordinator.committedAsset(key).orElse(null);
+        if (asset == null || asset.state().revision() != stamp.revision()
+            || (asset.state() instanceof Deleted) != stamp.deleted()
+            || !asset.mutationId().value().equals(stamp.mutationId().toString())) return null;
+        try {
+            long rootSequence = worldGenSuccessor(before, asset.state(), asset.mutationId());
+            if (rootSequence == 0L) return null;
+            State after = authoritativeState(resource, adapter);
+            if (after == null || !matchesAdoption(after, new AdoptionStamp(asset.state(), asset.mutationId(), stamp.payloadHash()))) {
+                throw new IllegalStateException("WorldGen authority changed during resource recovery");
+            }
+            FlowResourceKey mutationKey = new FlowResourceKey(key.type(), key.id());
+            List<MutationRow> superseded = new ArrayList<>();
+            for (MutationRow pending : storage.read().pending) {
+                if (!mutationKeys(command(pending)).contains(mutationKey)) continue;
+                if (coordinator.mutation(pending.mutationId()).isPresent()) return null;
+                ServerResourceLocator target = locator(pending.responseResource());
+                if (!resource.equals(target) && !worldGenRecoveryTargetUnchanged(target)) return null;
+                superseded.add(pending);
+            }
+            StartupSettlement settlement = coordinator.read(snapshot -> {
+                if (authorityEpoch.current() != epoch || generation != snapshot.rootSequence() || !asset.state().equals(snapshot.states().get(key))
+                    || !asset.mutationId().equals(snapshot.lineages().get(key))) {
+                    throw new IllegalStateException("WorldGen authority changed before resource recovery committed");
+                }
+                try {
+                    storage.begin();
+                    for (MutationRow pending : superseded) {
+                        writeMutation(startupTerminal(pending, Status.REJECTED, 0L, ProtocolRejectionCode.RESOURCE_REVISION_CONFLICT.legacyValue(),
+                            "WorldGen Project Changed. Reload Before Retrying"), true);
+                    }
+                    StartupSettlement adopted = writeAdoptedHead(before, after, before.revision(), rootSequence, null);
+                    storage.commit();
+                    return adopted;
+                } catch (StorageFailure | RuntimeException failure) {
+                    rollback();
+                    throw new IllegalStateException("Failed To Commit WorldGen Resource Recovery", failure);
+                } finally {
+                    endTransaction();
+                }
+            });
+            publishStartup(settlement);
+            return after;
+        } catch (IOException | StorageFailure failure) {
+            throw new IllegalStateException("Failed To Verify WorldGen Resource Recovery", failure);
+        }
+    }
+
+    private boolean worldGenRecoveryTargetUnchanged(ServerResourceLocator target) {
+        FlowResourceAdapter<Object> targetAdapter = adapter(target);
+        if (targetAdapter == null) return false;
+        State baseline = state(target);
+        FlowResourceMutationStamp observed = readStamp(target, targetAdapter);
+        if (baseline == null) return observed == null;
+        return matchesStamp(baseline, observed);
+    }
+
+    private boolean coordinatedWorldGen(ServerResourceLocator resource) {
+        return coordinator != null && resource != null && ReSyncResourceCatalog.WORLDGEN.equals(resource.resourceType().value());
+    }
+
+    private CanonicalPayload<Map<String, Object>> adapterPayload(ServerResourceLocator resource, FlowResourceAdapter<Object> adapter,
+                                                                  FlowResourceMutationStamp stamp) {
+        if (coordinatedWorldGen(resource)) {
+            try {
+                byte[] bytes = coordinator.evidenceAsset(new AssetKey(stamp.type(), stamp.id()));
+                JsonObject payload = JsonAssetStore.logicalPayload(JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject());
+                CanonicalPayload<Map<String, Object>> canonical = canonical(payload.toString());
+                verifyStamp(resource, readStamp(resource, adapter), stamp.revision(), stamp.mutationId(), canonical.checksum(), false);
+                return canonical;
+            } catch (IOException failure) {
+                throw new IllegalStateException("Failed To Read Committed WorldGen Payload", failure);
+            }
+        }
+        Object value = adapter.get(resource.id());
+        return value == null ? null : canonical(adapter.serialize(value));
+    }
+
         if (cached != null && cached.adapter() == adapter && cached.observation().equals(observation)
             && sameResourceState(cached.state(), persisted) && matchesProjectMetadataObservation(persisted, observation)) {
             return persisted;
@@ -4813,11 +5038,12 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     }
 
     private boolean matchesProjectMetadataObservation(State state, FlowResourceAdapter.MutationObservation observation) {
-        if (state == null || observation == null || observation.stamp() == null) {
-            return false;
-        }
-        FlowResourceMutationStamp stamp = observation.stamp();
-        return state.resource().resourceType().value().equals(stamp.type()) && state.resource().id().equals(stamp.id())
+        return observation != null && matchesStamp(state, observation.stamp());
+    }
+
+    private boolean matchesStamp(State state, FlowResourceMutationStamp stamp) {
+        return state != null && stamp != null
+            && state.resource().resourceType().value().equals(stamp.type()) && state.resource().id().equals(stamp.id())
             && state.revision() == stamp.revision() && state.mutationId().equals(stamp.mutationId())
             && state.payloadHash().equals(stamp.payloadHash()) && state.deleted() == stamp.deleted();
     }
@@ -4842,8 +5068,8 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         if (stamp.deleted()) {
             return new State(resource, stamp.revision(), stamp.mutationId(), stamp.payloadHash(), true, null, null);
         }
-        Object value = adapter.get(resource.id());
-        if (value == null) {
+        CanonicalPayload<Map<String, Object>> canonical = adapterPayload(resource, adapter, stamp);
+        if (canonical == null) {
             throw new IllegalStateException("An authoritative live resource is missing from its adapter");
         }
         CanonicalPayload<Map<String, Object>> canonical = canonical(adapter.serialize(value));
@@ -5239,8 +5465,8 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         if (deleted) {
             return new State(resource, stamp.revision(), stamp.mutationId(), stamp.payloadHash(), true, null, null);
         }
-        Object value = adapter.get(resource.id());
-        if (value == null) {
+        CanonicalPayload<Map<String, Object>> canonical = adapterPayload(resource, adapter, stamp);
+        if (canonical == null) {
             throw new IllegalStateException("The mutation boundary did not publish its resource");
         }
         String serialized = adapter.serialize(value);
@@ -5591,6 +5817,14 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             if (!isProjectMetadata(resource) && adapter(projectMetadataResource()) != null) {
                 State metadata = state(projectMetadataResource());
                 if (metadata != null) {
+            if (current != null && coordinatedWorldGen(resource)) {
+                FlowResourceAdapter<Object> adapter = adapter(resource);
+                FlowResourceMutationStamp stamp = readStamp(resource, adapter);
+                if (stamp != null && stamp.revision() > current.revision()) {
+                    State adopted = reconcileWorldGenHead(current, stamp, adapter);
+                    if (adopted != null) return genericPublished(row.mutationId());
+                }
+            }
                     publishGenericState(metadata);
                 }
             }
@@ -5664,8 +5898,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         GenericPublication cached = genericPublications.get(state.resource());
         if (cached == null || cached.epoch() != epoch || cached.version() != version || !cached.stamp().equals(stamp)
             || cached.activationState() != state.activationState()) {
-            Object value = adapter.get(state.resource().id());
-            if (state.deleted()) {
+            if (coordinatedWorldGen(state.resource())) {
+                if (!state.deleted()) statePayload(state);
+            } else if (state.deleted()) {
+                Object value = adapter.get(state.resource().id());
                 if (value != null) {
                     throw new IllegalStateException("Committed resource tombstone has a live publication payload");
                 }

@@ -8,6 +8,7 @@ import restudio.resync.worldgen.data.WorldGenProject;
 import restudio.resync.worldgen.data.WorldGenProjectSettings;
 import restudio.resync.worldgen.data.WorldGenSpawnRule;
 import restudio.resync.worldgen.contract.WorldGenNodeIdentity;
+import restudio.resync.worldgen.runtime.PlacementRules;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -15,6 +16,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 
 public final class BiomePolicyCompiler {
     public record Result(CompiledBiomePolicy policy, List<WorldGenSpawnRule> spawnRules) {
@@ -28,6 +30,10 @@ public final class BiomePolicyCompiler {
     }
 
     public static Result compile(WorldGenProject project, boolean legacyCompatibility) {
+        return compile(project, legacyCompatibility, node -> PlacementRules.literals(node.getInputValues()));
+    }
+
+    public static Result compile(WorldGenProject project, boolean legacyCompatibility, Function<WorldGenNode, PlacementRules> placementRules) {
         WorldGenProjectSettings settings = project.getSettings();
         Map<String, Boolean> featureOverrides = new HashMap<>(settings == null ? Map.of() : settings.getBiomeVanillaFeatureOverrides());
         Map<String, Boolean> structureOverrides = new HashMap<>();
@@ -35,7 +41,7 @@ public final class BiomePolicyCompiler {
         List<WorldGenSpawnRule> spawnRules = new ArrayList<>();
         collectProfilePolicies(project, featureOverrides, structureOverrides, spawnOverrides, spawnRules);
         collectNodePolicies(project.getBiomeGraph(), featureOverrides, structureOverrides, spawnOverrides, legacyCompatibility);
-        collectSpawnRules(project.getSpawnGraph(), spawnRules, legacyCompatibility);
+        collectSpawnRules(project.getSpawnGraph(), spawnRules, legacyCompatibility, placementRules);
         boolean defaultFeatures = collectOverridePolicies(project.getFeatureGraph(), "scatter", "poisson_scatter", featureOverrides,
             settings == null || settings.isVanillaFeaturesEnabled(), legacyCompatibility);
         boolean defaultStructures = collectOverridePolicies(project.getStructureGraph(), "structure_placement", null, structureOverrides,
@@ -67,7 +73,12 @@ public final class BiomePolicyCompiler {
                 spawnOverrides.put(profile.getVanillaBaseBiome(), profile.isKeepVanillaSpawns());
             }
             if (profile.getSpawnRules() != null) {
-                spawnRules.addAll(profile.getSpawnRules());
+                for (WorldGenSpawnRule source : profile.getSpawnRules()) {
+                    if (source == null) continue;
+                    WorldGenSpawnRule rule = new WorldGenSpawnRule(source);
+                    if (rule.getBiomeFilters().isEmpty()) rule.setBiomeFilters(List.of(TerrainPipeline.normalizeBiomeId(profile.getId())));
+                    spawnRules.add(rule);
+                }
             }
         }
     }
@@ -91,9 +102,15 @@ public final class BiomePolicyCompiler {
                 ids.addAll(List.of("minecraft:snowy_plains", "minecraft:desert", "minecraft:forest", "minecraft:savanna", "minecraft:plains"));
             }
             for (String biomeId : ids) {
-                featureOverrides.put(biomeId, booleanValue(node.getInputValues().get("keep_vanilla_features"), false));
-                structureOverrides.put(biomeId, booleanValue(node.getInputValues().get("keep_vanilla_structures"), false));
-                spawnOverrides.put(biomeId, booleanValue(node.getInputValues().get("keep_vanilla_spawns"), false));
+                if (node.getInputValues().containsKey("keep_vanilla_features")) {
+                    featureOverrides.put(biomeId, booleanValue(node.getInputValues().get("keep_vanilla_features"), false));
+                }
+                if (node.getInputValues().containsKey("keep_vanilla_structures")) {
+                    structureOverrides.put(biomeId, booleanValue(node.getInputValues().get("keep_vanilla_structures"), false));
+                }
+                if (node.getInputValues().containsKey("keep_vanilla_spawns")) {
+                    spawnOverrides.put(biomeId, booleanValue(node.getInputValues().get("keep_vanilla_spawns"), false));
+                }
             }
             if (booleanValue(node.getInputValues().get("keep_vanilla_features"), false)) {
                 featureOverrides.put(TerrainPipeline.ANY_POLICY_KEY, true);
@@ -107,7 +124,7 @@ public final class BiomePolicyCompiler {
         }
     }
 
-    private static void collectSpawnRules(WorldGenGraph graph, List<WorldGenSpawnRule> spawnRules, boolean legacyCompatibility) {
+    private static void collectSpawnRules(WorldGenGraph graph, List<WorldGenSpawnRule> spawnRules, boolean legacyCompatibility, Function<WorldGenNode, PlacementRules> placementRules) {
         if (graph == null || graph.getNodes() == null) {
             return;
         }
@@ -132,6 +149,7 @@ public final class BiomePolicyCompiler {
             rule.setMaxLight(Math.round(number(node.getInputValues().get("max_light"), 15f)));
             rule.setTime(String.valueOf(node.getInputValues().getOrDefault("time", "any")));
             rule.setWeather(String.valueOf(node.getInputValues().getOrDefault("weather", "any")));
+            rule.setPlacementRules(placementRules.apply(node));
             spawnRules.add(rule);
         }
     }

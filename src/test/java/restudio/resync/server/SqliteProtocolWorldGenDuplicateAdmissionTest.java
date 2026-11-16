@@ -27,6 +27,7 @@ import restudio.resync.flow.protocol.ResourceDocument;
 import restudio.resync.flow.protocol.ResourceDuplicateRequest;
 import restudio.resync.flow.protocol.ResourceOperation;
 import restudio.resync.flow.protocol.ResourcePresentationIntent;
+import restudio.resync.flow.protocol.ResourceSaveRequest;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import restudio.resync.modules.flow.FlowResourceAdapter;
 import restudio.resync.modules.flow.FlowResourceCommitListener;
@@ -158,8 +159,6 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
                 });
                 router.registerExternalLifecycle(worldGenStorage, null);
                 WorldGenNodeDefinitions.registerDefaults(WorldGenNodeRegistry.getInstance());
-                FlowResourceAdapter<String> metadataAdapter = adapter(registry, ReSyncResourceCatalog.PROJECT_METADATA);
-                metadataAdapter.save("{}", UUID.fromString("10000000-0000-4000-8000-000000000001"), 0L);
                 FlowResourceAdapter<WorldGenProject> worldGenAdapter = adapter(registry, ReSyncResourceCatalog.WORLDGEN);
 
                 ServerResourceLocator sourceResource = resource("protocol-source");
@@ -179,7 +178,9 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
                 String sourceJson;
                 ResourceDocument<Map<String, Object>> firstDocument;
                 long committedSequence;
-                try (FileProtocolResourceMutationAuthority authority = authority(registry, database)) {
+                ResourceSaveRequest<Map<String, Object>> save;
+                JsonObject interruptedAuthority;
+                try (FileProtocolResourceMutationAuthority authority = authority(registry, database, coordinator)) {
                     ProtocolEnvelopeDispatchResult created = mutate(authority, create);
                     assertTrue(created.handled(), created.code() + ": " + created.message());
                     sourceStamp = worldGenAdapter.readMutationStamp(sourceResource.id());
@@ -209,7 +210,8 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
                     assertEquals(targetResource.id(), firstDocument.payload().get("id"));
                     assertEquals(sourceStamp, worldGenAdapter.readMutationStamp(sourceResource.id()));
                     assertEquals(sourceJson, worldGenAdapter.serialize(worldGenAdapter.get(sourceResource.id())));
-                    assertTrue(Files.isRegularFile(assets.resolve("WorldGen/protocol-target.json")));
+                    assertTrue(Files.isRegularFile(assets.resolve(ReSyncResourceCatalog.defaultFolder(ReSyncResourceCatalog.WORLDGEN))
+                        .resolve("protocol-target.json")));
                     assertWorldGenMetadata(assets.resolve("project.json"), sourceResource.id(), targetResource.id());
                     assertDurableDuplicateState(database, sourceResource, targetResource, sourceStamp, duplicateMutation,
                         firstDocument, storage);
@@ -221,7 +223,7 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
                     assertEquals(committedSequence, coordinator.read(AssetTransactionCoordinator.Snapshot::rootSequence).longValue());
                 }
 
-                try (FileProtocolResourceMutationAuthority authority = authority(registry, database)) {
+                try (FileProtocolResourceMutationAuthority authority = authority(registry, database, coordinator)) {
                     ProtocolEnvelopeDispatchResult restartReplay = mutate(authority, duplicate);
                     assertTrue(restartReplay.handled(), restartReplay.code() + ": " + restartReplay.message());
                     assertEquals(firstDocument, document(restartReplay));
@@ -230,6 +232,46 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
                     assertEquals(sourceJson, worldGenAdapter.serialize(worldGenAdapter.get(sourceResource.id())));
                     assertDurableDuplicateState(database, sourceResource, targetResource, sourceStamp, duplicateMutation,
                         firstDocument, storage);
+
+                    UUID laterSave = UUID.randomUUID();
+                    source.getSettings().setSeaLevel(61);
+                    worldGenStorage.saveProject(source, laterSave, sourceStamp.revision());
+                    ResourceDocument<Map<String, Object>> updated = authority.list(SERVER, sourceResource.type(), sourceResource.id()).getFirst();
+                    assertEquals(sourceStamp.revision() + 1L, updated.revision());
+                    assertEquals(laterSave, updated.mutationId());
+                    assertEquals(61, ((Number) ((Map<?, ?>) updated.payload().get("settings")).get("seaLevel")).intValue());
+                    assertEquals(updated, authority.load(sourceResource));
+
+                    JsonObject draft = JsonParser.parseString(worldGenAdapter.serialize(source)).getAsJsonObject();
+                    JsonObject nodes = draft.getAsJsonObject("terrainGraph").getAsJsonObject("nodes");
+                    nodes.entrySet().forEach(entry -> {
+                        entry.getValue().getAsJsonObject().remove("x");
+                        entry.getValue().getAsJsonObject().remove("y");
+                    });
+                    draft.getAsJsonObject("settings").addProperty("seaLevel", 60);
+                    save = new ResourceSaveRequest<>(sourceResource, updated.revision(),
+                        canonical(draft.toString()), UUID.randomUUID());
+                    interruptedAuthority = JsonParser.parseString(Files.readString(database)).getAsJsonObject();
+                    ProtocolEnvelopeDispatchResult saved = mutate(authority, envelope(sourceResource, save));
+                    assertTrue(saved.handled(), saved.code() + ": " + saved.message());
+                    assertEquals(save.mutationId(), authority.load(sourceResource).mutationId());
+                    JsonObject pending = persistedRow(database, "mutations", "mutationId", save.mutationId().toString());
+                    pending.addProperty("status", "PENDING");
+                    pending.addProperty("sequence", 0L);
+                    pending.addProperty("resultHash", save.payloadHash().canonicalText());
+                    pending.addProperty("resultPayload", ResourcePayloadCodecs.json().canonicalInput(save.payload()));
+                    interruptedAuthority.getAsJsonArray("mutations").add(pending);
+                }
+
+                Files.writeString(database, GSON.toJson(interruptedAuthority));
+                long beforeRecovery = coordinator.committedSequence();
+                try (FileProtocolResourceMutationAuthority authority = authority(registry, database, coordinator)) {
+                    ResourceDocument<Map<String, Object>> recovered = authority.load(sourceResource);
+                    assertEquals(save.mutationId(), recovered.mutationId());
+                    assertEquals(save.expectedRevision() + 1L, recovered.revision());
+                    assertEquals("APPLIED", persistedRow(database, "mutations", "mutationId",
+                        save.mutationId().toString()).get("status").getAsString());
+                    assertEquals(beforeRecovery, coordinator.committedSequence());
                 }
             } finally {
                 worldGenStorage.closePersistence();
@@ -247,9 +289,11 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
             ContractRef.of(OwnerId.of("restudio.resync"), ResourceTypeId.of(ReSyncResourceCatalog.PROJECT_METADATA)), id);
     }
 
-    private static FileProtocolResourceMutationAuthority authority(FlowResourceRegistry registry, Path database) {
+    private static FileProtocolResourceMutationAuthority authority(FlowResourceRegistry registry, Path database,
+                                                                   AssetTransactionCoordinator coordinator) {
         return new FileProtocolResourceMutationAuthority(registry, SERVER, database,
-            CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry);
+            CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry,
+            FileProtocolResourceMutationAuthority.CatalogStartup.IMMEDIATE, coordinator);
     }
 
     private static CanonicalPayload<Map<String, Object>> canonical(String serialized) {
@@ -259,10 +303,12 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
     }
 
     private static ProtocolEnvelope<Map<String, Object>> envelope(ServerResourceLocator resource, ResourceOperation operation) {
-        ContentHash payloadHash = operation instanceof ResourceCreateRequest<?> create ? create.payloadHash() : null;
-        long revision = operation instanceof ResourceDuplicateRequest duplicate ? duplicate.expectedRevision() : 0L;
+        ContentHash payloadHash = operation instanceof ResourceCreateRequest<?> create ? create.payloadHash()
+            : operation instanceof ResourceSaveRequest<?> save ? save.payloadHash() : null;
+        long revision = operation instanceof ResourceDuplicateRequest duplicate ? duplicate.expectedRevision()
+            : operation instanceof ResourceSaveRequest<?> save ? save.expectedRevision() : 0L;
         UUID mutationId = operation instanceof ResourceCreateRequest<?> create ? create.mutationId()
-            : ((ResourceDuplicateRequest) operation).mutationId();
+            : operation instanceof ResourceSaveRequest<?> save ? save.mutationId() : ((ResourceDuplicateRequest) operation).mutationId();
         return new ProtocolEnvelope<>(ProtocolEnvelope.Kind.REQUEST, ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION,
             UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), SERVER, resource, revision, 1L,
             mutationId, ContractRef.of(OwnerId.of("restudio.resync"),
@@ -316,7 +362,7 @@ class SqliteProtocolWorldGenDuplicateAdmissionTest {
             }
         });
         assertEquals("WorldGen/protocol-source.json", entries.get(sourceId).get("path").getAsString());
-        assertEquals("WorldGen/protocol-target.json", entries.get(targetId).get("path").getAsString());
+        assertEquals("protocol-target.json", entries.get(targetId).get("path").getAsString());
     }
 
     private static void assertDurableDuplicateState(Path database, ServerResourceLocator source,

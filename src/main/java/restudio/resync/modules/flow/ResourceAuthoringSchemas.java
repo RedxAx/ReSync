@@ -9,6 +9,7 @@ import restudio.resync.flow.GuiManager;
 import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.hologram.HologramDefinition;
 import restudio.resync.resources.ReSyncResourceCatalog;
+import restudio.resync.worldgen.data.WorldGenProjectSchema;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -221,6 +222,7 @@ public final class ResourceAuthoringSchemas {
             "{\"id\":\"$id\",\"enabled\":true,\"name\":\"Components\",\"scope\":{\"kind\":\"item\",\"value\":\"minecraft:stick\"},\"components\":{}}",
             fields("name:string", "displayName:string", "description:string", "scope:object", "components:object"),
             "scope selects matching items using kind dynamic, item, tag or category and a value. Non-dynamic scopes require a value. components maps namespaced component IDs to values accepted for the selected material. The server's item attribute schema validates component values.");
+        finish(schemas, ReSyncResourceCatalog.WORLDGEN, object(CanonicalJson.parse(WorldGenProjectSchema.document())));
         return Map.copyOf(schemas);
     }
 
@@ -272,9 +274,9 @@ public final class ResourceAuthoringSchemas {
     private static void finish(Map<String, FlowResourceAdapter.AuthoringSchema> schemas, String type, Map<String, Object> schema) {
         schema.put("resourceType", "restudio.resync/" + type);
         schema.put("defaultFolder", ReSyncResourceCatalog.defaultFolder(type));
-        schema.put("placement", "Set the plan presentation path beneath defaultFolder. Replace template.id with the requested ID. Keep the complete template defaults. Do not add folder to typed GUI, scoreboard, tab or custom-content documents. Preserve existing fields during edits");
+        schema.put("placement", "Set the plan presentation path in the project root unless a folder is explicitly requested. Replace template.id with the requested ID. Keep the complete template defaults. Do not add folder to typed GUI, scoreboard, tab or custom-content documents. Preserve existing fields during edits");
         schema.put("editing", "Read the server schema, choose the template and replace declared template inputs. Use graph.plan with operation create, expectedRevision 0 and a presentation path. Validate before apply. For an existing resource, read its current document and revision, preserve unrelated fields, then plan save and validate. The durable mutation receipt identifies the original outcome");
-        schemas.put(type, new FlowResourceAdapter.AuthoringSchema(ReSyncResourceCatalog.HOLOGRAM_DEFINITION.equals(type) ? 3L : ReSyncResourceCatalog.GUI.equals(type) ? 2L : 1L, CanonicalJson.canonicalize(schema)));
+        schemas.put(type, new FlowResourceAdapter.AuthoringSchema(ReSyncResourceCatalog.HOLOGRAM_DEFINITION.equals(type) ? 3L : ReSyncResourceCatalog.WORLDGEN.equals(type) ? 2L : ReSyncResourceCatalog.GUI.equals(type) ? 2L : 1L, CanonicalJson.canonicalize(schema)));
     }
 
     private static Map<String, Object> fields(String... definitions) {

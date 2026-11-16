@@ -9,12 +9,30 @@ import java.util.List;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class WorldGenSerializerOwnershipTest {
     private static final List<String> GRAPH_FIELDS = List.of(
         "terrainGraph", "biomeGraph", "surfaceGraph", "caveGraph", "featureGraph", "structureGraph", "spawnGraph");
+
+    @Test
+    void authoringEnforcesThePublishedSchemaBeforeApplyingStorageDefaults() {
+        JsonObject document = JsonParser.parseString(WorldGenProjectSchema.document()).getAsJsonObject().getAsJsonObject("template");
+        document.addProperty("id", "contract");
+        document.addProperty("enabled", false);
+        document.addProperty("futureField", "preserved");
+        WorldGenProject project = assertDoesNotThrow(() -> WorldGenSerializer.deserializeProjectForAuthoring(document.toString()));
+        assertEquals("preserved", JsonParser.parseString(WorldGenSerializer.serializeProject(project)).getAsJsonObject().get("futureField").getAsString());
+        JsonObject missing = document.deepCopy();
+        missing.remove("settings");
+        assertThrows(IllegalArgumentException.class, () -> WorldGenSerializer.deserializeProjectForAuthoring(missing.toString()));
+        assertDoesNotThrow(() -> WorldGenSerializer.deserializeProject(missing.toString()));
+        document.getAsJsonObject("settings").addProperty("generationMode", "qa_invalid_mode");
+        assertThrows(IllegalArgumentException.class, () -> WorldGenSerializer.deserializeProjectForAuthoring(document.toString()));
+    }
 
     @Test
     void preservesUnknownDataInEveryWorldGenGraphWhileReplacingKnownState() {

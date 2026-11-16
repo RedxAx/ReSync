@@ -8,6 +8,7 @@ import restudio.resync.Log;
 import restudio.resync.flow.ResourceRevisionConflictException;
 import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
 import restudio.resync.migration.MigrationPaths;
+import restudio.resync.modules.flow.FlowResourceAdapter.PreCommitRejection;
 import restudio.resync.modules.flow.FlowResourceMutationStamp;
 import restudio.resync.resources.JsonAssetInventory;
 import restudio.resync.resources.JsonAssetStore;
@@ -17,14 +18,19 @@ import restudio.resync.storage.AssetTransactionCoordinator;
 import restudio.resync.storage.AssetTransactionCoordinator.AssetKey;
 import restudio.resync.storage.AssetTransactionCoordinator.Deleted;
 import restudio.resync.storage.AssetTransactionCoordinator.ExpectedState;
+import restudio.resync.storage.AssetTransactionCoordinator.ListenerRegistration;
 import restudio.resync.storage.AssetTransactionCoordinator.MutationView;
 import restudio.resync.storage.AssetTransactionCoordinator.Snapshot;
 import restudio.resync.storage.AssetTransactionCoordinator.TransactionResult;
 import restudio.resync.storage.ProjectMetadataLineage;
 import restudio.resync.storage.StorageSafety;
 import restudio.resync.server.TemporaryLifecycleDiagnostics;
+import restudio.resync.worldgen.contract.WorldGenGenerationMode;
 import restudio.resync.worldgen.data.WorldGenProject;
 import restudio.resync.worldgen.data.WorldGenSerializer;
+import restudio.resync.worldgen.datapack.WorldGenBuildRecipe;
+import restudio.resync.worldgen.pipeline.PipelineCompiler;
+import restudio.resync.worldgen.pipeline.TerrainPipeline;
 
 import java.io.File;
 import java.io.IOException;
@@ -35,6 +41,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 public class WorldGenProjectStorage {
@@ -43,6 +50,8 @@ public class WorldGenProjectStorage {
     private volatile AssetTransactionCoordinator coordinator;
     private final LegacyRuntimeActivationGate legacyRuntimeGate;
     private final AssetPersistenceGate assetsGate;
+    private final Map<String, RuntimeProject> runtimeProjects = new ConcurrentHashMap<>();
+    private ListenerRegistration runtimeChanges;
     private volatile boolean closed;
     private volatile Runnable generatedRecipeUpdater = () -> {
     };
@@ -111,6 +120,7 @@ public class WorldGenProjectStorage {
         this.coordinator = sharedCoordinator;
         this.assetStore = createAssetStore(assetsRoot, scope.resolve("worldgen-projects"), sharedCoordinator);
         requireCoordinatorOpen(sharedCoordinator);
+        runtimeChanges = watchRuntimeProjects(sharedCoordinator);
     }
 
     private JsonAssetStore<WorldGenProject> createAssetStore(Path assetsRoot, Path legacyRoot,
@@ -228,9 +238,12 @@ public class WorldGenProjectStorage {
             candidateStore.healthCheck();
             JsonAssetStore<WorldGenProject> previousStore = assetStore;
             previousStore.close();
+            runtimeChanges.close();
+            runtimeProjects.clear();
             assetsDir = candidateAssets.toFile();
             coordinator = sharedCoordinator;
             assetStore = candidateStore;
+            runtimeChanges = watchRuntimeProjects(sharedCoordinator);
         } catch (IOException | RuntimeException exception) {
             candidateStore.close();
             throw exception;
@@ -258,6 +271,8 @@ public class WorldGenProjectStorage {
             return;
         }
         assetStore.close();
+        runtimeChanges.close();
+        runtimeProjects.clear();
         closed = true;
     }
 
@@ -268,6 +283,69 @@ public class WorldGenProjectStorage {
             return null;
         }
         return readExactProject(safeId, null);
+    }
+
+    public synchronized RuntimeProject prepareRuntime(String id) {
+        requireAvailable();
+        String safeId = safeId(id, "prepare runtime");
+        if (safeId == null) throw new IllegalArgumentException("WorldGen Project Missing");
+        try (AssetPersistenceGate.MutationLease ignored = requirePersistenceReadOpen()) {
+            JsonAssetStore.AssetStamp stamp = assetStore.readStamp(safeId, true);
+            if (stamp == null || stamp.deleted()) throw new IllegalArgumentException("WorldGen Project Missing");
+            RuntimeProject resident = runtimeProjects.get(safeId);
+            if (resident != null && resident.stamp.equals(stamp)) return resident;
+            WorldGenProject project = assetStore.get(safeId);
+            validateExactProject(safeId, stamp, project);
+            boolean vanilla = WorldGenGenerationMode.resolve(project.getSettings().getGenerationMode()) == WorldGenGenerationMode.VANILLA;
+            TerrainPipeline pipeline = vanilla ? null : PipelineCompiler.compileProject(project, legacyCompatibilityEnabled());
+            RuntimeProject prepared = new RuntimeProject(stamp, project, pipeline);
+            return coordinator.read(snapshot -> {
+                AssetKey key = new AssetKey(ReSyncResourceCatalog.WORLDGEN, safeId);
+                ExpectedState state = snapshot.states().get(key);
+                if (state == null || state instanceof Deleted || state.revision() != stamp.revision()
+                    || !snapshot.mutationValue(key).filter(stamp.mutationValue()::equals).isPresent()) {
+                    throw changedWhileLoading(safeId);
+                }
+                runtimeProjects.put(safeId, prepared);
+                return prepared;
+            });
+        }
+    }
+
+    private ListenerRegistration watchRuntimeProjects(AssetTransactionCoordinator source) {
+        return source.addListener(result -> result.states().forEach((key, state) -> {
+            if (ReSyncResourceCatalog.WORLDGEN.equals(key.type())) {
+                runtimeProjects.computeIfPresent(key.id(), (id, project) ->
+                    project.stamp.revision() == state.revision() && project.stamp.mutationValue().equals(result.mutationId().toString())
+                        ? project : null);
+            }
+        }));
+    }
+
+    public static final class RuntimeProject {
+        private final JsonAssetStore.AssetStamp stamp;
+        private final WorldGenProject project;
+        private final TerrainPipeline pipeline;
+        private WorldGenBuildRecipe recipe;
+
+        private RuntimeProject(JsonAssetStore.AssetStamp stamp, WorldGenProject project, TerrainPipeline pipeline) {
+            this.stamp = stamp;
+            this.project = project;
+            this.pipeline = pipeline;
+        }
+
+        public WorldGenProject project() {
+            return WorldGenSerializer.deserializeProject(WorldGenSerializer.serializeProject(project));
+        }
+
+        public TerrainPipeline pipeline() {
+            return pipeline;
+        }
+
+        public synchronized WorldGenBuildRecipe recipe() {
+            if (recipe == null) recipe = WorldGenBuildRecipe.capture(project);
+            return recipe;
+        }
     }
 
     public synchronized void saveProject(WorldGenProject project) {
@@ -289,6 +367,16 @@ public class WorldGenProjectStorage {
 
     public synchronized TransactionResult saveProject(WorldGenProject project, UUID mutationId, long expectedRevision,
                                                        JsonObject intentScope) {
+        return saveProject(project, mutationId, expectedRevision, intentScope, null);
+    }
+
+    public synchronized TransactionResult saveExactProject(WorldGenProject project, UUID mutationId, long expectedRevision,
+                                                            String expectedPayloadHash) {
+        return saveProject(project, mutationId, expectedRevision, null, Objects.requireNonNull(expectedPayloadHash));
+    }
+
+    private TransactionResult saveProject(WorldGenProject project, UUID mutationId, long expectedRevision,
+                                          JsonObject intentScope, String expectedPayloadHash) {
         long started = TemporaryLifecycleDiagnostics.start();
         requireAvailable();
         requireMutationRequest(mutationId, expectedRevision);
@@ -305,9 +393,19 @@ public class WorldGenProjectStorage {
         AssetTransactionCoordinator sharedCoordinator = coordinator;
         TransactionResult result;
         try {
-            result = sharedCoordinator.withTransactionIntentScope(intentScope, () -> assetStore.commitPrepared(mutationId, snapshot,
-                List.of(assetStore.prepareSave(snapshot, project, Map.of(), mutationId, expectedRevision))));
-        } catch (ResourceRevisionConflictException exception) {
+            result = sharedCoordinator.withTransactionIntentScope(intentScope, () -> {
+                JsonAssetStore.PreparedMutation prepared;
+                try {
+                    prepared = expectedPayloadHash == null
+                        ? assetStore.prepareSave(snapshot, project, Map.of(), mutationId, expectedRevision)
+                        : assetStore.prepareSave(snapshot, project, Map.of(), mutationId, expectedRevision, expectedPayloadHash);
+                } catch (IllegalArgumentException rejection) {
+                    if (expectedPayloadHash == null) throw rejection;
+                    throw new PreCommitRejection(rejection);
+                }
+                return assetStore.commitPrepared(mutationId, snapshot, List.of(prepared));
+            });
+        } catch (ResourceRevisionConflictException | PreCommitRejection exception) {
             throw exception;
         } catch (RuntimeException exception) {
             throw new IllegalStateException("Failed to save WorldGen project: " + safeId, exception);
@@ -375,7 +473,7 @@ public class WorldGenProjectStorage {
             if (safeId == null) {
                 throw new IllegalArgumentException("Invalid WorldGen project id");
             }
-            JsonAssetStore.AssetStamp stamp = assetStore.readStamp(safeId);
+            JsonAssetStore.AssetStamp stamp = assetStore.readStamp(safeId, true);
             if (stamp == null) {
                 return null;
             }

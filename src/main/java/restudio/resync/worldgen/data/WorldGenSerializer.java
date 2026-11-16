@@ -36,6 +36,9 @@ public class WorldGenSerializer {
         "spawnGraph", "spawnGraph.id", "spawnGraph.version", "spawnGraph.nodes", "spawnGraph.nodes[].type", "spawnGraph.nodes[].x",
         "spawnGraph.nodes[].y", "spawnGraph.nodes[].inputValues", "spawnGraph.connections", "spawnGraph.connections[].sourceNodeId",
         "spawnGraph.connections[].sourcePin", "spawnGraph.connections[].targetNodeId", "spawnGraph.connections[].targetPin",
+        "fields", "fields[].id", "fields[].version", "fields[].nodes", "fields[].nodes[].type", "fields[].nodes[].x",
+        "fields[].nodes[].y", "fields[].nodes[].inputValues", "fields[].connections", "fields[].connections[].sourceNodeId",
+        "fields[].connections[].sourcePin", "fields[].connections[].targetNodeId", "fields[].connections[].targetPin",
         "settings", "settings.seedPolicy", "settings.minY", "settings.maxY", "settings.seaLevel", "settings.defaultBlock",
         "settings.defaultFluid", "settings.datapackNamespace", "settings.generatorBackend", "settings.generationMode",
         "settings.targetVersion", "settings.worldPreset", "settings.terrainTemplate", "settings.vanillaBiomesEnabled",
@@ -99,12 +102,21 @@ public class WorldGenSerializer {
         return JsonAssetStore.mergePayload(existing, serialized, OWNED_PROJECT_FIELDS);
     }
 
+    public static WorldGenProject deserializeProjectForAuthoring(String json) {
+        JsonObject payload = JsonParser.parseString(json).getAsJsonObject();
+        WorldGenProjectSchema.validate(payload);
+        return deserializeProject(payload);
+    }
+
     public static WorldGenProject deserializeProject(String json) {
-        WorldGenProject project = GSON.fromJson(json, WorldGenProject.class);
+        return json == null ? null : deserializeProject(JsonParser.parseString(json));
+    }
+
+    private static WorldGenProject deserializeProject(JsonElement payload) {
+        WorldGenProject project = GSON.fromJson(payload, WorldGenProject.class);
         if (project != null) {
-            JsonElement parsed = JsonParser.parseString(json);
-            if (parsed.isJsonObject()) {
-                project.setOpaquePayload(logicalPayload(parsed.getAsJsonObject()));
+            if (payload.isJsonObject()) {
+                project.setOpaquePayload(logicalPayload(payload.getAsJsonObject()));
             }
             project.rebuildIndices();
         }

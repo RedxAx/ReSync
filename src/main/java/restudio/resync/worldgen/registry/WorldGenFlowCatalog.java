@@ -7,6 +7,7 @@ import restudio.resync.flow.registry.NodeDefinitionRegistry;
 import restudio.resync.worldgen.contract.WorldGenNodeIdentity;
 
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -46,7 +47,7 @@ public final class WorldGenFlowCatalog {
             .family(family)
             .tags(List.of("worldgen", family))
             .handler(HANDLER_ID)
-            .handlerConfig(Map.of("operation", operation, "worldgenNode", canonicalId));
+            .handlerConfig(Map.of("operation", operation, "worldgenNode", canonicalId, "worldgenContract", contract(source)));
         for (WorldGenNodeDefinition.PinDefinition pin : source.getInputs()) {
             builder.input(toFlowPin(pin, NodeDefinition.PinDirection.INPUT));
         }
@@ -54,6 +55,24 @@ public final class WorldGenFlowCatalog {
             builder.output(toFlowPin(pin, NodeDefinition.PinDirection.OUTPUT));
         }
         return builder.build();
+    }
+
+    private static Map<String, Object> contract(WorldGenNodeDefinition source) {
+        Map<String, Object> contract = new LinkedHashMap<>(source.getMetadata());
+        contract.put("inputs", pinContracts(source.getInputs()));
+        contract.put("outputs", pinContracts(source.getOutputs()));
+        return Map.copyOf(contract);
+    }
+
+    private static Map<String, Object> pinContracts(List<WorldGenNodeDefinition.PinDefinition> pins) {
+        Map<String, Object> contracts = new LinkedHashMap<>();
+        for (WorldGenNodeDefinition.PinDefinition pin : pins) {
+            Map<String, Object> details = new LinkedHashMap<>(pin.constraints());
+            details.put("meaning", pin.description());
+            details.put("type", pin.dataType().getId());
+            contracts.put(pin.id().value(), Map.copyOf(details));
+        }
+        return Map.copyOf(contracts);
     }
 
     private static NodeDefinition.PinDefinition toFlowPin(WorldGenNodeDefinition.PinDefinition source,
@@ -64,6 +83,7 @@ public final class WorldGenFlowCatalog {
         if (widget != null) {
             builder.widget(widget);
         }
+        if (source.constraints().containsKey("defaultBehavior")) builder.optional(true);
         if (source.defaultValue() != null) {
             builder.defaultValue(String.valueOf(source.defaultValue()));
         }

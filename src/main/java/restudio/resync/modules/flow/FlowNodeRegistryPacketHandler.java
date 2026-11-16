@@ -345,7 +345,9 @@ public class FlowNodeRegistryPacketHandler {
     private static void deriveDropContributions(CatalogOwned<CatalogNodeDescriptor> owned, List<Map<String, Object>> target) {
         CatalogNodeDescriptor descriptor = owned.descriptor();
         for (CatalogNodeDescriptor.Pin pin : descriptor.pins()) {
-            if (pin.direction() != CatalogNodeDescriptor.Direction.INPUT || !(pin.type() instanceof TypeExpr.ResourceType resource)) {
+            TypeExpr type = pin.type();
+            while (type instanceof TypeExpr.OptionalType optional) type = optional.element();
+            if (pin.direction() != CatalogNodeDescriptor.Direction.INPUT || !(type instanceof TypeExpr.ResourceType resource)) {
                 continue;
             }
             Map<String, Object> entry = new LinkedHashMap<>();
@@ -358,7 +360,9 @@ public class FlowNodeRegistryPacketHandler {
             entry.put("inputPin", pin.id().value());
             entry.put("referenceKind", resourceIdentity(resource.resourceType()));
             entry.put("referenceOwner", resource.resourceType().ownerId());
-            entry.put("priority", 0);
+            Object priority = descriptor.metadata().get("handlerConfig") instanceof Map<?, ?> config
+                ? config.get("resourceDropPriority") : null;
+            entry.put("priority", priority instanceof Number number ? number.intValue() : 0);
             target.add(Collections.unmodifiableMap(entry));
         }
     }

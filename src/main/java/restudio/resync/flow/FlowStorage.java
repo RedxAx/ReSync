@@ -18,6 +18,7 @@ import restudio.resync.customization.ReSyncJsonResourceStorage;
 import restudio.resync.contract.canonical.CanonicalCodec;
 import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.flow.canonical.CanonicalJson;
+import restudio.resync.protocol.ProjectFolderLayout;
 import restudio.resync.resources.AssetFileFormat;
 import restudio.resync.resources.JsonAssetStore;
 import restudio.resync.resources.ReSyncResourceCatalog;
@@ -67,7 +68,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -524,6 +527,7 @@ public class FlowStorage {
             throw new IllegalStateException("Failed to initialize the Flow asset root safely", exception);
         }
         this.assetIntegrity = new AssetIntegrityService(assetsDir.toPath());
+        initializeProjectFolderLayout();
         loadDefaultScoreboard();
         loadDefaultTab();
         loadTabRefreshConfig();
@@ -4026,10 +4030,11 @@ public class FlowStorage {
                 if (currentRevision != expectedRevision) {
                     throw new ResourceRevisionConflictException(resourceId, expectedRevision, currentRevision);
                 }
+                List<AssetMutation> mutations = projectPathMutations(snapshot, normalized);
                 String lineage = projectMetadataLineage(resourceId, revision, mutationId, payloadHash, false);
-                transactAssets(coordinator, snapshot, mutationId,
-                    List.of(AssetMutation.write(projectMetadataLineageKey(), projectMetadataLineageFile(),
-                        lineage.getBytes(StandardCharsets.UTF_8))), normalized);
+                mutations.add(AssetMutation.write(projectMetadataLineageKey(), projectMetadataLineageFile(),
+                    lineage.getBytes(StandardCharsets.UTF_8)));
+                transactAssets(coordinator, snapshot, mutationId, mutations, normalized, snapshot.rootSequence());
                 requireProjectMetadataIdentity(resourceId, revision, mutationId, payloadHash, false);
                 TemporaryLifecycleDiagnostics.event("project_metadata_save", started,
                     TemporaryLifecycleDiagnostics.with(diagnosticIdentity, "outcome", "committed", "resultRevision", revision));
@@ -4037,7 +4042,7 @@ public class FlowStorage {
                 TemporaryLifecycleDiagnostics.event("project_metadata_save", started,
                     TemporaryLifecycleDiagnostics.with(diagnosticIdentity, "outcome", "failed",
                         "failure", e.getClass().getSimpleName()));
-                throw new IllegalStateException("Failed to save project metadata: " + resourceId, e);
+                throw new IllegalStateException("Failed To Save Project Metadata: " + e.getMessage(), e);
             }
         }
     }
@@ -6679,6 +6684,251 @@ public class FlowStorage {
         };
     }
 
+    private void initializeProjectFolderLayout() {
+        if (serverId == null || readProjectMetadataIdentity(projectMetadataResourceId()) != null) return;
+        JsonObject metadata = requireAssetTransactions().committedSnapshot().metadata().document();
+        metadata.addProperty("serverId", projectMetadataResourceId());
+        if (!metadata.has(ProjectFolderLayout.FIELD)) {
+            metadata.addProperty(ProjectFolderLayout.FIELD, ProjectFolderLayout.FRESH.name());
+        }
+        saveProjectMetadata(gson.toJson(metadata));
+    }
+
+    private void applyFolderLayoutRequest(JsonObject document) {
+        JsonElement request = document.remove(ProjectFolderLayout.REQUEST);
+        if (request == null || request.isJsonNull()) return;
+        ProjectFolderLayout choice = ProjectFolderLayout.valueOf(request.getAsString());
+        if (!choice.isChoice()) throw new IllegalArgumentException("Choose A Folder Layout");
+        ProjectMetadataSnapshot metadata = parseProjectMetadata(gson.toJson(document));
+        if (metadata == null || metadata.folderLayout != ProjectFolderLayout.PENDING) {
+            throw new IllegalArgumentException("Folder Layout Has Already Been Chosen");
+        }
+        if (choice == ProjectFolderLayout.MOVE_TO_ROOT) {
+            Set<String> names = new HashSet<>();
+            names.add("project.json");
+            List<ResourceEntrySnapshot> resources = metadata.resources().stream().filter(Objects::nonNull)
+                .sorted(Comparator.comparing((ResourceEntrySnapshot resource) -> normalizeAssetPath(resource.path).contains("/"))
+                    .thenComparing(resource -> resource.type).thenComparing(resource -> resource.id)).toList();
+            Map<String, String> paths = new HashMap<>();
+            for (ResourceEntrySnapshot resource : resources) {
+                String path = normalizeAssetPath(resource.path);
+                String name = path.endsWith(".json") ? lastAssetSegment(path) : AssetFileFormat.idOnlyFileName(resource.id);
+                String fallback = resource.type + "_" + resource.id;
+                if (name.startsWith(".") || !names.add(name.toLowerCase(Locale.ROOT))) {
+                    name = fallback + ".json";
+                    int suffix = 2;
+                    while (!names.add(name.toLowerCase(Locale.ROOT))) name = fallback + "_" + suffix++ + ".json";
+                }
+                if (paths.put(resource.type + "\n" + resource.id, name) != null) {
+                    throw new IllegalArgumentException("Project Contains Duplicate Resource Identities");
+                }
+            }
+            if (document.has("installedBundles")) {
+                for (JsonElement value : document.getAsJsonArray("installedBundles")) {
+                    JsonObject bundle = value.getAsJsonObject();
+                    String root = bundle.has("rootPath") ? normalizeAssetPath(bundle.get("rootPath").getAsString()) : "";
+                    if ((!bundle.has("resourceKeys") || bundle.getAsJsonArray("resourceKeys").isEmpty()) && !root.isBlank()) {
+                        JsonArray keys = new JsonArray();
+                        for (ResourceEntrySnapshot resource : resources) {
+                            String path = normalizeAssetPath(resource.path);
+                            if (path.equals(root) || path.startsWith(root + "/")) {
+                                keys.add(resource.type.toUpperCase(Locale.ROOT) + ":" + resource.id);
+                            }
+                        }
+                        bundle.add("resourceKeys", keys);
+                    }
+                    bundle.addProperty("rootPath", "");
+                }
+            }
+            for (JsonElement value : document.getAsJsonArray("resources")) {
+                JsonObject resource = value.getAsJsonObject();
+                resource.addProperty("path", paths.get(resource.get("type").getAsString() + "\n" + resource.get("id").getAsString()));
+            }
+            document.add("folders", new JsonArray());
+        } else if (choice == ProjectFolderLayout.REMOVE_UNUSED) {
+            Set<String> used = new HashSet<>();
+            for (ResourceEntrySnapshot resource : metadata.resources()) {
+                if (resource == null) continue;
+                String path = normalizeAssetPath(resource.path);
+                if (path.endsWith(".json")) {
+                    int slash = path.lastIndexOf('/');
+                    path = slash < 0 ? "" : path.substring(0, slash);
+                }
+                while (!path.isBlank()) {
+                    used.add(path);
+                    int slash = path.lastIndexOf('/');
+                    path = slash < 0 ? "" : path.substring(0, slash);
+                }
+            }
+            JsonArray folders = new JsonArray();
+            if (document.has("folders")) {
+                for (JsonElement value : document.getAsJsonArray("folders")) {
+                    if (used.contains(normalizeAssetPath(value.getAsJsonObject().get("path").getAsString()))) folders.add(value);
+                }
+            }
+            document.add("folders", folders);
+        }
+        document.addProperty(ProjectFolderLayout.FIELD, choice.name());
+    }
+
+    private List<AssetMutation> projectPathMutations(AssetTransactionCoordinator.Snapshot snapshot, String json) throws IOException {
+        ProjectMetadataSnapshot before = parseProjectMetadata(snapshot.metadata().serializedJson());
+        ProjectMetadataSnapshot after = parseProjectMetadata(json);
+        ProjectFolderLayout previous = before == null ? null : before.folderLayout;
+        ProjectFolderLayout choice = after.folderLayout;
+        boolean choosing = previous != choice;
+        if (choosing && !(previous == null && snapshot.project().revision() == 0L && choice == ProjectFolderLayout.FRESH)) {
+            if (previous != ProjectFolderLayout.PENDING || choice == null || !choice.isChoice()) {
+                throw new IllegalArgumentException("Folder Layout Has Already Been Chosen");
+            }
+            JsonObject expected = snapshot.metadata().document();
+            expected.addProperty(ProjectFolderLayout.REQUEST, choice.name());
+            applyFolderLayoutRequest(expected);
+            ProjectMetadataSnapshot planned = parseProjectMetadata(gson.toJson(expected));
+            if (!gson.toJsonTree(planned.resources()).equals(gson.toJsonTree(after.resources()))
+                || !gson.toJsonTree(planned.folders()).equals(gson.toJsonTree(after.folders()))) {
+                throw new IllegalArgumentException("Project Changed. Reload Before Choosing A Folder Layout");
+            }
+        }
+        Map<AssetTransactionCoordinator.AssetKey, ResourceEntrySnapshot> previousResources = projectResourceEntries(before);
+        Map<AssetTransactionCoordinator.AssetKey, ResourceEntrySnapshot> nextResources = projectResourceEntries(after);
+        Path root = assetsDir.toPath().toAbsolutePath().normalize();
+        if (choosing && choice == ProjectFolderLayout.MOVE_TO_ROOT) {
+            for (var entry : snapshot.states().entrySet()) {
+                Path source = snapshot.path(entry.getKey()).orElse(null);
+                if (!(entry.getValue() instanceof AssetTransactionCoordinator.Live) || !knownAssetType(entry.getKey().type())
+                    || source == null || isDurabilityInternalPath(root, source)) continue;
+                ResourceEntrySnapshot original = previousResources.get(entry.getKey());
+                ResourceEntrySnapshot resource = nextResources.get(entry.getKey());
+                if (original == null || resource == null) {
+                    throw new IOException("Resource Is Missing From The Project. Reload Before Moving Resources");
+                }
+                if (!assetResourceFile(original).toAbsolutePath().normalize().equals(source.toAbsolutePath().normalize())) {
+                    throw new IOException("Resource Path Changed. Reload Before Moving Resources");
+                }
+                if (!root.equals(assetResourceFile(resource).toAbsolutePath().normalize().getParent())) {
+                    throw new IOException("Resource Must Move To The Project Root");
+                }
+            }
+        }
+        Map<AssetTransactionCoordinator.AssetKey, Path> targets = new LinkedHashMap<>();
+        for (var entry : nextResources.entrySet()) {
+            ResourceEntrySnapshot original = previousResources.get(entry.getKey());
+            ResourceEntrySnapshot resource = entry.getValue();
+            if (original == null || normalizeAssetPath(original.path).equals(normalizeAssetPath(resource.path))) continue;
+            Path source = snapshot.path(entry.getKey()).map(path -> path.toAbsolutePath().normalize()).orElse(null);
+            if (!(snapshot.state(entry.getKey()).orElse(null) instanceof AssetTransactionCoordinator.Live)
+                || source == null || !assetResourceFile(original).toAbsolutePath().normalize().equals(source)) {
+                throw new IOException("Resource Path Changed Or Is Missing. Reload Before Moving Resources");
+            }
+            Path target = assetResourceFile(resource).toAbsolutePath().normalize();
+            requireCoreStoragePath(root, target);
+            if (isDurabilityInternalPath(root, target) || target.equals(root.resolve("project.json"))) {
+                throw new IOException("Resource Path Is Reserved");
+            }
+            if (choosing && choice == ProjectFolderLayout.MOVE_TO_ROOT && !root.equals(target.getParent())) {
+                throw new IOException("Resource Must Move To The Project Root");
+            }
+            if (!source.equals(target)) targets.put(entry.getKey(), target);
+        }
+        if (targets.isEmpty()) return new ArrayList<>();
+        Set<String> paths = new HashSet<>();
+        Map<String, Path> spelling = new HashMap<>();
+        Set<String> folders = new HashSet<>();
+        for (ResourceEntrySnapshot resource : nextResources.values()) {
+            Path target = assetResourceFile(resource).toAbsolutePath().normalize();
+            if (!paths.add(target.toString().toLowerCase(Locale.ROOT))) {
+                throw new IOException("Resource Paths Conflict. Rename Them Before Moving Resources");
+            }
+            admitProjectPath(root, target, spelling);
+            for (Path parent = target.getParent(); parent != null && !parent.equals(root); parent = parent.getParent()) {
+                folders.add(parent.toString().toLowerCase(Locale.ROOT));
+            }
+        }
+        for (FolderEntrySnapshot folder : after.folders()) {
+            if (folder == null) continue;
+            Path target = safeAssetFolder(folder.path).toAbsolutePath().normalize();
+            admitProjectPath(root, target, spelling);
+            for (Path parent = target; parent != null && !parent.equals(root); parent = parent.getParent()) {
+                folders.add(parent.toString().toLowerCase(Locale.ROOT));
+            }
+        }
+        if (paths.stream().anyMatch(folders::contains)) throw new IOException("Resource Path Conflicts With A Folder");
+        Map<Path, Map<String, String>> directories = new HashMap<>();
+        int[] scanned = {0};
+        List<AssetMutation> mutations = new ArrayList<>();
+        for (var entry : targets.entrySet()) {
+            Path target = entry.getValue();
+            Path relative = root.relativize(target);
+            Path parent = root;
+            for (Path part : relative) {
+                String name = part.toString();
+                Map<String, String> names = relocationDirectoryNames(parent, directories, scanned);
+                String occupant = names.get(name.toLowerCase(Locale.ROOT));
+                Path child = parent.resolve(name);
+                if (child.equals(target)) {
+                    if (occupant != null || Files.exists(child, LinkOption.NOFOLLOW_LINKS)) {
+                        throw new IOException("File Already Exists: " + root.relativize(parent.resolve(occupant == null ? name : occupant))
+                            + ". Rename It Before Moving Resources");
+                    }
+                } else if (occupant != null && (!occupant.equals(name) || !Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS))) {
+                    throw new IOException("Folder Path Conflicts: " + root.relativize(child));
+                }
+                parent = child;
+            }
+            Path source = snapshot.path(entry.getKey()).orElseThrow();
+            requireCoreStoragePath(root, source);
+            byte[] bytes = readCoreAssetBytes(source);
+            AssetTransactionCoordinator.Live live = (AssetTransactionCoordinator.Live) snapshot.state(entry.getKey()).orElseThrow();
+            if (!live.hash().equals(StorageSafety.sha256(bytes))) {
+                throw new IOException("Resource Changed Outside ReSync. Reload Before Moving Resources");
+            }
+            mutations.add(AssetMutation.write(entry.getKey(), target, bytes));
+        }
+        return mutations;
+    }
+
+    private void admitProjectPath(Path root, Path target, Map<String, Path> spelling) throws IOException {
+        for (Path path = target; path != null && !path.equals(root); path = path.getParent()) {
+            Path previous = spelling.putIfAbsent(path.toString().toLowerCase(Locale.ROOT), path);
+            if (previous != null && !previous.equals(path)) {
+                throw new IOException("Folder Paths Conflict. Rename Them Before Moving Resources");
+            }
+        }
+    }
+
+    private Map<AssetTransactionCoordinator.AssetKey, ResourceEntrySnapshot> projectResourceEntries(ProjectMetadataSnapshot metadata) throws IOException {
+        Map<AssetTransactionCoordinator.AssetKey, ResourceEntrySnapshot> resources = new LinkedHashMap<>();
+        if (metadata == null) return resources;
+        for (ResourceEntrySnapshot resource : metadata.resources()) {
+            if (resource != null && resources.putIfAbsent(assetKey(resource.type, resource.id), resource) != null) {
+                throw new IOException("Project Contains Duplicate Resource Identities");
+            }
+        }
+        return resources;
+    }
+
+    private Map<String, String> relocationDirectoryNames(Path directory, Map<Path, Map<String, String>> directories,
+                                                         int[] scanned) throws IOException {
+        Map<String, String> resident = directories.get(directory);
+        if (resident != null) return resident;
+        Map<String, String> names = new HashMap<>();
+        if (Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
+            if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Folder Path Is Not A Directory: " + directory);
+            try (var children = Files.newDirectoryStream(directory)) {
+                for (Path child : children) {
+                    if (++scanned[0] > 100_000) throw new IOException("Resource Move Exceeds The Directory Entry Limit");
+                    String name = child.getFileName().toString();
+                    if (names.putIfAbsent(name.toLowerCase(Locale.ROOT), name) != null) {
+                        throw new IOException("Folder Contains Conflicting File Names: " + directory);
+                    }
+                }
+            }
+        }
+        directories.put(directory, names);
+        return names;
+    }
+
     private String normalizeProjectMetadata(String json) throws IOException {
         JsonElement parsed;
         try {
@@ -6696,8 +6946,9 @@ public class FlowStorage {
         }
         try {
             normalized.addProperty("serverId", canonicalProjectMetadataServerId(metadata));
+            applyFolderLayoutRequest(normalized);
         } catch (RuntimeException exception) {
-            throw new IOException("Flow project metadata has a foreign server identity", exception);
+            throw new IOException("Flow Project Metadata Is Invalid: " + exception.getMessage(), exception);
         }
         return gson.toJson(normalized);
     }
@@ -7786,15 +8037,15 @@ public class FlowStorage {
             try {
                 ProjectMetadataSnapshot metadata = loadMigrationMetadata();
                 CommandMigrationEvidence commandEvidence = loadCommandFlowIds();
-                boolean changed = ensureDefaultFolders(metadata);
+                boolean changed = false;
                 changed |= reconcileExistingAssetResources(metadata);
                 changed |= reclassifyCommandResources(metadata, commandEvidence);
                 changed |= migrateLegacyFlows(metadata, commandEvidence);
-                changed |= migrateLegacyResources(metadata, guiDir, "gui", "GUIs");
-                changed |= migrateLegacyResources(metadata, scoreboardDir, "scoreboard", "Customization/Scoreboards");
-                changed |= migrateLegacyResources(metadata, tabDir, "tab", "Customization/Tabs");
+                changed |= migrateLegacyResources(metadata, guiDir, "gui", "");
+                changed |= migrateLegacyResources(metadata, scoreboardDir, "scoreboard", "");
+                changed |= migrateLegacyResources(metadata, tabDir, "tab", "");
                 changed |= migrateLegacyCustomContent(metadata);
-                changed |= migrateLegacyResources(metadata, new File(configFile.getParentFile(), "worldgen-projects"), "worldgen", "WorldGen");
+                changed |= migrateLegacyResources(metadata, new File(configFile.getParentFile(), "worldgen-projects"), "worldgen", "");
                 if (changed || !Files.exists(assetsDir.toPath().resolve("project.json"))) {
                     String json = serializeProjectMetadata(metadata);
                     commitAssetWrite(assetsDir.toPath().resolve("project.json"), json);
@@ -8103,34 +8354,6 @@ public class FlowStorage {
         }
     }
 
-    private boolean ensureDefaultFolders(ProjectMetadataSnapshot metadata) {
-        boolean changed = false;
-        changed |= ensureFolder(metadata, "Blueprints", "", 0);
-        changed |= ensureFolder(metadata, "Blueprints/Flows", "Blueprints", 0);
-        changed |= ensureFolder(metadata, "Blueprints/Functions", "Blueprints", 1);
-        changed |= ensureFolder(metadata, "Blueprints/Commands", "Blueprints", 2);
-        changed |= ensureFolder(metadata, "Content", "", 1);
-        changed |= ensureFolder(metadata, "Content/Items", "Content", 0);
-        changed |= ensureFolder(metadata, "Content/Armor", "Content", 1);
-        changed |= ensureFolder(metadata, "Content/Blocks", "Content", 2);
-        changed |= ensureFolder(metadata, "Content/Projectiles", "Content", 3);
-        changed |= ensureFolder(metadata, "Content/Advancements", "Content", 3);
-        changed |= ensureFolder(metadata, "Content/Dialogs", "Content", 4);
-        changed |= ensureFolder(metadata, "GUIs", "", 2);
-        changed |= ensureFolder(metadata, "Customization", "", 3);
-        changed |= ensureFolder(metadata, "Customization/Scoreboards", "Customization", 0);
-        changed |= ensureFolder(metadata, "Customization/Tabs", "Customization", 1);
-        changed |= ensureFolder(metadata, "Text", "", 4);
-        changed |= ensureFolder(metadata, "Text/Lists", "Text", 0);
-        changed |= ensureFolder(metadata, "Text/Maps", "Text", 1);
-        changed |= ensureFolder(metadata, "Text/Animations", "Text", 2);
-        changed |= ensureFolder(metadata, "Text/Templates", "Text", 3);
-        changed |= ensureFolder(metadata, "Worlds", "", 5);
-        changed |= ensureFolder(metadata, "WorldGen", "", 6);
-        changed |= ensureFolder(metadata, "Groups", "", 7);
-        return changed;
-    }
-
     private boolean ensureFolder(ProjectMetadataSnapshot metadata, String path, String parentPath, int sortOrder) {
         if (metadata.findFolder(path) != null) {
             return false;
@@ -8150,14 +8373,6 @@ public class FlowStorage {
         for (String id : commandEvidence.ids()) {
             ResourceEntrySnapshot existing = metadata.findExactResource("command", id);
             if (existing != null) {
-                String folder = existing.path != null && !existing.path.isBlank() ? existing.path : "Blueprints/Commands";
-                if ("Blueprints/Flows".equals(folder) || "Blueprints/Functions".equals(folder)) {
-                    folder = "Blueprints/Commands";
-                }
-                if (!folder.equals(existing.path)) {
-                    existing.path = folder;
-                    changed = true;
-                }
                 continue;
             }
             if (metadata.findExactResource("flow", id) != null || metadata.findExactResource("function", id) != null) {
@@ -8166,7 +8381,7 @@ public class FlowStorage {
             if (!commandEvidence.bindingIds().contains(id) && !commandEvidence.graphIds().contains(id)) {
                 continue;
             }
-            String folder = "Blueprints/Commands";
+            String folder = "";
             changed |= ensureResource(metadata, "command", id, id, folder);
         }
         return changed;
@@ -8265,12 +8480,7 @@ public class FlowStorage {
         boolean changed = false;
         File directory = new File(configFile.getParentFile(), "custom-content");
         for (String id : listSafeIds(directory)) {
-            String folder = switch (legacyCustomContentType(id)) {
-                case "armor" -> "Content/Armor";
-                case "block" -> "Content/Blocks";
-                case "projectile" -> "Content/Projectiles";
-                default -> "Content/Items";
-            };
+            String folder = "";
             changed |= ensureResource(metadata, "custom_content", id, id, folder);
         }
         return changed;
@@ -9392,12 +9602,14 @@ public class FlowStorage {
 
     private static class ProjectMetadataSnapshot {
         private String serverId = "project";
+        private ProjectFolderLayout folderLayout;
         private List<FolderEntrySnapshot> folders = new ArrayList<>();
         private List<ResourceEntrySnapshot> resources = new ArrayList<>();
 
         private ProjectMetadataSnapshot copy() {
             ProjectMetadataSnapshot copy = new ProjectMetadataSnapshot();
             copy.serverId = serverId;
+            copy.folderLayout = folderLayout;
             for (FolderEntrySnapshot source : folders()) {
                 if (source == null) {
                     copy.folders.add(null);

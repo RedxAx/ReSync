@@ -331,7 +331,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "flow",
             "Flow",
-            "Blueprints/Flows",
+            "",
             false,
             new ResourceFlowPackets(
             (byte) 0x01,
@@ -346,7 +346,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "function",
             "Function",
-            "Blueprints/Functions",
+            "",
             false,
             new ResourceFlowPackets(
             (byte) 0xE7,
@@ -361,7 +361,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "command",
             "Command",
-            "Blueprints/Commands",
+            "",
             false,
             new ResourceFlowPackets(
             (byte) 0xEE,
@@ -376,7 +376,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "gui",
             "GUI",
-            "GUIs",
+            "",
             false,
             new ResourceFlowPackets(
             (byte) 0x11,
@@ -391,7 +391,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "scoreboard",
             "Scoreboard",
-            "Customization/Scoreboards",
+            "",
             false,
             new ResourceFlowPackets(
             (byte) 0x18,
@@ -406,7 +406,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "tab",
             "Tab",
-            "Customization/Tabs",
+            "",
             false,
             new ResourceFlowPackets(
             (byte) 0x20,
@@ -421,7 +421,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "custom_content",
             "Custom Content",
-            "Content/Items",
+            "",
             false,
             new ResourceFlowPackets(
             (byte) 0x30,
@@ -451,7 +451,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "chat",
             "Chat",
-            "Customization/Chat",
+            "",
             true,
             new ResourceFlowPackets(
             (byte) 0x67,
@@ -466,14 +466,14 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "component_builder",
             "Component Builder",
-            "Content/Component Builders",
+            "",
             true,
             null
         ),
         new ResourceContract(
             "motd_profile",
             "MOTD Profile",
-            "Customization/MOTDs",
+            "",
             true,
             new ResourceFlowPackets(
             (byte) 0x91,
@@ -488,7 +488,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "message_rule",
             "Message Rule",
-            "Customization/Messages",
+            "",
             true,
             new ResourceFlowPackets(
             (byte) 0x98,
@@ -503,7 +503,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "recipe_definition",
             "Recipe Definition",
-            "Content/Recipes",
+            "",
             true,
             new ResourceFlowPackets(
             (byte) 0x9F,
@@ -518,7 +518,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "text_template",
             "Text Template",
-            "Text/Templates",
+            "",
             true,
             new ResourceFlowPackets(
             (byte) 0xA6,
@@ -533,7 +533,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "advancement_tree",
             "Advancement Tree",
-            "Content/Advancements",
+            "",
             true,
             new ResourceFlowPackets(
             (byte) 0xAD,
@@ -548,7 +548,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "dialog",
             "Dialog",
-            "Content/Dialogs",
+            "",
             true,
             new ResourceFlowPackets(
             (byte) 0xB4,
@@ -563,7 +563,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "trade_profile",
             "Trade Profile",
-            "Content/Trades",
+            "",
             true,
             new ResourceFlowPackets(
             (byte) 0xBD,
@@ -578,7 +578,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "npc_definition",
             "NPC Definition",
-            "Content/NPCs",
+            "",
             true,
             new ResourceFlowPackets(
             (byte) 0xC4,
@@ -593,21 +593,21 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "nametag_definition",
             "Hologram Definition",
-            "Content/Holograms",
+            "",
             true,
             null
         ),
         new ResourceContract(
             "history_type_definition",
             "History Type",
-            "Players/History Types",
+            "",
             true,
             null
         ),
         new ResourceContract(
             "loot_table",
             "Loot Table",
-            "Content/Loot Tables",
+            "",
             true,
             new ResourceFlowPackets(
             (byte) 0xCB,
@@ -622,7 +622,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "variable_definition",
             "Variable",
-            "Automation/Variables",
+            "",
             true,
             new ResourceFlowPackets(
             (byte) 0xD2,
@@ -637,7 +637,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "timer_definition",
             "Timer",
-            "Automation/Timers",
+            "",
             true,
             new ResourceFlowPackets(
             (byte) 0xD9,
@@ -652,7 +652,7 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "schedule_definition",
             "Schedule",
-            "Automation/Schedules",
+            "",
             true,
             new ResourceFlowPackets(
             (byte) 0xE0,
@@ -667,21 +667,21 @@ public final class ReSyncProtocolContract {
         new ResourceContract(
             "worldgen",
             "WorldGen",
-            "WorldGen",
+            "",
             false,
             null
         ),
         new ResourceContract(
             "world",
             "World",
-            "Worlds",
+            "",
             false,
             null
         ),
         new ResourceContract(
             "structure",
             "Structure",
-            "Structures",
+            "",
             false,
             null
         )

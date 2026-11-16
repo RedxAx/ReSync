@@ -6,6 +6,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import restudio.resync.migration.MigrationPaths;
+import restudio.resync.protocol.ProjectFolderLayout;
 import restudio.resync.storage.AssetProjectMetadata;
 import restudio.resync.storage.AssetTransactionCoordinator;
 import restudio.resync.storage.AssetTransactionCoordinator.AssetDelta;
@@ -91,7 +92,8 @@ final class FreshProjectMetadataBootstrap {
 
     private static List<ProjectDelta> emptyIndexes() {
         return List.of(ProjectDelta.set(List.of("resources"), new JsonArray()),
-            ProjectDelta.set(List.of("folders"), new JsonArray()));
+            ProjectDelta.set(List.of("folders"), new JsonArray()),
+            ProjectDelta.set(List.of(ProjectFolderLayout.FIELD), new JsonPrimitive(ProjectFolderLayout.FRESH.name())));
     }
 
     private static boolean emptyBootstrap(Snapshot snapshot, Path root) throws IOException {

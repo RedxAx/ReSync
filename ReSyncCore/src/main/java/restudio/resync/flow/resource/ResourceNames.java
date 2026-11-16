@@ -17,7 +17,7 @@ public final class ResourceNames {
         public Entry {
             path = path == null ? "" : path.replace('\\', '/').strip();
             name = name == null ? "" : name.strip();
-            if ((name.isEmpty() || name.equals(key.id())) && path.endsWith(".json")) {
+            if ((name.isEmpty() || name.equals(key.id()) || opaque(name)) && path.endsWith(".json")) {
                 String file = path.substring(path.lastIndexOf('/') + 1);
                 file = file.substring(0, file.length() - 5);
                 if (!file.isBlank() && !file.equals(key.id())) name = file;
@@ -105,10 +105,16 @@ public final class ResourceNames {
     }
 
     public static boolean opaque(String value) {
-        if (value == null || value.length() != 34 || !value.startsWith("r_")) return false;
-        for (int index = 2; index < value.length(); index++) {
+        if (value == null) return false;
+        int start = value.startsWith("r_") && value.length() == 34 ? 2 : 0;
+        boolean uuid = value.length() == 36;
+        if (start == 0 && !uuid && value.length() != 32) return false;
+        for (int index = start; index < value.length(); index++) {
             char character = value.charAt(index);
-            if (!(character >= '0' && character <= '9' || character >= 'a' && character <= 'f')) return false;
+            if (uuid && (index == 8 || index == 13 || index == 18 || index == 23)) {
+                if (character != '-') return false;
+            } else if (!(character >= '0' && character <= '9' || character >= 'a' && character <= 'f'
+                || character >= 'A' && character <= 'F')) return false;
         }
         return true;
     }

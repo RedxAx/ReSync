@@ -39,6 +39,20 @@ class NodeDefinitionBuildValidatorTest {
     }
 
     @Test
+    void invalidBooleanDefaultIsRejectedBeforeCompilation() {
+        List<String> errors = new ArrayList<>();
+        NodePresentationValidator.validate(Map.of("id", "nametag.apply", "inputs", List.of(
+            Map.of("id", "toggle", "dataType", "boolean", "defaultValue", "false"))), errors);
+
+        assertEquals(1, errors.size());
+        assertTrue(errors.getFirst().contains("nametag.apply.inputs.toggle: TYPE.VALUE_INVALID"));
+        errors.clear();
+        NodePresentationValidator.validate(Map.of("id", "nametag.apply", "inputs", List.of(
+            Map.of("id", "toggle", "dataType", "boolean", "defaultValue", false))), errors);
+        assertTrue(errors.isEmpty(), errors.toString());
+    }
+
+    @Test
     void conflictingRuntimeRequirementShapesAreRejectedBeforePackaging() {
         List<JsonObject> definitions = List.of(
             definition("itemstack.component", "any", "value"),

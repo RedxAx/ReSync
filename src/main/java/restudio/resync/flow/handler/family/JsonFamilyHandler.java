@@ -38,6 +38,8 @@ import restudio.resync.flow.registry.NodeDefinition;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -65,6 +67,28 @@ public class JsonFamilyHandler implements NodeHandler {
         registry.register("block", new JsonFamilyHandler("block", propertyRegistry));
         registry.register("inventory", new JsonFamilyHandler("inventory", propertyRegistry));
         registry.register("itemstack", new JsonFamilyHandler("itemstack", propertyRegistry));
+    }
+
+    public PropertyRegistry catalogProperties(Collection<NodeDefinition> definitions) {
+        if (propertyRegistry == null) return null;
+        PropertyRegistry properties = propertyRegistry.copy();
+        properties.replaceNodeDefinitions(definitions);
+        return properties;
+    }
+
+    public Map<String, PropertyRegistry.PropertyDescriptor> properties(NodeDefinition definition, PropertyRegistry catalogProperties) {
+        PropertyRegistry properties = catalogProperties;
+        if (properties == null && propertyRegistry != null) properties = propertyRegistry.copy();
+        if (properties == null) return Map.of();
+        NodeDefinition.PinDefinition selector = definition.getInputs().stream()
+            .filter(pin -> pin.getName().equals("property")).findFirst().orElse(null);
+        if (selector == null) return Map.of();
+        Map<String, PropertyRegistry.PropertyDescriptor> descriptors = new LinkedHashMap<>();
+        for (String property : selector.getOptions()) {
+            PropertyRegistry.PropertyDescriptor descriptor = properties.getDescriptor(familyId, property);
+            if (descriptor != null) descriptors.put(property, descriptor);
+        }
+        return Collections.unmodifiableMap(descriptors);
     }
 
     public static List<String> nativeActions(String family, String property) {

@@ -579,6 +579,13 @@ public final class CatalogSourceIngestor {
         return new CatalogNodeDescriptor.PinPresentation(widget, options, constraints, visibleWhen);
     }
 
+    public static void validateDefaultValue(Map<?, ?> source, OwnerId owner) {
+        Map<String, Object> pin = immutableObject(source);
+        PinType pinType = readPinType(pin, "defaultValue", 0);
+        TypeExpr type = parsePinType(pin, pinType, owner, Optional::of, "defaultValue", 0);
+        readDefaultValue(pin, type, pinType);
+    }
+
     public static void validateStaticOptions(Map<?, ?> source, OwnerId owner) {
         Map<String, Object> pin = immutableObject(source);
         PinType pinType = readPinType(pin, "options", 0);
@@ -1166,6 +1173,9 @@ public final class CatalogSourceIngestor {
         Map<String, Object> metadata = new LinkedHashMap<>();
         metadata.put("sourceDescriptor", sourceDescriptor);
         metadata.put("authoredSource", authored);
+        for (String key : List.of("propertyFamily", "propertyTypes", "propertyActions")) {
+            if (runtime.unknown().containsKey(key)) metadata.put(key, runtime.unknown().get(key));
+        }
         List<CatalogNodeDescriptor.Branch> branches = materializeBranches(runtime.semantics());
         CatalogNodeDescriptor.Builder builder = CatalogNodeDescriptor.builder(node.id())
             .schemaVersion(node.schemaVersion())

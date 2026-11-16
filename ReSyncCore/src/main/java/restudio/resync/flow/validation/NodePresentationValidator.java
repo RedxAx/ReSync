@@ -72,6 +72,10 @@ public final class NodePresentationValidator {
                         throw new IllegalArgumentException("Pin widget must be a string");
                     }
                     new PinPresentation((String) widget, List.of(), object(pin, "constraints"), object(pin, "visibleWhen")).validateGeneric();
+                    if (pin.containsKey("defaultValue")) {
+                        Object owner = node.get("owner");
+                        CatalogSourceIngestor.validateDefaultValue(pin, OwnerId.of(owner == null ? "builtin" : owner.toString()));
+                    }
                     if (pin.containsKey("options")) {
                         Object owner = node.get("owner");
                         CatalogSourceIngestor.validateStaticOptions(pin, OwnerId.of(owner == null ? "builtin" : owner.toString()));

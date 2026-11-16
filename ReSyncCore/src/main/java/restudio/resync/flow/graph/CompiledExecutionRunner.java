@@ -655,7 +655,7 @@ public final class CompiledExecutionRunner {
                 binding.dynamic().forEach(inputs::remove);
             }
             inputs.putAll(overrides);
-            if (PropertyFamilyPins.enabled(step.resolvedBinding().unknown())) {
+            if (step.resolvedBinding() != null && PropertyFamilyPins.enabled(step.resolvedBinding().unknown())) {
                 RuntimeOperationDescriptor.Pin valuePin = step.resolvedBinding().pins().stream()
                     .filter(pin -> pin.direction() == RuntimeOperationDescriptor.Direction.INPUT && PropertyFamilyPins.valuePin(pin.id().canonicalText()))
                     .findFirst().orElse(null);
@@ -1599,7 +1599,8 @@ public final class CompiledExecutionRunner {
             .findFirst().orElse(null);
         if (declared != null) {
             TypedValue selected = step.inputBindings().get(id);
-            if (PropertyFamilyPins.enabled(step.resolvedBinding().unknown()) && PropertyFamilyPins.valuePin(id.canonicalText()) && selected != null) return selected.type();
+            if (step.resolvedBinding() != null && PropertyFamilyPins.enabled(step.resolvedBinding().unknown())
+                && PropertyFamilyPins.valuePin(id.canonicalText()) && selected != null) return selected.type();
             return declared.type();
         }
         TypedValue dynamic = step.inputBindings().get(id);

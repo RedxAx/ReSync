@@ -1,5 +1,6 @@
 package restudio.resync.flow.catalog;
 
+import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.flow.identity.BranchId;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.CaseId;
@@ -16,6 +17,7 @@ import restudio.resync.flow.inspector.InspectorId;
 import restudio.resync.flow.runtime.RuntimeSemantics;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypedValue;
+import restudio.resync.flow.type.TypeValueCodec;
 
 import java.math.BigDecimal;
 import java.util.Collection;
@@ -48,6 +50,7 @@ public final class CatalogNodeDescriptor {
     private final ContractRef<NodeId> replacementIdentity;
     private final PreviewIntent preview;
     private final Map<String, Object> metadata;
+    private final Map<String, TypeExpr> propertyTypes;
 
     public CatalogNodeDescriptor(NodeId id, int schemaVersion, Lifecycle lifecycle, String domain, String family, String displayName, String description, ContractRef<CapabilityId> category, List<Pin> pins, List<Mode> modes, List<Branch> branches, List<RepeatableGroup> repeatables, InspectorId inspector, Handler handler, RuntimeSemantics semantics, Set<ContractRef<CapabilityId>> requiredCapabilities, ContractRef<NodeId> replacementIdentity) {
         this(id, schemaVersion, lifecycle, domain, family, displayName, description, category, pins, modes, branches, repeatables, inspector, handler, semantics, requiredCapabilities, replacementIdentity, PreviewIntent.none());
@@ -81,6 +84,7 @@ public final class CatalogNodeDescriptor {
         this.replacementIdentity = replacementIdentity;
         this.preview = Objects.requireNonNull(preview, "preview");
         this.metadata = immutableMetadata(metadata);
+        this.propertyTypes = readPropertyTypes(this.metadata, this.pins);
     }
 
     public static Builder builder(NodeId id) {
@@ -165,6 +169,30 @@ public final class CatalogNodeDescriptor {
 
     public Map<String, Object> metadata() {
         return metadata;
+    }
+
+    public Map<String, TypeExpr> propertyTypes() {
+        return propertyTypes;
+    }
+
+    private static Map<String, TypeExpr> readPropertyTypes(Map<String, Object> metadata, List<Pin> pins) {
+        Map<String, TypeExpr> types = new LinkedHashMap<>();
+        for (Pin pin : pins) {
+            Object property = pin.presentation().visibleWhen().get("property");
+            if (pin.direction() == Direction.OUTPUT && property instanceof String selected) types.put(selected, pin.type());
+        }
+        if (metadata.containsKey("propertyTypes")) {
+            if (!(metadata.get("propertyTypes") instanceof Map<?, ?> declared)) {
+                throw new IllegalArgumentException("Property Types Must Be An Object");
+            }
+            for (Map.Entry<?, ?> entry : declared.entrySet()) {
+                if (!(entry.getKey() instanceof String property) || property.isBlank()) {
+                    throw new IllegalArgumentException("Property Type Names Must Be Nonempty Text");
+                }
+                types.put(property, TypeValueCodec.INSTANCE.decodeType(JsonValue.fromJava(entry.getValue())));
+            }
+        }
+        return Collections.unmodifiableMap(types);
     }
 
     public ContractRef<NodeId> reference(OwnerId owner) {

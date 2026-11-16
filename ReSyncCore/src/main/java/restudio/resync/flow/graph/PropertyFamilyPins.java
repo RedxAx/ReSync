@@ -6,7 +6,6 @@ import restudio.resync.flow.identity.NodeInstanceId;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypedValue;
 
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -47,14 +46,7 @@ public final class PropertyFamilyPins {
     }
 
     public static Map<String, TypeExpr> types(CatalogNodeDescriptor definition) {
-        if (!enabled(definition.metadata())) return Map.of();
-        Map<String, TypeExpr> types = new LinkedHashMap<>();
-        for (CatalogNodeDescriptor.Pin pin : definition.pins()) {
-            if (pin.direction() != CatalogNodeDescriptor.Direction.OUTPUT) continue;
-            Object property = pin.presentation().visibleWhen().get("property");
-            if (property instanceof String selected) types.put(selected, pin.type());
-        }
-        return Collections.unmodifiableMap(types);
+        return enabled(definition.metadata()) ? definition.propertyTypes() : Map.of();
     }
 
     public static TypeExpr selectedType(CatalogNodeDescriptor definition, GraphNode node, Set<PinId> linkedInputs) {

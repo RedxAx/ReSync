@@ -230,7 +230,7 @@ val generateReSyncProtocolContract by tasks.registering {
 
 val validateNodePresentation by tasks.registering(JavaExec::class) {
     group = "verification"
-    description = "Reject node presentations unsupported by the generic editor before compilation"
+    description = "Validate node defaults, options and generic editor presentations before compilation"
     dependsOn(":ReSyncCore:classes")
     val core = project(":ReSyncCore").extensions.getByType<SourceSetContainer>()
     classpath = core["main"].runtimeClasspath

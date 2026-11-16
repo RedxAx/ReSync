@@ -52,6 +52,7 @@ import restudio.resync.flow.function.FunctionParameterContract;
 import restudio.resync.flow.graph.FunctionParameter;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.handler.property.PropertyRegistry;
+import restudio.resync.flow.handler.family.JsonFamilyHandler;
 import restudio.resync.flow.handler.HandlerRegistry;
 import restudio.resync.flow.handler.NodeHandler;
 import restudio.resync.flow.jobs.FlowJobRegistry;
@@ -2235,7 +2236,9 @@ public class FlowModule implements Module {
     private Map<RuntimeOperationDescriptor, NodeDefinition> runtimeDefinitionIndex(NodeDefinitionRegistry definitionsRegistry,
                                                                                     HandlerRegistry handlers) {
         Map<RuntimeOperationDescriptor, NodeDefinition> index = new LinkedHashMap<>();
-        for (NodeDefinition definition : definitionsRegistry.getAllDefinitions().values()) {
+        Collection<NodeDefinition> definitions = definitionsRegistry.getAllDefinitions().values();
+        PropertyRegistry properties = catalogProperties(definitions, handlers);
+        for (NodeDefinition definition : definitions) {
             if (definition == null) {
                 continue;
             }
@@ -4043,7 +4046,7 @@ public class FlowModule implements Module {
             List<CatalogNodeDescriptor> nodes = new ArrayList<>();
             for (NodeDefinition definition : grouped.getOrDefault(owner, List.of())) {
                 nodes.add(catalogNode(owner, definition, categories, capabilities, optionSources, runtimeRequirements,
-                    handlers, runtimeDescriptors, optionCatalogs));
+                    handlers, preparedDescriptors, optionCatalogs));
             }
             List<TypeDescriptor> types = groupedTypes.getOrDefault(owner, List.of());
             if (!types.isEmpty()) {
@@ -4051,6 +4054,12 @@ public class FlowModule implements Module {
                     CapabilityId.of("generic-editor"), 1, false, InspectorFallback.GENERIC));
             }
             if (nodes.isEmpty() && types.isEmpty()) {
+        Map<NodeDefinition, RuntimeOperationDescriptor> preparedDescriptors = runtimeDescriptors != null
+            ? runtimeDescriptors : new IdentityHashMap<>();
+        PropertyRegistry properties = catalogProperties(sourceDefinitions, handlers);
+        for (NodeDefinition definition : sourceDefinitions) {
+            preparedDescriptors.put(definition, runtimeOperationDescriptor(definition, handlers, properties));
+        }
                 continue;
             }
             nodes.sort(Comparator.comparing(CatalogNodeDescriptor::id));
@@ -4069,7 +4078,7 @@ public class FlowModule implements Module {
                 .build());
         }
         List<CatalogContribution> authored = ingestAuthoredCatalogSources(sources, sourceDefinitions, handlers,
-            contractVersion, runtimeDescriptors, optionCatalogs);
+            contractVersion, preparedDescriptors, optionCatalogs);
         if (authored.isEmpty()) {
             return List.copyOf(contributions);
         }
@@ -4616,7 +4625,10 @@ public class FlowModule implements Module {
         ContractRef<CapabilityId> handler = requirement.capability();
         RuntimeSemantics semantics = requirement.semantics();
         runtimeRequirementSink.accept(requirement);
-        Map<String, Object> metadata = nodeMetadata(definition);
+        Map<String, Object> metadata = new LinkedHashMap<>(nodeMetadata(definition));
+        for (String key : List.of("propertyFamily", "propertyTypes", "propertyActions")) {
+            if (requirement.unknown().containsKey(key)) metadata.put(key, requirement.unknown().get(key));
+        }
         AuthoredNodeMetadata authored = definition.getAuthoredMetadata();
         CatalogNodeDescriptor.Lifecycle lifecycle = authored != null
             ? authoredLifecycle(authored.lifecycle())
@@ -4868,7 +4880,23 @@ public class FlowModule implements Module {
                 functionPinType(definition, pin)));
         }
         if (localFunction(definition)) {
+    private static PropertyRegistry catalogProperties(Collection<NodeDefinition> definitions, HandlerRegistry handlers) {
+        if (handlers == null) return null;
+        for (NodeDefinition definition : definitions) {
+            if (definition != null && definition.getHandler() != null
+                && handlers.getHandler(definition.getHandler()) instanceof JsonFamilyHandler family) {
+                return family.catalogProperties(definitions);
+            }
+        }
+        return null;
+    }
+
             operation = CatalogFunctionShape.operation(pins);
+        return runtimeOperationDescriptor(definition, handlers, null);
+    }
+
+    private static RuntimeOperationDescriptor runtimeOperationDescriptor(NodeDefinition definition, HandlerRegistry handlers,
+                                                                        PropertyRegistry catalogProperties) {
         }
         RuntimeSemantics semantics = runtimeSemantics(owner, handler, definition, runtimeHandler, pins);
         return new RuntimeOperationDescriptor(handler, ContractRef.of(owner, operation), pins, semantics, unknown);
@@ -4895,6 +4923,20 @@ public class FlowModule implements Module {
     private static String executionIdentitySuffix(NodeDefinition definition, String nodeId, HandlerRegistry handlers) {
         Map<String, Object> identity = new LinkedHashMap<>();
         identity.put("nodeId", nodeId);
+        if (runtimeHandler instanceof JsonFamilyHandler family) {
+            Map<String, PropertyRegistry.PropertyDescriptor> properties = family.properties(definition, catalogProperties);
+            if (!properties.isEmpty()) {
+                Map<String, Object> propertyTypes = new LinkedHashMap<>();
+                Map<String, Object> propertyActions = new LinkedHashMap<>();
+                properties.forEach((property, descriptor) -> {
+                    propertyTypes.put(property, typeExpression(descriptor.type(), owner).canonicalValue());
+                    propertyActions.put(property, descriptor.actions());
+                });
+                unknown.put("propertyFamily", true);
+                unknown.put("propertyTypes", propertyTypes);
+                unknown.put("propertyActions", propertyActions);
+            }
+        }
         identity.put("handler", defaultText(definition.getHandler(), ""));
         NodeHandler handler = handlers != null && definition.getHandler() != null ? handlers.getHandler(definition.getHandler()) : null;
         identity.put("handlerClass", handler != null ? handler.getClass().getName() : "");

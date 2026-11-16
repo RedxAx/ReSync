@@ -402,6 +402,11 @@
     "id": "player.player_teleport",
     "displayName": "Player Teleport",
     "description": "Teleports a player to a world location. If Location is omitted, X, Y, and Z use the player's current world and omitted coordinates keep their current values.",
+    "aliases": [
+      "Player Set Location",
+      "Player Set Position",
+      "Player Move To Location"
+    ],
     "domain": "player",
     "family": "actions",
     "lifecycle": "active",

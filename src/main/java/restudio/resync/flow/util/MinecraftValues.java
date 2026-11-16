@@ -1,6 +1,7 @@
 package restudio.resync.flow.util;
 
 import org.bukkit.NamespacedKey;
+import org.bukkit.Material;
 import org.bukkit.Particle;
 import org.bukkit.Registry;
 import org.bukkit.Sound;
@@ -9,6 +10,12 @@ import java.util.Locale;
 
 public final class MinecraftValues {
     private MinecraftValues() { }
+
+    public static Material material(String text) {
+        Material material = Material.matchMaterial(required(text, "Material"));
+        if (material == null || material.isLegacy()) throw new IllegalArgumentException("Unknown material: " + text);
+        return material;
+    }
 
     public static Sound sound(String text) {
         String value = required(text, "Sound");

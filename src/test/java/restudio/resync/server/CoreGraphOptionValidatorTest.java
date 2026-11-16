@@ -274,15 +274,22 @@ class CoreGraphOptionValidatorTest {
     @Test
     void materialMembershipUsesTheExactTypedCatalogIdentity() {
         TypeExpr material = TypeExpr.named(TypeReference.of("builtin", "material"));
-        Fixture fixture = fixture(STRING_SOURCE, material);
-        fixture.catalogs().register(provider(STRING_SOURCE, Set.of(), query -> available("stone")));
+        String source = "server:minecraft:block";
+        Fixture fixture = fixture(source, material);
+        fixture.catalogs().register(provider(source, Set.of("$pin"), query -> "choice".equals(query.text("$pin"))
+            ? available("stone", "any") : available("stone")));
         CoreGraphOptionValidator validator = new CoreGraphOptionValidator(fixture.catalogs());
         GraphDocument valid = graph(fixture, resource("command", "raycast"), node(Map.of(pin("choice"),
             new PinValue(pin("choice"), TypedValue.value(material, "stone"))), List.of(), List.of()), List.of(), List.of());
-        GraphDocument invalid = graph(fixture, resource("command", "raycast"), node(Map.of(pin("choice"),
+        GraphDocument wildcard = graph(fixture, resource("command", "raycast"), node(Map.of(pin("choice"),
             new PinValue(pin("choice"), TypedValue.value(material, "any"))), List.of(), List.of()), List.of(), List.of());
+        GraphDocument invalid = graph(fixture, resource("command", "raycast"), node(Map.of(
+            pin("choice"), new PinValue(pin("choice"), TypedValue.value(material, "stone")),
+            pin("branch-choice"), new PinValue(pin("branch-choice"), TypedValue.value(material, "any"))),
+            List.of(), List.of()), List.of(), List.of());
 
         assertTrue(validator.validate(valid, fixture.catalog()).isEmpty());
+        assertTrue(validator.validate(wildcard, fixture.catalog()).isEmpty());
         assertEquals(List.of("CATALOG.REFERENCE_UNRESOLVED"), codes(validator.validate(invalid, fixture.catalog())));
     }
 

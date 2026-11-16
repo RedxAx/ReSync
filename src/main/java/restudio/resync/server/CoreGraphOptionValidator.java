@@ -227,6 +227,7 @@ public final class CoreGraphOptionValidator {
         String key = switch (source) {
             case "server:minecraft:sound" -> MinecraftValues.sound(text).getKey().toString();
             case "server:minecraft:particle" -> MinecraftValues.particle(text).getKey().toString();
+            case "server:minecraft:block" -> "any".equals(text) ? text : MinecraftValues.material(text).name().toLowerCase(Locale.ROOT);
             default -> text;
         };
         return key.equals(text) ? value : TypedValue.value(value.type(), key, value.unknown());

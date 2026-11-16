@@ -26,6 +26,10 @@ import restudio.flow.data.GuiElement;
 import restudio.flow.data.Visual;
 import restudio.resync.Log;
 import restudio.resync.core.Session;
+import restudio.resync.customcontent.CustomContentAccess;
+import restudio.resync.customcontent.CustomContentService;
+import restudio.resync.flow.contract.EditorDiagnostic;
+import restudio.resync.flow.contract.EditorError;
 import restudio.resync.modules.FlowModule;
 import restudio.resync.modules.flow.FlowResourceAdapter;
 import restudio.resync.flow.canonical.CanonicalJson;
@@ -181,6 +185,22 @@ public class GuiManager implements Listener {
         int topSize = Math.clamp(def.getRows(), 1, 6) * 9;
         boolean extendInventory = def.isExtendToPlayerInventory();
         Inventory inv = Bukkit.createInventory(holder, topSize, TextFormatter.parse(title));
+        List<GuiElement> entries = elements(def);
+        List<ItemStack> items = new ArrayList<>(entries.size());
+        for (int index = 0; index < entries.size(); index++) {
+            try {
+                items.add(createItemStack(entries.get(index).getVisual()));
+            } catch (RuntimeException failure) {
+                Session session = sessionLinkService.getLinkedSession(player.getUniqueId());
+                String message = "The GUI Item In Slots " + slots(entries.get(index)) + " Could Not Be Created: " + failure.getMessage();
+                int elementIndex = def.getElements().indexOf(entries.get(index));
+                EditorDiagnostic diagnostic = new EditorDiagnostic(EditorDiagnostic.Severity.ERROR, "GUI_ITEM_INVALID", "", "material",
+                    "/elements/" + elementIndex + "/visual/material", message, "Check The Selected Item And Its Content Provider");
+                flowModule.sendEditorError(session, new EditorError("GUI_APPLY_FAILED", "gui", def.getId(),
+                    "GUI Could Not Open", message, List.of(diagnostic)));
+                throw failure;
+            }
+        }
 
         if (extendInventory) {
             savePlayerInventory(player);
@@ -189,8 +209,9 @@ public class GuiManager implements Listener {
             restorePlayerInventory(player);
         }
 
-        for (GuiElement el : elements(def)) {
-            ItemStack item = createItemStack(el.getVisual());
+        for (int index = 0; index < entries.size(); index++) {
+            GuiElement el = entries.get(index);
+            ItemStack item = items.get(index);
             if (item != null) {
                 for (int slot : slots(el)) {
                     if (slot < 0) {
@@ -309,19 +330,18 @@ public class GuiManager implements Listener {
     public static ItemStack createItemStack(Visual visual) {
         if (visual == null) return null;
 
-        Material material = Material.STONE;
-        if (visual.getHeadTexture() != null && !visual.getHeadTexture().isBlank()) {
-            material = Material.PLAYER_HEAD;
+        String reference = visual.getMaterial();
+        if (reference == null || reference.isBlank()) {
+            reference = visual.getHeadTexture() != null && !visual.getHeadTexture().isBlank() ? "PLAYER_HEAD" : "STONE";
         }
-        if (visual.getMaterial() != null) {
-            try {
-                material = Material.valueOf(visual.getMaterial().toUpperCase());
-            } catch (IllegalArgumentException exception) {
-                throw new IllegalArgumentException("Unknown GUI item material: " + visual.getMaterial(), exception);
-            }
+        CustomContentService service = CustomContentAccess.getService();
+        Material material = Material.matchMaterial(reference);
+        ItemStack item = material != null && (material.isItem() || material.isAir()) ? new ItemStack(material)
+            : service != null ? service.createReferencedItem(reference, 1) : null;
+        if (item == null) {
+            throw new IllegalArgumentException("The Selected Item Is Unavailable: " + reference);
         }
-
-        ItemStack item = new ItemStack(material);
+        item = item.clone();
         ItemMeta meta = item.getItemMeta();
 
         if (meta != null) {

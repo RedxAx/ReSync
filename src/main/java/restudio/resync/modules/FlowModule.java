@@ -137,6 +137,7 @@ import restudio.resync.flow.inspector.InspectorCapability;
 import restudio.resync.flow.inspector.InspectorValueSchema;
 import restudio.resync.flow.inspector.OptionQuerySchemaV1;
 import restudio.resync.flow.runtime.RuntimeFailureContract;
+import restudio.resync.flow.runtime.RuntimeFailure;
 import restudio.resync.flow.runtime.CompiledRuntimeContext;
 import restudio.resync.flow.CompiledRuntimeValueCodec;
 import restudio.flow.data.FlowOperationResult;
@@ -175,6 +176,7 @@ import restudio.resync.flow.type.TypeReference;
 import restudio.resync.flow.type.TypeValueCodec;
 import restudio.resync.flow.type.TypedValue;
 import restudio.resync.contract.canonical.JsonValue;
+import restudio.resync.flow.contract.EditorError;
 import restudio.resync.migration.PersistenceRootReadiness;
 import restudio.resync.migration.ReplacementActivationRecord;
 
@@ -2243,7 +2245,7 @@ public class FlowModule implements Module {
                 continue;
             }
             try {
-                index.putIfAbsent(runtimeOperationDescriptor(definition, handlers), definition);
+                index.putIfAbsent(runtimeOperationDescriptor(definition, handlers, properties), definition);
             } catch (RuntimeException ignored) {
             }
         }
@@ -2610,11 +2612,6 @@ public class FlowModule implements Module {
         return RuntimeResult.success(outputs, null);
     }
 
-    private Map<String, Object> legacyInputs(NodeDefinition definition, Map<PinId, TypedValue> invocationInputs) {
-        Map<String, Object> inputs = new LinkedHashMap<>();
-        for (Map.Entry<PinId, TypedValue> entry : invocationInputs.entrySet()) {
-            NodeDefinition.PinDefinition pin = inputPin(definition, entry.getKey());
-            String runtimeName = pin != null ? pin.getRuntimeName() : entry.getKey().value();
     private static RuntimeResult runtimeOutputFailure(RuntimeOperationDescriptor requirement, NodeDefinition definition,
                                                      Map<String, Object> values, NodeDefinition.PinDefinition failedPin,
                                                      RuntimeException failure) {
@@ -2652,6 +2649,11 @@ public class FlowModule implements Module {
         return value == null ? "" : value.length() <= 256 ? value : value.substring(0, 256);
     }
 
+    private Map<String, Object> legacyInputs(NodeDefinition definition, Map<PinId, TypedValue> invocationInputs) {
+        Map<String, Object> inputs = new LinkedHashMap<>();
+        for (Map.Entry<PinId, TypedValue> entry : invocationInputs.entrySet()) {
+            NodeDefinition.PinDefinition pin = inputPin(definition, entry.getKey());
+            String runtimeName = pin != null ? pin.getRuntimeName() : entry.getKey().value();
             inputs.put(runtimeName, legacyValue(entry.getValue()));
         }
         return inputs;
@@ -3302,7 +3304,6 @@ public class FlowModule implements Module {
     }
 
     private void handleQuickEditApply(Session session, ByteBuffer buffer) {
-        pruneQuickEditSessions();
         byte[] jsonBytes = new byte[buffer.remaining()];
         buffer.get(jsonBytes);
         JsonObject root = JsonParser.parseString(new String(jsonBytes, StandardCharsets.UTF_8)).getAsJsonObject();
@@ -3311,21 +3312,41 @@ public class FlowModule implements Module {
             sendQuickEditFailure(session, "", "Missing quick edit session");
             return;
         }
-        QuickEditSession editSession = quickEditSessions.get(sessionId);
-        if (editSession == null) {
-            sendQuickEditFailure(session, sessionId, "Quick edit session expired");
-            return;
-        }
         JsonElement definitionElement = root.get("definition");
         if (definitionElement == null || !definitionElement.isJsonObject()) {
             sendQuickEditFailure(session, sessionId, "Missing item definition");
             return;
         }
         CustomContentDefinition definition = gson.fromJson(definitionElement, CustomContentDefinition.class);
-        applyQuickEdit(session, editSession, definition);
+        Runnable apply = () -> {
+            try {
+                applyQuickEdit(session, sessionId, definition);
+            } catch (RuntimeException failure) {
+                sendQuickEditFailure(session, sessionId, failure.getMessage());
+            }
+        };
+        try {
+            if (Bukkit.getServer() == null || Bukkit.isPrimaryThread()) {
+                apply.run();
+            } else {
+                Bukkit.getScheduler().runTask(ReSync.getInstance(), apply);
+            }
+        } catch (RuntimeException failure) {
+            sendQuickEditFailure(session, sessionId, failure.getMessage());
+        }
     }
 
-    private void applyQuickEdit(Session session, QuickEditSession editSession, CustomContentDefinition definition) {
+    private void applyQuickEdit(Session session, String sessionId, CustomContentDefinition definition) {
+        if (!isOpenFlowSession(session)) {
+            sendQuickEditFailure(session, sessionId, "Quick Edit Connection Closed");
+            return;
+        }
+        pruneQuickEditSessions();
+        QuickEditSession editSession = quickEditSessions.get(sessionId);
+        if (editSession == null) {
+            sendQuickEditFailure(session, sessionId, "Quick edit session expired");
+            return;
+        }
         if (definition == null) {
             sendQuickEditFailure(session, editSession.sessionId(), "Missing item definition");
             return;
@@ -3551,6 +3572,12 @@ public class FlowModule implements Module {
 
     public void sendGuiState(Session session, boolean editable, String guiId, String flowId) {
         sender.sendGuiState(session, editable, guiId, flowId);
+    }
+
+    public void sendEditorError(Session session, EditorError error) {
+        if (session != null && session.getConnection() != null && session.getConnection().hasProtocolResourceAccess()) {
+            sender.sendEditorError(session, error);
+        }
     }
 
     public void setTextPreview(FlowPlaceholderPreviewHandler.Renderer renderer, Consumer<Runnable> main) {
@@ -4027,6 +4054,12 @@ public class FlowModule implements Module {
         if (definitions.stream().anyMatch(Objects::isNull)) {
             throw new IllegalArgumentException("Flow catalog contains a null node definition");
         }
+        Map<NodeDefinition, RuntimeOperationDescriptor> preparedDescriptors = runtimeDescriptors != null
+            ? runtimeDescriptors : new IdentityHashMap<>();
+        PropertyRegistry properties = catalogProperties(sourceDefinitions, handlers);
+        for (NodeDefinition definition : sourceDefinitions) {
+            preparedDescriptors.put(definition, runtimeOperationDescriptor(definition, handlers, properties));
+        }
         definitions.sort(Comparator.comparing(FlowModule::catalogOwner)
             .thenComparing(value -> nodeLocalId(catalogOwner(value), value)));
         for (NodeDefinition definition : definitions) {
@@ -4054,12 +4087,6 @@ public class FlowModule implements Module {
                     CapabilityId.of("generic-editor"), 1, false, InspectorFallback.GENERIC));
             }
             if (nodes.isEmpty() && types.isEmpty()) {
-        Map<NodeDefinition, RuntimeOperationDescriptor> preparedDescriptors = runtimeDescriptors != null
-            ? runtimeDescriptors : new IdentityHashMap<>();
-        PropertyRegistry properties = catalogProperties(sourceDefinitions, handlers);
-        for (NodeDefinition definition : sourceDefinitions) {
-            preparedDescriptors.put(definition, runtimeOperationDescriptor(definition, handlers, properties));
-        }
                 continue;
             }
             nodes.sort(Comparator.comparing(CatalogNodeDescriptor::id));
@@ -4587,7 +4614,7 @@ public class FlowModule implements Module {
                 if (runtimeDescriptors != null) {
                     runtimeDescriptors.put(definition, requirement);
                 }
-            }, handlers, optionCatalogs);
+            }, handlers, optionCatalogs, runtimeDescriptors != null ? runtimeDescriptors.get(definition) : null);
     }
 
     private static CatalogNodeDescriptor catalogNode(OwnerId owner, NodeDefinition definition,
@@ -4597,12 +4624,25 @@ public class FlowModule implements Module {
                                                      Consumer<RuntimeOperationDescriptor> runtimeRequirementSink,
                                                      HandlerRegistry handlers,
                                                      OptionCatalogRegistry optionCatalogs) {
+        return catalogNode(owner, definition, categories, capabilities, optionSources, runtimeRequirementSink,
+            handlers, optionCatalogs, null);
+    }
+
+    private static CatalogNodeDescriptor catalogNode(OwnerId owner, NodeDefinition definition,
+                                                     Map<String, CatalogCategoryDescriptor> categories,
+                                                     Map<String, CatalogCapabilityDescriptor> capabilities,
+                                                     Map<String, InspectorOptionSource> optionSources,
+                                                     Consumer<RuntimeOperationDescriptor> runtimeRequirementSink,
+                                                     HandlerRegistry handlers,
+                                                     OptionCatalogRegistry optionCatalogs,
+                                                     RuntimeOperationDescriptor preparedRequirement) {
         String nodeId = nodeLocalId(owner, definition);
         String categoryId = exactLocalId(definition.getCategory() != null ? definition.getCategory().getId() : "utility", "category");
         CatalogCategoryDescriptor category = categories.computeIfAbsent(categoryId,
             ignored -> new CatalogCategoryDescriptor(categoryId, text(definition.getCategory() != null ? definition.getCategory().getDisplayName() : "Utility", "Utility"),
                 description("Organizes " + categoryId + " flow capabilities."), definition.getCategory() != null ? definition.getCategory().getPriority() : 0));
-        RuntimeOperationDescriptor requirement = runtimeOperationDescriptor(definition, handlers);
+        RuntimeOperationDescriptor requirement = preparedRequirement != null
+            ? preparedRequirement : runtimeOperationDescriptor(definition, handlers);
         String handlerId = requirement.capability().id().value();
         CatalogCapabilityDescriptor handlerCapability = capabilities.computeIfAbsent(handlerId,
             ignored -> new CatalogCapabilityDescriptor(CapabilityId.of(handlerId), 1, false, InspectorFallback.GENERIC));
@@ -4840,7 +4880,23 @@ public class FlowModule implements Module {
         throw new IllegalArgumentException("Boolean default must be true or false");
     }
 
+    private static PropertyRegistry catalogProperties(Collection<NodeDefinition> definitions, HandlerRegistry handlers) {
+        if (handlers == null) return null;
+        for (NodeDefinition definition : definitions) {
+            if (definition != null && definition.getHandler() != null
+                && handlers.getHandler(definition.getHandler()) instanceof JsonFamilyHandler family) {
+                return family.catalogProperties(definitions);
+            }
+        }
+        return null;
+    }
+
     static RuntimeOperationDescriptor runtimeOperationDescriptor(NodeDefinition definition, HandlerRegistry handlers) {
+        return runtimeOperationDescriptor(definition, handlers, null);
+    }
+
+    private static RuntimeOperationDescriptor runtimeOperationDescriptor(NodeDefinition definition, HandlerRegistry handlers,
+                                                                        PropertyRegistry catalogProperties) {
         if (definition == null) {
             throw new IllegalArgumentException("A Flow node definition is required");
         }
@@ -4867,6 +4923,20 @@ public class FlowModule implements Module {
         unknown.put("legacyHandlerId", defaultText(definition.getHandler(), ""));
         unknown.put("legacyHandlerClass", runtimeHandler != null ? runtimeHandler.getClass().getName() : defaultText(definition.getEventType(), "event"));
         unknown.put("handlerConfig", portable(definition.getHandlerConfig()));
+        if (runtimeHandler instanceof JsonFamilyHandler family) {
+            Map<String, PropertyRegistry.PropertyDescriptor> properties = family.properties(definition, catalogProperties);
+            if (!properties.isEmpty()) {
+                Map<String, Object> propertyTypes = new LinkedHashMap<>();
+                Map<String, Object> propertyActions = new LinkedHashMap<>();
+                properties.forEach((property, descriptor) -> {
+                    propertyTypes.put(property, typeExpression(descriptor.type(), owner).canonicalValue());
+                    propertyActions.put(property, descriptor.actions());
+                });
+                unknown.put("propertyFamily", true);
+                unknown.put("propertyTypes", propertyTypes);
+                unknown.put("propertyActions", propertyActions);
+            }
+        }
         if (definition.isTrigger()) {
             unknown.put("eventType", defaultText(definition.getEventType(), "event"));
         }
@@ -4880,23 +4950,7 @@ public class FlowModule implements Module {
                 functionPinType(definition, pin)));
         }
         if (localFunction(definition)) {
-    private static PropertyRegistry catalogProperties(Collection<NodeDefinition> definitions, HandlerRegistry handlers) {
-        if (handlers == null) return null;
-        for (NodeDefinition definition : definitions) {
-            if (definition != null && definition.getHandler() != null
-                && handlers.getHandler(definition.getHandler()) instanceof JsonFamilyHandler family) {
-                return family.catalogProperties(definitions);
-            }
-        }
-        return null;
-    }
-
             operation = CatalogFunctionShape.operation(pins);
-        return runtimeOperationDescriptor(definition, handlers, null);
-    }
-
-    private static RuntimeOperationDescriptor runtimeOperationDescriptor(NodeDefinition definition, HandlerRegistry handlers,
-                                                                        PropertyRegistry catalogProperties) {
         }
         RuntimeSemantics semantics = runtimeSemantics(owner, handler, definition, runtimeHandler, pins);
         return new RuntimeOperationDescriptor(handler, ContractRef.of(owner, operation), pins, semantics, unknown);
@@ -4923,20 +4977,6 @@ public class FlowModule implements Module {
     private static String executionIdentitySuffix(NodeDefinition definition, String nodeId, HandlerRegistry handlers) {
         Map<String, Object> identity = new LinkedHashMap<>();
         identity.put("nodeId", nodeId);
-        if (runtimeHandler instanceof JsonFamilyHandler family) {
-            Map<String, PropertyRegistry.PropertyDescriptor> properties = family.properties(definition, catalogProperties);
-            if (!properties.isEmpty()) {
-                Map<String, Object> propertyTypes = new LinkedHashMap<>();
-                Map<String, Object> propertyActions = new LinkedHashMap<>();
-                properties.forEach((property, descriptor) -> {
-                    propertyTypes.put(property, typeExpression(descriptor.type(), owner).canonicalValue());
-                    propertyActions.put(property, descriptor.actions());
-                });
-                unknown.put("propertyFamily", true);
-                unknown.put("propertyTypes", propertyTypes);
-                unknown.put("propertyActions", propertyActions);
-            }
-        }
         identity.put("handler", defaultText(definition.getHandler(), ""));
         NodeHandler handler = handlers != null && definition.getHandler() != null ? handlers.getHandler(definition.getHandler()) : null;
         identity.put("handlerClass", handler != null ? handler.getClass().getName() : "");

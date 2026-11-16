@@ -2520,7 +2520,7 @@ public class FlowRuntimeModule implements Module {
         new VariableHandler().registerTo(handlerRegistry);
         new LogicHandler().registerTo(handlerRegistry);
         new ResultHandler().registerTo(handlerRegistry);
-        new ResourceValueHandler(storage, serverId).registerTo(handlerRegistry);
+        new ResourceValueHandler(storage, serverId, () -> compiledTriggerExecution).registerTo(handlerRegistry);
         new ConversionHandler().registerTo(handlerRegistry);
         new DebugHandler().registerTo(handlerRegistry);
         new DiscordHandler().registerTo(handlerRegistry);

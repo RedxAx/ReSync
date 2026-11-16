@@ -16,6 +16,7 @@ import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.runtime.CompiledRuntimeContext;
 import restudio.resync.flow.runtime.RuntimeExecutionContext;
+import restudio.resync.flow.runtime.RuntimeOperationCancelledException;
 import restudio.resync.flow.runtime.RuntimePrincipal;
 import restudio.resync.flow.runtime.RuntimePrincipalAuthority;
 import restudio.resync.flow.graph.GraphDocument;
@@ -176,6 +177,46 @@ public final class CompiledTriggerExecution {
                                                   long deadlineMillis) {
         return execute(identityEnvelope(source), startNodeId, player, event, variables, principal, invocationId,
             deadlineMillis, null, source.graphDocument());
+    }
+
+    public CompletableFuture<Void> executeChildSource(CoreGraphStorageBoundary.Decoded source, FlowContext parent,
+                                                       CorrelationId invocationId) {
+        CompiledRuntimeContext context = Objects.requireNonNull(parent.getCompiledRuntimeContext(), "Compiled Parent Context Is Required");
+        Objects.requireNonNull(parent.getRuntimePrincipal(), "Compiled Parent Principal Is Required");
+        if (parent.isExecutionCancelled()) return CompletableFuture.failedFuture(new RuntimeOperationCancelledException());
+        String start = findStartNode(source);
+        if (start == null) return CompletableFuture.failedFuture(new IllegalStateException("The Selected Graph Has No Executable Start Node"));
+        CompiledCoreFlowExecutionBridge.ExecutionObservation observation = observeInvocation(invocationId);
+        CompletableFuture<Void> completion = new CompletableFuture<>();
+        try {
+            parent.trackOperation(completion, observation::cancel);
+        } catch (RuntimeException | Error failure) {
+            observation.finishWithoutExecution(failure);
+            completion.completeExceptionally(failure);
+            throw failure;
+        }
+        CompletableFuture<Void> execution;
+        try {
+            execution = executor.withInheritedLiveEventScope(context, parent.getInvocationId(), invocationId,
+                () -> execute(identityEnvelope(source), start, null, null, Map.of(), parent.getRuntimePrincipal(), invocationId,
+                    parent.getRequestedDeadlineMillis(), CompiledRuntimeContextAdapter.Result.accepted(context), source.graphDocument()));
+        } catch (RuntimeException | Error failure) {
+            observation.finishWithoutExecution(failure);
+            completion.completeExceptionally(failure);
+            return completion;
+        }
+        execution.whenComplete((ignored, failure) -> observation.finishWithoutExecution(failure));
+        execution.handle((ignored, failure) -> failure)
+            .thenCombine(observation.completion(), (failure, outcome) -> {
+                if (!outcome.physicalComplete()) throw new CompletionException(new IllegalStateException("The Child Execution Did Not Release Its Runtime Ownership"));
+                if (failure != null) throw new CompletionException(failure);
+                if (outcome.failure() != null) throw new CompletionException(outcome.failure());
+                return (Void) null;
+            }).whenComplete((ignored, failure) -> {
+                if (failure == null) completion.complete(null);
+                else completion.completeExceptionally(failure);
+            });
+        return completion;
     }
 
     public CompletionStage<CompiledCoreFlowExecutionBridge.ObservedExecution> executeSourceObserved(
@@ -472,8 +513,9 @@ public final class CompiledTriggerExecution {
                     event, eventVariables == null ? Map.of() : eventVariables);
             } else if (preparedContext.accepted()) {
                 CompiledRuntimeContext snapshot = preparedContext.context();
-                contextResult = CompiledRuntimeContextAdapter.Result.accepted(new CompiledRuntimeContext(snapshot.player(),
-                    snapshot.event(), snapshot.variables(), principal));
+                contextResult = Objects.equals(snapshot.principal(), principal) ? preparedContext
+                    : CompiledRuntimeContextAdapter.Result.accepted(new CompiledRuntimeContext(snapshot.player(),
+                        snapshot.event(), snapshot.variables(), principal));
             } else {
                 contextResult = preparedContext;
             }

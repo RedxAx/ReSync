@@ -348,7 +348,8 @@ public final class CompiledCoreFlowExecutionBridge implements FlowExecutionBridg
         try {
             CompiledExecutionRunner.ExecutionTemplate template = runner.prepare(compilation.plan(), startNodeId);
             CompiledExecutionRunner.ExecutionHandle handle = runner.executeObserved(template,
-                Map.of(), new RuntimeCancellationToken(), runtimeContext, context.invocationId(), context.requestedDeadlineMillis());
+                Map.of(), observation == null ? new RuntimeCancellationToken() : observation.cancellation,
+                runtimeContext, context.invocationId(), context.requestedDeadlineMillis());
             if (observation != null) {
                 observation.attach(handle);
             }
@@ -431,7 +432,8 @@ public final class CompiledCoreFlowExecutionBridge implements FlowExecutionBridg
             CompiledExecutionRunner.ExecutionTemplate template = planLease.executionTemplate()
                 .orElseGet(() -> runner.prepare(plan, startNodeId));
             pureNodes = template.pureNodes();
-            CompiledExecutionRunner.ExecutionHandle handle = runner.executeObserved(template, Map.of(), new RuntimeCancellationToken(),
+            CompiledExecutionRunner.ExecutionHandle handle = runner.executeObserved(template, Map.of(),
+                observation == null ? new RuntimeCancellationToken() : observation.cancellation,
                 runtimeContext, context.invocationId(), context.requestedDeadlineMillis());
             handle = new CompiledExecutionRunner.ExecutionHandle(handle.result(),
                 handle.physicalCompletion().whenComplete((ignored, failure) -> planLease.close()));
@@ -487,6 +489,7 @@ public final class CompiledCoreFlowExecutionBridge implements FlowExecutionBridg
     public final class ExecutionObservation implements AutoCloseable {
         private final CorrelationId invocationId;
         private final CompletableFuture<ObservedExecution> completion = new CompletableFuture<>();
+        private final RuntimeCancellationToken cancellation = new RuntimeCancellationToken();
         private CompiledExecutionRunner.ExecutionHandle handle;
         private boolean releaseConfirmed = true;
 
@@ -530,6 +533,10 @@ public final class CompiledCoreFlowExecutionBridge implements FlowExecutionBridg
 
         public CompletionStage<ObservedExecution> completion() {
             return completion.minimalCompletionStage();
+        }
+
+        public void cancel() {
+            cancellation.cancel();
         }
 
         public void finishWithoutExecution(Throwable failure) {

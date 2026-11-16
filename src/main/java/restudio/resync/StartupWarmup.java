@@ -4,6 +4,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -11,14 +12,30 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class StartupWarmup {
     private static final String RESOURCE = "startup-classes.txt";
     private static final int MAX_WORKERS = 4;
+    private volatile boolean cancelled;
 
-    private StartupWarmup() {
+    void start(ClassLoader loader) {
+        startWorker("ReSync-Class-Warmup", () -> load(loader, names(loader)));
     }
 
-    static void start(ClassLoader loader) {
-        Thread reader = new Thread(() -> load(loader, names(loader)), "ReSync-Class-Warmup");
-        reader.setDaemon(true);
-        reader.start();
+    void cancel() {
+        cancelled = true;
+    }
+
+    private void startWorker(String name, Runnable task) {
+        Thread thread = new Thread(() -> {
+            try {
+                if (!cancelled) {
+                    task.run();
+                }
+            } catch (IllegalStateException | UncheckedIOException exception) {
+                if (!cancelled) {
+                    throw exception;
+                }
+            }
+        }, name);
+        thread.setDaemon(true);
+        thread.start();
     }
 
     private static List<String> names(ClassLoader loader) {
@@ -34,10 +51,10 @@ final class StartupWarmup {
         }
     }
 
-    private static void load(ClassLoader loader, List<String> names) {
+    private void load(ClassLoader loader, List<String> names) {
         AtomicInteger next = new AtomicInteger();
         Runnable worker = () -> {
-            for (int index = next.getAndIncrement(); index < names.size(); index = next.getAndIncrement()) {
+            for (int index = next.getAndIncrement(); !cancelled && index < names.size(); index = next.getAndIncrement()) {
                 try {
                     Class.forName(names.get(index), false, loader);
                 } catch (ClassNotFoundException | LinkageError exception) {
@@ -46,10 +63,8 @@ final class StartupWarmup {
             }
         };
         int workers = Math.clamp(Runtime.getRuntime().availableProcessors() / 2, 1, MAX_WORKERS);
-        for (int index = 1; index < workers; index++) {
-            Thread thread = new Thread(worker, "ReSync-Class-Warmup-" + index);
-            thread.setDaemon(true);
-            thread.start();
+        for (int index = 1; !cancelled && index < workers; index++) {
+            startWorker("ReSync-Class-Warmup-" + index, worker);
         }
         worker.run();
     }

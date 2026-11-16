@@ -6,6 +6,7 @@ import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.migration.AtomicFiles;
 import restudio.resync.migration.MigrationPaths;
+import restudio.resync.migration.MigrationPaths.ValidatedRoot;
 import restudio.resync.migration.ProductionAuthorityBundle;
 import restudio.resync.migration.ProductionAuthoritySigner;
 import restudio.resync.migration.ProductionAuthorityTrustAnchor;
@@ -37,8 +38,8 @@ public final class ServerIdentityStore implements RebindablePersistenceParticipa
     private final Path scopeRoot;
     private final Binding binding;
     private final InstallRecord record;
-    private final Stamp rootStamp;
-    private final Stamp directoryStamp;
+    private final ValidatedRoot dataRoot;
+    private final ValidatedRoot authorityRoot;
     private final FileValue authority;
     private final FileValue identity;
     private final FileValue signal;
@@ -50,8 +51,8 @@ public final class ServerIdentityStore implements RebindablePersistenceParticipa
         this.scopeRoot = root;
         this.record = record;
         this.binding = new Binding(root.resolve(FILE_NAME), record.serverId(), fresh);
-        this.rootStamp = stamp(root);
-        this.directoryStamp = stamp(root.resolve(ProductionAuthorityBundle.AUTHORITY_DIRECTORY));
+        this.dataRoot = MigrationPaths.requireValidatedRoot(root, "install identity data root");
+        this.authorityRoot = MigrationPaths.requireValidatedRoot(root.resolve(ProductionAuthorityBundle.AUTHORITY_DIRECTORY), "install authority directory");
         this.authority = readFile(root, root.resolve(AUTHORITY_FILE));
         this.identity = readFile(root, binding.path());
         this.signal = readFile(root, binding.installSignalPath());
@@ -93,8 +94,7 @@ public final class ServerIdentityStore implements RebindablePersistenceParticipa
         Objects.requireNonNull(writer, "projectionWriter");
         Objects.requireNonNull(initializer, "initializer");
         Files.createDirectories(root);
-        MigrationPaths.requireDirectory(root, "server identity data root");
-        Stamp originalRoot = stamp(root);
+        ValidatedRoot originalRoot = MigrationPaths.requireValidatedRoot(root, "server identity data root");
         Path authorityPath = root.resolve(AUTHORITY_FILE);
         Path signalPath = root.resolve(INSTALL_SIGNAL_FILE);
         InstallRecord record;
@@ -132,7 +132,7 @@ public final class ServerIdentityStore implements RebindablePersistenceParticipa
             writeRecord(root, record, true, injector);
         }
         requireConfiguredIdentity(configuredServerId, record.serverId());
-        requireDirectoryStamp(root, originalRoot);
+        originalRoot.requireRootIdentity();
         project(root, identityPath, identityBytes(record.serverId()), writer, injector,
             AuthorityCut.BEFORE_IDENTITY_PROJECTION, AuthorityCut.AFTER_IDENTITY_PROJECTION);
         project(root, signalPath, installSignal(record.serverId()), writer, injector,
@@ -140,7 +140,7 @@ public final class ServerIdentityStore implements RebindablePersistenceParticipa
         boolean fresh = record.state() == State.PENDING;
         if (fresh) {
             initializer.prepare(root);
-            requireDirectoryStamp(root, originalRoot);
+            originalRoot.requireRootIdentity();
             if (!record.equals(readRecord(root))) {
                 throw new IOException("Install Identity Changed During Initialization");
             }
@@ -305,8 +305,8 @@ public final class ServerIdentityStore implements RebindablePersistenceParticipa
     }
 
     void verifyOwnership() throws IOException {
-        requireDirectoryStamp(scopeRoot, rootStamp);
-        requireDirectoryStamp(scopeRoot.resolve(ProductionAuthorityBundle.AUTHORITY_DIRECTORY), directoryStamp);
+        dataRoot.requireRootIdentity();
+        authorityRoot.requireRootIdentity();
         requireFileStamp(scopeRoot, scopeRoot.resolve(AUTHORITY_FILE), authority.stamp());
         requireFileStamp(scopeRoot, binding.path(), identity.stamp());
         requireFileStamp(scopeRoot, binding.installSignalPath(), signal.stamp());
@@ -448,14 +448,6 @@ public final class ServerIdentityStore implements RebindablePersistenceParticipa
             throw new IOException("Install Identity Path Is Invalid: " + path);
         }
         return new Stamp(attributes.fileKey(), attributes.creationTime(), attributes.lastModifiedTime(), attributes.size());
-    }
-
-    private static void requireDirectoryStamp(Path directory, Stamp expected) throws IOException {
-        MigrationPaths.requireDirectory(directory, "install identity directory");
-        Stamp current = stamp(directory);
-        if (!Objects.equals(current.fileKey(), expected.fileKey()) || !current.created().equals(expected.created())) {
-            throw new IOException("Install Identity Directory Changed: " + directory);
-        }
     }
 
     private static void requireFileStamp(Path root, Path path, Stamp expected) throws IOException {

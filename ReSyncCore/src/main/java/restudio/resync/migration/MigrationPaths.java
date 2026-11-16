@@ -391,7 +391,7 @@ public final class MigrationPaths {
             }
         }
 
-        private void requireRootIdentity() throws IOException {
+        public void requireRootIdentity() throws IOException {
             BasicFileAttributes before = requireAttributes(path, "Validated Root", reader);
             requireDirectoryAttributes(path, "Validated Root", before);
             if (path.getParent() != null) {

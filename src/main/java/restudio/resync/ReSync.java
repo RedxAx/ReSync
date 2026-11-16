@@ -49,6 +49,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class ReSync extends JavaPlugin {
     private static final ReSyncDataFixer DATA_FIXER = new ReSyncDataFixer(5, List.of(new HologramDataFix(), new HologramDataFix(2), new FolderLayoutDataFix(), new WorldGenFieldsDataFix()));
     private static ReSync instance;
+    private final StartupWarmup startupWarmup = new StartupWarmup();
     private ReSyncWebSocketListener wsServer;
     private ReSyncTlsIdentity.Prepared tlsIdentity;
     private volatile boolean webSocketApiReady;
@@ -82,7 +83,7 @@ public class ReSync extends JavaPlugin {
 
     @Override
     public void onLoad() {
-        StartupWarmup.start(getClassLoader());
+        startupWarmup.start(getClassLoader());
         PlayerNpcPacketModule.warmup(this);
     }
 
@@ -295,6 +296,7 @@ public class ReSync extends JavaPlugin {
     }
 
     private void closeBootstrap(ReSyncPersistenceCoordinator persistence, Throwable failure) {
+        startupWarmup.cancel();
         PlayerNpcPacketModule.cancelWarmup(this);
         if (persistence == null) {
             return;
@@ -315,6 +317,7 @@ public class ReSync extends JavaPlugin {
     }
 
     private void abortStartup(Throwable failure) {
+        startupWarmup.cancel();
         lifecycleStopping = true;
         shutdownRequested = true;
         ReSyncServer current = server;
@@ -336,6 +339,7 @@ public class ReSync extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        startupWarmup.cancel();
         PlayerNpcPacketModule.cancelWarmup(this);
         shutdownRequested = true;
         boolean reloadReady;

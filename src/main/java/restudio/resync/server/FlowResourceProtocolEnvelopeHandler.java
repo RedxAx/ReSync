@@ -81,7 +81,7 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
     private static final Set<String> SUPPORTED_CAPABILITIES = Set.of(
         "resources", "resource_revisions", "resource_events", "opaque_resources", "authorization", "asset_integrity",
         "transaction_recovery", "deltas", "diagnostics", "resource_activation", "resource_create_presentation", "resource_copy_identity",
-        "option_queries", "resource_authoring", "resource_schemas", "qa"
+        "option_queries", "resource_authoring", "resource_schemas", "resource_usages", "qa"
     );
     private static final ContractRef<CapabilityId> AUTHORING_CAPABILITY = ContractRef.of(PROTOCOL_OWNER,
         new CapabilityId("catalog_authoring"));
@@ -324,7 +324,7 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
             } catch (SecurityException failure) {
                 return reject(ProtocolRejectionCode.AUTHORIZATION_DENIED, "Resource authoring query is not authorized");
             } catch (RuntimeException failure) {
-                return reject(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE, "Resource authoring inspection is unavailable");
+                return reject(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE, "Resource authoring inspection is unavailable: " + safeMessage(failure));
             }
         }
         if (isAuthoringTemplate(envelope)) {

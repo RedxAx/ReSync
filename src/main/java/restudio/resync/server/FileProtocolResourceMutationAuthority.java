@@ -57,6 +57,7 @@ import restudio.resync.flow.protocol.ResourceOperation;
 import restudio.resync.flow.protocol.ResourceOperationKind;
 import restudio.resync.flow.protocol.ResourcePresentationIntent;
 import restudio.resync.flow.protocol.ResourceSaveRequest;
+import restudio.resync.flow.protocol.ResourceUsagePage;
 import restudio.resync.flow.resource.ResourcePayloadCodec;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import restudio.resync.migration.AtomicFiles;
@@ -179,6 +180,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             ProtocolResourceAuthorizer.serverGranted(), requireExplicitAuthorityEpoch());
     }
 
+    private ResourceUsageIndex usageIndex;
+    private AuthorityFile usageStorage;
+    private long usageEpoch;
+    private long usageGeneration;
     public FileProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
                                                    ProtocolResourceAuthorizer authorizer) {
         this(registry, serverId, databasePath, CoreGraphResourceAuthority.unavailable(), authorizer, requireExplicitAuthorityEpoch());
@@ -691,9 +696,13 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             || !envelope.capabilities().contains(ResourceAuthoringQuery.CAPABILITY)
             || !serverId.equals(query.resource().serverId()) || envelope.resource() != null || envelope.mutationId() != null
             || envelope.revision() != 0L || !(envelope.body() instanceof ProtocolBody.ControlRequest body)
+            || query.kind() == ResourceAuthoringQuery.Kind.USAGES
+                && (!connectionInfo.hasNegotiatedFlowCapability(ResourceAuthoringQuery.USAGES_CAPABILITY.id().value())
+                    || !envelope.capabilities().contains(ResourceAuthoringQuery.USAGES_CAPABILITY))
             || !query.equals(ResourceAuthoringQuery.decode(body))
             || !serverId.equals(envelope.serverId()) || !authorityEpoch.acceptsTyped(envelope.authorityEpoch())
-            || query.kind() != ResourceAuthoringQuery.Kind.RESOLVE && !ownsType(query.resource().type())
+            || query.kind() != ResourceAuthoringQuery.Kind.RESOLVE && query.kind() != ResourceAuthoringQuery.Kind.USAGES
+                && !ownsType(query.resource().type())
             || persistenceState != PersistenceState.OPEN || storage == null
             || !authorizer.authorize(connectionInfo, session, envelope, new ResourceLoadRequest(query.resource()))) {
             throw new SecurityException("Resource authoring authority is unavailable");
@@ -708,6 +717,33 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     ? resolveUnadmitted(connectionInfo, session, envelope, query, actor) : mutation(query.mutationId());
                 if (row == null) {
                     result.put("status", "unknown");
+        if (query.kind() == ResourceAuthoringQuery.Kind.USAGES) {
+            ResourceUsageIndex index = resourceUsages();
+            String stamp = index.stamp(query.resource());
+            int start = 0;
+            if (!query.page().cursor().isEmpty()) {
+                String prefix = stamp + "/";
+                if (!query.page().cursor().startsWith(prefix)) throw new IllegalStateException("Resource Usages Changed. Reload The List");
+                start = Integer.parseInt(query.page().cursor().substring(prefix.length()));
+            }
+            List<ResourceUsagePage.Entry> visible = index.incoming(query.resource()).stream()
+                .filter(usage -> authorizer.authorize(connectionInfo, session, envelope, new ResourceLoadRequest(usage.source()))).toList();
+            if (start < 0 || start > visible.size()) throw new IllegalArgumentException("Invalid resource usage cursor");
+            int end = start;
+            int bytes = 0;
+            while (end < visible.size() && end - start < query.page().limit()) {
+                int next = CanonicalJson.canonicalBytes(visible.get(end).value()).length;
+                if (bytes + next > 49152) {
+                    if (end == start) throw new IllegalStateException("Resource Usage Path Is Too Large");
+                    break;
+                }
+                bytes += next;
+                end++;
+            }
+            result.putAll(new ResourceUsagePage(query.resource(), stamp, visible.subList(start, end),
+                end < visible.size() ? stamp + "/" + end : "", visible.size()).values());
+            return Map.copyOf(result);
+        }
                     result.put("settled", false);
                     result.put("reason", "No accepted mutation with this identity was found");
                 } else {
@@ -1114,6 +1150,8 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 failure.addSuppressed(exception);
             }
         } finally {
+        usageIndex = null;
+        usageStorage = null;
             projectMetadataCache = null;
             coreReadAuthorityReady = false;
             persistenceState = PersistenceState.CLOSED;
@@ -3874,6 +3912,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             try {
                 aggregate = applyAggregateCreate(command, outcome, row.actorId(), lease);
             } catch (AggregateResourceCreateStorage.PreCommitRejection rejection) {
+        if (usageIndexCurrent()) usageIndex.admit(document(row));
                 finishRejected(row, rejection.errorCode(), rejection.getMessage());
                 TemporaryLifecycleDiagnostics.event("pending_receipt_recovery", 0L,
                     TemporaryLifecycleDiagnostics.with(diagnosticIdentity(row), "outcome", "rejected",
@@ -3934,6 +3973,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             return null;
         }
         ResourceActivationState currentActivation = activationState(canonical.value(), ResourceActivationState.ACTIVE);
+            if (usageIndexCurrent()) usageIndex.admit(document(current));
         if (row.resultActivationState() != null && currentActivation != row.resultActivationState()) {
             return null;
         }
@@ -5894,14 +5934,37 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             || validProjectMetadataLocator(duplicate.source());
     }
 
+        if (usageIndexCurrent()) usageIndex.admit(document(state));
     private boolean validProjectMetadataLocator(ServerResourceLocator resource) {
         if (resource == null || !PROJECT_METADATA_TYPE.equals(resource.resourceType().value())) {
             return true;
+    private boolean usageIndexCurrent() {
+        return usageIndex != null && usageStorage == storage && usageEpoch == authorityEpoch.current() && usageGeneration == networkGeneration;
+    }
+
+    private ResourceUsageIndex resourceUsages() {
+        requireReadable();
+        requireCoreReadable();
+        if (usageIndexCurrent()) return usageIndex;
+        ResourceUsageIndex index = new ResourceUsageIndex();
+        for (String type : registry.typeIds()) {
+            if (PROJECT_METADATA_TYPE.equals(type)) continue;
+            ContractRef<ResourceTypeId> identity = ContractRef.of(PROTOCOL_OWNER, ResourceTypeId.of(type));
+            for (ResourceDocument<Map<String, Object>> document : list(serverId, identity, "")) index.admit(document);
+        }
+        usageStorage = storage;
+        usageEpoch = authorityEpoch.current();
+        usageGeneration = networkGeneration;
+        usageIndex = index;
+        return index;
+    }
+
         }
         return "project".equals(resource.id()) || serverId.canonicalText().equals(resource.id());
     }
 
     private boolean isCoreResource(ServerResourceLocator resource) {
+        if (usageIndexCurrent()) usageIndex.admit(document(state));
         return resource != null && serverId.equals(resource.serverId()) && PROTOCOL_OWNER.equals(resource.owner())
             && CORE_RESOURCE_TYPES.contains(resource.resourceType().value());
     }

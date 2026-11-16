@@ -22,14 +22,32 @@ import java.util.UUID;
 
 public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, long expectedRevision,
                                      UUID mutationId, CanonicalPayload<Map<String, Object>> payload, Resolution resolution,
-                                     ResourcePresentationIntent presentation) {
+                                     ResourcePresentationIntent presentation, Page page) {
     private static final OwnerId OWNER = OwnerId.of("restudio.resync");
     public static final ContractRef<CapabilityId> CAPABILITY = ContractRef.of(OWNER, CapabilityId.of("resource_authoring"));
     public static final ContractRef<CapabilityId> SCHEMA_CAPABILITY = ContractRef.of(OWNER, CapabilityId.of("resource_schemas"));
+    public static final ContractRef<CapabilityId> USAGES_CAPABILITY = ContractRef.of(OWNER, CapabilityId.of("resource_usages"));
     public static final ContractRef<OperationId> OPERATION = ContractRef.of(OWNER, OperationId.of("resource.authoring"));
     public static final ContractRef<ResourceTypeId> TYPE = ContractRef.of(OWNER, ResourceTypeId.of("resource.authoring"));
     public static final int MAX_PAYLOAD_BYTES = 131072;
     public static final String NO_ADMISSION = "RESOURCE_MUTATION_NOT_ADMITTED";
+
+    public ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, long expectedRevision,
+                                  UUID mutationId, CanonicalPayload<Map<String, Object>> payload, Resolution resolution,
+                                  ResourcePresentationIntent presentation) {
+        this(kind, resource, expectedRevision, mutationId, payload, resolution, presentation, null);
+    }
+
+    public static ResourceAuthoringQuery usages(ServerResourceLocator resource, String cursor, int limit) {
+        return new ResourceAuthoringQuery(Kind.USAGES, resource, 0L, UUID.randomUUID(), null, null, null, new Page(cursor, limit));
+    }
+
+    public record Page(String cursor, int limit) {
+        public Page {
+            cursor = cursor == null ? "" : cursor;
+            if (cursor.length() > 128 || limit < 1 || limit > 200) throw new IllegalArgumentException("Invalid resource usage page");
+        }
+    }
 
     public ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, long expectedRevision,
                                   UUID mutationId, CanonicalPayload<Map<String, Object>> payload) {
@@ -52,6 +70,7 @@ public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, 
         if (validation != (payload != null) || (kind == Kind.RESOLVE) != (resolution != null)) {
             throw new IllegalArgumentException("Validation requires a payload and status requires none");
         }
+        if ((kind == Kind.USAGES) != (page != null)) throw new IllegalArgumentException("Usage queries require a page");
         if (presentation != null && kind != Kind.CREATE) {
             throw new IllegalArgumentException("Presentation requires a create validation");
         }
@@ -70,6 +89,10 @@ public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, 
         values.put("resource", resource.canonicalText());
         values.put("expectedRevision", Long.toString(expectedRevision));
         values.put("mutationId", mutationId.toString());
+        if (page != null) {
+            values.put("cursor", page.cursor());
+            values.put("limit", page.limit());
+        }
         if (payload != null) {
             values.put("payload", payload.value());
             values.put("payloadHash", payload.checksum().canonicalText());
@@ -101,6 +124,7 @@ public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, 
         Map<String, Object> values = body.values();
         Set<String> allowed = switch (kind) {
             case STATUS, SCHEMA -> Set.of("resource", "expectedRevision", "mutationId");
+            case USAGES -> Set.of("resource", "expectedRevision", "mutationId", "cursor", "limit");
             case RESOLVE -> Set.of("resource", "expectedRevision", "mutationId", "originalClientId", "originalRequestId",
                 "originalEpoch", "originalContract", "originalCatalog", "originalOperation", "originalSource", "originalActivation", "originalFingerprint");
             case CREATE -> values.containsKey("presentation")
@@ -131,7 +155,8 @@ public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, 
                 "".equals(values.get("originalSource")) ? null : ServerResourceLocator.parseCanonicalText((String) values.get("originalSource")),
                 "".equals(values.get("originalActivation")) ? null : ResourceActivationState.fromWireName((String) values.get("originalActivation")),
                 new ContentHash((String) values.get("originalFingerprint"))) : null,
-            values.containsKey("presentation") ? presentation(values.get("presentation")) : null);
+            values.containsKey("presentation") ? presentation(values.get("presentation")) : null,
+            kind == Kind.USAGES ? new Page((String) values.get("cursor"), new BigDecimal(values.get("limit").toString()).intValueExact()) : null);
     }
 
     private static ResourcePresentationIntent presentation(Object value) {
@@ -189,5 +214,5 @@ public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, 
         }
     }
 
-    public enum Kind { CREATE, SAVE, STATUS, RESOLVE, SCHEMA }
+    public enum Kind { CREATE, SAVE, STATUS, RESOLVE, SCHEMA, USAGES }
 }

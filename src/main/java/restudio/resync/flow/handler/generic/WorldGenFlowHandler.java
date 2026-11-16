@@ -19,7 +19,7 @@ import java.util.Map;
 import java.util.Set;
 
 public final class WorldGenFlowHandler implements NodeHandler {
-    private static final Set<String> OPERATIONS = Set.of("worldgen_validate", "worldgen_compile", "worldgen_install", "worldgen_preview", "worldgen_preview_stop");
+    private static final Set<String> OPERATIONS = Set.of("worldgen_validate", "worldgen_compile", "worldgen_install", "worldgen_preview", "worldgen_preview_stop", "worldgen_sample", "worldgen_sample_result");
     private final WorldGenOperationService service;
 
     public WorldGenFlowHandler(WorldGenOperationService service) {
@@ -45,6 +45,8 @@ public final class WorldGenFlowHandler implements NodeHandler {
             case "worldgen_install" -> accept(ctx, node, service.installProject(projectId(ctx, node), ctx.getInputValue(node, "world_name", String.class, ""), owner(ctx, node)));
             case "worldgen_preview" -> preview(ctx, node);
             case "worldgen_preview_stop" -> accept(ctx, node, service.stopPreview(ctx.getInputValue(node, "preview_id", String.class, ""), owner(ctx, node)));
+            case "worldgen_sample" -> sample(ctx, node);
+            case "worldgen_sample_result" -> sampleResult(ctx, node);
             default -> throw new IllegalArgumentException("Unknown WorldGen Flow operation: " + operation);
         }
     }
@@ -77,6 +79,29 @@ public final class WorldGenFlowHandler implements NodeHandler {
             owner(ctx, node)
         );
         accept(ctx, node, job);
+    }
+
+    private void sample(FlowContext ctx, FlowNode node) {
+        Map<String, Object> request = ctx.getInputValue(node, "request", Map.class, Map.of());
+        FlowJobReference<Map<String, Object>> job = service.sampleProject(projectId(ctx, node), request, owner(ctx, node));
+        boolean accepted = job != null && (job.getState() == FlowJobReference.State.PENDING || job.getState() == FlowJobReference.State.RUNNING
+            || job.getState() == FlowJobReference.State.SUCCEEDED);
+        FlowOperationResult<?> outcome = job == null ? null : job.getCompletion().getNow(null);
+        ctx.setOutput(node, "job_id", job == null ? "" : job.getId());
+        ctx.setOutput(node, "success", accepted);
+        ctx.setOutput(node, "error_code", accepted || outcome == null ? "" : outcome.errorCode());
+        ctx.setOutput(node, "message", accepted ? "Sampling Job Accepted" : outcome == null ? "Sampling Job Rejected" : outcome.message());
+        ctx.triggerOutput(accepted ? "flow" : "failed");
+    }
+
+    private void sampleResult(FlowContext ctx, FlowNode node) {
+        Map<String, Object> request = ctx.getInputValue(node, "request", Map.class, Map.of());
+        FlowOperationResult<Map<String, Object>> result = service.sampleResult(ctx.getInputValue(node, "job_id", String.class, ""), request);
+        ctx.setOutput(node, "page", result.success() ? result.value() : result.details());
+        ctx.setOutput(node, "success", result.success());
+        ctx.setOutput(node, "error_code", result.errorCode());
+        ctx.setOutput(node, "message", result.message());
+        ctx.triggerOutput(result.success() ? "flow" : "failed");
     }
 
     private void accept(FlowContext ctx, FlowNode node, FlowJobReference<Map<String, Object>> job) {

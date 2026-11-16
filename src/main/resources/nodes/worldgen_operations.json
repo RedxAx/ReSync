@@ -251,5 +251,85 @@
       {"id": "error_code", "displayName": "Error Code", "name": "error_code", "dataType": "string", "description": "Reports the stable preview cleanup error code."},
       {"id": "message", "displayName": "Message", "name": "message", "dataType": "string", "description": "Explains the preview cleanup result."}
     ]
+  },
+  {
+    "id": "worldgen.sample_project",
+    "displayName": "Sample WorldGen Project",
+    "description": "Sample saved hybrid terrain fields, block states, biomes, density sections, feature candidates or regional overviews. Returns a job ID for status, data pages and SVG reads through WorldGen Sample Result.",
+    "domain": "worldgen",
+    "family": "operations",
+    "lifecycle": "active",
+    "handlerCapability": "worldgen.operations",
+    "selectorIntent": "typed-reference",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "WORLD",
+    "schemaVersion": 2,
+    "kind": "ACTION",
+    "tags": ["worldgen", "sample", "heightmap", "materials", "density", "features", "overview", "svg", "job"],
+    "examples": [
+      "Point Request: {\"kind\":\"point\",\"field\":\"height\",\"seed\":\"42\",\"bounds\":{\"x\":120,\"y\":64,\"z\":-80}}",
+      "Overview Request: {\"kind\":\"overview\",\"seed\":\"42\",\"bounds\":{\"minX\":-2048,\"minZ\":-2048,\"maxX\":2048,\"maxZ\":2048},\"resolution\":65,\"budgetMillis\":30000,\"image\":true}",
+      "Density Section Request: {\"kind\":\"density\",\"plane\":\"xy\",\"seed\":\"42\",\"bounds\":{\"minX\":0,\"maxX\":512,\"minY\":-64,\"maxY\":192,\"minZ\":0,\"maxZ\":0},\"width\":129,\"height\":65}",
+      "Read a reusable field with {\"kind\":\"field\",\"field\":\"forest_density\",\"bounds\":{\"minX\":0,\"maxX\":1024,\"minZ\":0,\"maxZ\":1024},\"atSurface\":true,\"resolution\":65}. Select a node output with nodeId such as terrain:<nodeId> and its socket pin ID.",
+      "Use expectedRevision and expectedHash from the saved project to reject a changed source. Sampling never retries or starts a replacement job. At most two sampling jobs run together."
+    ],
+    "authorizationPolicy": "trusted_server_flow",
+    "auditPolicy": "worldgen_sampling",
+    "handler": "WorldGenFlowHandler",
+    "handlerConfig": {"operation": "worldgen_sample", "requestContract": "kind: point, field, heightmap, materials, biomes, density, features or overview. field accepts standard or reusable field names. nodeId and socket select a compiled node output. seed accepts a signed integer string. bounds accepts x/y/z or minX/minY/minZ/maxX/maxY/maxZ in blocks. plane is xz, xy or zy. resolution or width/height are 1 to 257. atSurface samples the top solid block on xz. budgetMillis is 1 to 30000. image requests SVG. expectedRevision and expectedHash fence the saved identity. Point grids are 1 by 1. Overview defaults to 4096 blocks across and includes explicit sparse feature coverage. Full feature maps allow up to 70000 chunks and 65536 candidates."},
+    "inputs": [
+      {"id": "flow", "displayName": "Flow", "name": "flow", "pinType": "FLOW", "dataType": "execution", "description": "Starts the sampling job."},
+      {"id": "project", "displayName": "Project", "name": "project", "dataType": "worldgen_project", "widget": "SEARCHABLE_LIST", "optionsSource": "server:resync:worldgen", "description": "Selects the authoritative saved WorldGen project."},
+      {"id": "request", "displayName": "Request", "name": "request", "dataType": "map<any,any>", "optional": true, "description": "Configures sampling kind, field or node output, seed, bounds, plane, resolution, surface sampling and identity fences. Read handlerConfig.requestContract and examples for arguments and limits."}
+    ],
+    "outputs": [
+      {"id": "output_flow", "displayName": "Flow", "name": "flow", "pinType": "FLOW", "dataType": "execution", "description": "Continues after the sampling job is accepted."},
+      {"id": "failed", "displayName": "Failed", "name": "failed", "pinType": "FLOW", "dataType": "execution", "description": "Continues when sampling cannot be accepted."},
+      {"id": "job_id", "displayName": "Job ID", "name": "job_id", "dataType": "string", "description": "Identifies the job for paged result reads and existing job controls."},
+      {"id": "success", "displayName": "Success", "name": "success", "dataType": "boolean", "description": "Reports whether the sampling job was accepted."},
+      {"id": "error_code", "displayName": "Error Code", "name": "error_code", "dataType": "string", "description": "Reports the stable sampling admission error code."},
+      {"id": "message", "displayName": "Message", "name": "message", "dataType": "string", "description": "Explains whether the sampling job was accepted."}
+    ]
+  },
+  {
+    "id": "worldgen.sample_result",
+    "displayName": "WorldGen Sample Result",
+    "description": "Read a sampling job status or a bounded page from its retained result. Discover channels with the default metadata request. Arrays, maps and complete SVG content remain available through explicit cursors under the original job. Reading a result never launches work.",
+    "domain": "worldgen",
+    "family": "operations",
+    "lifecycle": "active",
+    "handlerCapability": "worldgen.operations",
+    "selectorIntent": "generic",
+    "inspectorIntent": "generic",
+    "owner": "restudio.resync",
+    "category": "WORLD",
+    "schemaVersion": 2,
+    "kind": "ACTION",
+    "tags": ["worldgen", "sample", "result", "page", "svg", "job"],
+    "examples": [
+      "Use the Job ID from Sample WorldGen Project and Request {} to read state, summary and available channels. While ready is false, read the same job again without creating a replacement.",
+      "Array Page Request: {\"channel\":\"values\",\"offset\":0,\"limit\":256}. Read nextOffset until complete is true. Rows use the reported width, bounds and axis steps.",
+      "SVG Page Request: {\"channel\":\"image.content\",\"offset\":0,\"limit\":16384}. Concatenate text pages in cursor order. mediaType is image/svg+xml. The completed SVG is the actual sampled map with feature candidate markers where requested.",
+      "Overview channels include materials, biomes, fields.temperature, fields.humidity, surfaceHeights and featureCandidates. Read featureCoverage for chunkStride and complete before interpreting an overview overlay.",
+      "Map pages list child channel paths. A large array item returns expanded:false and a child channel path that exposes its full value through another bounded read. Expired or unavailable results report an error and never start a new job."
+    ],
+    "authorizationPolicy": "trusted_server_flow",
+    "auditPolicy": "worldgen_sampling",
+    "handler": "WorldGenFlowHandler",
+    "handlerConfig": {"operation": "worldgen_sample_result", "requestContract": "channel defaults to metadata. offset is a nonnegative cursor. limit is 1 to 256 array cells or map entries, or 1 to 16384 characters for a text channel. Accepts dot paths or exact JSON Pointer paths such as /image/content and /featureCandidates/0. Returned child paths use JSON Pointer escaping. Pages report nextOffset and complete. Smaller pages may be returned to keep structured responses bounded."},
+    "inputs": [
+      {"id": "flow", "displayName": "Flow", "name": "flow", "pinType": "FLOW", "dataType": "execution", "description": "Reads the requested job page."},
+      {"id": "job_id", "displayName": "Job ID", "name": "job_id", "dataType": "string", "description": "Identifies the original sampling job."},
+      {"id": "request", "displayName": "Request", "name": "request", "dataType": "map<any,any>", "optional": true, "description": "Selects a channel, offset and limit for a bounded result page. Defaults to metadata and channel discovery. Read handlerConfig.requestContract and examples for cursor limits and path syntax."}
+    ],
+    "outputs": [
+      {"id": "output_flow", "displayName": "Flow", "name": "flow", "pinType": "FLOW", "dataType": "execution", "description": "Continues after the page or status is read."},
+      {"id": "failed", "displayName": "Failed", "name": "failed", "pinType": "FLOW", "dataType": "execution", "description": "Continues when the job or page request is invalid."},
+      {"id": "page", "displayName": "Page", "name": "page", "dataType": "map<any,any>", "description": "Contains compact job status, summary and the requested bounded page. Job success is reported inside the page."},
+      {"id": "success", "displayName": "Success", "name": "success", "dataType": "boolean", "description": "Reports whether the page read succeeded."},
+      {"id": "error_code", "displayName": "Error Code", "name": "error_code", "dataType": "string", "description": "Reports the stable page read error code."},
+      {"id": "message", "displayName": "Message", "name": "message", "dataType": "string", "description": "Explains a page read failure."}
+    ]
   }
 ]

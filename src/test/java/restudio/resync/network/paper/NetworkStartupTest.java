@@ -51,6 +51,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class NetworkStartupTest {
@@ -60,6 +61,33 @@ class NetworkStartupTest {
     @AfterEach
     void tearDown() {
         MockBukkit.unmock();
+    }
+
+    @Test
+    void admitsNewNestedWorldAndRetiresItsRootAfterUnload() throws Exception {
+        plugin();
+        PaperPlayerDataMutationAdmission admission = PaperPlayerDataMutationAdmission.forBukkitWorlds();
+        Path folder = Files.createDirectories(temporary.resolve("world/dimensions/minecraft/resync_preview_test"));
+        World preview = new World(folder);
+        preview.setName("resync_preview_test");
+        MockBukkit.getMock().addWorld(preview);
+        UUID player = UUID.randomUUID();
+
+        try (PaperPlayerDataMutationAdmission.Lease ignored = admission.acquirePlayerData("preview-player", player, folder)) {
+            assertTrue(admission.owns(folder.resolve("playerdata").resolve(player + ".dat")));
+        }
+
+        assertTrue(Bukkit.unloadWorld(preview, false));
+        admission.refreshFromBukkit();
+        Files.delete(folder.resolve("playerdata"));
+        Files.delete(folder);
+
+        assertFalse(admission.worldRoots().contains(folder));
+        assertTrue(admission.health().available());
+        assertThrows(IllegalStateException.class, () -> admission.acquirePlayerData("retired-preview", player, folder));
+        try (PaperPlayerDataMutationAdmission.Lease ignored = admission.acquirePlayerData("main-world", player, temporary.resolve("world"))) {
+            assertTrue(admission.health().available());
+        }
     }
 
     @Test

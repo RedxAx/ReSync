@@ -461,6 +461,18 @@ public final class PaperPlayerDataMutationAdmission {
     public Lease acquirePlayerData(String operation, UUID playerId, Path worldRoot) {
         Objects.requireNonNull(playerId, "playerId");
         Path root = normalizeAbsolutePath(worldRoot, "worldRoot");
+        boolean discover;
+        synchronized (monitor) {
+            discover = state == State.OPEN && activeWork == 0 && !worldRoots.contains(root);
+        }
+        if (discover && Bukkit.getServer() != null && Bukkit.isPrimaryThread()
+            && Bukkit.getWorlds().stream().anyMatch(world -> world.getWorldFolder() != null
+                && root.equals(world.getWorldFolder().toPath().toAbsolutePath().normalize()))) {
+            synchronized (monitor) {
+                requireHealthyOpen(operation, new Validation());
+            }
+            refreshFromBukkit();
+        }
         synchronized (monitor) {
             if (!worldRoots.contains(root)) {
                 throw new IllegalStateException("World Root Is Not Registered After Bukkit World Rediscovery: " + root);

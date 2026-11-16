@@ -88,6 +88,7 @@ public class AbilityEffectHandler implements NodeHandler, Listener {
     private final Map<String, CooldownEntry> cooldowns = new ConcurrentHashMap<>();
     private final AutomationTaskService automationTasks;
     private final Supplier<WorldExternalPersistenceCapability> worldPersistence;
+    private final Consumer<Runnable> mainThread;
     private final Map<BlockPosition, TemporaryBlock> temporaryBlocks = new HashMap<>();
     private long temporaryGeneration;
     private boolean temporaryBlocksStopped;
@@ -102,8 +103,15 @@ public class AbilityEffectHandler implements NodeHandler, Listener {
     }
 
     public AbilityEffectHandler(AutomationTaskService automationTasks, Supplier<WorldExternalPersistenceCapability> worldPersistence) {
+        this(automationTasks, worldPersistence, action -> Bukkit.getScheduler().runTask(
+            Objects.requireNonNull(ReSync.getInstance(), "Temporary block cleanup plugin is unavailable"), action));
+    }
+
+    public AbilityEffectHandler(AutomationTaskService automationTasks, Supplier<WorldExternalPersistenceCapability> worldPersistence,
+                                Consumer<Runnable> mainThread) {
         this.automationTasks = automationTasks;
         this.worldPersistence = Objects.requireNonNull(worldPersistence, "World persistence supplier is required");
+        this.mainThread = Objects.requireNonNull(mainThread, "Main thread scheduling is required");
         ReSync plugin = ReSync.getInstance();
         if (plugin != null && plugin.isEnabled()) Bukkit.getPluginManager().registerEvents(this, plugin);
         operations.put("strike_lightning", (ctx, node) -> {
@@ -1015,8 +1023,9 @@ public class AbilityEffectHandler implements NodeHandler, Listener {
             if (Bukkit.isPrimaryThread()) {
                 restoreTemporaryBlock(placement);
             } else {
-                placement.context.runSync(() -> restoreTemporaryBlock(placement)).whenComplete((ignored, failure) -> {
-                    if (failure != null) placement.failure = failure;
+                mainThread.accept(() -> {
+                    try { restoreTemporaryBlock(placement); }
+                    catch (Throwable failure) { placement.failure = failure; }
                 });
             }
         } catch (Throwable failure) {

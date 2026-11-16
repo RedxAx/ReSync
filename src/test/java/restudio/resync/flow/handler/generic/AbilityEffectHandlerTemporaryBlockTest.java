@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -50,7 +51,7 @@ class AbilityEffectHandlerTemporaryBlockTest {
         block = world.getBlockAt(2, 64, 4);
         block.setType(Material.STONE);
         capability = WorldExternalPersistenceCapability.unavailable();
-        handler = new AbilityEffectHandler(null, () -> capability);
+        handler = new AbilityEffectHandler(null, () -> capability, action -> Bukkit.getScheduler().runTask(plugin, action));
     }
 
     @AfterEach
@@ -134,6 +135,7 @@ class AbilityEffectHandlerTemporaryBlockTest {
     @Test
     void asynchronousCancellationRetainsRecoveryUntilTheServerThreadRuns() throws InterruptedException {
         Context context = place(Material.ICE, 100);
+        context.cancelled = true;
         AtomicReference<Throwable> failure = new AtomicReference<>();
         Thread cancelling = new Thread(() -> {
             try {
@@ -234,6 +236,7 @@ class AbilityEffectHandlerTemporaryBlockTest {
         private CompletableFuture<Void> recovery;
         private String branch;
         private boolean schedulingRejected;
+        private boolean cancelled;
         private Error schedulingError;
 
         private Context(Map<String, Object> inputs) {
@@ -273,6 +276,7 @@ class AbilityEffectHandlerTemporaryBlockTest {
 
         @Override
         public CompletableFuture<Void> runSync(Runnable action) {
+            if (cancelled) return CompletableFuture.failedFuture(new CancellationException("Gameplay context was cancelled"));
             return scheduled(action, 1);
         }
 

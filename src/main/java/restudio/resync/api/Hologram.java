@@ -18,6 +18,8 @@ public interface Hologram {
 
     Result place(UUID instanceId, Location location, String definitionId);
 
+    PlacementResult togglePlacement(UUID instanceId, Location location, String definitionId);
+
     Result detach(UUID targetId);
 
     List<WorldPlacement> placements();
@@ -121,6 +123,9 @@ public interface Hologram {
                           float yaw, float pitch, boolean saved) {
     }
 
+    record PlacementResult(UUID instanceId, Result result) {
+    }
+
     record Attachment(UUID targetId, String definitionId, boolean visible, boolean nativeNameSuppressed, Failure failure, String detail) {
     }
 
@@ -135,6 +140,7 @@ public interface Hologram {
         WRONG_THREAD,
         STOPPED,
         INVALID_TARGET,
+        AMBIGUOUS_TARGET,
         INVALID_REFERENCE,
         LIMIT_REACHED,
         NOT_ATTACHED,

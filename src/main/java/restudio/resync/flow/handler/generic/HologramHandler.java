@@ -322,8 +322,18 @@ public final class HologramHandler implements NodeHandler {
         Hologram.Result changed = null;
         if ("apply".equals(operation)) {
             ServerResourceLocator reference = reference(context.getInputValue(node, "nametag"));
-            changed = location != null ? service.place(target.id, location, reference.id())
-                : target.entity != null ? service.attach(target.entity, reference.id()) : service.attach(target.packet, reference.id());
+            boolean toggle = context.getInputValue(node, "toggle", Boolean.class, false);
+            if (toggle && location != null) {
+                Hologram.PlacementResult result = service.togglePlacement(instanceId, location, reference.id());
+                if (result.instanceId() == null) throw failure(code(result.result().failure()), result.result().detail());
+                target = new Target(null, null, result.instanceId());
+                changed = result.result();
+            } else {
+                Hologram.Attachment existing = toggle ? service.query(target.id).orElse(null) : null;
+                changed = existing != null && existing.definitionId().equals(reference.id()) ? service.detach(target.id)
+                    : location != null ? service.place(target.id, location, reference.id())
+                    : target.entity != null ? service.attach(target.entity, reference.id()) : service.attach(target.packet, reference.id());
+            }
         } else if ("remove".equals(operation)) {
             changed = service.detach(target.id);
         }

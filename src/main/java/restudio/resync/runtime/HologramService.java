@@ -105,6 +105,7 @@ public final class HologramService implements Hologram, Listener {
     private final PaperPlayerDataMutationAdmission playerData = PaperPlayerDataMutationAdmission.shared();
     private final Map<UUID, PlayerChoice> players = new LinkedHashMap<>();
     private final Map<UUID, Binding> bindings = new LinkedHashMap<>();
+    private final Map<PlacementKey, Set<UUID>> placementIds = new HashMap<>();
     private int viewerSlots;
     private final Map<UUID, Entity> removals = new HashMap<>();
     private final Map<UUID, UUID> removalOwners = new HashMap<>();
@@ -179,6 +180,7 @@ public final class HologramService implements Hologram, Listener {
             report("stop hologram mounts", exception);
         }
         bindings.clear();
+        placementIds.clear();
         players.clear();
         selectedCatalog = null;
         placedCatalog = null;
@@ -264,6 +266,7 @@ public final class HologramService implements Hologram, Listener {
         }
         Binding previous = bindings.remove(id);
         if (previous != null) {
+            unindexPlacement(previous);
             hide(previous);
         }
         Binding binding = new Binding(id, target, reference);
@@ -273,6 +276,7 @@ public final class HologramService implements Hologram, Listener {
             binding.pageStartedAt = previous.pageStartedAt;
         }
         bindings.put(id, binding);
+        indexPlacement(binding);
         update(binding, currentCatalog(), true);
         return failure(bindings.get(id) == binding, binding.failure, binding.detail);
     }
@@ -293,6 +297,49 @@ public final class HologramService implements Hologram, Listener {
             return failure(false, Failure.PERSISTENCE_FAILED, "Saved placements must be moved through their hologram definition");
         }
         return attach(new WorldTarget(instanceId, location.getWorld().getName(), location.clone()), definitionId);
+    }
+
+    @Override
+    public PlacementResult togglePlacement(UUID instanceId, Location location, String definitionId) {
+        if (!Bukkit.isPrimaryThread()) return new PlacementResult(instanceId,
+            failure(false, Failure.WRONG_THREAD, "Hologram operations require the Bukkit primary thread"));
+        if (!running) return new PlacementResult(instanceId, failure(false, Failure.STOPPED, "Hologram runtime is stopped"));
+        if (location == null || location.getWorld() == null || !Double.isFinite(location.getX()) || !Double.isFinite(location.getY())
+            || !Double.isFinite(location.getZ()) || !Float.isFinite(location.getYaw()) || !Float.isFinite(location.getPitch())) {
+            return new PlacementResult(instanceId, failure(false, Failure.INVALID_TARGET, "A finite world location is required"));
+        }
+        if (definitionId == null || definitionId.isBlank()) {
+            return new PlacementResult(instanceId, failure(false, Failure.INVALID_REFERENCE, "A hologram definition is required"));
+        }
+        String reference = definitionId.trim();
+        UUID id = instanceId;
+        if (id == null) {
+            PlacementKey key = PlacementKey.from(reference, location.getWorld().getName(), location);
+            Set<UUID> matches = placementIds.getOrDefault(key, Set.of());
+            if (matches.size() > 1) return new PlacementResult(null, failure(false, Failure.AMBIGUOUS_TARGET,
+                "Several holograms use this definition at this location. Connect a Hologram ID to choose one"));
+            id = matches.isEmpty() ? UUID.randomUUID() : matches.iterator().next();
+        }
+        Binding existing = bindings.get(id);
+        Result result = existing != null && existing.target instanceof WorldTarget && existing.definitionId.equals(reference)
+            ? detach(id) : place(id, location, reference);
+        return new PlacementResult(id, result);
+    }
+
+    private void indexPlacement(Binding binding) {
+        if (binding.target instanceof WorldTarget target) {
+            placementIds.computeIfAbsent(PlacementKey.from(binding.definitionId, target.world, target.fixed), ignored -> new HashSet<>())
+                .add(binding.id);
+        }
+    }
+
+    private void unindexPlacement(Binding binding) {
+        if (!(binding.target instanceof WorldTarget target)) return;
+        PlacementKey key = PlacementKey.from(binding.definitionId, target.world, target.fixed);
+        Set<UUID> ids = placementIds.get(key);
+        if (ids == null) return;
+        ids.remove(binding.id);
+        if (ids.isEmpty()) placementIds.remove(key);
     }
 
     @Override
@@ -368,6 +415,7 @@ public final class HologramService implements Hologram, Listener {
         if (binding == null) {
             return failure(false, Failure.NOT_ATTACHED, "The target has no hologram attachment");
         }
+        unindexPlacement(binding);
         hide(binding);
         return failure(false, Failure.NONE, "");
     }
@@ -1489,6 +1537,13 @@ public final class HologramService implements Hologram, Listener {
     }
 
     private record Saved(String definitionId, String placementId, WorldTarget target) {
+    }
+
+    private record PlacementKey(String definitionId, String world, double x, double y, double z) {
+        private static PlacementKey from(String definitionId, String world, Location location) {
+            return new PlacementKey(definitionId, world, location.getX() == 0D ? 0D : location.getX(),
+                location.getY() == 0D ? 0D : location.getY(), location.getZ() == 0D ? 0D : location.getZ());
+        }
     }
 
     private record PlayerChoice(Player player, String definitionId) {

@@ -30,7 +30,17 @@
     "handlerConfig": {
       "operation": "properties",
       "action": "get",
-      "propertyFamily": true
+      "propertyFamily": true,
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "output_instance_id",
+        "output_section_id",
+        "output_line_id",
+        "output_value"
+      ]
     },
     "inputs": [
       {
@@ -59,7 +69,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty.",
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead.",
         "pinType": "DATA",
         "direction": "input"
       },
@@ -174,7 +184,7 @@
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns the attachment or world instance UUID.",
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes.",
         "pinType": "DATA",
         "direction": "output"
       },
@@ -489,7 +499,33 @@
     "handlerConfig": {
       "operation": "properties",
       "action": "set",
-      "propertyFamily": true
+      "propertyFamily": true,
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "output_section_id",
+        "output_line_id",
+        "output_value",
+        "applied",
+        "object",
+        "text",
+        "item",
+        "block",
+        "projection",
+        "position",
+        "rotation",
+        "scale",
+        "transform",
+        "style",
+        "animation",
+        "text_animation",
+        "interaction",
+        "visible",
+        "page",
+        "page_mode"
+      ]
     },
     "inputs": [
       {
@@ -527,7 +563,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty.",
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead.",
         "pinType": "DATA",
         "direction": "input"
       },
@@ -674,7 +710,7 @@
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns the attachment or world instance UUID.",
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes.",
         "pinType": "DATA",
         "direction": "output"
       },
@@ -928,7 +964,7 @@
   {
     "id": "nametag.apply",
     "displayName": "Apply Hologram",
-    "description": "Attach a hologram to a Player, Entity or NPC, or place it at Location. World placement returns Target ID for later queries and removal. Definitions can also contain saved world placements.",
+    "description": "Apply a saved Hologram Definition to a location, entity or NPC. Enable Toggle to remove the matching loaded hologram instead. Connect the Hologram output to Properties or Action.",
     "domain": "runtime",
     "family": "hologram",
     "lifecycle": "active",
@@ -946,11 +982,23 @@
       "npc"
     ],
     "examples": [
-      "Connect the inputs, then handle Flow or Failed and inspect Result."
+      "Select Definition and connect Entity or Location, then use Hologram with Properties or Action. Entity defaults to the invoking player.",
+      "Enable Toggle to switch the selected definition on and off. World toggles match the same definition and exact world position when Hologram is empty."
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "apply"
+      "operation": "apply",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "status",
+        "reference",
+        "visible",
+        "native_name_suppressed",
+        "failure"
+      ]
     },
     "inputs": [
       {
@@ -979,21 +1027,30 @@
       },
       {
         "id": "nametag",
-        "displayName": "Hologram Definition",
+        "displayName": "Definition",
         "name": "nametag",
         "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
-        "description": "Selects a committed Hologram Definition on this server.",
+        "description": "Select the saved Hologram Definition to use. Apply Hologram creates its live hologram.",
         "widget": "SEARCHABLE_LIST",
         "optionsSource": "server:resync:nametag_definition",
         "resourceRole": "reference"
       },
       {
+        "id": "toggle",
+        "displayName": "Toggle",
+        "name": "toggle",
+        "dataType": "boolean",
+        "description": "Remove this definition when it is already loaded on the selected target. Otherwise apply it. At Location, an empty Hologram matches this definition at the same world position.",
+        "widget": "TOGGLE",
+        "defaultValue": false
+      },
+      {
         "id": "instance_id",
-        "displayName": "Instance ID",
+        "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Identifies a world instance. Apply creates an ID when Location is connected and this input is empty."
+        "description": "Optional live world-hologram ID. With Location and Toggle enabled, an empty value finds this definition at the same world position."
       },
       {
         "id": "location",
@@ -1051,10 +1108,10 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the real entity UUID or packet NPC profile UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "status",
@@ -1065,17 +1122,17 @@
       },
       {
         "id": "attached",
-        "displayName": "Attached",
+        "displayName": "Loaded",
         "name": "attached",
         "dataType": "boolean",
-        "description": "Reports whether the service retains an attachment, including suspended attachments."
+        "description": "Reports whether the runtime retains this hologram, including a temporarily hidden or suspended instance."
       },
       {
         "id": "reference",
-        "displayName": "Reference",
+        "displayName": "Definition",
         "name": "reference",
         "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
-        "description": "Returns the attached definition reference when one exists.",
+        "description": "The saved definition reference. Connect it to Definition in Apply Hologram.",
         "resourceRole": "reference"
       },
       {
@@ -1122,11 +1179,24 @@
       "npc"
     ],
     "examples": [
-      "Connect the inputs, then handle Flow or Failed and inspect Result."
+      "Connect the inputs, then use Flow or Failed. Show Advanced Outputs for detailed results and errors."
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "remove"
+      "operation": "remove",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "status",
+        "attached",
+        "reference",
+        "visible",
+        "native_name_suppressed",
+        "failure"
+      ]
     },
     "inputs": [
       {
@@ -1155,11 +1225,11 @@
       },
       {
         "id": "instance_id",
-        "displayName": "Instance ID",
+        "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Identifies a world instance. Apply creates an ID when Location is connected and this input is empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       }
     ],
     "outputs": [
@@ -1209,10 +1279,10 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the real entity UUID or packet NPC profile UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "status",
@@ -1223,17 +1293,17 @@
       },
       {
         "id": "attached",
-        "displayName": "Attached",
+        "displayName": "Loaded",
         "name": "attached",
         "dataType": "boolean",
-        "description": "Reports whether the service retains an attachment, including suspended attachments."
+        "description": "Reports whether the runtime retains this hologram, including a temporarily hidden or suspended instance."
       },
       {
         "id": "reference",
-        "displayName": "Reference",
+        "displayName": "Definition",
         "name": "reference",
         "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
-        "description": "Returns the attached definition reference when one exists.",
+        "description": "The saved definition reference. Connect it to Definition in Apply Hologram.",
         "resourceRole": "reference"
       },
       {
@@ -1280,11 +1350,22 @@
       "npc"
     ],
     "examples": [
-      "Connect the inputs, then handle Flow or Failed and inspect Result."
+      "Connect the inputs, then use Flow or Failed. Show Advanced Outputs for detailed results and errors."
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "get"
+      "operation": "get",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "status",
+        "reference",
+        "visible",
+        "native_name_suppressed",
+        "failure"
+      ]
     },
     "inputs": [
       {
@@ -1313,11 +1394,11 @@
       },
       {
         "id": "instance_id",
-        "displayName": "Instance ID",
+        "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Identifies a world instance. Apply creates an ID when Location is connected and this input is empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       }
     ],
     "outputs": [
@@ -1367,10 +1448,10 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the real entity UUID or packet NPC profile UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "status",
@@ -1381,17 +1462,17 @@
       },
       {
         "id": "attached",
-        "displayName": "Attached",
+        "displayName": "Loaded",
         "name": "attached",
         "dataType": "boolean",
-        "description": "Reports whether the service retains an attachment, including suspended attachments."
+        "description": "Reports whether the runtime retains this hologram, including a temporarily hidden or suspended instance."
       },
       {
         "id": "reference",
-        "displayName": "Reference",
+        "displayName": "Definition",
         "name": "reference",
         "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
-        "description": "Returns the attached definition reference when one exists.",
+        "description": "The saved definition reference. Connect it to Definition in Apply Hologram.",
         "resourceRole": "reference"
       },
       {
@@ -1420,7 +1501,7 @@
   {
     "id": "nametag.reference",
     "displayName": "Hologram Reference",
-    "description": "Resolve a typed reference to an existing Hologram Definition on this server. Disabled definitions remain available for inspection.",
+    "description": "Select a saved Hologram Definition for Apply Hologram. Use the Hologram output from Apply for live Properties or Action nodes.",
     "domain": "runtime",
     "family": "hologram",
     "lifecycle": "active",
@@ -1438,11 +1519,18 @@
       "npc"
     ],
     "examples": [
-      "Connect the inputs, then handle Flow or Failed and inspect Result."
+      "Connect the inputs, then use Flow or Failed. Show Advanced Outputs for detailed results and errors."
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "reference"
+      "operation": "reference",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message"
+      ],
+      "resourceDropPriority": 100
     },
     "inputs": [
       {
@@ -1455,10 +1543,10 @@
       },
       {
         "id": "nametag",
-        "displayName": "Hologram Definition",
+        "displayName": "Definition",
         "name": "nametag",
         "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
-        "description": "Selects a committed Hologram Definition on this server.",
+        "description": "Select the saved Hologram Definition to use. Apply Hologram creates its live hologram.",
         "widget": "SEARCHABLE_LIST",
         "optionsSource": "server:resync:nametag_definition",
         "resourceRole": "reference"
@@ -1511,10 +1599,10 @@
       },
       {
         "id": "reference",
-        "displayName": "Reference",
+        "displayName": "Definition",
         "name": "reference",
         "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
-        "description": "Returns the resolved definition reference.",
+        "description": "The saved definition reference. Connect it to Definition in Apply Hologram.",
         "resourceRole": "reference"
       }
     ]
@@ -1522,7 +1610,7 @@
   {
     "id": "nametag.get_definition",
     "displayName": "Get Hologram Definition",
-    "description": "Read the immutable committed Hologram Definition already held by the service. Returns Pending while the resource view refreshes.",
+    "description": "Read the saved data inside a Hologram Definition. For a live hologram, use Apply Hologram or Get Hologram instead.",
     "domain": "runtime",
     "family": "hologram",
     "lifecycle": "active",
@@ -1540,11 +1628,18 @@
       "npc"
     ],
     "examples": [
-      "Connect the inputs, then handle Flow or Failed and inspect Result."
+      "Connect the inputs, then use Flow or Failed. Show Advanced Outputs for detailed results and errors."
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "get_definition"
+      "operation": "get_definition",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "reference"
+      ]
     },
     "inputs": [
       {
@@ -1557,10 +1652,10 @@
       },
       {
         "id": "nametag",
-        "displayName": "Hologram Definition",
+        "displayName": "Definition",
         "name": "nametag",
         "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
-        "description": "Selects a committed Hologram Definition on this server.",
+        "description": "Select the saved Hologram Definition to use. Apply Hologram creates its live hologram.",
         "widget": "SEARCHABLE_LIST",
         "optionsSource": "server:resync:nametag_definition",
         "resourceRole": "reference"
@@ -1613,15 +1708,15 @@
       },
       {
         "id": "reference",
-        "displayName": "Reference",
+        "displayName": "Definition",
         "name": "reference",
         "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
-        "description": "Returns the definition reference.",
+        "description": "The saved definition reference. Connect it to Definition in Apply Hologram.",
         "resourceRole": "reference"
       },
       {
         "id": "value",
-        "displayName": "Value",
+        "displayName": "Definition Data",
         "name": "value",
         "dataType": "nametag_definition",
         "description": "Returns the immutable definition value."
@@ -1649,11 +1744,18 @@
       "npc"
     ],
     "examples": [
-      "Connect the inputs, then handle Flow or Failed and inspect Result."
+      "Connect the inputs, then use Flow or Failed. Show Advanced Outputs for detailed results and errors."
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "read_definition"
+      "operation": "read_definition",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "reference"
+      ]
     },
     "inputs": [
       {
@@ -1719,10 +1821,10 @@
       },
       {
         "id": "reference",
-        "displayName": "Reference",
+        "displayName": "Definition",
         "name": "reference",
         "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
-        "description": "Returns the definition reference.",
+        "description": "The saved definition reference. Connect it to Definition in Apply Hologram.",
         "resourceRole": "reference"
       },
       {
@@ -1790,11 +1892,17 @@
       "npc"
     ],
     "examples": [
-      "Connect the inputs, then handle Flow or Failed and inspect Result."
+      "Connect the inputs, then use Flow or Failed. Show Advanced Outputs for detailed results and errors."
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "integrations"
+      "operation": "integrations",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message"
+      ]
     },
     "inputs": [
       {
@@ -1902,13 +2010,19 @@
       "npc"
     ],
     "examples": [
-      "Connect the inputs, then handle Flow or Failed and inspect Result."
+      "Connect the inputs, then use Flow or Failed. Show Advanced Outputs for detailed results and errors."
     ],
     "handler": "ReSyncRuntimeResourceHandler",
     "handlerConfig": {
       "operation": "resource_apply_value",
       "resource_type": "nametag_definition",
-      "value_pin": "applied"
+      "value_pin": "applied",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message"
+      ]
     },
     "inputs": [
       {
@@ -2009,7 +2123,24 @@
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "switch_page"
+      "operation": "switch_page",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "status",
+        "attached",
+        "reference",
+        "visible",
+        "native_name_suppressed",
+        "failure",
+        "output_page_id",
+        "target_page_id",
+        "transitioning",
+        "transition_progress"
+      ]
     },
     "inputs": [
       {
@@ -2042,7 +2173,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       },
       {
         "id": "page_id",
@@ -2101,10 +2232,10 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the attachment target UUID or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "status",
@@ -2115,17 +2246,17 @@
       },
       {
         "id": "attached",
-        "displayName": "Attached",
+        "displayName": "Loaded",
         "name": "attached",
         "dataType": "boolean",
-        "description": "Reports whether the service retains an attachment, including suspended attachments."
+        "description": "Reports whether the runtime retains this hologram, including a temporarily hidden or suspended instance."
       },
       {
         "id": "reference",
-        "displayName": "Reference",
+        "displayName": "Definition",
         "name": "reference",
         "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
-        "description": "Returns the attached definition reference when one exists.",
+        "description": "The saved definition reference. Connect it to Definition in Apply Hologram.",
         "resourceRole": "reference"
       },
       {
@@ -2154,7 +2285,7 @@
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns this hologram for other page nodes or as the Hologram input of a Function."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "output_page_id",
@@ -2224,7 +2355,23 @@
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "next_page"
+      "operation": "next_page",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "status",
+        "attached",
+        "reference",
+        "visible",
+        "native_name_suppressed",
+        "failure",
+        "target_page_id",
+        "transitioning",
+        "transition_progress"
+      ]
     },
     "inputs": [
       {
@@ -2257,7 +2404,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       }
     ],
     "outputs": [
@@ -2307,10 +2454,10 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the attachment target UUID or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "status",
@@ -2321,17 +2468,17 @@
       },
       {
         "id": "attached",
-        "displayName": "Attached",
+        "displayName": "Loaded",
         "name": "attached",
         "dataType": "boolean",
-        "description": "Reports whether the service retains an attachment, including suspended attachments."
+        "description": "Reports whether the runtime retains this hologram, including a temporarily hidden or suspended instance."
       },
       {
         "id": "reference",
-        "displayName": "Reference",
+        "displayName": "Definition",
         "name": "reference",
         "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
-        "description": "Returns the attached definition reference when one exists.",
+        "description": "The saved definition reference. Connect it to Definition in Apply Hologram.",
         "resourceRole": "reference"
       },
       {
@@ -2360,7 +2507,7 @@
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns this hologram for other page nodes or as the Hologram input of a Function."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "page_id",
@@ -2430,7 +2577,23 @@
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "previous_page"
+      "operation": "previous_page",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "status",
+        "attached",
+        "reference",
+        "visible",
+        "native_name_suppressed",
+        "failure",
+        "target_page_id",
+        "transitioning",
+        "transition_progress"
+      ]
     },
     "inputs": [
       {
@@ -2463,7 +2626,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       }
     ],
     "outputs": [
@@ -2513,10 +2676,10 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the attachment target UUID or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "status",
@@ -2527,17 +2690,17 @@
       },
       {
         "id": "attached",
-        "displayName": "Attached",
+        "displayName": "Loaded",
         "name": "attached",
         "dataType": "boolean",
-        "description": "Reports whether the service retains an attachment, including suspended attachments."
+        "description": "Reports whether the runtime retains this hologram, including a temporarily hidden or suspended instance."
       },
       {
         "id": "reference",
-        "displayName": "Reference",
+        "displayName": "Definition",
         "name": "reference",
         "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
-        "description": "Returns the attached definition reference when one exists.",
+        "description": "The saved definition reference. Connect it to Definition in Apply Hologram.",
         "resourceRole": "reference"
       },
       {
@@ -2566,7 +2729,7 @@
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns this hologram for other page nodes or as the Hologram input of a Function."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "page_id",
@@ -2635,7 +2798,23 @@
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "get_page"
+      "operation": "get_page",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "status",
+        "attached",
+        "reference",
+        "visible",
+        "native_name_suppressed",
+        "failure",
+        "target_page_id",
+        "transitioning",
+        "transition_progress"
+      ]
     },
     "inputs": [
       {
@@ -2668,7 +2847,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       }
     ],
     "outputs": [
@@ -2718,10 +2897,10 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the attachment target UUID or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "status",
@@ -2732,17 +2911,17 @@
       },
       {
         "id": "attached",
-        "displayName": "Attached",
+        "displayName": "Loaded",
         "name": "attached",
         "dataType": "boolean",
-        "description": "Reports whether the service retains an attachment, including suspended attachments."
+        "description": "Reports whether the runtime retains this hologram, including a temporarily hidden or suspended instance."
       },
       {
         "id": "reference",
-        "displayName": "Reference",
+        "displayName": "Definition",
         "name": "reference",
         "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
-        "description": "Returns the attached definition reference when one exists.",
+        "description": "The saved definition reference. Connect it to Definition in Apply Hologram.",
         "resourceRole": "reference"
       },
       {
@@ -2771,7 +2950,7 @@
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns this hologram for other page nodes or as the Hologram input of a Function."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "page_id",
@@ -2840,7 +3019,24 @@
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "page_playback"
+      "operation": "page_playback",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "status",
+        "attached",
+        "reference",
+        "visible",
+        "native_name_suppressed",
+        "failure",
+        "target_page_id",
+        "output_automatic",
+        "transitioning",
+        "transition_progress"
+      ]
     },
     "inputs": [
       {
@@ -2873,7 +3069,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       },
       {
         "id": "automatic",
@@ -2932,10 +3128,10 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the attachment target UUID or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "status",
@@ -2946,17 +3142,17 @@
       },
       {
         "id": "attached",
-        "displayName": "Attached",
+        "displayName": "Loaded",
         "name": "attached",
         "dataType": "boolean",
-        "description": "Reports whether the service retains an attachment, including suspended attachments."
+        "description": "Reports whether the runtime retains this hologram, including a temporarily hidden or suspended instance."
       },
       {
         "id": "reference",
-        "displayName": "Reference",
+        "displayName": "Definition",
         "name": "reference",
         "dataType": "optional<resource_reference<restudio.resync:nametag_definition>>",
-        "description": "Returns the attached definition reference when one exists.",
+        "description": "The saved definition reference. Connect it to Definition in Apply Hologram.",
         "resourceRole": "reference"
       },
       {
@@ -2985,7 +3181,7 @@
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns this hologram for other page nodes or as the Hologram input of a Function."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "page_id",
@@ -3053,7 +3249,28 @@
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "get_object"
+      "operation": "get_object",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "applied",
+        "output_section_id",
+        "output_line_id",
+        "edited",
+        "object_visible",
+        "output_text",
+        "output_item",
+        "output_block",
+        "projection",
+        "transform",
+        "style",
+        "animation",
+        "text_animation",
+        "interaction"
+      ]
     },
     "inputs": [
       {
@@ -3086,7 +3303,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       },
       {
         "id": "section_id",
@@ -3152,17 +3369,17 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the attachment target UUID or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "output_instance_id",
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns the attachment or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "applied",
@@ -3302,7 +3519,20 @@
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "edit_object"
+      "operation": "edit_object",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "applied",
+        "output_section_id",
+        "output_line_id",
+        "object",
+        "edited",
+        "object_visible"
+      ]
     },
     "inputs": [
       {
@@ -3335,7 +3565,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       },
       {
         "id": "section_id",
@@ -3408,17 +3638,17 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the attachment target UUID or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "output_instance_id",
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns the attachment or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "applied",
@@ -3494,7 +3724,20 @@
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "set_text"
+      "operation": "set_text",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "applied",
+        "output_section_id",
+        "output_line_id",
+        "object",
+        "edited",
+        "object_visible"
+      ]
     },
     "inputs": [
       {
@@ -3527,7 +3770,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       },
       {
         "id": "section_id",
@@ -3601,17 +3844,17 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the attachment target UUID or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "output_instance_id",
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns the attachment or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "applied",
@@ -3687,7 +3930,20 @@
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "set_item"
+      "operation": "set_item",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "applied",
+        "output_section_id",
+        "output_line_id",
+        "object",
+        "edited",
+        "object_visible"
+      ]
     },
     "inputs": [
       {
@@ -3720,7 +3976,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       },
       {
         "id": "section_id",
@@ -3793,17 +4049,17 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the attachment target UUID or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "output_instance_id",
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns the attachment or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "applied",
@@ -3878,7 +4134,20 @@
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "set_block"
+      "operation": "set_block",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "applied",
+        "output_section_id",
+        "output_line_id",
+        "object",
+        "edited",
+        "object_visible"
+      ]
     },
     "inputs": [
       {
@@ -3911,7 +4180,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       },
       {
         "id": "section_id",
@@ -3984,17 +4253,17 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the attachment target UUID or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "output_instance_id",
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns the attachment or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "applied",
@@ -4072,7 +4341,20 @@
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "set_transform"
+      "operation": "set_transform",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "applied",
+        "output_section_id",
+        "output_line_id",
+        "object",
+        "edited",
+        "object_visible"
+      ]
     },
     "inputs": [
       {
@@ -4105,7 +4387,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       },
       {
         "id": "section_id",
@@ -4195,17 +4477,17 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the attachment target UUID or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "output_instance_id",
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns the attachment or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "applied",
@@ -4282,7 +4564,20 @@
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "set_style"
+      "operation": "set_style",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "applied",
+        "output_section_id",
+        "output_line_id",
+        "object",
+        "edited",
+        "object_visible"
+      ]
     },
     "inputs": [
       {
@@ -4315,7 +4610,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       },
       {
         "id": "section_id",
@@ -4388,17 +4683,17 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the attachment target UUID or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "output_instance_id",
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns the attachment or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "applied",
@@ -4474,7 +4769,20 @@
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "set_animation"
+      "operation": "set_animation",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "applied",
+        "output_section_id",
+        "output_line_id",
+        "object",
+        "edited",
+        "object_visible"
+      ]
     },
     "inputs": [
       {
@@ -4507,7 +4815,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       },
       {
         "id": "section_id",
@@ -4589,17 +4897,17 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the attachment target UUID or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "output_instance_id",
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns the attachment or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "applied",
@@ -4677,7 +4985,20 @@
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "set_interaction"
+      "operation": "set_interaction",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "applied",
+        "output_section_id",
+        "output_line_id",
+        "object",
+        "edited",
+        "object_visible"
+      ]
     },
     "inputs": [
       {
@@ -4710,7 +5031,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       },
       {
         "id": "section_id",
@@ -4783,17 +5104,17 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the attachment target UUID or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "output_instance_id",
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns the attachment or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "applied",
@@ -4870,7 +5191,20 @@
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "set_visible"
+      "operation": "set_visible",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "applied",
+        "output_section_id",
+        "output_line_id",
+        "object",
+        "edited",
+        "object_visible"
+      ]
     },
     "inputs": [
       {
@@ -4903,7 +5237,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       },
       {
         "id": "section_id",
@@ -4977,17 +5311,17 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the attachment target UUID or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "output_instance_id",
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns the attachment or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "applied",
@@ -5063,7 +5397,15 @@
     ],
     "handler": "HologramHandler",
     "handlerConfig": {
-      "operation": "reset_edits"
+      "operation": "reset_edits",
+      "advancedOutputs": [
+        "result",
+        "success",
+        "error_code",
+        "message",
+        "target_id",
+        "applied"
+      ]
     },
     "inputs": [
       {
@@ -5096,7 +5438,7 @@
         "name": "instance_id",
         "dataType": "uuid",
         "optional": true,
-        "description": "Connect Hologram from the click Function, or Target ID from Apply Hologram or Get Hologram. Leave Entity and NPC empty."
+        "description": "Connect Hologram from Apply Hologram, Get Hologram or the click Function. Entity and NPC can select an attached hologram instead."
       }
     ],
     "outputs": [
@@ -5146,17 +5488,17 @@
       },
       {
         "id": "target_id",
-        "displayName": "Target ID",
+        "displayName": "Hologram",
         "name": "target_id",
         "dataType": "uuid",
-        "description": "Returns the attachment target UUID or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "output_instance_id",
         "displayName": "Hologram",
         "name": "instance_id",
         "dataType": "uuid",
-        "description": "Returns the attachment or world instance UUID."
+        "description": "The live hologram ID. Connect this to Hologram in Properties or Action nodes."
       },
       {
         "id": "applied",

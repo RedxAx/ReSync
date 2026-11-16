@@ -11,6 +11,7 @@ import restudio.resync.flow.storage.CoreGraphAssetCodec;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 public final class CoreGraphStorageBoundary {
@@ -86,12 +87,19 @@ public final class CoreGraphStorageBoundary {
     }
 
     public byte[] encode(Decoded decoded) {
+        return codec.encode(toCore(decoded));
+    }
+
+    public Optional<byte[]> legacyRepresentation(Decoded current, ContentHash legacyAssetHash) {
+        return codec.legacyRepresentation(toCore(current), legacyAssetHash);
+    }
+
+    private CoreGraphAssetCodec.Asset toCore(Decoded decoded) {
         Decoded checked = Objects.requireNonNull(decoded, "Decoded asset is required");
         CoreGraphAssetCodec.Envelope envelope = toCore(checked.envelope());
-        CoreGraphAssetCodec.Asset asset = checked.graphDocument() != null
+        return checked.graphDocument() != null
             ? codec.reconstruct(envelope, checked.graphDocument())
             : codec.reconstruct(envelope, checked.functionSourceDocument());
-        return codec.encode(asset);
     }
 
     public JsonValue.JsonObject encodeValue(GraphDocument graph, AssetMetadata metadata) {

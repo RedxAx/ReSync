@@ -61,6 +61,7 @@ import restudio.resync.flow.protocol.ResourceUsagePage;
 import restudio.resync.flow.resource.ResourcePayloadCodec;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import restudio.resync.migration.AtomicFiles;
+import restudio.resync.migration.LegacySqliteDatabase;
 import restudio.resync.migration.MigrationPaths;
 import restudio.resync.modules.flow.CoreResourceMutationBus;
 import restudio.resync.modules.flow.CoreResourceMutationCheckpoint;
@@ -103,8 +104,12 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -1425,6 +1430,35 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         DEFERRED
     }
 
+    public static void migrateLegacy(Path root) throws IOException {
+        Path runtime = root.resolve("runtime");
+        Path database = runtime.resolve("resource-mutations.db");
+        Path target = runtime.resolve("resource-mutations.json");
+        LegacySqliteDatabase.migrate(database, connection -> {
+            ServerId serverId = ServerIdentityStore.open(root.resolve(ServerIdentityStore.FILE_NAME)).serverId();
+            MigrationPaths.requireNoSymlinkTraversal(root, target);
+            requireRegularFile(target);
+            Gson gson = new Gson();
+            ResourcePayloadCodec<Map<String, Object>> payloadCodec = ResourcePayloadCodecs.json();
+            AuthorityCodec codec = new AuthorityCodec(serverId, payloadCodec, state -> canonical(gson, payloadCodec, state.payload()));
+            AuthorityState state;
+            try {
+                state = LegacyAuthority.read(connection, serverId);
+            } catch (IllegalArgumentException | ArithmeticException exception) {
+                throw new IOException("Legacy Resource Mutation Authority Contains Invalid Data", exception);
+            }
+            byte[] bytes = codec.write(state);
+            codec.read(bytes);
+            if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                if (!Arrays.equals(bytes, codec.readBytes(target))) {
+                    throw new IOException("Resource Mutation Migration Conflicts With Existing File Authority: " + target);
+                }
+            } else {
+                AtomicFiles.writeNew(target, bytes);
+            }
+        });
+    }
+
     private static Path requireDatabasePath(Path databasePath) {
         Path normalized = MigrationPaths.requirePath(databasePath, "databasePath");
         if (normalized.getFileName() == null || normalized.getParent() == null) {
@@ -1501,8 +1535,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             int start = chain.size() - 1;
             while (start > 0 && !matchesAdoption(before, chain.get(start).change().before())
                 && chain.get(start - 1).change().after().equals(chain.get(start).change().before())) start--;
-            if (!matchesAdoption(before, chain.get(start).change().before())) {
-                AdoptionStamp baseline = chain.get(start).change().before();
+            AdoptionChange firstChange = chain.get(start).change();
+            if (!matchesAdoption(before, firstChange.before())
+                && !matchesLegacyCoreRepresentation(before, current, firstChange)) {
+                AdoptionStamp baseline = firstChange.before();
                 MutationRow pending = startupAppliedPending(resource, before, baseline);
                 if (pending == null && before != null) {
                     long successor = worldGenSuccessor(before, baseline.state(), baseline.mutationId());
@@ -1714,6 +1750,25 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             && state.revision() == stamp.state().revision() && state.mutationId().equals(stamp.mutationId().uuid().orElse(null))
             && state.deleted() == (stamp.state() instanceof AssetTransactionCoordinator.Deleted)
             && Objects.equals(isCoreResource(state.resource()) ? state.corePayloadHash() : state.payloadHash(), stamp.payloadHash());
+    }
+
+    private boolean matchesLegacyCoreRepresentation(State previous, State current, AdoptionChange change) {
+        AdoptionStamp baseline = change.before();
+        if (previous == null || previous.deleted() || !isCoreResource(previous.resource())
+            || !(baseline.state() instanceof AssetTransactionCoordinator.Live live) || !baseline.payloadHash().isEmpty()
+            || live.revision() != previous.revision() || baseline.mutationId() == null
+            || !previous.mutationId().equals(baseline.mutationId().uuid().orElse(null))
+            || !matchesAdoption(previous, change.after()) || !matchesAdoption(current, change.after())
+            || previous.activationState() != current.activationState() || !previous.corePayloadKind().equals(current.corePayloadKind())) {
+            return false;
+        }
+        return coreAuthority.load(current.resource())
+            .filter(decoded -> sameCoreState(current, corePersistedState(coreState(decoded))))
+            .flatMap(decoded -> coreBoundary.legacyRepresentation(decoded, new ContentHash(previous.assetHash())))
+            .filter(bytes -> live.hash().equals(StorageSafety.sha256(bytes)))
+            .map(bytes -> CanonicalJson.sha256Canonical(ResourcePayloadCodec.RESOURCE_PAYLOAD_HASH_DOMAIN, bytes))
+            .filter(previous.payloadHash()::equals)
+            .isPresent();
     }
 
     private State startupCurrent(ServerResourceLocator resource, State previous) {
@@ -4320,6 +4375,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     }
 
     private Map<String, Object> payload(Object value) {
+        return payload(payloadCodec, value);
+    }
+
+    private static Map<String, Object> payload(ResourcePayloadCodec<Map<String, Object>> payloadCodec, Object value) {
         if (value == null) {
             return null;
         }
@@ -4355,11 +4414,11 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         return fallback == null ? ResourceActivationState.ACTIVE : fallback;
     }
 
-    private ResourceActivationState parseActivationState(String value) {
+    private static ResourceActivationState parseActivationState(String value) {
         return ResourceActivationState.fromWireName(value == null || value.isBlank() ? ResourceActivationState.ACTIVE.wireName() : value);
     }
 
-    private ResourceActivationState parseNullableActivationState(String value) {
+    private static ResourceActivationState parseNullableActivationState(String value) {
         return value == null || value.isBlank() ? null : parseActivationState(value);
     }
 
@@ -4727,6 +4786,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     }
 
     private ServerResourceLocator projectMetadataResource() {
+        return projectMetadataResource(serverId);
+    }
+
+    private static ServerResourceLocator projectMetadataResource(ServerId serverId) {
         return new ServerResourceLocator(serverId,
             ContractRef.of(PROTOCOL_OWNER, new ResourceTypeId(PROJECT_METADATA_TYPE)), serverId.canonicalText());
     }
@@ -6216,6 +6279,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     }
 
     private boolean isCoreResource(ServerResourceLocator resource) {
+        return isCoreResource(serverId, resource);
+    }
+
+    private static boolean isCoreResource(ServerId serverId, ServerResourceLocator resource) {
         return resource != null && serverId.equals(resource.serverId()) && PROTOCOL_OWNER.equals(resource.owner())
             && CORE_RESOURCE_TYPES.contains(resource.resourceType().value());
     }
@@ -6226,8 +6293,12 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     }
 
     private CanonicalPayload<Map<String, Object>> canonical(String serialized) {
+        return canonical(gson, payloadCodec, serialized);
+    }
+
+    private static CanonicalPayload<Map<String, Object>> canonical(Gson gson, ResourcePayloadCodec<Map<String, Object>> payloadCodec, String serialized) {
         JsonObjectLike parsed = JsonObjectLike.parse(gson, serialized);
-        return payloadCodec.canonicalize(payload(parsed.value()));
+        return payloadCodec.canonicalize(payload(payloadCodec, parsed.value()));
     }
 
     private String canonicalInput(CanonicalPayload<Map<String, Object>> canonical) {
@@ -6235,6 +6306,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     }
 
     private ServerResourceLocator locator(String canonical) {
+        return locator(serverId, canonical);
+    }
+
+    private static ServerResourceLocator locator(ServerId serverId, String canonical) {
         ServerResourceLocator resource = ServerResourceLocator.parseCanonicalText(canonical);
         if (!serverId.equals(resource.serverId())) {
             throw new IllegalArgumentException("Resource locator belongs to a different server");
@@ -6290,7 +6365,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         return !LEGACY_ACTOR.equals(normalized) && normalized.equals(currentActor);
     }
 
-    private String normalizeActor(String actor) {
+    private static String normalizeActor(String actor) {
         return actor == null || actor.isBlank() ? LEGACY_ACTOR : actor;
     }
 
@@ -6394,12 +6469,8 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     }
 
     private final class AuthorityFile {
-        private static final int FORMAT_VERSION = 2;
-        private static final int MAX_BYTES = 128 * 1024 * 1024;
-        private static final int MAX_ENTRIES = 100_000;
-        private static final int MAX_DEPTH = 128;
         private final Path path;
-        private final Gson codec;
+        private final AuthorityCodec codec;
         private AuthorityState committed;
         private AuthorityState candidate;
         private boolean closed;
@@ -6409,19 +6480,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
 
         private AuthorityFile(Path path) throws IOException {
             this.path = path;
-            this.codec = new GsonBuilder().registerTypeAdapter(ServerResourceLocator.class, new TypeAdapter<ServerResourceLocator>() {
-                @Override
-                public void write(JsonWriter writer, ServerResourceLocator value) throws IOException {
-                    if (value == null) writer.nullValue();
-                    else writer.value(value.canonicalText());
-                }
-
-                @Override
-                public ServerResourceLocator read(JsonReader reader) throws IOException {
-                    if (reader.peek() != JsonToken.STRING) throw new IOException("Resource locator must be canonical text");
-                    return locator(reader.nextString());
-                }
-            }).create();
+            this.codec = new AuthorityCodec(serverId, payloadCodec, FileProtocolResourceMutationAuthority.this::statePayload);
             requireSafePath();
             rejectLegacyFile();
             acquireLease();
@@ -6466,29 +6525,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
 
         private void load() throws IOException {
             if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
-                byte[] bytes;
-                try (InputStream input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
-                    bytes = input.readNBytes(MAX_BYTES + 1);
-                }
-                if (bytes.length > MAX_BYTES) throw new IOException("Resource mutation authority exceeds the size limit");
-                if (new String(bytes, 0, Math.min(bytes.length, 15), StandardCharsets.US_ASCII).equals("SQLite format 3")) {
-                    throw new IOException("Legacy resource mutation database requires explicit offline recovery. "
-                        + "Recover pending mutations and undelivered publications before opening the JSON authority. Existing content was preserved");
-                }
-                try {
-                    String text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                        .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
-                    try (JsonReader reader = new JsonReader(new StringReader(text))) {
-                        reader.setLenient(false);
-                        JsonElement value = readJson(reader, 0, new int[1]);
-                        if (reader.peek() != JsonToken.END_DOCUMENT) throw new IOException("Resource mutation authority has trailing content");
-                        requireDocument(value);
-                        AuthorityDocument document = codec.fromJson(value, AuthorityDocument.class);
-                        committed = admit(document);
-                    }
-                } catch (RuntimeException exception) {
-                    throw new IOException("Resource mutation authority schema is invalid", exception);
-                }
+                committed = codec.read(codec.readBytes(path));
             } else {
                 committed = new AuthorityState();
                 try {
@@ -6570,12 +6607,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             candidate.index();
             try {
                 requireSafePath();
-                if (candidate.states.size() > MAX_ENTRIES || candidate.mutations.size() > MAX_ENTRIES) {
-                    throw new IOException("Resource mutation authority exceeds the entry limit");
-                }
-                byte[] bytes = codec.toJson(document(candidate)).getBytes(StandardCharsets.UTF_8);
-                if (bytes.length > MAX_BYTES) throw new IOException("Resource mutation authority exceeds the size limit");
-                AtomicFiles.write(path, bytes);
+                AtomicFiles.write(path, codec.write(candidate));
             } catch (IOException | RuntimeException exception) {
                 failed = true;
                 discard();
@@ -6617,6 +6649,74 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             } catch (IOException failure) {
                 throw new StorageFailure("Failed To Close Resource Mutation Authority", failure);
             }
+        }
+
+    }
+
+    private static final class AuthorityCodec {
+        private static final int FORMAT_VERSION = 2;
+        private static final int MAX_BYTES = 128 * 1024 * 1024;
+        private static final int MAX_ENTRIES = 100_000;
+        private static final int MAX_DEPTH = 128;
+        private final ServerId serverId;
+        private final ResourcePayloadCodec<Map<String, Object>> payloadCodec;
+        private final Function<State, CanonicalPayload<Map<String, Object>>> statePayload;
+        private final Gson codec;
+
+        private AuthorityCodec(ServerId serverId, ResourcePayloadCodec<Map<String, Object>> payloadCodec,
+                               Function<State, CanonicalPayload<Map<String, Object>>> statePayload) {
+            this.serverId = serverId;
+            this.payloadCodec = payloadCodec;
+            this.statePayload = statePayload;
+            this.codec = new GsonBuilder().registerTypeAdapter(ServerResourceLocator.class, new TypeAdapter<ServerResourceLocator>() {
+                @Override
+                public void write(JsonWriter writer, ServerResourceLocator value) throws IOException {
+                    if (value == null) writer.nullValue();
+                    else writer.value(value.canonicalText());
+                }
+
+                @Override
+                public ServerResourceLocator read(JsonReader reader) throws IOException {
+                    if (reader.peek() != JsonToken.STRING) throw new IOException("Resource locator must be canonical text");
+                    return locator(serverId, reader.nextString());
+                }
+            }).create();
+        }
+
+        private byte[] readBytes(Path path) throws IOException {
+            try (InputStream input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+                byte[] bytes = input.readNBytes(MAX_BYTES + 1);
+                if (bytes.length > MAX_BYTES) throw new IOException("Resource mutation authority exceeds the size limit");
+                return bytes;
+            }
+        }
+
+        private AuthorityState read(byte[] bytes) throws IOException {
+            if (new String(bytes, 0, Math.min(bytes.length, 15), StandardCharsets.US_ASCII).equals("SQLite format 3")) {
+                throw new IOException("Legacy resource mutation database is stored at the JSON authority path");
+            }
+            try {
+                String text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
+                try (JsonReader reader = new JsonReader(new StringReader(text))) {
+                    reader.setLenient(false);
+                    JsonElement value = readJson(reader, 0, new int[1]);
+                    if (reader.peek() != JsonToken.END_DOCUMENT) throw new IOException("Resource mutation authority has trailing content");
+                    requireDocument(value);
+                    return admit(codec.fromJson(value, AuthorityDocument.class));
+                }
+            } catch (RuntimeException exception) {
+                throw new IOException("Resource mutation authority schema is invalid", exception);
+            }
+        }
+
+        private byte[] write(AuthorityState state) throws IOException {
+            if (state.states.size() > MAX_ENTRIES || state.mutations.size() > MAX_ENTRIES) {
+                throw new IOException("Resource mutation authority exceeds the entry limit");
+            }
+            byte[] bytes = codec.toJson(document(state)).getBytes(StandardCharsets.UTF_8);
+            if (bytes.length > MAX_BYTES) throw new IOException("Resource mutation authority exceeds the size limit");
+            return bytes;
         }
 
         private AuthorityDocument document(AuthorityState state) {
@@ -6685,10 +6785,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     || admitted.mutations.putIfAbsent(row.mutationId(), row) != null) {
                     throw new IOException("Duplicate or invalid resource mutation sequence or identity");
                 }
-                admitted.mutationResources.put(row.mutationId(), locator(row.responseResource()));
+                admitted.mutationResources.put(row.mutationId(), locator(serverId, row.responseResource()));
             }
             for (AggregateReceipt receipt : document.aggregates()) {
-                if (receipt == null || !projectMetadataResource().equals(receipt.metadataResource())
+                if (receipt == null || !projectMetadataResource(serverId).equals(receipt.metadataResource())
                     || !admitted.mutations.containsKey(receipt.mutationId())
                     || admitted.aggregates.putIfAbsent(receipt.mutationId(), receipt) != null) {
                     throw new IOException("Aggregate resource receipt identity is invalid");
@@ -6708,7 +6808,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             }
             for (UUID id : document.genericPending()) {
                 MutationRow row = admitted.mutations.get(id);
-                if (row == null || row.status() != Status.APPLIED || row.sequence() < 1L || isCoreResource(locator(row.responseResource()))) {
+                if (row == null || row.status() != Status.APPLIED || row.sequence() < 1L || isCoreResource(serverId, locator(serverId, row.responseResource()))) {
                     throw new IOException("Generic resource publication state is invalid");
                 }
                 admitted.genericPending.add(id);
@@ -6742,11 +6842,11 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 for (Map.Entry<UUID, Map<ServerResourceLocator, ServerResourceLocator>> entry : document.copies().entrySet()) {
                     MutationRow row = admitted.mutations.get(entry.getKey());
                     if (row == null || !"DUPLICATE".equals(row.operation()) || row.sourceResource() == null || entry.getValue() == null
-                        || entry.getValue().isEmpty() || !isCoreResource(locator(row.responseResource()))) {
+                        || entry.getValue().isEmpty() || !isCoreResource(serverId, locator(serverId, row.responseResource()))) {
                         throw new IOException("Copied resource receipt identity is invalid");
                     }
-                    admitted.copies.put(entry.getKey(), CoreResourceCopies.identities(locator(row.sourceResource()),
-                        locator(row.responseResource()), entry.getValue()));
+                    admitted.copies.put(entry.getKey(), CoreResourceCopies.identities(locator(serverId, row.sourceResource()),
+                        locator(serverId, row.responseResource()), entry.getValue()));
                 }
             }
             if (document.startup() != null) {
@@ -6764,7 +6864,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     }
                     if (admitted.startup.putIfAbsent(settlement.after().resource(), settlement) != null) throw new IOException("Duplicate startup adoption head");
                     CoreTransitionProof proof = settlement.transition();
-                    if (isCoreResource(settlement.after().resource()) != (proof != null)
+                    if (isCoreResource(serverId, settlement.after().resource()) != (proof != null)
                         || proof != null && (proof.hash() == null || proof.published() != settlement.published()
                             || proof.published() && proof.envelope() != null || !proof.published() && proof.envelope() == null)) {
                         throw new IOException("Startup adoption publication is invalid");
@@ -6790,7 +6890,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 || state.deleted() && (state.payload() != null || state.activationState() != null)
                 || !state.deleted() && state.activationState() == null) throw new IOException("Resource state is invalid");
             new ContentHash(state.payloadHash());
-            if (isCoreResource(state.resource())) {
+            if (isCoreResource(serverId, state.resource())) {
                 if (state.assetHash() == null || state.corePayloadHash() == null || state.corePayloadKind() == null
                     || state.payload() != null) throw new IOException("Core resource state is incomplete");
                 new ContentHash(state.assetHash());
@@ -6800,8 +6900,8 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     throw new IOException("Generic resource state contains Core identity");
                 }
                 if (!state.deleted()) {
-                    CanonicalPayload<Map<String, Object>> value = statePayload(state);
-                    if (!canonicalInput(value).equals(state.payload()) || !value.checksum().canonicalText().equals(state.payloadHash())) {
+                    CanonicalPayload<Map<String, Object>> value = statePayload.apply(state);
+                    if (!payloadCodec.canonicalInput(value.value()).equals(state.payload()) || !value.checksum().canonicalText().equals(state.payloadHash())) {
                         throw new IOException("Resource state payload differs from its committed hash");
                     }
                 }
@@ -6818,10 +6918,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 || row.status() == Status.PENDING && row.sequence() != 0L) throw new IOException("Resource mutation receipt is incomplete");
             new ContentHash(row.fingerprint());
             ResourceOperationKind.valueOf(row.operation());
-            locator(row.requestedResource());
-            locator(row.responseResource());
-            if (row.sourceResource() != null) locator(row.sourceResource());
-            if (row.targetResource() != null) locator(row.targetResource());
+            locator(serverId, row.requestedResource());
+            locator(serverId, row.responseResource());
+            if (row.sourceResource() != null) locator(serverId, row.sourceResource());
+            if (row.targetResource() != null) locator(serverId, row.targetResource());
             UUID.fromString(row.resultMutationId());
             if (!row.resultHash().isEmpty()) new ContentHash(row.resultHash());
             if (row.resultAssetHash() != null) new ContentHash(row.resultAssetHash());
@@ -6880,6 +6980,153 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 }
                 default -> throw new IOException("Resource mutation authority JSON is invalid");
             }
+        }
+    }
+
+    private static final class LegacyAuthority {
+        private static final String SCHEMA_BEFORE_GENERIC_OUTBOX = "resource-mutation-authority-v8";
+        private static final String SCHEMA_WITH_GENERIC_OUTBOX = "resource-mutation-authority-v9";
+        private static final Set<String> TABLES = Set.of("resource_mutation_authority_meta", "resource_mutation_receipt",
+            "resource_mutation_state", "resource_create_aggregate_receipt", "core_catalog_rebind_run",
+            "core_catalog_rebind_item", "core_catalog_evolution_receipt");
+
+        private static AuthorityState read(Connection connection, ServerId serverId) throws SQLException, IOException {
+            String schema = requireSchema(connection);
+            AuthorityState state = new AuthorityState();
+            state.sequence = 1L;
+            readRows(connection, "SELECT * FROM resource_mutation_state ORDER BY resource", row -> {
+                ServerResourceLocator resource = locator(serverId, row.getString("resource"));
+                boolean deleted = flag(row, "deleted");
+                State head = new State(resource, row.getLong("revision"), uuid(row, "mutation_id"), row.getString("payload_hash"),
+                    deleted, row.getString("payload"), deleted ? null : parseActivationState(row.getString("activation_state")),
+                    row.getString("asset_hash"), row.getString("core_payload_hash"), row.getString("core_payload_kind"));
+                if (state.states.putIfAbsent(resource, head) != null) {
+                    throw new IOException("Duplicate Legacy Resource Mutation Head");
+                }
+            });
+            readRows(connection, "SELECT * FROM resource_mutation_receipt ORDER BY rowid", row -> {
+                MutationRow receipt = mutation(row);
+                UUID mutationId = receipt.mutationId();
+                if (state.mutations.putIfAbsent(mutationId, receipt) != null) {
+                    throw new IOException("Duplicate Legacy Resource Mutation Receipt");
+                }
+                state.mutationSequence = Math.max(state.mutationSequence, receipt.sequence());
+                if (SCHEMA_WITH_GENERIC_OUTBOX.equals(schema) && !flag(row, "generic_published") && receipt.status() == Status.APPLIED) {
+                    state.genericPending.add(mutationId);
+                }
+                String envelope = row.getString("transition_envelope");
+                String hash = row.getString("transition_hash");
+                boolean published = flag(row, "transition_published");
+                boolean core = isCoreResource(serverId, locator(serverId, receipt.responseResource()));
+                if (envelope != null || hash != null || published && core) {
+                    if (!core || !published && (receipt.resultAssetHash() == null || receipt.resultCorePayloadHash() == null)) {
+                        throw new IOException("Legacy Core Mutation Publication Does Not Match Its Receipt");
+                    }
+                    state.transitions.put(mutationId, new CoreTransitionProof(envelope, hash, published));
+                }
+            });
+            readRows(connection, "SELECT * FROM resource_create_aggregate_receipt ORDER BY rowid", row -> {
+                UUID mutationId = uuid(row, "mutation_id");
+                ServerResourceLocator resource = locator(serverId, row.getString("metadata_resource"));
+                ResourcePresentationIntent presentation = new ResourcePresentationIntent(row.getString("display_name"),
+                    row.getString("resource_path"), Math.toIntExact(row.getLong("sort_order")));
+                State metadata = row.getString("metadata_revision") == null ? null : new State(resource,
+                    row.getLong("metadata_revision"), uuid(row, "metadata_mutation_id"), row.getString("metadata_hash"),
+                    false, row.getString("metadata_payload"), ResourceActivationState.ACTIVE);
+                if (state.aggregates.putIfAbsent(mutationId, new AggregateReceipt(mutationId, presentation, resource, metadata)) != null) {
+                    throw new IOException("Duplicate Legacy Aggregate Mutation Receipt");
+                }
+                if (flag(row, "published")) {
+                    state.aggregatePublished.add(mutationId);
+                }
+            });
+            readRows(connection, "SELECT * FROM core_catalog_evolution_receipt ORDER BY rowid", row -> {
+                EvolutionReceipt receipt = new EvolutionReceipt(row.getString("registration_hash"), row.getString("source_envelope"),
+                    row.getString("target_binding"), row.getString("result_asset_hash"), row.getString("proof_hash"));
+                if (state.evolutions.putIfAbsent(uuid(row, "mutation_id"), receipt) != null) {
+                    throw new IOException("Duplicate Legacy Catalog Evolution Receipt");
+                }
+            });
+            return state;
+        }
+
+        private static String requireSchema(Connection connection) throws SQLException, IOException {
+            Set<String> tables = new HashSet<>();
+            readRows(connection, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                row -> tables.add(row.getString("name")));
+            if (!TABLES.equals(tables)) {
+                throw new IOException("Legacy Resource Mutation Tables Do Not Match A Supported Schema");
+            }
+            String schema;
+            try (var query = connection.createStatement(); var rows = query.executeQuery(
+                "SELECT key, value FROM resource_mutation_authority_meta")) {
+                if (!rows.next() || !"schema".equals(rows.getString("key"))) {
+                    throw new IOException("Legacy Resource Mutation Authority Has No Schema Version");
+                }
+                schema = rows.getString("value");
+                if (rows.next() || !SCHEMA_WITH_GENERIC_OUTBOX.equals(schema) && !SCHEMA_BEFORE_GENERIC_OUTBOX.equals(schema)) {
+                    throw new IOException("Unsupported Legacy Resource Mutation Authority Schema");
+                }
+            }
+            try (var query = connection.createStatement(); var rows = query.executeQuery("""
+                SELECT 1 FROM core_catalog_rebind_run WHERE status != 'COMPLETE'
+                UNION ALL
+                SELECT 1 FROM core_catalog_rebind_item WHERE status NOT IN ('APPLIED', 'REJECTED')
+                LIMIT 1
+                """)) {
+                if (rows.next()) {
+                    throw new IOException("Legacy Core Catalog Rebind Must Finish Before Resource Mutation Migration");
+                }
+            }
+            return schema;
+        }
+
+        private static MutationRow mutation(ResultSet row) throws SQLException, IOException {
+            return new MutationRow(uuid(row, "mutation_id"), normalizeActor(row.getString("actor_id")), row.getString("fingerprint"),
+                row.getString("operation"), row.getString("requested_resource"), row.getString("response_resource"),
+                row.getString("source_resource"), row.getString("target_resource"),
+                parseNullableActivationState(row.getString("target_activation_state")), row.getLong("expected_revision"),
+                row.getString("precondition_hash"), Status.valueOf(row.getString("status")), row.getLong("result_revision"),
+                row.getString("result_mutation_id"), row.getString("result_hash"), flag(row, "result_deleted"),
+                parseNullableActivationState(row.getString("result_activation_state")), row.getString("result_payload"),
+                row.getLong("sequence"), row.getString("error_code"), row.getString("error_message"), row.getLong("created_at"),
+                row.getLong("updated_at"), row.getString("precondition_asset_hash"), row.getString("precondition_core_payload_hash"),
+                row.getString("precondition_core_payload_kind"), row.getString("result_asset_hash"),
+                row.getString("result_core_payload_hash"), row.getString("result_core_payload_kind"));
+        }
+
+        private static UUID uuid(ResultSet row, String column) throws SQLException, IOException {
+            String text = row.getString(column);
+            UUID id = text == null ? null : UUID.fromString(text);
+            if (id == null || !id.toString().equals(text)) {
+                throw new IOException("Legacy Resource Mutation UUID Is Not Canonical: " + column);
+            }
+            return id;
+        }
+
+        private static boolean flag(ResultSet row, String column) throws SQLException, IOException {
+            long value = row.getLong(column);
+            if (row.wasNull() || value < 0L || value > 1L) {
+                throw new IOException("Legacy Resource Mutation Flag Is Invalid: " + column);
+            }
+            return value == 1L;
+        }
+
+        private static void readRows(Connection connection, String sql, RowReader reader) throws SQLException, IOException {
+            try (var query = connection.createStatement(); var rows = query.executeQuery(sql)) {
+                int count = 0;
+                while (rows.next()) {
+                    if (++count > AuthorityCodec.MAX_ENTRIES) {
+                        throw new IOException("Legacy Resource Mutation Authority Exceeds The Entry Limit");
+                    }
+                    reader.read(rows);
+                }
+            }
+        }
+
+        @FunctionalInterface
+        private interface RowReader {
+            void read(ResultSet row) throws SQLException, IOException;
         }
     }
 

@@ -42,12 +42,23 @@ public final class ReSyncDataFixer {
     }
 
     public Result apply(Path dataRoot) throws IOException {
+        return apply(dataRoot, currentVersion);
+    }
+
+    public Result apply(Path dataRoot, int unversionedBaseline) throws IOException {
+        if (unversionedBaseline < 1 || unversionedBaseline > currentVersion) {
+            throw new IllegalArgumentException("Unversioned ReSync Data Baseline Is Unsupported");
+        }
         Path file = dataRoot.resolve(VERSION_FILE);
-        if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
+        boolean versioned = Files.exists(file, LinkOption.NOFOLLOW_LINKS);
+        if (!versioned && unversionedBaseline == currentVersion) {
             write(file, currentVersion);
             return new Result(currentVersion, currentVersion, List.of());
         }
-        int installed = read(file);
+        int installed = versioned ? read(file) : unversionedBaseline;
+        if (installed < 1) {
+            throw new MigrationException("ReSync Data Version Must Be Positive: " + file);
+        }
         if (installed > currentVersion) {
             throw new MigrationException("ReSync Data Version " + installed + " Is Newer Than Supported Version " + currentVersion);
         }

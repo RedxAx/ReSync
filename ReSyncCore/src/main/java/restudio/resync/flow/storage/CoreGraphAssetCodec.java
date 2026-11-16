@@ -24,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -112,6 +113,25 @@ public final class CoreGraphAssetCodec {
             throw new IllegalArgumentException("Decoded asset hash does not match its payload state");
         }
         return encoded.canonicalBytes();
+    }
+
+    public Optional<byte[]> legacyRepresentation(Asset current, ContentHash legacyAssetHash) {
+        if (current.envelope().assetFormatVersion() != CURRENT_ASSET_FORMAT_VERSION) {
+            return Optional.empty();
+        }
+        Metadata metadata = current.envelope().metadata();
+        for (int version : new int[] {PREVIOUS_ASSET_FORMAT_VERSION, LEGACY_ASSET_FORMAT_VERSION}) {
+            if (version == LEGACY_ASSET_FORMAT_VERSION && metadata.assetActivationState() != ResourceActivationState.ACTIVE) {
+                continue;
+            }
+            JsonValue.JsonObject candidate = current.graphDocument() != null
+                ? encodeValue(current.graphDocument(), metadata, null, version)
+                : encodeValue(current.functionSourceDocument(), metadata, null, version);
+            if (legacyAssetHash.canonicalText().equals(text(candidate, ASSET_HASH))) {
+                return Optional.of(candidate.canonicalBytes());
+            }
+        }
+        return Optional.empty();
     }
 
     public Asset reconstruct(Envelope envelope, GraphDocument graph) {

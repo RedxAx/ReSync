@@ -38,6 +38,7 @@ dependencies {
     implementation("org.bouncycastle:bcpkix-jdk18on:1.80")
     implementation("com.github.retrooper:packetevents-spigot:2.14.0")
     implementation("net.java.dev.jna:jna:5.17.0")
+    implementation("org.xerial:sqlite-jdbc:3.53.2.0")
 
     testImplementation("org.junit.jupiter:junit-jupiter:6.0.3")
     testImplementation("org.mockbukkit.mockbukkit:mockbukkit-v1.21:4.99.0")
@@ -263,6 +264,7 @@ tasks {
         mergeServiceFiles()
         exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA")
         exclude("META-INF/versions/**")
+        exclude("META-INF/services/java.sql.Driver")
         exclude("META-INF/services/java.security.Provider")
         exclude("restudio/resync/upgrade/adapter/**")
         exclude("restudio/resync/upgrade/command/**")
@@ -337,7 +339,6 @@ val verifyUniversalJar by tasks.registering {
             "restudio/resync/flow/migration/flow-node-id-map-v1.json"
         )
         val forbiddenEntryPrefixes = setOf(
-            "org/sqlite/",
             "META-INF/versions/",
             "nodes/migrated/",
             "restudio/resync/upgrade/adapter/",

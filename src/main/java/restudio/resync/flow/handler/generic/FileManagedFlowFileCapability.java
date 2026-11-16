@@ -1,6 +1,7 @@
 package restudio.resync.flow.handler.generic;
 
 import restudio.resync.migration.AtomicFiles;
+import restudio.resync.migration.LegacySqliteDatabase;
 import restudio.resync.migration.MigrationPaths;
 
 import java.io.IOException;
@@ -19,7 +20,10 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
@@ -81,6 +85,10 @@ public final class FileManagedFlowFileCapability implements ManagedFlowFileCapab
 
     @Override
     public synchronized String normalize(String path) throws AccessException {
+        return normalizePath(path);
+    }
+
+    private static String normalizePath(String path) throws AccessException {
         if (path == null || path.isBlank()) {
             throw new AccessException("FILE_PATH_REQUIRED", "File path is required");
         }
@@ -108,6 +116,71 @@ public final class FileManagedFlowFileCapability implements ManagedFlowFileCapab
             }
         }
         return String.join("/", parts);
+    }
+
+    public static void migrateLegacy(Path database) throws IOException {
+        LegacySqliteDatabase.migrate(database, connection -> importLegacy(database.getParent(), connection));
+    }
+
+    private static void importLegacy(Path directory, Connection connection) throws IOException, SQLException {
+        try (var statement = connection.createStatement(); var metadata = statement.executeQuery(
+            "SELECT id, schema_id, format_version, writer_id, writer_version, origin, contract_version FROM managed_flow_file_store_metadata")) {
+            if (!metadata.next() || metadata.getInt(1) != 1 || !"resync-managed-flow-files".equals(metadata.getString(2))
+                || metadata.getInt(3) != 1 || !"resync.flow.files".equals(metadata.getString(4)) || metadata.getInt(5) != 1
+                || !supportedLegacyOrigin(metadata.getString(6))
+                || metadata.getInt(7) != 1 || metadata.next()) {
+                throw new IOException("Unsupported Legacy Managed Flow File Metadata");
+            }
+        }
+        try (var statement = connection.createStatement(); var rows = statement.executeQuery(
+            "SELECT path, kind, typeof(content), length(content), content FROM managed_files ORDER BY path COLLATE BINARY")) {
+            if (!rows.next() || !"".equals(rows.getString(1)) || !"DIRECTORY".equals(rows.getString(2))
+                || !"blob".equals(rows.getString(3)) || rows.getLong(4) != 0) {
+                throw new IOException("Invalid Legacy Managed Flow File Root");
+            }
+            while (rows.next()) {
+                String path = rows.getString(1);
+                String kind = rows.getString(2);
+                if (!normalizePath(path).equals(path) || !"blob".equals(rows.getString(3))
+                    || !"FILE".equals(kind) && !"DIRECTORY".equals(kind)) {
+                    throw new IOException("Invalid Legacy Managed Flow File: " + path);
+                }
+                long size = rows.getLong(4);
+                if (size > MAXIMUM_FILE_BYTES || "DIRECTORY".equals(kind) && size != 0) {
+                    throw new IOException("Invalid Legacy Managed Flow File Size: " + path);
+                }
+                Path target = directory.resolve(path);
+                MigrationPaths.requireNoSymlinkTraversal(directory, target);
+                MigrationPaths.requireDirectory(target.getParent(), "Legacy Managed Flow File Parent");
+                boolean exists = Files.exists(target, LinkOption.NOFOLLOW_LINKS);
+                if (exists) {
+                    try (var entries = Files.list(target.getParent())) {
+                        if (entries.noneMatch(entry -> entry.getFileName().toString().equals(target.getFileName().toString()))) {
+                            throw new IOException("Legacy Managed Flow File Name Conflicts: " + path);
+                        }
+                    }
+                }
+                if ("DIRECTORY".equals(kind)) {
+                    if (!exists) {
+                        Files.createDirectory(target);
+                        forceDirectory(target.getParent());
+                    }
+                    MigrationPaths.requireDirectory(target, "Legacy Managed Flow Directory");
+                } else {
+                    byte[] content = rows.getBytes(5);
+                    decode(content);
+                    if (!exists) {
+                        AtomicFiles.writeNew(target, content);
+                    } else if (!Arrays.equals(content, readBytes(target))) {
+                        throw new IOException("Legacy Managed Flow File Content Conflicts: " + path);
+                    }
+                }
+            }
+        }
+    }
+
+    private static boolean supportedLegacyOrigin(String origin) {
+        return "fresh-install".equals(origin) || "offline-migration-admitted".equals(origin);
     }
 
     @Override
@@ -367,7 +440,7 @@ public final class FileManagedFlowFileCapability implements ManagedFlowFileCapab
         }
     }
 
-    private byte[] readBytes(Path file) throws IOException {
+    private static byte[] readBytes(Path file) throws IOException {
         requireFile(file);
         try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
             if (channel.size() > MAXIMUM_FILE_BYTES) {

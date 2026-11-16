@@ -19,6 +19,7 @@ import restudio.resync.storage.ReSyncLayout;
 import restudio.resync.migration.ReSyncDataFixer;
 import restudio.resync.migration.HologramDataFix;
 import restudio.resync.migration.FolderLayoutDataFix;
+import restudio.resync.migration.LegacySqliteDataFix;
 import restudio.resync.migration.WorldGenFieldsDataFix;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
 import restudio.resync.selection.InteractiveSelectionManager;
@@ -34,6 +35,7 @@ import java.io.IOException;
 import java.net.SocketException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
@@ -47,7 +49,8 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class ReSync extends JavaPlugin {
-    private static final ReSyncDataFixer DATA_FIXER = new ReSyncDataFixer(5, List.of(new HologramDataFix(), new HologramDataFix(2), new FolderLayoutDataFix(), new WorldGenFieldsDataFix()));
+    private static final ReSyncDataFixer DATA_FIXER = new ReSyncDataFixer(6, List.of(new HologramDataFix(), new HologramDataFix(2),
+        new FolderLayoutDataFix(), new WorldGenFieldsDataFix(), new LegacySqliteDataFix()));
     private static ReSync instance;
     private final StartupWarmup startupWarmup = new StartupWarmup();
     private ReSyncWebSocketListener wsServer;
@@ -119,7 +122,9 @@ public class ReSync extends JavaPlugin {
             ReSyncLayout.prepare(dataRoot);
             persistence = new ReSyncPersistenceCoordinator(dataRoot, !Files.exists(dataRoot.resolve("server-id")));
             persistence.prepareActiveRoot();
-            ReSyncDataFixer.Result dataFix = DATA_FIXER.apply(dataRoot);
+            int unversionedBaseline = !Files.exists(dataRoot.resolve(ReSyncDataFixer.VERSION_FILE), LinkOption.NOFOLLOW_LINKS)
+                && LegacySqliteDataFix.needed(dataRoot) ? LegacySqliteDataFix.SOURCE_VERSION : DATA_FIXER.currentVersion();
+            ReSyncDataFixer.Result dataFix = DATA_FIXER.apply(dataRoot, unversionedBaseline);
             if (dataFix.changed()) {
                 Log.info("ReSync data upgraded from version " + dataFix.sourceVersion() + " to " + dataFix.targetVersion()
                     + " using " + String.join(", ", dataFix.appliedFixes()));

@@ -861,12 +861,7 @@ public class CustomContentStorage implements AutoCloseable {
     }
 
     private String defaultFolder(CustomContentDefinition definition) {
-        return switch (definition != null && definition.getType() != null ? definition.getType().toLowerCase() : "item") {
-            case "armor" -> "Content/Armor";
-            case "block" -> "Content/Blocks";
-            case "projectile" -> "Content/Projectiles";
-            default -> "Content/Items";
-        };
+        return "";
     }
 
     private List<String> malformedFlowAliases(CustomContentDefinition definition, UUID mutationId) throws IOException {

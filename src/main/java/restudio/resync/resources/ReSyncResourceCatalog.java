@@ -80,7 +80,7 @@ public final class ReSyncResourceCatalog {
 
     public static String defaultFolder(String typeId) {
         ReSyncManagedResource resource = byType(typeId);
-        return resource != null ? resource.defaultFolder() : "Blueprints/Flows";
+        return resource != null ? resource.defaultFolder() : "";
     }
 
     private static void register(ReSyncManagedResource resource) {

@@ -1443,7 +1443,8 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                     conflicts.put(delta.key(), current);
                     continue;
                 }
-                long revision = Math.addExact(delta.lineageState() != null
+                boolean relocation = delta.previousPath() != null && !delta.transformedRelocation();
+                long revision = relocation ? current.revision() : Math.addExact(delta.lineageState() != null
                     ? delta.lineageState().revision() : current.revision(), 1L);
                 ExpectedState nextState;
                 if (delta.deleted()) {
@@ -1460,7 +1461,8 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                         pathOwners.remove(delta.previousPath());
                     }
                 }
-                ResourceEntry entry = new ResourceEntry(delta.key(), relativePath, nextState, AssetMutationId.of(request.mutationId()));
+                ResourceEntry entry = new ResourceEntry(delta.key(), relativePath, nextState,
+                    relocation ? tracked.mutationId() : AssetMutationId.of(request.mutationId()));
                 if (!delta.deleted() && relativePath.endsWith(".json") && ReSyncResourceCatalog.byType(delta.key().type()) != null) {
                     JsonElement value;
                     try {
@@ -1548,6 +1550,16 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 deleted.add(item);
             }
             journal.add("deletes", deleted);
+            JsonArray directories = new JsonArray();
+            if (projectChanged) {
+                Set<String> removedFolders = folderPaths(metadata);
+                removedFolders.removeAll(folderPaths(nextMetadata));
+                for (String folder : removedFolders) {
+                    directoryPath(folder);
+                    directories.add(folder);
+                }
+            }
+            journal.add("pruneDirectories", directories);
             if (projectChanged || !Files.isRegularFile(projectFile, LinkOption.NOFOLLOW_LINKS)) {
                 journal.addProperty("projectBefore", fileHash(projectFile));
                 journal.addProperty("project", nextMetadata.canonicalJson());
@@ -1583,10 +1595,19 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 || !mutation.result().project().equals(next.project())) {
                 throw new IOException("Asset journal sequence or project is invalid");
             }
+            Map<AssetKey, JsonObject> relocations = new LinkedHashMap<>();
+            for (JsonElement value : mutation.intent().getAsJsonArray("assets")) {
+                JsonObject asset = value.getAsJsonObject();
+                if ("RELOCATE".equals(requiredString(asset, "operation")) && asset.has("previousMutationId")) {
+                    AssetKey key = new AssetKey(requiredString(asset, "type"), requiredString(asset, "id"));
+                    if (relocations.putIfAbsent(key, asset) != null) throw new IOException("Asset journal repeats a relocation");
+                }
+            }
             for (Map.Entry<AssetKey, ExpectedState> result : mutation.result().states().entrySet()) {
                 ResourceEntry entry = next.resources().get(result.getKey());
                 if (entry == null || !result.getValue().equals(entry.state())
-                    || !mutation.result().mutationId().toString().equals(entry.mutationId().value())) {
+                    || !mutation.result().mutationId().toString().equals(entry.mutationId().value())
+                    && !preservedRelocation(relocations.get(result.getKey()), entry)) {
                     throw new IOException("Asset journal result does not match state");
                 }
             }
@@ -1683,8 +1704,62 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             }
             AssetMutationEffect.entering();
             writeMutations(prepared);
+            if (journal.has("pruneDirectories")) {
+                JsonArray directories = journal.getAsJsonArray("pruneDirectories");
+                if (directories.size() > MAX_ENTRIES) throw new IOException("Asset directory cleanup exceeds the entry limit");
+                List<String> paths = new ArrayList<>();
+                directories.forEach(value -> paths.add(value.getAsString()));
+                Set<String> retained = folderPaths(mutation.projectAfter());
+                for (String relative : paths.stream().sorted(Comparator.reverseOrder()).toList()) {
+                    Path directory = directoryPath(relative);
+                    if (retained.contains(relative)) throw new IOException("Asset directory cleanup retains a declared folder: " + relative);
+                    if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) continue;
+                    try (var children = Files.list(directory)) {
+                        if (children.findAny().isPresent()) continue;
+                    }
+                    Files.deleteIfExists(directory);
+                    StorageSafety.forceDirectory(directory.getParent());
+                }
+            }
             Files.delete(journalFile);
             StorageSafety.forceDirectory(store);
+        }
+
+        private boolean internalDirectory(String path) {
+            String first = path.replace('\\', '/').split("/", 2)[0];
+            return first.equals(STORE_DIRECTORY) || LEGACY_HISTORY.contains(first)
+                || Set.of(".snapshots", ".tombstones", ".migrations", ".quarantine", "migration-backups").contains(first);
+        }
+
+        private Path directoryPath(String relative) throws IOException {
+            Path directory = root.resolve(relative).normalize();
+            if (!directory.startsWith(root) || directory.equals(root) || internalDirectory(relative)
+                || Path.of(relative).isAbsolute() || !root.relativize(directory).toString().replace('\\', '/').equals(relative)) {
+                throw new IOException("Asset directory cleanup path is unsafe: " + relative);
+            }
+            MigrationPaths.requireNoSymlinkTraversal(root, directory);
+            return directory;
+        }
+
+        private Set<String> folderPaths(AssetProjectMetadata project) {
+            Set<String> paths = new LinkedHashSet<>();
+            JsonElement folders = project.document().get("folders");
+            if (folders != null && folders.isJsonArray()) {
+                for (JsonElement value : folders.getAsJsonArray()) {
+                    if (value.isJsonObject() && value.getAsJsonObject().has("path")) {
+                        String path = value.getAsJsonObject().get("path").getAsString();
+                        if (!path.isBlank() && !internalDirectory(path)) paths.add(path);
+                    }
+                }
+            }
+            return paths;
+        }
+
+        private boolean preservedRelocation(JsonObject asset, ResourceEntry entry) {
+            return asset != null && entry.path().equals(requiredString(asset, "path"))
+                && entry.state().equals(expectedState(asset.getAsJsonObject("expected")))
+                && entry.state().hash().equals(requiredString(asset, "payloadHash"))
+                && entry.mutationId().value().equals(requiredString(asset, "previousMutationId"));
         }
 
         private String beforeHash(JsonObject item) throws IOException {
@@ -1797,6 +1872,17 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             }
             intent.add("expectedProject", expectedProjectJson(request.expectedProject()));
             JsonArray assetArray = new JsonArray();
+            Map<AssetKey, String> replayLineages = new LinkedHashMap<>();
+            MutationRecord replay = mutations.get(request.mutationId());
+            if (replay != null) {
+                for (JsonElement value : replay.intent().getAsJsonArray("assets")) {
+                    JsonObject original = value.getAsJsonObject();
+                    if (original.has("previousMutationId")) {
+                        replayLineages.put(new AssetKey(requiredString(original, "type"), requiredString(original, "id")),
+                            requiredString(original, "previousMutationId"));
+                    }
+                }
+            }
             for (NormalizedAssetDelta delta : assets) {
                 JsonObject item = new JsonObject();
                 item.addProperty("key", delta.key().canonical());
@@ -1805,6 +1891,15 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 item.addProperty("path", root.relativize(delta.path()).toString().replace('\\', '/'));
                 if (delta.previousPath() != null) {
                     item.addProperty("previousPath", root.relativize(delta.previousPath()).toString().replace('\\', '/'));
+                    if (!delta.transformedRelocation()) {
+                        String previousMutation = replayLineages.get(delta.key());
+                        if (previousMutation == null) {
+                            ResourceEntry previous = resources.get(delta.key());
+                            if (previous == null) throw new IOException("Asset relocation has no committed source");
+                            previousMutation = previous.mutationId().value();
+                        }
+                        item.addProperty("previousMutationId", previousMutation);
+                    }
                 }
                 item.add("expected", expectedStateJson(delta.expected()));
                 item.addProperty("operation", delta.previousPath() != null

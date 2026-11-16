@@ -358,20 +358,7 @@ public final class CompiledRuntimeContextAdapter {
 
     private static Map<String, Object> jobValue(FlowJobReference<?> job) {
         Objects.requireNonNull(job, "Runtime Job Reference Is Required");
-        FlowJobReference.Snapshot<?> snapshot = job.snapshot();
-        Map<String, Object> result = new LinkedHashMap<>();
-        result.put("id", snapshot.id());
-        result.put("kind", snapshot.kind());
-        result.put("owner", snapshot.owner());
-        result.put("createdAt", snapshot.createdAt().toString());
-        result.put("state", snapshot.state().name());
-        result.put("progress", snapshot.progress());
-        result.put("metadata", snapshot.metadata());
-        result.put("cancellationRequested", snapshot.cancellationRequested());
-        if (snapshot.outcome() != null) {
-            result.put("outcome", snapshot.outcome());
-        }
-        return result;
+        return FlowJobValue.encode(job);
     }
 
     private static Map<String, Object> resultValue(FlowOperationResult<?> result) {

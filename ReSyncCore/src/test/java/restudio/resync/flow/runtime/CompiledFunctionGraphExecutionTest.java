@@ -11,6 +11,7 @@ import restudio.resync.flow.catalog.CatalogNodeDescriptor;
 import restudio.resync.flow.catalog.CatalogProvenance;
 import restudio.resync.flow.catalog.CatalogSnapshot;
 import restudio.resync.flow.catalog.CatalogVersion;
+import restudio.resync.flow.diagnostic.Diagnostic;
 import restudio.resync.flow.function.FunctionInputMap;
 import restudio.resync.flow.function.FunctionLocator;
 import restudio.resync.flow.function.FunctionParameterContract;
@@ -80,6 +81,25 @@ class CompiledFunctionGraphExecutionTest {
     private static final PinId NEXT = PinId.of("output_flow");
     private static final PinId VALUE = PinId.of("value");
     private static final PinId ANSWER = PinId.of("answer");
+
+    @Test
+    void failedFunctionPreservesAnAdmittedJobId() throws Exception {
+        String jobId = "c8b65272-4fa0-486e-985e-7b077f48bdc6";
+        Map<String, Object> evidence = Map.of("boundary", "output", "jobs", List.of(Map.of("jobId", jobId, "pin", "job")));
+        Diagnostic diagnostic = Diagnostic.builder().code("RUNTIME.HANDLER_FAILURE")
+            .messageKey(ContractRef.of(OWNER, CapabilityId.of("runtime-handler-failure")))
+            .correlationId(UUID.randomUUID()).evidence(evidence).build();
+        Fixture fixture = new Fixture(invocation -> CompletableFuture.completedFuture(
+            RuntimeResult.failure(new RuntimeFailure(diagnostic, false, TypedValue.nullValue(TEXT)))));
+        FunctionSourceDocument source = fixture.source("lost-job-output", NUMBER, null, true, 1, "delayed");
+
+        FunctionResult result = fixture.run(source, input(NUMBER, BigDecimal.ONE), new RuntimeCancellationToken())
+            .result().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        assertFalse(result.successful());
+        assertEquals(evidence, result.diagnostics().getFirst().evidence());
+        assertEquals(diagnostic.correlationId(), result.diagnostics().getFirst().correlationId());
+    }
 
     @Test
     void asyncGraphRoutesTypedInputsAndReturnsOnlyAfterItsWait() throws Exception {

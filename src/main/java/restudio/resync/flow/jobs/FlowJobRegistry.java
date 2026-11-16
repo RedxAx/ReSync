@@ -3,9 +3,12 @@ package restudio.resync.flow.jobs;
 import restudio.flow.data.FlowJobReference;
 import restudio.resync.Log;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -29,8 +32,13 @@ public final class FlowJobRegistry {
     private static final Duration DEFAULT_TERMINAL_RETENTION = Duration.ofMinutes(15);
     public static final Duration DEFAULT_DRAIN_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration DEFAULT_CANCELLATION_TIMEOUT = Duration.ofSeconds(1);
+    private static final long MAX_RESULT_BYTES = 32L * 1024 * 1024;
+    private static final long MAX_RESIDENT_RESULT_BYTES = 128L * 1024 * 1024;
+    private static final int MAX_RESULT_DEPTH = 64;
+    private static final int MAX_RESULT_NODES = 1_000_000;
     private final Map<String, FlowJobReference<?>> jobs = new ConcurrentHashMap<>();
     private final Map<String, Instant> terminalTimes = new ConcurrentHashMap<>();
+    private final Map<String, JobResult> results = new LinkedHashMap<>();
     private final CopyOnWriteArrayList<Consumer<FlowJobReference.Snapshot<?>>> listeners = new CopyOnWriteArrayList<>();
     private final Object lifecycleMonitor = new Object();
     private final Map<String, String> lifecycleFailures = new LinkedHashMap<>();
@@ -48,6 +56,7 @@ public final class FlowJobRegistry {
     private CompletableFuture<Void> lifecycleDrain = CompletableFuture.completedFuture(null);
     private CompletableFuture<Void> cancellationTail = CompletableFuture.completedFuture(null);
     private int pendingCancellationActions;
+    private long resultBytes;
 
     public FlowJobRegistry() {
         this(DEFAULT_MAX_RETAINED, DEFAULT_TERMINAL_RETENTION, DEFAULT_DRAIN_TIMEOUT);
@@ -214,6 +223,71 @@ public final class FlowJobRegistry {
         }
     }
 
+    public <T> boolean succeedWithResult(FlowJobReference<T> reference, T summary, Map<String, Object> fullResult) {
+        if (reference == null) {
+            return false;
+        }
+        Objects.requireNonNull(fullResult, "Flow Job Result Is Required");
+        synchronized (lifecycleMonitor) {
+            requireRegisteredLocked(reference);
+            if (!canAdmitResultLocked(reference)) {
+                return false;
+            }
+            pruneLocked();
+            if (results.size() >= maxRetained) {
+                throw new IllegalStateException("Flow Job Result Retention Capacity Is Full");
+            }
+            ResultBudget budget = new ResultBudget(Math.min(MAX_RESULT_BYTES, MAX_RESIDENT_RESULT_BYTES - resultBytes));
+            budget.reserve(256);
+            budget.node(0);
+            Map<String, Object> frozen = freezeResultMap(fullResult, budget, 0);
+            if (jobs.get(reference.getId()) != reference || !canAdmitResultLocked(reference)) {
+                return false;
+            }
+            if (results.size() >= maxRetained || budget.bytes > MAX_RESIDENT_RESULT_BYTES - resultBytes) {
+                throw new IllegalStateException("Flow Job Result Retention Capacity Is Full");
+            }
+            JobResult admitted = new JobResult(reference, frozen, budget.bytes);
+            results.put(reference.getId(), admitted);
+            resultBytes += admitted.bytes();
+            try {
+                if (reference.succeed(summary)) {
+                    return true;
+                }
+            } catch (RuntimeException | Error failure) {
+                removeResultLocked(reference);
+                throw failure;
+            }
+            removeResultLocked(reference);
+            return false;
+        }
+    }
+
+    public Map<String, Object> result(String jobId) {
+        if (jobId == null) {
+            return null;
+        }
+        synchronized (lifecycleMonitor) {
+            pruneLocked();
+            JobResult result = results.get(jobId);
+            if (result == null) {
+                return null;
+            }
+            if (state == State.CLOSED || jobs.get(jobId) != result.reference()
+                || result.reference().getState() != FlowJobReference.State.SUCCEEDED) {
+                removeResultLocked(result.reference());
+                return null;
+            }
+            return result.value();
+        }
+    }
+
+    private boolean canAdmitResultLocked(FlowJobReference<?> reference) {
+        FlowJobReference.State current = reference.getState();
+        return admissionOpenLocked() && !reference.isCancellationRequested() && !results.containsKey(reference.getId())
+            && (current == FlowJobReference.State.PENDING || current == FlowJobReference.State.RUNNING);
+    }
+
     public boolean fail(FlowJobReference<?> reference, String code, String message, Map<String, Object> details) {
         if (reference == null) {
             return false;
@@ -241,6 +315,7 @@ public final class FlowJobRegistry {
             }
             jobs.remove(reference.getId(), reference);
             terminalTimes.remove(reference.getId());
+            removeResultLocked(reference);
         }
         completeLifecycleIfIdle();
         return true;
@@ -510,6 +585,8 @@ public final class FlowJobRegistry {
                 lifecycleDrain = new CompletableFuture<>();
                 drain = lifecycleDrain;
             }
+            results.clear();
+            resultBytes = 0;
             active = activeJobsLocked();
             physical = physicalTasks.values().stream()
                 .sorted(Comparator.comparing((PhysicalTask task) -> task.reference().getCreatedAt()).thenComparing(task -> task.reference().getId()))
@@ -633,6 +710,8 @@ public final class FlowJobRegistry {
                 if (lifecycleFailures.isEmpty()) {
                     jobs.clear();
                     terminalTimes.clear();
+                    results.clear();
+                    resultBytes = 0;
                 } else {
                     lifecycleFailure = new IllegalStateException("Flow Job Shutdown Failed: " + lifecycleFailures);
                 }
@@ -861,6 +940,7 @@ public final class FlowJobRegistry {
             boolean expired = terminal(reference.getState()) && terminalTime != null && !terminalTime.isAfter(cutoff);
             if (expired) {
                 terminalTimes.remove(reference.getId());
+                removeResultLocked(reference);
             }
             return expired;
         });
@@ -869,14 +949,116 @@ public final class FlowJobRegistry {
             return;
         }
         List<FlowJobReference<?>> removable = jobs.values().stream()
-            .filter(reference -> terminal(reference.getState()))
+            .filter(reference -> terminal(reference.getState()) && !results.containsKey(reference.getId()))
             .sorted(Comparator.comparing((FlowJobReference<?> reference) -> reference.getCreatedAt()))
             .limit(overflow)
             .toList();
         for (FlowJobReference<?> reference : removable) {
             jobs.remove(reference.getId(), reference);
             terminalTimes.remove(reference.getId());
+            removeResultLocked(reference);
         }
+    }
+
+    private void removeResultLocked(FlowJobReference<?> reference) {
+        JobResult result = results.get(reference.getId());
+        if (result != null && result.reference() == reference && results.remove(reference.getId(), result)) {
+            resultBytes -= result.bytes();
+        }
+    }
+
+    private static Map<String, Object> freezeResultMap(Map<?, ?> source, ResultBudget budget, int depth) {
+        int size = source.size();
+        budget.requireNodes(2L * size);
+        budget.reserve(128L + 80L * size);
+        Map<String, Object> frozen = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : source.entrySet()) {
+            if (!(entry.getKey() instanceof String key)) {
+                throw new IllegalArgumentException("Flow Job Result Object Keys Must Be Strings");
+            }
+            freezeResultValue(key, budget, depth + 1);
+            frozen.put(key, freezeResultValue(entry.getValue(), budget, depth + 1));
+        }
+        return Collections.unmodifiableMap(frozen);
+    }
+
+    private static Object freezeResultValue(Object value, ResultBudget budget, int depth) {
+        budget.node(depth);
+        if (value == null || value instanceof Boolean) {
+            budget.reserve(32);
+            return value;
+        }
+        if (value instanceof String text) {
+            budget.reserve(64L + 2L * text.length());
+            return text;
+        }
+        if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
+            budget.reserve(32);
+            return value;
+        }
+        if (value instanceof Float floatValue && Float.isFinite(floatValue)
+            || value instanceof Double doubleValue && Double.isFinite(doubleValue)) {
+            budget.reserve(32);
+            return value;
+        }
+        if (value.getClass() == BigInteger.class) {
+            BigInteger number = (BigInteger) value;
+            budget.reserve(96L + (number.bitLength() + 7L) / 8);
+            return number;
+        }
+        if (value.getClass() == BigDecimal.class) {
+            BigDecimal number = (BigDecimal) value;
+            budget.reserve(128L + (number.unscaledValue().bitLength() + 7L) / 8);
+            return number;
+        }
+        if (value instanceof Map<?, ?> map) {
+            return freezeResultMap(map, budget, depth);
+        }
+        if (value instanceof List<?> list) {
+            int size = list.size();
+            budget.requireNodes(size);
+            budget.reserve(96L + 16L * size);
+            List<Object> frozen = new ArrayList<>(size);
+            for (Object element : list) {
+                frozen.add(freezeResultValue(element, budget, depth + 1));
+            }
+            return Collections.unmodifiableList(frozen);
+        }
+        throw new IllegalArgumentException("Flow Job Result Contains An Unsupported JSON Value");
+    }
+
+    private static final class ResultBudget {
+        private final long maximum;
+        private long bytes;
+        private int nodes;
+
+        private ResultBudget(long maximum) {
+            this.maximum = maximum;
+        }
+
+        private void reserve(long amount) {
+            if (amount > maximum - bytes) {
+                throw new IllegalStateException("Flow Job Result Exceeds Resident Capacity");
+            }
+            bytes += amount;
+        }
+
+        private void requireNodes(long count) {
+            if (count > MAX_RESULT_NODES - nodes) {
+                throw new IllegalArgumentException("Flow Job Result Exceeds The Node Limit");
+            }
+        }
+
+        private void node(int depth) {
+            if (depth > MAX_RESULT_DEPTH) {
+                throw new IllegalArgumentException("Flow Job Result Exceeds The Depth Limit");
+            }
+            requireNodes(1);
+            nodes++;
+        }
+    }
+
+    private record JobResult(FlowJobReference<?> reference, Map<String, Object> value, long bytes) {
     }
 
     private boolean terminal(FlowJobReference.State state) {

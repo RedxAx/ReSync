@@ -14,6 +14,7 @@ import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
 import restudio.flow.data.CustomContentDefinition;
 import restudio.flow.data.FlowDataType;
+import restudio.flow.data.FlowJobReference;
 import restudio.resync.Log;
 import restudio.resync.ReSync;
 import restudio.resync.api.OptionCatalogRegistry;
@@ -2597,7 +2598,11 @@ public class FlowModule implements Module {
             if (pin.getType() == NodeDefinition.PinType.FLOW) {
                 value = containsPinAlias(triggeredOutputs, pin) ? pin.getId().value() : null;
             }
-            outputs.put(pin.getId(), runtimeTypedValue(type, value));
+            try {
+                outputs.put(pin.getId(), runtimeTypedValue(type, value));
+            } catch (RuntimeException failure) {
+                return runtimeOutputFailure(requirement, definition, values, pin, failure);
+            }
         }
         return RuntimeResult.success(outputs, null);
     }
@@ -2607,6 +2612,43 @@ public class FlowModule implements Module {
         for (Map.Entry<PinId, TypedValue> entry : invocationInputs.entrySet()) {
             NodeDefinition.PinDefinition pin = inputPin(definition, entry.getKey());
             String runtimeName = pin != null ? pin.getRuntimeName() : entry.getKey().value();
+    private static RuntimeResult runtimeOutputFailure(RuntimeOperationDescriptor requirement, NodeDefinition definition,
+                                                     Map<String, Object> values, NodeDefinition.PinDefinition failedPin,
+                                                     RuntimeException failure) {
+        List<Map<String, Object>> jobs = new ArrayList<>();
+        boolean omitted = false;
+        for (NodeDefinition.PinDefinition pin : definition.getOutputs()) {
+            if (!(outputValue(values, pin) instanceof FlowJobReference<?> job)) {
+                continue;
+            }
+            if (jobs.size() == 16 || job.getId().isBlank() || job.getId().length() > 256) {
+                omitted = true;
+                continue;
+            }
+            jobs.add(Map.of("jobId", job.getId(), "kind", runtimeOutputField(job.getKind()),
+                "pin", runtimeOutputField(pin.getId().canonicalText())));
+        }
+        Map<String, Object> evidence = new LinkedHashMap<>();
+        evidence.put("boundary", "output");
+        evidence.put("pin", runtimeOutputField(failedPin.getId().canonicalText()));
+        evidence.put("reason", runtimeOutputField(failure.getMessage()));
+        if (!jobs.isEmpty()) {
+            evidence.put("jobs", jobs);
+        }
+        if (omitted) {
+            evidence.put("jobsOmitted", true);
+        }
+        Diagnostic diagnostic = Diagnostic.builder().code("RUNTIME.HANDLER_FAILURE")
+            .messageKey(ContractRef.of(OwnerId.of("restudio.resync"), CapabilityId.of("runtime-handler-failure")))
+            .correlationId(UUID.randomUUID()).evidence(evidence).build();
+        return RuntimeResult.failure(new RuntimeFailure(diagnostic, false,
+            TypedValue.nullValue(requirement.semantics().failureContract().payloadType())));
+    }
+
+    private static String runtimeOutputField(String value) {
+        return value == null ? "" : value.length() <= 256 ? value : value.substring(0, 256);
+    }
+
             inputs.put(runtimeName, legacyValue(entry.getValue()));
         }
         return inputs;

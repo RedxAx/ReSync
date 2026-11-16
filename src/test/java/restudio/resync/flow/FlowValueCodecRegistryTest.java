@@ -13,6 +13,11 @@ import restudio.flow.data.GuiDefinition;
 import restudio.flow.data.FlowGraph;
 import restudio.flow.data.FlowNode;
 import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
+import restudio.resync.flow.identity.ServerId;
+import restudio.resync.flow.runtime.RuntimeResult;
+import restudio.resync.flow.type.TypeExpr;
+import restudio.resync.flow.type.TypeReference;
+import restudio.resync.flow.type.TypedValue;
 
 import java.nio.file.Path;
 import java.util.List;
@@ -149,6 +154,17 @@ class FlowValueCodecRegistryTest {
         assertEquals("noise", decoded.getMetadata().get("stage"));
         assertEquals("COMPILE_FAILED", decoded.getCompletion().join().errorCode());
         assertTrue(codecs.hasCodec(FlowTypeRef.simple("job_reference")));
+        ServerId server = ServerId.parseCanonicalText("11111111-1111-5111-8111-111111111111");
+        for (String type : List.of("job_reference", "worldgen_job")) {
+            TypedValue encoded = CompiledRuntimeValueCodec.encode(server, TypeExpr.named(TypeReference.of("builtin", type)), job);
+            TypedValue restored = RuntimeResult.fromCanonical(RuntimeResult.success(encoded).canonicalJson()).value();
+            FlowJobReference<?> compiled = assertInstanceOf(FlowJobReference.class, CompiledRuntimeValueCodec.decode(server, restored));
+            assertEquals(job.getId(), compiled.getId());
+            assertEquals(job.getCreatedAt(), compiled.getCreatedAt());
+            assertEquals(job.getState(), compiled.getState());
+            assertEquals(job.getMetadata(), compiled.getMetadata());
+            assertEquals(job.getCompletion().join(), compiled.getCompletion().join());
+        }
     }
 
     @Test

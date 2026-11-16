@@ -25,7 +25,6 @@ import restudio.resync.api.ExtensionRegistryActivation;
 import restudio.resync.flow.util.TextFormatter;
 import restudio.resync.hologram.HologramDefinition;
 
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -433,41 +432,11 @@ public final class FlowValueCodecRegistry {
     }
 
     private Object encodeJobReference(FlowJobReference<?> reference) {
-        FlowJobReference.Snapshot<?> snapshot = reference.snapshot();
-        Map<String, Object> encoded = new LinkedHashMap<>();
-        encoded.put("id", snapshot.id());
-        encoded.put("kind", snapshot.kind());
-        encoded.put("owner", snapshot.owner());
-        encoded.put("createdAt", snapshot.createdAt().toString());
-        encoded.put("state", snapshot.state().name());
-        encoded.put("progress", snapshot.progress());
-        encoded.put("metadata", snapshot.metadata());
-        encoded.put("cancellationRequested", snapshot.cancellationRequested());
-        encoded.put("outcome", encodeUntypedResult(snapshot.outcome()));
-        return encoded;
+        return FlowJobValue.encode(reference);
     }
 
     private FlowJobReference<?> decodeJobReference(Object value) {
-        Map<?, ?> encoded = map(value);
-        FlowJobReference.State state;
-        try {
-            state = FlowJobReference.State.valueOf(string(encoded.get("state")).toUpperCase(Locale.ROOT));
-        } catch (IllegalArgumentException exception) {
-            throw new IllegalArgumentException("Invalid job state: " + encoded.get("state"));
-        }
-        FlowOperationResult<Object> outcome = decodeUntypedResult(encoded.get("outcome"));
-        FlowJobReference.Snapshot<Object> snapshot = new FlowJobReference.Snapshot<>(
-            string(encoded.get("id")),
-            string(encoded.get("kind")),
-            string(encoded.get("owner")),
-            Instant.parse(string(encoded.get("createdAt"))),
-            state,
-            number(encoded.get("progress")).doubleValue(),
-            objectMap(encoded.get("metadata")),
-            bool(encoded.get("cancellationRequested")),
-            outcome
-        );
-        return FlowJobReference.restore(snapshot);
+        return FlowJobValue.decode(value);
     }
 
     private Object encodeNpcHandle(FlowNpcHandle handle) {
@@ -491,28 +460,6 @@ public final class FlowValueCodecRegistry {
         return new FlowNpcHandle(string(encoded.get("definitionId")), string(encoded.get("entityUuid")), string(encoded.get("instanceUuid")), bool(encoded.get("packetBacked")),
             bool(encoded.get("active")), string(encoded.get("world")), number(encoded.get("x")).doubleValue(), number(encoded.get("y")).doubleValue(),
             number(encoded.get("z")).doubleValue(), number(encoded.get("yaw")).floatValue(), number(encoded.get("pitch")).floatValue());
-    }
-
-    private Object encodeUntypedResult(FlowOperationResult<?> result) {
-        if (result == null) {
-            return null;
-        }
-        Map<String, Object> encoded = new LinkedHashMap<>();
-        encoded.put("success", result.success());
-        encoded.put("value", result.value());
-        encoded.put("errorCode", result.errorCode());
-        encoded.put("message", result.message());
-        encoded.put("details", result.details());
-        return encoded;
-    }
-
-    private FlowOperationResult<Object> decodeUntypedResult(Object value) {
-        if (value == null) {
-            return null;
-        }
-        Map<?, ?> encoded = map(value);
-        return new FlowOperationResult<>(bool(encoded.get("success")), encoded.get("value"), string(encoded.get("errorCode")),
-            string(encoded.get("message")), objectMap(encoded.get("details")));
     }
 
     private Number number(Object value) {

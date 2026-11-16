@@ -16,6 +16,7 @@ import org.bukkit.util.Vector;
 import restudio.flow.data.FlowBlock;
 import restudio.flow.data.FlowEntityRef;
 import restudio.flow.data.FlowItem;
+import restudio.flow.data.FlowJobReference;
 import restudio.flow.data.FlowNpcHandle;
 import restudio.flow.data.FlowOperationResult;
 import restudio.flow.data.FlowResourceReference;
@@ -190,6 +191,8 @@ public final class CompiledRuntimeValueCodec {
         }
 
         private Object scalar(String id, Object raw, int depth) {
+            if ("uuid".equals(id)) return raw instanceof UUID ? raw : uuid(raw);
+            if ("job_reference".equals(id) || "worldgen_job".equals(id)) return job(raw, depth);
             if ("nametag_definition".equals(id)) {
                 HologramDefinition definition = encoding && raw instanceof JsonObject json
                     ? HologramDefinition.from(json) : HologramDefinition.fromValue(raw);
@@ -203,6 +206,7 @@ public final class CompiledRuntimeValueCodec {
 
         private Object portable(Object raw, int depth) {
             if (raw instanceof TypedValue || runtimeType(raw) != null) throw invalid("Requires An Explicit Host Type");
+            if (raw instanceof FlowJobReference<?>) return job(raw, depth);
             if (raw instanceof ServerResourceLocator || raw instanceof FlowResourceReference) {
                 return TypedResourceReferenceBoundary.requireLocator(raw, requireServer());
             }
@@ -214,6 +218,21 @@ public final class CompiledRuntimeValueCodec {
             if (raw instanceof Map<?, ?> map) return map(new TypeExpr.MapType(named("string"), ANY), map, depth);
             if (raw instanceof Collection<?> || raw.getClass().isArray()) return list(ANY, raw, depth);
             throw invalid("Unsupported Value " + raw.getClass().getSimpleName());
+        }
+
+        private Object job(Object raw, int depth) {
+            if (raw instanceof FlowJobReference<?> reference) {
+                if (!encoding) throw invalid("Job Requires A Typed Snapshot");
+                if (active.put(raw, Boolean.TRUE) != null) throw invalid("Value Cycle");
+                try {
+                    return portable(FlowJobValue.encode(reference), depth);
+                } finally {
+                    active.remove(raw);
+                }
+            }
+            Object value = portable(raw, depth);
+            FlowJobReference<?> reference = FlowJobValue.decode(value);
+            return encoding ? value : reference;
         }
 
         private Object list(TypeExpr element, Object raw, int depth) {

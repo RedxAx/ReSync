@@ -25,6 +25,7 @@ import restudio.flow.data.FlowTypeRef;
 import restudio.resync.flow.handler.HandlerRegistry;
 import restudio.resync.flow.handler.family.JsonFamilyHandler;
 import restudio.resync.flow.handler.generic.PlayerActionHandler;
+import restudio.resync.flow.handler.generic.EntityActionHandler;
 import restudio.resync.flow.registry.NodeDefinition;
 import restudio.resync.flow.registry.NodeDefinitionLoader;
 import restudio.resync.flow.handler.property.PropertyRegistry;
@@ -112,6 +113,25 @@ class CompiledRuntimeValueCodecTest {
         assertEquals(player.getUniqueId(), decode(outputs.get("uuid")));
         assertEquals(player.getLocation(), decode(outputs.get("location")));
         assertEquals(player.getName(), decode(outputs.get("name")));
+    }
+
+    @Test
+    void entityInfoOutputsEncodeUuidTextAndUnsetCustomName() {
+        NodeDefinition definition = new NodeDefinitionLoader().loadReplacementFromClasspath("nodes").stream()
+            .filter(value -> "entity.entity_get_info".equals(value.getId())).findFirst().orElseThrow();
+        FlowNode node = new FlowNode(definition.getId(), 0, 0, Map.of("entity", player));
+        node.setHandlerConfig(definition.getHandlerConfig());
+        FlowRuntime runtime = new FlowRuntime(new FlowGraph("entity-info", Map.of("info", node), List.of(), List.of()),
+            new TypeAdapterRegistry(), Map.of());
+        new EntityActionHandler().execute(new FlowContext(runtime, player, null), node);
+        Map<String, TypedValue> outputs = new LinkedHashMap<>();
+        for (NodeDefinition.PinDefinition pin : definition.getOutputs()) {
+            if (pin.getType() != NodeDefinition.PinType.FLOW) outputs.put(pin.getName(),
+                encode(pin.getTypeRef().getTypeId(), runtime.getNodeOutput("info", pin.getRuntimeName())));
+        }
+        assertEquals(player.getUniqueId(), decode(outputs.get("uuid")));
+        assertEquals(player.getLocation(), decode(outputs.get("location")));
+        assertNull(decode(outputs.get("custom_name")));
     }
 
     @Test

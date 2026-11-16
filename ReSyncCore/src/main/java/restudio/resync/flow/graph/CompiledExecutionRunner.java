@@ -1202,9 +1202,12 @@ public final class CompiledExecutionRunner {
         private FunctionResult result(ExecutionResult execution) {
             int steps = Math.min(256, execution.nodeResults().size());
             if (execution.status() != Status.SUCCESS) {
-                FunctionDiagnostic diagnostic = FunctionDiagnostic.error(execution.status() == Status.CANCELLED
-                    ? "FUNCTION.CANCELLED" : "FUNCTION.EXECUTION_FAILURE", "function-execution",
-                    execution.failure().diagnostic().message(), null);
+                Diagnostic source = execution.failure().diagnostic();
+                FunctionDiagnostic diagnostic = new FunctionDiagnostic(execution.status() == Status.CANCELLED
+                    ? "FUNCTION.CANCELLED" : "FUNCTION.EXECUTION_FAILURE", FunctionDiagnostic.Severity.ERROR,
+                    FunctionDiagnostic.Phase.ENVIRONMENT, "function-execution", source.message(), source.remediation(),
+                    signature.function(), signature.revision(), null, source.correlationId(), source.traceId(),
+                    Map.of("detail", source.message()), source.evidence(), source.durable());
                 return execution.status() == Status.CANCELLED ? FunctionResult.cancelled(signature, diagnostic, steps)
                     : FunctionResult.failure(signature, List.of(diagnostic), steps);
             }

@@ -268,6 +268,13 @@ class GraphCompilerLoopControlTest {
             connection("cycle", FIRST, "next", LOOP, "flow")));
 
         assertRejected(graph, catalog, "GRAPH.LOOP_CYCLE", "Compiled Graph Contains A Cycle");
+
+        CatalogSnapshot withoutLoop = catalog(action());
+        GraphDocument cycle = graph(withoutLoop, List.of(node(FIRST, "action"), node(SECOND, "action")), List.of(
+            connection("first-next", FIRST, "next", SECOND, "flow"),
+            connection("second-next", SECOND, "next", FIRST, "flow")));
+
+        assertRejected(cycle, withoutLoop, "GRAPH.LOOP_CYCLE", "Compiled Graph Contains A Cycle");
     }
 
     @Test

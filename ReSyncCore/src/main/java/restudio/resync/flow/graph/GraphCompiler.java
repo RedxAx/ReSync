@@ -314,11 +314,11 @@ public final class GraphCompiler {
             .map(node -> loopScope(node, definitions.get(node.instanceId())))
             .filter(Objects::nonNull)
             .toList();
+        List<NodeInstanceId> order = topologicalOrder(graph, scopes.isEmpty() ? null : scopes.getFirst().controller);
         if (scopes.isEmpty()) {
             return Map.of();
         }
         GraphTopology topology = new GraphTopology(graph, definitions);
-        List<NodeInstanceId> order = topologicalOrder(graph, scopes.getFirst().controller);
         for (LoopScope scope : scopes) {
             deriveScope(scope, topology);
         }
@@ -494,7 +494,11 @@ public final class GraphCompiler {
             });
         }
         if (order.size() != graph.nodes().size()) {
-            throw loopCycle(loopController, "Compiled Graph Contains A Cycle");
+            NodeInstanceId node = loopController == null ? indegree.entrySet().stream()
+                .filter(entry -> entry.getValue() > 0).map(Map.Entry::getKey).min(NodeInstanceId::compareTo).orElseThrow()
+                : loopController;
+            throw new LoopCompilationException("GRAPH.LOOP_CYCLE", node, null,
+                "Compiled Graph Contains A Cycle");
         }
         return List.copyOf(order);
     }
@@ -509,10 +513,6 @@ public final class GraphCompiler {
 
     private static LoopCompilationException invalidLoopScope(NodeInstanceId nodeId, String reason) {
         return new LoopCompilationException("GRAPH.LOOP_SCOPE_INVALID", nodeId, null, reason);
-    }
-
-    private static LoopCompilationException loopCycle(NodeInstanceId nodeId, String reason) {
-        return new LoopCompilationException("GRAPH.LOOP_CYCLE", nodeId, null, reason);
     }
 
     private static ValidationResult loopValidation(LoopCompilationException failure) {

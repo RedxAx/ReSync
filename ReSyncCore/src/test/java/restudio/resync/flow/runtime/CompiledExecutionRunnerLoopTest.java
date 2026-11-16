@@ -106,6 +106,41 @@ class CompiledExecutionRunnerLoopTest {
         UUID.fromString("11111111-1111-4111-8111-111111111111"), ContractRef.of(OWNER, ResourceTypeId.of("flow")), "loop-runtime");
 
     @Test
+    void dataEntryPreparationRetainsTheRestOfItsOwningLoop() throws Exception {
+        LoopFixture fixture = new LoopFixture(CompiledExecutionStep.LoopControl.Kind.COUNT, TypedValue.value(NUMBER, 2));
+        NodeInstanceId query = node(30);
+        RuntimeOperationDescriptor operation = actionOperation("index-query", List.of(pin(VALUE, true, NUMBER)));
+        AtomicInteger bodies = new AtomicInteger();
+        List<Integer> indices = new ArrayList<>();
+        fixture.body.set(invocation -> {
+            bodies.incrementAndGet();
+            return CompletableFuture.completedFuture(RuntimeResult.success());
+        });
+        RuntimeBindingRegistry registry = registry(
+            binding(fixture.controllerOperation, invocation -> fixture.controller.get().execute(invocation)),
+            binding(fixture.bodyOperation, invocation -> fixture.body.get().execute(invocation)),
+            binding(fixture.doneOperation, invocation -> fixture.done.get().execute(invocation)),
+            binding(operation, invocation -> {
+                indices.add(((Number) invocation.inputs().get(VALUE).value()).intValue());
+                return CompletableFuture.completedFuture(RuntimeResult.success());
+            }));
+        CompiledExecutionStep controller = loopStep(CONTROLLER, fixture.controllerOperation, TypedValue.value(NUMBER, 2),
+            List.of(BODY, query), Map.of(LOOP, List.of(new GraphEndpoint(BODY, FLOW)),
+                DONE, List.of(new GraphEndpoint(FINAL, FLOW)), INDEX, List.of(new GraphEndpoint(BODY, INDEX), new GraphEndpoint(query, VALUE)),
+                COMPLETED, List.of(new GraphEndpoint(FINAL, COMPLETED))));
+        List<GraphConnection> connections = new ArrayList<>(fixture.plan.connections());
+        connections.add(connection("query-index", CONTROLLER, INDEX, query, VALUE));
+        CompiledExecutionPlan plan = plan(List.of(controller, fixture.plan.steps().get(1), fixture.plan.steps().get(2),
+            step(query, operation, Map.of(), Map.of())), connections);
+        CompiledExecutionRunner runner = new CompiledExecutionRunner(registry, authority());
+        runner.prepare(plan, query);
+        CompiledExecutionRunner.ExecutionResult result = runner.execute(plan, CONTROLLER).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        assertEquals(CompiledExecutionRunner.Status.SUCCESS, result.status());
+        assertEquals(2, bodies.get());
+        assertEquals(List.of(0, 1), indices);
+    }
+
+    @Test
     void whileAwaitsEachAdmissionAndStopsAtTwentyFiveIterations() throws Exception {
         LoopFixture fixture = new LoopFixture(CompiledExecutionStep.LoopControl.Kind.WHILE, TypedValue.value(BOOLEAN, true));
         List<CompletableFuture<RuntimeResult>> delays = new ArrayList<>();

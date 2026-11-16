@@ -1728,6 +1728,13 @@ public final class CompiledExecutionRunner {
         Map<NodeInstanceId, List<NodeInstanceId>> upstream = new HashMap<>();
         plan.connections().forEach(connection -> upstream.computeIfAbsent(connection.target().nodeId(), ignored -> new ArrayList<>())
             .add(connection.source().nodeId()));
+        for (CompiledExecutionStep step : ordered) {
+            if (step.loopControl() != null) {
+                List<NodeInstanceId> dependencies = upstream.computeIfAbsent(step.nodeId(), ignored -> new ArrayList<>());
+                dependencies.addAll(step.loopControl().bodySteps());
+                dependencies.addAll(step.loopControl().conditionSteps());
+            }
+        }
         queue.addAll(reachable);
         while (!queue.isEmpty()) {
             NodeInstanceId node = queue.removeFirst();

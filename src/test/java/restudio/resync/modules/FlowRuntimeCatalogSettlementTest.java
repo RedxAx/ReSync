@@ -38,6 +38,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -90,11 +91,11 @@ class FlowRuntimeCatalogSettlementTest {
     void settlementCapabilityIsRequiredAndCannotBeReplaced() {
         FlowRuntimeModule module = new FlowRuntimeModule();
         assertThrows(NullPointerException.class, () -> module.bindCatalogSettlement(null));
-        module.bindCatalogSettlement(expected -> {
+        var settlement = new FlowRuntimeModule.CatalogSettlement(expected -> {
             throw new IllegalStateException("Unsettled");
-        });
-        assertThrows(IllegalStateException.class, () -> module.bindCatalogSettlement(expected -> {
-        }));
+        }, replacement -> Optional.of(replacement.getAsBoolean()));
+        module.bindCatalogSettlement(settlement);
+        assertThrows(IllegalStateException.class, () -> module.bindCatalogSettlement(settlement));
         assertFalse(module.startupActivationComplete());
     }
 
@@ -140,7 +141,7 @@ class FlowRuntimeCatalogSettlementTest {
         String startup = runtime.substring(start, end);
         int reload = startup.indexOf("reloadNodeDefinitionsFenced()");
         int approval = startup.indexOf("CatalogActivationAuthority.evaluate(");
-        int settlement = startup.indexOf("settleCatalog(activation, delegate::activeCatalogRuntimeActivation, catalogSettlement);");
+        int settlement = startup.indexOf("settleCatalog(activation, delegate::activeCatalogRuntimeActivation,");
         assertTrue(reload >= 0 && approval > reload && settlement > approval);
         for (String next : List.of("delegate.completeStartupActivation(verified)", "activateRuntime(startupContext)",
             "persistStartupActivationRecord(expectedRecord)", "restoreDeferredStartupCallbacks()", "startupAdmissionFence.close()")) {
@@ -151,7 +152,7 @@ class FlowRuntimeCatalogSettlementTest {
         assertFalse(failed.contains("restoreDeferredStartupCallbacks()"));
         String server = Files.readString(Path.of("src/main/java/restudio/resync/server/ReSyncServer.java"));
         assertTrue(server.contains("FileProtocolResourceMutationAuthority.CatalogStartup.DEFERRED"));
-        assertTrue(server.indexOf("flowRuntimeModule.bindCatalogSettlement(expected ->")
+        assertTrue(server.indexOf("flowRuntimeModule.bindCatalogSettlement(new FlowRuntimeModule.CatalogSettlement(expected ->")
             < server.indexOf("flowRuntimeModule.completeStartupActivation(readinessProof)"));
         assertTrue(server.contains("ReplacementActivationRecord.exists(dataRoot)"));
         assertTrue(server.contains("CatalogActivationAuthority.freshInstall()"));
@@ -166,9 +167,10 @@ class FlowRuntimeCatalogSettlementTest {
             runtime.indexOf("private synchronized void retainFatalActivationFault"));
 
         assertTrue(reload.contains("startupActivationComplete && !preparedCore.noop()"));
+        assertTrue(reload.contains("catalogSettlement.tryReplace().apply(activationTransaction::commit)"));
         int irreversible = reload.indexOf("this::settleReloadedCatalog");
         assertTrue(irreversible >= 0 && reload.indexOf("projectionCommit,", irreversible) > irreversible);
-        assertTrue(settlement.indexOf("settleCatalog(activation, delegate::activeCatalogRuntimeActivation, catalogSettlement)")
+        assertTrue(settlement.indexOf("settleCatalog(activation, delegate::activeCatalogRuntimeActivation, catalogSettlement.settle())")
             < settlement.indexOf("persistStartupActivationRecord(new ReplacementActivationRecord.Values("));
         assertTrue(settlement.contains("previous.participantReadinessVersion()"));
         assertTrue(settlement.contains("previous.participantReadinessHash()"));

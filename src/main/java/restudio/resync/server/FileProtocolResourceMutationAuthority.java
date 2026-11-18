@@ -125,6 +125,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -154,6 +156,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     private final AuthorityEpoch authorityEpoch;
     private final AggregateResourceCreateStorage aggregateCreateStorage;
     private final AssetTransactionCoordinator coordinator;
+    private final ReentrantLock catalogMutationFence = new ReentrantLock();
     private final Path scopeRoot;
     private final Path relativeDatabasePath;
     private Path activeScopeRoot;
@@ -434,6 +437,20 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     private ProtocolEnvelopeDispatchResult mutateAdmitted(String clientId, Integer connectionId,
                                                             ProtocolEnvelope<Map<String, Object>> envelope,
                                                             ResourceOperation operation, long mutationStarted) {
+        if (!catalogMutationFence.tryLock()) {
+            return unavailable(ProtocolRejectionCode.RESOURCE_MUTATION_QUIESCED,
+                "Resource catalog replacement is in progress");
+        }
+        try {
+            return mutateCurrentCatalog(clientId, connectionId, envelope, operation, mutationStarted);
+        } finally {
+            catalogMutationFence.unlock();
+        }
+    }
+
+    private ProtocolEnvelopeDispatchResult mutateCurrentCatalog(String clientId, Integer connectionId,
+                                                                ProtocolEnvelope<Map<String, Object>> envelope,
+                                                                ResourceOperation operation, long mutationStarted) {
         if (requiresMutationEpoch(operation) && !authorityEpoch.acceptsTyped(envelope.authorityEpoch())) {
             return ProtocolEnvelopeDispatchResult.rejected(ProtocolRejectionCode.RESOURCE_REVISION_CONFLICT,
                 "Protocol envelope authority epoch is stale");
@@ -761,7 +778,13 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     if (!sameReplayActor(row.actorId(), actor) || !query.resource().canonicalText().equals(row.responseResource())) {
                         throw new SecurityException("Mutation identity belongs to a different actor or resource");
                     }
-                    row = recoverInspectedMutation(row);
+                    if (catalogMutationFence.tryLock()) {
+                        try {
+                            row = recoverInspectedMutation(row);
+                        } finally {
+                            catalogMutationFence.unlock();
+                        }
+                    }
                     CoreTransitionProof proof = coreTransitionProof(row.mutationId());
                     AggregateReceipt aggregate = aggregateReceipt(row.mutationId());
                     boolean deliveryPending = row.status() == Status.APPLIED
@@ -1345,6 +1368,17 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     private boolean establishCoreReadAuthority() throws IOException {
         requireStorage();
         return coreAuthority.available();
+    }
+
+    Optional<Boolean> tryReplaceCatalog(BooleanSupplier replacement) {
+        if (!catalogMutationFence.tryLock()) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(replacement.getAsBoolean());
+        } finally {
+            catalogMutationFence.unlock();
+        }
     }
 
     public synchronized void settleCatalogBinding(CatalogBinding expected) {

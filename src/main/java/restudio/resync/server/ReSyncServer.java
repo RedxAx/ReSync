@@ -598,9 +598,10 @@ public class ReSyncServer {
                 .currentValidatedReadinessProof(registration.readiness())
                 .orElseThrow(() -> new IllegalStateException("ReSync persistence topology is not restore-ready"));
             if (flowRuntimeModule != null) {
-                FileProtocolResourceMutationAuthority settlementAuthority = resourceMutationAuthority;
-                flowRuntimeModule.bindCatalogSettlement(expected -> {
-                    if (settlementAuthority == null || resourceMutationAuthority != settlementAuthority
+                FileProtocolResourceMutationAuthority settlementAuthority = Objects.requireNonNull(resourceMutationAuthority,
+                    "Flow resource settlement authority is required");
+                flowRuntimeModule.bindCatalogSettlement(new FlowRuntimeModule.CatalogSettlement(expected -> {
+                    if (resourceMutationAuthority != settlementAuthority
                         || flowModule == null || flowModule.activeCatalogRuntimeActivation() != expected) {
                         throw new IllegalStateException("Final Flow resource settlement authority is unavailable or changed");
                     }
@@ -610,7 +611,7 @@ public class ReSyncServer {
                         || flowModule.activeCatalogRuntimeActivation() != expected) {
                         throw new IllegalStateException("Final Flow resource authority changed during settlement");
                     }
-                });
+                }, settlementAuthority::tryReplaceCatalog));
                 flowRuntimeModule.completeStartupActivation(readinessProof);
                 flowReady = System.nanoTime();
                 TemporaryLifecycleDiagnostics.event("startup_stage", modulesStarted,

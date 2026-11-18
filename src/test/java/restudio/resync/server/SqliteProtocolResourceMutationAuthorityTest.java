@@ -101,10 +101,14 @@ class FileProtocolResourceMutationAuthorityTest {
             assertTrue(saving.await(5, TimeUnit.SECONDS));
             try {
                 assertTrue(workers.submit(authority::durable).get(1, TimeUnit.SECONDS));
+                assertTrue(authority.tryReplaceCatalog(() -> {
+                    throw new AssertionError("Catalog activation must wait for the mutation to publish");
+                }).isEmpty());
             } finally {
                 serverTask.countDown();
             }
             assertTrue(mutation.get(5, TimeUnit.SECONDS).handled());
+            assertTrue(authority.tryReplaceCatalog(() -> true).orElseThrow());
             authority.closeMutationAdmission();
             assertFalse(authority.durable());
         }

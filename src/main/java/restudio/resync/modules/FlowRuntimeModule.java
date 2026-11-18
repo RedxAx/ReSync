@@ -255,6 +255,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -269,6 +270,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -788,17 +792,21 @@ public class FlowRuntimeModule implements Module {
         catalogSettlement = Objects.requireNonNull(settlement, "Flow catalog settlement is required");
     }
 
-    public interface CatalogSettlement {
-        void settle(CatalogRuntimeActivation.ActivationRecord expected);
+    public record CatalogSettlement(Consumer<CatalogRuntimeActivation.ActivationRecord> settle,
+                                    Function<BooleanSupplier, Optional<Boolean>> tryReplace) {
+        public CatalogSettlement {
+            Objects.requireNonNull(settle, "Catalog settlement is required");
+            Objects.requireNonNull(tryReplace, "Catalog replacement fence is required");
+        }
     }
 
     static void settleCatalog(CatalogRuntimeActivation.ActivationRecord expected,
                               Supplier<CatalogRuntimeActivation.ActivationRecord> current,
-                              CatalogSettlement settlement) {
+                              Consumer<CatalogRuntimeActivation.ActivationRecord> settlement) {
         if (settlement == null || expected == null || current.get() != expected) {
             throw new IllegalStateException("Final Flow catalog settlement authority is unavailable or changed");
         }
-        settlement.settle(expected);
+        settlement.accept(expected);
         if (current.get() != expected) {
             throw new IllegalStateException("Final Flow catalog changed during resource settlement");
         }
@@ -869,7 +877,8 @@ public class FlowRuntimeModule implements Module {
                 && (replacementActivationAuthority == null || !replacementActivationAuthority.requiresBindingContext())) {
                 throw new IllegalStateException("Replacement activation record is required for an existing installation");
             }
-            settleCatalog(activation, delegate::activeCatalogRuntimeActivation, catalogSettlement);
+            settleCatalog(activation, delegate::activeCatalogRuntimeActivation,
+                catalogSettlement == null ? null : catalogSettlement.settle());
             customContentExecution.refreshAll();
             delegate.prepareRuntimeDataCategories().toCompletableFuture().join();
             compiledPlanRepository.initialize();
@@ -1506,7 +1515,8 @@ public class FlowRuntimeModule implements Module {
                         }
                     }
                 };
-            activationTransaction = startupActivationComplete && !preparedCore.noop()
+            boolean replaceActiveCatalog = startupActivationComplete && !preparedCore.noop();
+            activationTransaction = replaceActiveCatalog
                 ? new FlowModule.CoreFirstActivationTransaction(
                     preparedCore::commitCore,
                     preparedCore::rollback,
@@ -1520,7 +1530,14 @@ public class FlowRuntimeModule implements Module {
                     projectionCommit,
                     projectionRollback,
                     preparedCore::finalizePublication);
-            if (!activationTransaction.commit()) {
+            Optional<Boolean> committed = replaceActiveCatalog
+                ? catalogSettlement.tryReplace().apply(activationTransaction::commit)
+                : Optional.of(activationTransaction.commit());
+            if (committed.isEmpty()) {
+                nodeDefinitionReloadPending = true;
+                return false;
+            }
+            if (!committed.orElseThrow()) {
                 nodeDefinitionReloadPending = preparedCore.retryable();
                 if (!nodeDefinitionReloadPending) {
                     Log.warn("Flow runtime node definition reload was rejected because "
@@ -1569,7 +1586,7 @@ public class FlowRuntimeModule implements Module {
             throw new IllegalStateException("Post-start Flow catalog settlement requires completed startup activation");
         }
         CatalogRuntimeActivation.ActivationRecord activation = delegate.activeCatalogRuntimeActivation();
-        settleCatalog(activation, delegate::activeCatalogRuntimeActivation, catalogSettlement);
+        settleCatalog(activation, delegate::activeCatalogRuntimeActivation, catalogSettlement.settle());
         if (customContentExecution != null) {
             customContentExecution.refreshCatalog();
         }

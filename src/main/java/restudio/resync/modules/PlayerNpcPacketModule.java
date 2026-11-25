@@ -81,6 +81,10 @@ public class PlayerNpcPacketModule implements Module {
             }
             PacketEventsAPI<?> existing = PacketEvents.getAPI();
             if (owner != null && owner.cancelled) {
+                if (owner.released.isDone()) {
+                    abandon(pending);
+                    return;
+                }
                 predecessor = owner.released;
             } else if (existing != null) {
                 pending.api = cast(existing);
@@ -222,10 +226,7 @@ public class PlayerNpcPacketModule implements Module {
                 pending.plugin.getLogger().warning("Failed to clean up Player NPC PacketEvents: " + failure);
             } finally {
                 synchronized (LIFECYCLE) {
-                    if (owner == pending) {
-                        if (pending.api != null && PacketEvents.getAPI() == pending.api) {
-                            PacketEvents.setAPI(null);
-                        }
+                    if (owner == pending && releaseOwnedPacketEvents(pending.api)) {
                         owner = null;
                     }
                 }
@@ -234,6 +235,16 @@ public class PlayerNpcPacketModule implements Module {
         }, "ReSync-PacketEvents-Cleanup");
         thread.setDaemon(true);
         thread.start();
+    }
+
+    static boolean releaseOwnedPacketEvents(PacketEventsAPI<?> api) {
+        if (api == null || PacketEvents.getAPI() != api) return true;
+        try {
+            if (Bukkit.getServer() != null && Bukkit.isStopping()) return false;
+        } catch (RuntimeException ignored) {
+        }
+        PacketEvents.setAPI(null);
+        return true;
     }
 
     private static final class Preload {

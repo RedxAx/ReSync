@@ -1,9 +1,17 @@
 package restudio.resync.modules;
 
+import com.github.retrooper.packetevents.PacketEvents;
+import com.github.retrooper.packetevents.PacketEventsAPI;
+import com.github.retrooper.packetevents.injector.ChannelInjector;
+import com.github.retrooper.packetevents.manager.player.PlayerManager;
+import com.github.retrooper.packetevents.manager.protocol.ProtocolManager;
+import com.github.retrooper.packetevents.manager.server.ServerManager;
+import com.github.retrooper.packetevents.netty.NettyManager;
 import org.bukkit.Bukkit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockbukkit.mockbukkit.MockBukkit;
+import org.mockbukkit.mockbukkit.ServerMock;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -16,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -24,6 +33,49 @@ class ModuleRegistryShutdownLifecycleTest {
     @AfterEach
     void tearDown() {
         MockBukkit.unmock();
+    }
+
+    @Test
+    void preservesThePacketEventsApiOnlyForLateDisconnectsDuringProcessShutdown() {
+        AtomicBoolean stopping = new AtomicBoolean();
+        MockBukkit.mock(new ServerMock() {
+            @Override
+            public boolean isStopping() {
+                return stopping.get();
+            }
+        });
+        var previous = PacketEvents.getAPI();
+        var api = new RetiredPacketEvents();
+        var replacement = new RetiredPacketEvents();
+        try {
+            PacketEvents.setAPI(api);
+            stopping.set(true);
+            assertFalse(PlayerNpcPacketModule.releaseOwnedPacketEvents(api));
+            assertSame(api, PacketEvents.getAPI());
+
+            stopping.set(false);
+            assertTrue(PlayerNpcPacketModule.releaseOwnedPacketEvents(api));
+            assertNull(PacketEvents.getAPI());
+
+            PacketEvents.setAPI(replacement);
+            assertTrue(PlayerNpcPacketModule.releaseOwnedPacketEvents(api));
+            assertSame(replacement, PacketEvents.getAPI());
+        } finally {
+            PacketEvents.setAPI(previous);
+        }
+    }
+
+    private static final class RetiredPacketEvents extends PacketEventsAPI<Object> {
+        @Override public boolean isLoaded() { return true; }
+        @Override public void init() { throw new UnsupportedOperationException(); }
+        @Override public boolean isInitialized() { return true; }
+        @Override public boolean isTerminated() { return true; }
+        @Override public Object getPlugin() { throw new UnsupportedOperationException(); }
+        @Override public ServerManager getServerManager() { throw new UnsupportedOperationException(); }
+        @Override public ProtocolManager getProtocolManager() { throw new UnsupportedOperationException(); }
+        @Override public PlayerManager getPlayerManager() { throw new UnsupportedOperationException(); }
+        @Override public NettyManager getNettyManager() { throw new UnsupportedOperationException(); }
+        @Override public ChannelInjector getInjector() { throw new UnsupportedOperationException(); }
     }
 
     @Test

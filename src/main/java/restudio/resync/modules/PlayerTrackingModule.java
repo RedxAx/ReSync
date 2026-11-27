@@ -114,6 +114,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -131,6 +132,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private static final int HURT_TICKS = 10;
     private static final int DEATH_TICKS = 20;
     private static final float HURT_WALK_SPEED = 1.5f;
+    private static final LiveKey ROSTER_KEY = new LiveKey(null, "roster");
+    private static final LiveSample ROSTER_REQUEST = new LiveSample(0, 0, new byte[0], null, null, 0);
     private final Set<Session> subscribedSessions = ConcurrentHashMap.newKeySet();
     private final Set<Session> legacyBroadSessions = ConcurrentHashMap.newKeySet();
     private final Set<Session> streamSessions = ConcurrentHashMap.newKeySet();
@@ -151,7 +154,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private long encodeCount;
     private long sentBytes;
     private long sentFrames;
-    private final Map<UUID, PlayerDossier> roster = new ConcurrentHashMap<>();
+    private final Map<UUID, PlayerDossier> roster = new HashMap<>();
+    private LiveSample encodedRoster;
     private final Map<UUID, Map<String, Object>> mapLocations = new ConcurrentHashMap<>();
     private long heartbeatAt;
     private final Map<Session, Set<UUID>> watchedPlayers = new ConcurrentHashMap<>();
@@ -207,12 +211,13 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         trackingService.addListener(this);
         Bukkit.getPluginManager().registerEvents(this, context.getPlugin());
         attachFlowExecutor(context.getService(FlowExecutor.class));
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            track(trackingService.markOnlineAsync(player, "bootstrap"));
-        }
         for (PlayerDossier dossier : trackingService.getDossiers()) {
             UUID id = parsePlayerId(dossier.getPlayerId());
-            if (id != null) roster.put(id, presence(dossier));
+            if (id != null) roster.put(id, presence(id, dossier.getPlayerName(), false, dossier.getFirstSeenAt(), dossier.getLastSeenAt()));
+        }
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            observePresence(player, true);
+            track(trackingService.markOnlineAsync(player, "bootstrap"));
         }
         liveStateTaskId = Bukkit.getScheduler().scheduleSyncRepeatingTask(context.getPlugin(), this::broadcastLivePlayerData, 20L, 20L);
     }
@@ -240,6 +245,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         pendingFrames.clear();
         liveStreams.clear();
         roster.clear();
+        encodedRoster = null;
         mapLocations.clear();
         watchedPlayers.clear();
         historyWatches.clear();
@@ -482,16 +488,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     @Override
     public void onUpdate(PlayerTrackingUpdate update) {
-        if (Bukkit.isPrimaryThread()) {
-            onServer(() -> broadcast(update));
-            return;
-        }
-        onServer(() -> {
-            UUID id = update == null ? null : parsePlayerId(update.getPlayerId());
-            if (id != null && update.getDossier() != null) broadcastHistory(id, update.getDossier(), update.getReason());
-            PlayerDossier current = id == null ? null : trackingService.getDossier(id);
-            if (current != null) broadcast(PlayerTrackingUpdate.delta(update.getReason(), current), false);
-        });
+        boolean refreshDossier = !Bukkit.isPrimaryThread();
+        onServer(() -> broadcast(update, refreshDossier));
     }
 
     private static void track(CompletionStage<Void> result) {
@@ -525,17 +523,19 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         track(trackingService.recordEventAsync(player.getUniqueId(), player.getName(), getModuleId(), "flow", "execute", data));
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
+        observePresence(player, true);
         track(trackingService.markOnlineAsync(player, "bukkit"));
         track(trackingService.recordEventAsync(player.getUniqueId(), player.getName(), getModuleId(), "state", "join", Map.of()));
         if (hasVisualWatch(player.getUniqueId())) visualStates.put(player.getUniqueId(), new VisualState());
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
+        observePresence(player, false);
         track(trackingService.recordEventAsync(player.getUniqueId(), player.getName(), getModuleId(), "state", "quit", Map.of()));
         track(trackingService.markOfflineAsync(player.getUniqueId(), player.getName(), "bukkit"));
         sessionLinkService.unlinkPlayer(player.getUniqueId());
@@ -831,26 +831,50 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             return;
         }
         List<PlayerDossier> dossiers = new ArrayList<>();
+        Set<UUID> included = new HashSet<>();
         for (PlayerDossier dossier : trackingService.getDossiers()) {
+            UUID id = parsePlayerId(dossier.getPlayerId());
+            if (id != null) {
+                included.add(id);
+                applyRosterPresence(dossier, roster.get(id));
+            }
             dossiers.add(enrichDossier(dossier));
         }
+        roster.forEach((id, dossier) -> {
+            if (!included.contains(id)) dossiers.add(enrichDossier(dossier.copy()));
+        });
         send(session, PlayerTrackingUpdate.snapshot(dossiers));
     }
 
-    private PlayerDossier presence(PlayerDossier dossier) {
+    private PlayerDossier presence(UUID playerId, String name, boolean online, long firstSeenAt, long lastSeenAt) {
         PlayerDossier value = new PlayerDossier();
-        value.setPlayerId(dossier.getPlayerId());
-        value.setPlayerName(dossier.getPlayerName());
-        value.setOnline(dossier.isOnline());
-        value.setFirstSeenAt(dossier.getFirstSeenAt());
-        value.setLastSeenAt(dossier.getLastSeenAt());
+        value.setPlayerId(playerId.toString());
+        value.setPlayerName(name);
+        value.setOnline(online);
+        value.setFirstSeenAt(firstSeenAt);
+        value.setLastSeenAt(lastSeenAt);
         return value;
     }
 
     private void sendRoster(Session session) {
+        if (activeLive(session) == null) send(session, rosterUpdate());
+        else putLive(session, ROSTER_KEY, ROSTER_REQUEST);
+    }
+
+    private PlayerTrackingUpdate rosterUpdate() {
         PlayerTrackingUpdate update = PlayerTrackingUpdate.snapshot(List.copyOf(roster.values()));
         update.setType("roster");
-        sendReplaceable(session, null, "roster", update, System.currentTimeMillis(), null);
+        return update;
+    }
+
+    private LiveSample rosterSample() {
+        if (encodedRoster == null) {
+            long sampledAt = System.currentTimeMillis();
+            JsonObject payload = gson.toJsonTree(rosterUpdate()).getAsJsonObject();
+            payload.addProperty("sampledAt", sampledAt);
+            encodedRoster = new LiveSample(++liveSampleVersion, sampledAt, gson.toJson(payload).getBytes(StandardCharsets.UTF_8), null, null, 0);
+        }
+        return encodedRoster;
     }
 
     private PlayerDossier location(Player player) {
@@ -904,7 +928,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                 live.oneShots.put(uuid, 0L);
             }
             if (watched ? live.dossiers.add(uuid) : !oneShot) {
-                PlayerDossier dossier = trackingService.getDossier(uuid);
+                PlayerDossier dossier = readDossier(uuid);
                 if (dossier != null) {
                     dossier.getFacets().remove("playerData");
                     dossier.getFacets().remove("worldLocation");
@@ -918,8 +942,16 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             }
             return;
         }
-        PlayerDossier dossier = trackingService.getDossier(uuid);
+        PlayerDossier dossier = readDossier(uuid);
         if (dossier != null) send(session, PlayerTrackingUpdate.delta("dossier", enrichDossier(dossier)));
+    }
+
+    private PlayerDossier readDossier(UUID playerId) {
+        PlayerDossier dossier = trackingService.getDossier(playerId);
+        PlayerDossier current = roster.get(playerId);
+        if (dossier == null) return current == null ? null : current.copy();
+        applyRosterPresence(dossier, current);
+        return dossier;
     }
 
     private void sendCapabilities(Session session) {
@@ -1298,17 +1330,16 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             return dossier;
         }
         Player player = Bukkit.getPlayer(uuid);
-        if (player == null || !player.isOnline()) {
+        if (player == null || !dossier.isOnline() || !player.isOnline()) {
             return dossier;
         }
-        PlayerDossier copy = dossier.copy();
         PlayerFacetState facet = new PlayerFacetState();
         facet.setFacetId("playerData");
         facet.setModuleId(getModuleId());
         facet.setUpdatedAt(System.currentTimeMillis());
         facet.setData(livePlayerData(player));
-        copy.getFacets().put("playerData", facet);
-        return copy;
+        dossier.getFacets().put("playerData", facet);
+        return dossier;
     }
 
     private Map<String, Object> livePlayerData(Player player) {
@@ -1577,33 +1608,57 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         private long observedAt;
     }
 
-    private void broadcast(PlayerTrackingUpdate update) {
-        broadcast(update, true);
+    private void observePresence(Player player, boolean online) {
+        UUID id = player.getUniqueId();
+        PlayerDossier previous = roster.get(id);
+        String name = player.getName();
+        if (previous != null && previous.isOnline() == online && Objects.equals(previous.getPlayerName(), name)) return;
+        long now = System.currentTimeMillis();
+        long firstSeen = previous == null || previous.getFirstSeenAt() <= 0 ? now : previous.getFirstSeenAt();
+        publishPresence(id, presence(id, name, online, firstSeen, now), online ? "playerOnline" : "playerOffline");
     }
 
-    private void broadcast(PlayerTrackingUpdate update, boolean includeHistory) {
-        UUID playerId = update != null ? parsePlayerId(update.getPlayerId()) : null;
-        PlayerDossier dossier = update == null ? null : update.getDossier();
-        if (includeHistory && playerId != null && dossier != null) broadcastHistory(playerId, dossier, update.getReason());
-        if (playerId != null && dossier != null) {
-            PlayerDossier value = presence(dossier);
-            PlayerDossier previous = roster.put(playerId, value);
-            if (previous == null || previous.isOnline() != value.isOnline() || !Objects.equals(previous.getPlayerName(), value.getPlayerName())) {
-                PlayerTrackingUpdate change = PlayerTrackingUpdate.delta(update.getReason(), value);
-                change.setType("presence");
-                for (Map.Entry<Session, LiveStream> entry : liveStreams.entrySet()) {
-                    if (entry.getValue().active && entry.getValue().pending.containsKey(new LiveKey(null, "roster"))) sendRoster(entry.getKey());
-                }
-                for (Session session : streamSessions) send(session, change);
-            }
+    private void publishPresence(UUID id, PlayerDossier value, String reason) {
+        roster.put(id, value);
+        encodedRoster = null;
+        if (streamSessions.isEmpty()) return;
+        PlayerTrackingUpdate change = PlayerTrackingUpdate.delta(reason, value);
+        change.setType("presence");
+        for (Session session : streamSessions) send(session, change);
+    }
+
+    private static void applyRosterPresence(PlayerDossier dossier, PlayerDossier current) {
+        dossier.setOnline(current != null && current.isOnline());
+        if (current != null) dossier.setPlayerName(current.getPlayerName());
+    }
+
+    private void broadcast(PlayerTrackingUpdate update, boolean refreshDossier) {
+        if (update == null || update.getDossier() == null) return;
+        UUID playerId = parsePlayerId(update.getPlayerId());
+        if (playerId == null) return;
+        PlayerDossier dossier = update.getDossier();
+        broadcastHistory(playerId, dossier, update.getReason());
+        PlayerDossier current = roster.get(playerId);
+        if (current == null) {
+            current = presence(playerId, dossier.getPlayerName(), false, dossier.getFirstSeenAt(), dossier.getLastSeenAt());
+            publishPresence(playerId, current, update.getReason());
         }
+        PlayerTrackingUpdate published = null;
         for (Session session : subscribedSessions) {
             Set<UUID> watched = watchedPlayers.get(session);
             LiveStream live = activeLive(session);
-            boolean oneShotOffline = live != null && dossier != null && !dossier.isOnline() && live.oneShots.containsKey(playerId);
-            if (!legacyBroadSessions.contains(session) && !oneShotOffline && (playerId == null || watched == null || !watched.contains(playerId))) continue;
-            if (live == null || dossier == null) {
-                send(session, update);
+            boolean oneShotOffline = live != null && !current.isOnline() && live.oneShots.containsKey(playerId);
+            if (!legacyBroadSessions.contains(session) && !oneShotOffline && (watched == null || !watched.contains(playerId))) continue;
+            if (published == null) {
+                if (refreshDossier) dossier = readDossier(playerId);
+                else if (dossier.isOnline() != current.isOnline() || !Objects.equals(dossier.getPlayerName(), current.getPlayerName())) {
+                    dossier = dossier.copy();
+                    applyRosterPresence(dossier, current);
+                }
+                published = PlayerTrackingUpdate.delta(update.getReason(), dossier);
+            }
+            if (live == null) {
+                send(session, published);
             } else {
                 discardLiveState(session, playerId);
                 PlayerDossier history = dossier.copy();
@@ -2661,6 +2716,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         LiveStream live = activeLive(session);
         if (live == null || !session.getConnection().isOpen()) return;
         while (live.outstanding.size() < 2 && !live.pending.isEmpty()) {
+            LiveSample roster = live.pending.get(ROSTER_KEY);
+            if (roster != null && roster != encodedRoster) {
+                putLive(session, ROSTER_KEY, rosterSample());
+                if (!live.active) return;
+            }
             if (live.sequence == Long.MAX_VALUE) {
                 closeLive(session, 1011, "Player Stream Sequence Exhausted");
                 return;

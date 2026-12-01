@@ -35,6 +35,9 @@ public final class CanonicalJson {
     private static final byte[] HASH_NAMESPACE_BYTES = HASH_NAMESPACE.getBytes(StandardCharsets.US_ASCII);
     private static final Pattern HASH_SEMANTIC_DOMAIN = Pattern.compile("[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*");
     private static final int MAX_HASH_SEMANTIC_DOMAIN_CODE_POINTS = 64;
+    private static final JsonValue.JsonBoolean BOOLEAN_TRUE = new JsonValue.JsonBoolean(true);
+    private static final JsonValue.JsonBoolean BOOLEAN_FALSE = new JsonValue.JsonBoolean(false);
+    private static final JsonValue.JsonNull NULL_VALUE = new JsonValue.JsonNull();
 
     private CanonicalJson() {
     }
@@ -254,6 +257,22 @@ public final class CanonicalJson {
         return new Parser(input, limits, false, true).parse();
     }
 
+    public static ParsedTree parseTreeChecked(byte[] input, CanonicalLimits limits) {
+        return new Parser(input, limits, false, false).parse();
+    }
+
+    public static ParsedTree parseTreeChecked(String input, CanonicalLimits limits) {
+        return new Parser(input, limits, false, false).parse();
+    }
+
+    public static ParsedTree parseOpaqueTreeChecked(byte[] input, CanonicalLimits limits) {
+        return new Parser(input, limits, true, false).parse();
+    }
+
+    public static ParsedTree parseOpaqueTreeChecked(String input, CanonicalLimits limits) {
+        return new Parser(input, limits, true, false).parse();
+    }
+
     private static ParsedTree parseTreeResult(byte[] input, CanonicalLimits limits, boolean enforceOpaque) {
         return new Parser(input, limits, enforceOpaque, true).parse();
     }
@@ -319,10 +338,31 @@ public final class CanonicalJson {
         return (int) bytes;
     }
 
+    private static boolean isAscii(byte[] input) {
+        for (byte value : input) {
+            if (value < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isAscii(String value) {
+        for (int index = 0; index < value.length(); index++) {
+            if (value.charAt(index) > 0x7f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static String decodeUtf8(byte[] input, CanonicalLimits limits) {
         Objects.requireNonNull(input, "Input is required");
         if (input.length > limits.inputBytes()) {
             throw new IllegalArgumentException("Input exceeds " + limits.inputBytes() + " bytes");
+        }
+        if (isAscii(input)) {
+            return new String(input, StandardCharsets.US_ASCII);
         }
         if (limits.rejectBom() && input.length >= 3 && (input[0] & 0xff) == 0xef && (input[1] & 0xff) == 0xbb && (input[2] & 0xff) == 0xbf) {
             throw new IllegalArgumentException("UTF-8 BOM is not allowed");
@@ -412,11 +452,11 @@ public final class CanonicalJson {
         private final String source;
         private final JsonValue value;
         private final boolean exactCanonical;
-        private final IdentityHashMap<JsonValue, SourceRange> ranges;
+        private final RangeTable ranges;
         private byte[] bytes;
 
         private ParsedTree(CanonicalLimits limits, String source, JsonValue value, boolean exactCanonical,
-                           IdentityHashMap<JsonValue, SourceRange> ranges, byte[] bytes) {
+                           RangeTable ranges, byte[] bytes) {
             this.limits = limits;
             this.source = source;
             this.value = value;
@@ -434,20 +474,22 @@ public final class CanonicalJson {
         }
 
         public void requireSubtree(JsonValue subtree) {
-            validatedRange(subtree);
+            validatedSlot(subtree);
         }
 
         public String canonicalText(JsonValue subtree) {
-            SourceRange range = validatedRange(subtree);
-            return source.substring(range.start(), range.end());
+            int slot = validatedSlot(subtree);
+            return source.substring(ranges.starts[slot], ranges.ends[slot]);
         }
 
         public byte[] canonicalBytes(JsonValue subtree) {
-            SourceRange range = validatedRange(subtree);
-            if (range.byteEnd() - range.byteStart() > limits.canonicalBytes()) {
+            int slot = validatedSlot(subtree);
+            int byteStart = ranges.byteStarts[slot];
+            int byteEnd = ranges.byteEnds[slot];
+            if (byteEnd - byteStart > limits.canonicalBytes()) {
                 throw new IllegalArgumentException("UTF-8 input exceeds " + limits.canonicalBytes() + " bytes");
             }
-            return Arrays.copyOfRange(sourceBytes(), range.byteStart(), range.byteEnd());
+            return Arrays.copyOfRange(sourceBytes(), byteStart, byteEnd);
         }
 
         private synchronized byte[] sourceBytes() {
@@ -457,16 +499,19 @@ public final class CanonicalJson {
             return bytes;
         }
 
-        private SourceRange validatedRange(JsonValue subtree) {
+        private int validatedSlot(JsonValue subtree) {
             Objects.requireNonNull(subtree, "JSON subtree is required");
             if (!exactCanonical) {
                 throw new IllegalStateException("Parsed input is not exact canonical JSON");
             }
-            SourceRange range = ranges.get(subtree);
-            if (range == null) {
+            if (ranges == null) {
+                throw new IllegalStateException("Parsed input did not retain subtree ranges");
+            }
+            int slot = ranges.find(subtree);
+            if (slot < 0) {
                 throw new IllegalArgumentException("JSON value does not belong to this parsed input");
             }
-            return range;
+            return slot;
         }
     }
 
@@ -576,6 +621,25 @@ public final class CanonicalJson {
             enterContainer();
             enterReference(map);
             try {
+                if (canStreamSortedMap(map)) {
+                    countToken();
+                    appendAscii("{");
+                    boolean first = true;
+                    for (Map.Entry<?, ?> entry : map.entrySet()) {
+                        String key = (String) entry.getKey();
+                        validateUnicode(key, limits.stringCodePoints(), "Object key");
+                        if (!first) {
+                            appendAscii(",");
+                        }
+                        first = false;
+                        writeString(key);
+                        appendAscii(":");
+                        writeValue(entry.getValue());
+                    }
+                    countToken();
+                    appendAscii("}");
+                    return;
+                }
                 List<KeyValue> entries = new ArrayList<>(map.size());
                 for (Map.Entry<?, ?> entry : map.entrySet()) {
                     if (!(entry.getKey() instanceof String key)) {
@@ -606,6 +670,20 @@ public final class CanonicalJson {
                 leaveReference(map);
                 leaveContainer();
             }
+        }
+
+        private boolean canStreamSortedMap(Map<?, ?> map) {
+            String previousKey = null;
+            for (Object rawKey : map.keySet()) {
+                if (!(rawKey instanceof String key)) {
+                    return false;
+                }
+                if (previousKey != null && compareCodePoints(previousKey, key) >= 0) {
+                    return false;
+                }
+                previousKey = key;
+            }
+            return true;
         }
 
         private void writeSet(Set<?> set) {
@@ -916,8 +994,9 @@ public final class CanonicalJson {
         private final String input;
         private final boolean enforceOpaque;
         private final StringSharing strings;
-        private final IdentityHashMap<JsonValue, SourceRange> ranges;
+        private final RangeTable ranges;
         private final byte[] bytes;
+        private final boolean asciiOnly;
         private int position;
         private int bytePosition;
         private int byteOffset;
@@ -930,30 +1009,35 @@ public final class CanonicalJson {
             if (bytes.length > limits.inputBytes()) {
                 throw new IllegalArgumentException("Input exceeds " + limits.inputBytes() + " bytes");
             }
+            boolean ascii = isAscii(bytes);
+            this.asciiOnly = ascii;
             this.bytes = trackRanges ? bytes.clone() : null;
-            this.input = decodeUtf8(trackRanges ? this.bytes : bytes, limits);
+            this.input = ascii
+                ? new String(this.bytes != null ? this.bytes : bytes, StandardCharsets.US_ASCII)
+                : decodeUtf8(trackRanges ? this.bytes : bytes, limits);
             this.enforceOpaque = enforceOpaque;
             int expected = expectedValues(input.length());
             this.strings = new StringSharing(expected);
-            this.ranges = trackRanges ? new IdentityHashMap<>(expected) : null;
+            this.ranges = trackRanges ? new RangeTable(expected) : null;
         }
 
         private Parser(String input, CanonicalLimits limits, boolean enforceOpaque, boolean trackRanges) {
             this.limits = Objects.requireNonNull(limits, "Limits are required");
             this.input = Objects.requireNonNull(input, "Input is required");
-            utf8Length(input, 0, input.length(), limits.inputBytes());
+            int utf8Bytes = utf8Length(input, 0, input.length(), limits.inputBytes());
             if (limits.rejectBom() && !input.isEmpty() && input.charAt(0) == '\ufeff') {
                 throw new IllegalArgumentException("UTF-8 BOM is not allowed");
             }
+            this.asciiOnly = utf8Bytes == input.length();
             this.enforceOpaque = enforceOpaque;
             this.bytes = null;
             int expected = expectedValues(input.length());
             this.strings = new StringSharing(expected);
-            this.ranges = trackRanges ? new IdentityHashMap<>(expected) : null;
+            this.ranges = trackRanges ? new RangeTable(expected) : null;
         }
 
         private static int expectedValues(int length) {
-            return Math.min(262_144, length / 8 + 1);
+            return Math.min(262_144, Math.max(8, length / 24 + 1));
         }
 
         private ParsedTree parse() {
@@ -982,20 +1066,26 @@ public final class CanonicalJson {
                 case '{' -> parseObject(parentDepth);
                 case '[' -> parseArray(parentDepth);
                 case '"' -> stringNode(parseStringToken());
-                case 't' -> parseLiteral("true", new JsonValue.JsonBoolean(true));
-                case 'f' -> parseLiteral("false", new JsonValue.JsonBoolean(false));
-                case 'n' -> parseLiteral("null", new JsonValue.JsonNull());
+                case 't' -> parseLiteral("true", ranges == null ? BOOLEAN_TRUE : new JsonValue.JsonBoolean(true));
+                case 'f' -> parseLiteral("false", ranges == null ? BOOLEAN_FALSE : new JsonValue.JsonBoolean(false));
+                case 'n' -> parseLiteral("null", ranges == null ? NULL_VALUE : new JsonValue.JsonNull());
                 default -> parseNumber();
             };
             if (exactCanonical && ranges != null) {
-                bytePosition = position;
-                byteOffset = byteStart + result.canonicalBytes();
-                ranges.put(result.value(), new SourceRange(start, position, byteStart, byteOffset));
+                int byteEnd = byteStart + result.canonicalBytes();
+                if (!asciiOnly) {
+                    bytePosition = position;
+                    byteOffset = byteEnd;
+                }
+                ranges.put(result.value(), start, position, byteStart, byteEnd);
             }
             return result;
         }
 
         private int sourceByteOffset() {
+            if (asciiOnly) {
+                return position;
+            }
             while (bytePosition < position) {
                 int codePoint = input.codePointAt(bytePosition);
                 byteOffset += codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
@@ -1359,13 +1449,130 @@ public final class CanonicalJson {
         }
     }
 
+    private static final class RangeTable {
+        private JsonValue[] keys;
+        private int[] starts;
+        private int[] ends;
+        private int[] byteStarts;
+        private int[] byteEnds;
+        private int size;
+        private int mask;
+        private int resizeThreshold;
+
+        private RangeTable(int expected) {
+            int capacity = tableCapacity(expected);
+            this.keys = new JsonValue[capacity];
+            this.starts = new int[capacity];
+            this.ends = new int[capacity];
+            this.byteStarts = new int[capacity];
+            this.byteEnds = new int[capacity];
+            this.mask = capacity - 1;
+            this.resizeThreshold = capacity >>> 1;
+        }
+
+        private static int tableCapacity(int expected) {
+            int target = Math.max(16, Math.min(524_288, expected) * 2);
+            int capacity = 16;
+            while (capacity < target && capacity < (1 << 20)) {
+                capacity <<= 1;
+            }
+            return capacity;
+        }
+
+        private static int slot(JsonValue key, int mask) {
+            int hash = System.identityHashCode(key);
+            return (hash ^ (hash >>> 16)) & mask;
+        }
+
+        private void put(JsonValue key, int start, int end, int byteStart, int byteEnd) {
+            if (size >= resizeThreshold) {
+                rehash();
+            }
+            int slot = slot(key, mask);
+            while (true) {
+                JsonValue existing = keys[slot];
+                if (existing == null) {
+                    keys[slot] = key;
+                    starts[slot] = start;
+                    ends[slot] = end;
+                    byteStarts[slot] = byteStart;
+                    byteEnds[slot] = byteEnd;
+                    size++;
+                    return;
+                }
+                if (existing == key) {
+                    starts[slot] = start;
+                    ends[slot] = end;
+                    byteStarts[slot] = byteStart;
+                    byteEnds[slot] = byteEnd;
+                    return;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        private int find(JsonValue key) {
+            int slot = slot(key, mask);
+            while (true) {
+                JsonValue existing = keys[slot];
+                if (existing == key) {
+                    return slot;
+                }
+                if (existing == null) {
+                    return -1;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        private void clear() {
+            if (size == 0) {
+                return;
+            }
+            Arrays.fill(keys, null);
+            size = 0;
+        }
+
+        private void rehash() {
+            int nextCapacity = keys.length << 1;
+            if (nextCapacity <= 0) {
+                throw new IllegalStateException("Range table capacity exceeded");
+            }
+            int nextMask = nextCapacity - 1;
+            JsonValue[] nextKeys = new JsonValue[nextCapacity];
+            int[] nextStarts = new int[nextCapacity];
+            int[] nextEnds = new int[nextCapacity];
+            int[] nextByteStarts = new int[nextCapacity];
+            int[] nextByteEnds = new int[nextCapacity];
+            for (int index = 0; index < keys.length; index++) {
+                JsonValue key = keys[index];
+                if (key == null) {
+                    continue;
+                }
+                int slot = slot(key, nextMask);
+                while (nextKeys[slot] != null) {
+                    slot = (slot + 1) & nextMask;
+                }
+                nextKeys[slot] = key;
+                nextStarts[slot] = starts[index];
+                nextEnds[slot] = ends[index];
+                nextByteStarts[slot] = byteStarts[index];
+                nextByteEnds[slot] = byteEnds[index];
+            }
+            this.keys = nextKeys;
+            this.starts = nextStarts;
+            this.ends = nextEnds;
+            this.byteStarts = nextByteStarts;
+            this.byteEnds = nextByteEnds;
+            this.mask = nextMask;
+            this.resizeThreshold = nextCapacity >>> 1;
+        }
+    }
+
     private record ParsedNode(JsonValue value, int canonicalBytes) {
     }
 
     private record ParsedString(String value, int canonicalBytes) {
-    }
-
-    private record SourceRange(int start, int end, int byteStart, int byteEnd) {
     }
 
     private record KeyValue(String key, Object value) {

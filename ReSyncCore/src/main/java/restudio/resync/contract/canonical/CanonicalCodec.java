@@ -51,7 +51,9 @@ public interface CanonicalCodec<T> {
     }
 
     static JsonValue decode(byte[] input, CanonicalLimits limits) {
-        return decodeValidated(input, limits).value();
+        Objects.requireNonNull(input, "Input is required");
+        Objects.requireNonNull(limits, "Limits are required");
+        return validatedValue(CanonicalJson.parseTreeChecked(input, limits), "Input is not canonical JSON");
     }
 
     static ValidatedJson decodeValidated(byte[] input, CanonicalLimits limits) {
@@ -79,7 +81,9 @@ public interface CanonicalCodec<T> {
     }
 
     static JsonValue decode(String input, CanonicalLimits limits) {
-        return decodeValidated(input, limits).value();
+        Objects.requireNonNull(input, "Input is required");
+        Objects.requireNonNull(limits, "Limits are required");
+        return validatedValue(CanonicalJson.parseTreeChecked(input, limits), "Input is not canonical JSON");
     }
 
     static ValidatedJson decodeValidated(String input, CanonicalLimits limits) {
@@ -103,7 +107,9 @@ public interface CanonicalCodec<T> {
     }
 
     static JsonValue decodeOpaque(byte[] input, CanonicalLimits limits) {
-        return decodeOpaqueValidated(input, limits).value();
+        Objects.requireNonNull(input, "Input is required");
+        Objects.requireNonNull(limits, "Limits are required");
+        return validatedValue(CanonicalJson.parseOpaqueTreeChecked(input, limits), "Opaque input is not canonical JSON");
     }
 
     static ValidatedJson decodeOpaqueValidated(byte[] input, CanonicalLimits limits) {
@@ -119,7 +125,7 @@ public interface CanonicalCodec<T> {
     static JsonValue decodeOpaquePermissive(byte[] input, CanonicalLimits limits) {
         Objects.requireNonNull(input, "Input is required");
         Objects.requireNonNull(limits, "Limits are required");
-        return CanonicalJson.parseOpaqueTreeResult(input, limits).value();
+        return CanonicalJson.parseOpaqueTreeChecked(input, limits).value();
     }
 
     static JsonValue decodeOpaque(String input) {
@@ -127,7 +133,9 @@ public interface CanonicalCodec<T> {
     }
 
     static JsonValue decodeOpaque(String input, CanonicalLimits limits) {
-        return decodeOpaqueValidated(input, limits).value();
+        Objects.requireNonNull(input, "Input is required");
+        Objects.requireNonNull(limits, "Limits are required");
+        return validatedValue(CanonicalJson.parseOpaqueTreeChecked(input, limits), "Opaque input is not canonical JSON");
     }
 
     static ValidatedJson decodeOpaqueValidated(String input, CanonicalLimits limits) {
@@ -143,7 +151,7 @@ public interface CanonicalCodec<T> {
     static JsonValue decodeOpaquePermissive(String input, CanonicalLimits limits) {
         Objects.requireNonNull(input, "Input is required");
         Objects.requireNonNull(limits, "Limits are required");
-        return CanonicalJson.parseOpaqueTreeResult(input, limits).value();
+        return CanonicalJson.parseOpaqueTreeChecked(input, limits).value();
     }
 
     static byte[] encode(JsonValue value) {
@@ -160,7 +168,7 @@ public interface CanonicalCodec<T> {
 
     static byte[] canonicalBytes(byte[] input, CanonicalLimits limits) {
         Objects.requireNonNull(input, "Input is required");
-        decodeValidated(input, limits);
+        decode(input, limits);
         return input.clone();
     }
 
@@ -186,6 +194,13 @@ public interface CanonicalCodec<T> {
                 return Objects.requireNonNull(decoder.apply(Objects.requireNonNull(value, "JSON value is required")), "Decoded value is required");
             }
         };
+    }
+
+    private static JsonValue validatedValue(CanonicalJson.ParsedTree parsed, String message) {
+        if (!parsed.exactCanonical()) {
+            throw new IllegalArgumentException(message);
+        }
+        return parsed.value();
     }
 
     private static ValidatedJson validated(CanonicalJson.ParsedTree parsed, String message) {

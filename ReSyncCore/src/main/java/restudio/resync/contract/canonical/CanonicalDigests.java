@@ -1,5 +1,7 @@
 package restudio.resync.contract.canonical;
 
+import java.util.Arrays;
+
 public final class CanonicalDigests {
     private static final int[] SHA256_K = {
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -105,38 +107,52 @@ public final class CanonicalDigests {
     }
 
     private static byte[] sha256Parts(byte[] value) {
-        int[] state = {
+        Sha256Accumulator digest = new Sha256Accumulator();
+        digest.update(value);
+        return digest.finish();
+    }
+
+    public static final class Sha256Accumulator {
+        private final int[] state = {
             0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
         };
-        int[] words = new int[64];
-        byte[] block = new byte[64];
-        int offset = 0;
-        for (int index = 0; index < value.length; index++) {
-            block[offset++] = value[index];
-            if (offset == 64) {
+        private final int[] words = new int[64];
+        private final byte[] block = new byte[64];
+        private int offset;
+        private long length;
+        private boolean finished;
+
+        public void update(byte[] value) {
+            if (finished) throw new IllegalStateException("SHA-256 Accumulator Is Closed");
+            length = Math.addExact(length, value.length);
+            for (int index = 0; index < value.length;) {
+                int count = Math.min(block.length - offset, value.length - index);
+                System.arraycopy(value, index, block, offset, count);
+                index += count;
+                offset += count;
+                if (offset == block.length) {
+                    sha256Block(state, words, block);
+                    offset = 0;
+                }
+            }
+        }
+
+        public byte[] finish() {
+            if (finished) throw new IllegalStateException("SHA-256 Accumulator Is Closed");
+            finished = true;
+            block[offset++] = (byte) 0x80;
+            if (offset > 56) {
+                Arrays.fill(block, offset, block.length, (byte) 0);
                 sha256Block(state, words, block);
                 offset = 0;
             }
-        }
-        long bitLength = (long) value.length * 8;
-        block[offset++] = (byte) 0x80;
-        if (offset > 56) {
-            while (offset < 64) {
-                block[offset++] = 0;
-            }
+            Arrays.fill(block, offset, 56, (byte) 0);
+            putLong(block, 56, length * 8);
             sha256Block(state, words, block);
-            offset = 0;
+            byte[] digest = new byte[32];
+            for (int index = 0; index < state.length; index++) putInt(digest, index * 4, state[index]);
+            return digest;
         }
-        while (offset < 56) {
-            block[offset++] = 0;
-        }
-        putLong(block, 56, bitLength);
-        sha256Block(state, words, block);
-        byte[] digest = new byte[32];
-        for (int index = 0; index < 8; index++) {
-            putInt(digest, index * 4, state[index]);
-        }
-        return digest;
     }
 
     private static void sha256Block(int[] state, int[] words, byte[] block) {

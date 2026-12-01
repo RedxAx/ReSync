@@ -8,6 +8,7 @@ import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import restudio.flow.data.GuiDefinition;
 import restudio.resync.core.ConnectionInfo;
 import restudio.resync.core.ConnectionState;
 import restudio.resync.core.Session;
@@ -37,6 +38,7 @@ import restudio.resync.flow.protocol.ResourceCreateRequest;
 import restudio.resync.flow.protocol.ResourceDeleteRequest;
 import restudio.resync.flow.protocol.ResourceDocument;
 import restudio.resync.flow.protocol.ResourceOperation;
+import restudio.resync.flow.protocol.ResourceRenameRequest;
 import restudio.resync.flow.protocol.ResourceSaveRequest;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import restudio.resync.migration.AtomicFiles;
@@ -121,6 +123,92 @@ class SqliteProtocolProjectMetadataMutationTest {
                 assertArrayEquals(metadataBefore, Files.readAllBytes(metadataFile));
             }
             assertEquals(0L, mutationReceiptCount(directory.resolve("resource.json")));
+        }
+    }
+
+    @Test
+    void typedRenamesPreserveResourcesAndReplayAfterNewerPresentationChanges(@TempDir Path directory) throws Exception {
+        try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(directory.resolve("assets"), new Gson())) {
+            FlowStorage storage = storage(directory, coordinator);
+            FlowResourceRegistry registry = registry(storage);
+            CoreGraphResourceAuthority core = new FlowStorageCoreGraphResourceAuthority(storage, SERVER);
+            registry.bindCoreGraphAuthority(core);
+            List<CoreResourceMutationTransition> transitions = new ArrayList<>();
+            registry.addCoreMutationListener(transitions::add);
+            ServerResourceLocator gui = new ServerResourceLocator(SERVER,
+                ContractRef.of(OwnerId.of("restudio.resync"), ResourceTypeId.of("gui")), "menu");
+            ServerResourceLocator flow = new ServerResourceLocator(SERVER,
+                ContractRef.of(OwnerId.of("restudio.resync"), ResourceTypeId.of("flow")), "graph");
+            storage.saveGui(new GuiDefinition(gui.id(), "Original Title", 3), UUID.randomUUID(), 0);
+            UUID guiRenameId = UUID.randomUUID();
+            var renameGui = envelope(gui, new ResourceRenameRequest(gui, 1, "New / Display", guiRenameId));
+            var renameFlow = envelope(flow, new ResourceRenameRequest(flow, 1, "Renamed Graph", UUID.randomUUID()));
+            FlowResourceMutationStamp[] published = new FlowResourceMutationStamp[1];
+            registry.setCommitListener(new FlowResourceCommitListener() {
+                @Override
+                public void saved(String type, String id, String payload) {
+                }
+
+                @Override
+                public void deleted(String type, String id) {
+                }
+
+                @Override
+                public void savedRevision(String type, String id, String payload, FlowResourceMutationStamp stamp,
+                                          String actorId, long authorityEpoch) {
+                    if (ReSyncResourceCatalog.PROJECT_METADATA.equals(type)) published[0] = stamp;
+                }
+            });
+
+            try (FileProtocolResourceMutationAuthority authority = authority(registry, directory, core)) {
+                var created = mutate(authority, createCore(flow, UUID.randomUUID(), new CoreGraphStorageBoundary(),
+                    core.activeCatalogBinding().orElseThrow()));
+                assertTrue(created.handled(), created::message);
+                JsonObject before = JsonParser.parseString(storage.getProjectMetadata(SERVER.canonicalText())).getAsJsonObject();
+                JsonArray entries = before.getAsJsonArray("resources");
+                JsonObject guiRow = entries.asList().stream().map(JsonElement::getAsJsonObject)
+                    .filter(row -> gui.id().equals(row.get("id").getAsString())).findFirst().orElseThrow();
+                guiRow.addProperty("sortOrder", 17);
+                guiRow.addProperty("extensionField", "kept");
+                entries.asList().removeIf(row -> flow.id().equals(row.getAsJsonObject().get("id").getAsString()));
+                var presentation = mutate(authority, save(canonicalResource(), before.toString(), UUID.randomUUID(),
+                    authority.load(canonicalResource()).revision()));
+                assertTrue(presentation.handled(), presentation::message);
+
+                var guiBefore = authority.load(gui);
+                var renamedGui = mutate(authority, renameGui);
+                assertTrue(renamedGui.handled(), renamedGui::message);
+                assertEquals(guiBefore.payload(), document(renamedGui).payload());
+                assertEquals(2L, document(renamedGui).revision());
+                assertEquals(guiRenameId, published[0].mutationId());
+
+                var renamedFlow = mutate(authority, renameFlow);
+                assertTrue(renamedFlow.handled(), renamedFlow::message);
+                assertEquals(flow, document(renamedFlow).resource());
+                assertEquals(2L, core.load(flow).orElseThrow().graphDocument().revision());
+                assertEquals(document(renamedFlow).mutationId(), transitions.getLast().mutationId());
+                assertEquals("Renamed Graph", storage.resourceNames().label("flow", flow.id()));
+
+                JsonObject after = JsonParser.parseString(storage.getProjectMetadata(SERVER.canonicalText())).getAsJsonObject();
+                JsonObject updatedGui = after.getAsJsonArray("resources").asList().stream().map(JsonElement::getAsJsonObject)
+                    .filter(row -> gui.id().equals(row.get("id").getAsString())).findFirst().orElseThrow();
+                guiRow.addProperty("displayName", "New / Display");
+                assertEquals(guiRow, updatedGui);
+                assertEquals(ProtocolEnvelope.Kind.CONFLICT, mutate(authority,
+                    envelope(gui, new ResourceRenameRequest(gui, 1, "Stale", UUID.randomUUID()))).response().kind());
+                assertEquals(ProtocolRejectionCode.RESOURCE_IDEMPOTENCY_CONFLICT, mutate(authority,
+                    envelope(gui, new ResourceRenameRequest(gui, 1, "Changed Intent", guiRenameId))).rejectionCode());
+                var second = mutate(authority, envelope(gui, new ResourceRenameRequest(gui, 2, "Latest", UUID.randomUUID())));
+                assertTrue(second.handled(), second::message);
+            }
+            try (FileProtocolResourceMutationAuthority authority = authority(registry, directory, core)) {
+                var replay = mutate(authority, renameGui);
+                assertTrue(replay.handled(), replay::message);
+                assertEquals(guiRenameId, document(replay).mutationId());
+                assertEquals(2L, document(replay).revision());
+                assertEquals(3L, authority.load(gui).revision());
+                assertEquals("Latest", storage.resourceNames().label("gui", gui.id()));
+            }
         }
     }
 
@@ -1300,16 +1388,19 @@ class SqliteProtocolProjectMetadataMutationTest {
 
     private static ProtocolEnvelope<Map<String, Object>> envelope(ServerResourceLocator resource,
                                                                    ResourceOperation operation) {
-        var contractVersion = operation instanceof ResourceActivateRequest
+        var contractVersion = operation instanceof ResourceActivateRequest || operation instanceof ResourceRenameRequest
             ? ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION
             : ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_MINIMUM_VERSION;
         Set<ContractRef<CapabilityId>> capabilities = operation instanceof ResourceActivateRequest
             ? Set.of(ContractRef.of(new OwnerId("restudio.resync"), new CapabilityId("resources")),
                 ReSyncProtocolContract.RESOURCE_ACTIVATION_CAPABILITY)
+            : operation instanceof ResourceRenameRequest
+            ? Set.of(ContractRef.of(new OwnerId("restudio.resync"), new CapabilityId("resources")), ResourceRenameRequest.CAPABILITY)
             : Set.of(ContractRef.of(new OwnerId("restudio.resync"), new CapabilityId("resources")));
         long revision = operation instanceof ResourceSaveRequest<?> save ? save.expectedRevision()
             : operation instanceof ResourceDeleteRequest delete ? delete.expectedRevision()
-            : operation instanceof ResourceActivateRequest activate ? activate.expectedRevision() : 0L;
+            : operation instanceof ResourceActivateRequest activate ? activate.expectedRevision()
+            : operation instanceof ResourceRenameRequest rename ? rename.expectedRevision() : 0L;
         ContentHash payloadHash = operation instanceof ResourceCreateRequest<?> create ? create.payloadHash()
             : operation instanceof ResourceSaveRequest<?> save ? save.payloadHash() : null;
         return new ProtocolEnvelope<>(ProtocolEnvelope.Kind.REQUEST, contractVersion,
@@ -1328,6 +1419,7 @@ class SqliteProtocolProjectMetadataMutationTest {
             case ResourceSaveRequest<?> save -> save.mutationId();
             case ResourceDeleteRequest delete -> delete.mutationId();
             case ResourceActivateRequest activate -> activate.mutationId();
+            case ResourceRenameRequest rename -> rename.mutationId();
             default -> throw new IllegalArgumentException("Unsupported test operation");
         };
     }

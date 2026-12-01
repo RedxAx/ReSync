@@ -81,6 +81,7 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
     private static final Set<String> SUPPORTED_CAPABILITIES = Set.of(
         "resources", "resource_revisions", "resource_events", "opaque_resources", "authorization", "asset_integrity",
         "transaction_recovery", "deltas", "diagnostics", "resource_activation", "resource_create_presentation", "resource_copy_identity",
+        ResourceRenameRequest.CAPABILITY.id().value(),
         "option_queries", "resource_authoring", "resource_schemas", "resource_usages", "qa"
     );
     private static final ContractRef<CapabilityId> AUTHORING_CAPABILITY = ContractRef.of(PROTOCOL_OWNER,
@@ -1190,6 +1191,9 @@ public final class FlowResourceProtocolEnvelopeHandler implements ProtocolEnvelo
         }
         if (request.operation() instanceof ResourceCreateRequest<?> create && create.presentation() != null) {
             return ProtocolEnvelope.supportsResourceCreatePresentation(envelope.contractVersion(), envelope.capabilities());
+        }
+        if (request.operation() instanceof ResourceRenameRequest && !envelope.capabilities().contains(ResourceRenameRequest.CAPABILITY)) {
+            return false;
         }
         return ReSyncProtocolContract.supportsGenericResourceContract(envelope.contractVersion());
     }

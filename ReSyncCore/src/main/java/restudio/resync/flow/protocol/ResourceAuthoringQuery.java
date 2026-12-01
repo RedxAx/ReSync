@@ -189,7 +189,7 @@ public record ResourceAuthoringQuery(Kind kind, ServerResourceLocator resource, 
             Objects.requireNonNull(contractVersion);
             Objects.requireNonNull(fingerprint);
             if (!Set.of(ResourceOperationKind.CREATE, ResourceOperationKind.SAVE, ResourceOperationKind.DELETE,
-                ResourceOperationKind.DUPLICATE, ResourceOperationKind.ACTIVATE).contains(operation)
+                ResourceOperationKind.DUPLICATE, ResourceOperationKind.ACTIVATE, ResourceOperationKind.RENAME).contains(operation)
                 || (operation == ResourceOperationKind.DUPLICATE) != (source != null)
                 || (operation == ResourceOperationKind.ACTIVATE) != (activationState != null)) {
                 throw new IllegalArgumentException("Original mutation operation is invalid");

@@ -56,6 +56,8 @@ import restudio.resync.flow.protocol.ResourceLoadRequest;
 import restudio.resync.flow.protocol.ResourceOperation;
 import restudio.resync.flow.protocol.ResourceOperationKind;
 import restudio.resync.flow.protocol.ResourcePresentationIntent;
+import restudio.resync.flow.protocol.ResourceRenameRequest;
+import restudio.resync.flow.ResourceRevisionConflictException;
 import restudio.resync.flow.protocol.ResourceSaveRequest;
 import restudio.resync.flow.protocol.ResourceUsagePage;
 import restudio.resync.flow.resource.ResourcePayloadCodec;
@@ -147,7 +149,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     private static final ContractRef<ResourceTypeId> DOCUMENT_TYPE = ContractRef.of(PROTOCOL_OWNER, new ResourceTypeId("resource.document"));
     private static final Set<String> SUPPORTED_CAPABILITIES = Set.of(
         "resources", "resource_revisions", "resource_events", "opaque_resources", "authorization", "asset_integrity",
-        "transaction_recovery", "deltas", "diagnostics", "resource_activation", "resource_create_presentation", "resource_copy_identity"
+        "transaction_recovery", "deltas", "diagnostics", "resource_activation", "resource_create_presentation", "resource_copy_identity", ResourceRenameRequest.CAPABILITY.id().value()
     );
     private final FlowResourceRegistry registry;
     private final ServerId serverId;
@@ -500,6 +502,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 TemporaryLifecycleDiagnostics.event("transition_recovery_check", recoveryStarted,
                     TemporaryLifecycleDiagnostics.with(diagnosticIdentity, "blockedCount", blockedTransitions.size()));
                 if (blockedTransitions.contains(command.responseResource()) || !deliverAggregatePublications(command.responseResource())
+                    || command.aggregate() && !deliverAggregatePublications(projectMetadataResource())
                     || !deliverGenericPublications(command.responseResource())) {
                     return unavailable(ProtocolRejectionCode.RESOURCE_MUTATION_PENDING,
                         "An earlier Core resource transition is awaiting delivery");
@@ -540,6 +543,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 TemporaryLifecycleDiagnostics.event("mutation_conflict", 0L,
                     TemporaryLifecycleDiagnostics.with(diagnosticIdentity, "conflict", "idempotency",
                         "authoritativeRevision", previous.resultRevision()));
+                if (command.renameName() != null) {
+                    return unavailable(ProtocolRejectionCode.RESOURCE_IDEMPOTENCY_CONFLICT,
+                        "Original mutation request differs from its closed identity");
+                }
                 return conflict(envelope, command.kind(), command.responseResource(), document(state(command.responseResource())));
             }
             if (previous != null && previous.status() != Status.PENDING && previous.fingerprint().equals(requestFingerprint)) {
@@ -548,11 +555,11 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                         "authoritativeRevision", previous.resultRevision()));
                 return storedResponse(envelope, command.kind(), previous);
             }
-            if (isCoreResource(command.responseResource()) && command.presentation() == null) {
+            if (isCoreResource(command.responseResource()) && !command.aggregate()) {
                 return mutateCore(envelope, command, clientId, previous, requestFingerprint);
             }
             FlowResourceAdapter<Object> adapter = adapter(command.resource());
-            if (command.presentation() == null && (adapter == null || !adapter.durable() || !supportsExactMutation(command))) {
+            if (!command.aggregate() && (adapter == null || !adapter.durable() || !supportsExactMutation(command))) {
                 return unavailable(ProtocolRejectionCode.RESOURCE_DURABILITY_UNAVAILABLE,
                     "Resource adapter does not expose an authoritative durable " + command.operationName() + " boundary");
             }
@@ -583,7 +590,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     return unavailable(ProtocolRejectionCode.RESOURCE_MUTATION_PENDING,
                         "An earlier mutation for this resource is awaiting durable recovery");
                 }
-                if (command.presentation() == null) {
+                if (!command.aggregate()) {
                     validatePayloadIdentity(command, adapter);
                 }
                 if (!isProjectMetadata(command.responseResource()) && adapter(projectMetadataResource()) != null) {
@@ -619,12 +626,12 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                             "responsePrepared", true, "resultRevision", terminal.resultRevision()));
                     return storedResponse(envelope, command.kind(), terminal);
                 }
-                MutationRow pending = command.presentation() == null
-                    ? insertPending(appliedCommand, clientId, requestFingerprint, preconditionHash, outcome)
-                    : insertAggregatePending(appliedCommand, clientId, requestFingerprint, preconditionHash, outcome);
-                if (appliedCommand.presentation() != null) {
+                MutationRow pending = appliedCommand.aggregate()
+                    ? insertAggregatePending(appliedCommand, clientId, requestFingerprint, preconditionHash, outcome)
+                    : insertPending(appliedCommand, clientId, requestFingerprint, preconditionHash, outcome);
+                if (appliedCommand.aggregate()) {
                     try {
-                        AggregateCreateState aggregate = applyAggregateCreate(appliedCommand, outcome, clientId, lease);
+                        AggregateCreateState aggregate = applyAggregate(appliedCommand, outcome, clientId, lease);
                         verifyPostApplyPrecondition(appliedCommand, pending);
                         MutationRow committed = commitAggregateApplied(pending, aggregate);
                         cacheProjectMetadataAfterCommit(aggregate.projectMetadata());
@@ -633,6 +640,9 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                                 "outcome", "committed", "durableCommitted", true, "receiptPersisted", true,
                                 "responsePrepared", true, "resultRevision", committed.resultRevision()));
                         return storedResponse(envelope, command.kind(), committed);
+                    } catch (ResourceRevisionConflictException conflict) {
+                        if (appliedCommand.renameName() == null) throw conflict;
+                        return settleRenameConflict(envelope, appliedCommand, pending);
                     } catch (AggregateResourceCreateStorage.PreCommitRejection rejection) {
                         MutationRow rejected = finishRejected(pending, rejection.errorCode(), rejection.getMessage());
                         TemporaryLifecycleDiagnostics.event("resource_mutation_terminal", 0L,
@@ -641,7 +651,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                                 "responsePrepared", true, "resultRevision", rejected.resultRevision()));
                         return storedResponse(envelope, command.kind(), rejected);
                     } catch (RuntimeException exception) {
-                        Log.error("Aggregate resource create " + pending.mutationId()
+                        Log.error("Aggregate resource mutation " + pending.mutationId()
                             + " requires durable recovery: " + safeMessage(exception), exception);
                         return unavailable(ProtocolRejectionCode.RESOURCE_MUTATION_PENDING,
                             "Resource mutation is awaiting durable recovery");
@@ -1019,6 +1029,9 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         ServerResourceLocator resource = operationResource(operation);
         if (isCoreResource(resource)) {
             return operation.kind() == ResourceOperationKind.CREATE || operation.kind() == ResourceOperationKind.SAVE
+        if (operation instanceof ResourceRenameRequest) {
+            return registry.supportsResourceRename(resource);
+        }
                 || operation.kind() == ResourceOperationKind.DELETE || operation.kind() == ResourceOperationKind.DUPLICATE
                 || operation.kind() == ResourceOperationKind.ACTIVATE;
         }
@@ -1641,7 +1654,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 State originalMetadata = new State(projectMetadataResource(), revision, row.mutationId(), hash,
                     false, canonicalInput(payload), ResourceActivationState.ACTIVE);
                 aggregateProofs.put(row.mutationId(), new AggregateReceipt(row.mutationId(), aggregate.presentation(),
-                    projectMetadataResource(), originalMetadata));
+                    projectMetadataResource(), originalMetadata, aggregate.renameName()));
             }
         }
         storage.begin();
@@ -2026,7 +2039,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 lease = registry.mutationAdmission().tryAcquire(keys, row.mutationId().toString(),
                     FlowResourceMutationAdmission.AdmissionKind.NEW).orElseThrow(
                         () -> new IllegalStateException("Pending resource mutation is already admitted"));
-                if (isCoreResource(command.responseResource()) && command.presentation() == null) {
+                if (isCoreResource(command.responseResource()) && !command.aggregate()) {
                     recoverCore(row, lease);
                 } else {
                     recover(row, lease);
@@ -2750,7 +2763,8 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     }
 
     private boolean validAggregateEvolutionSource(CoreState source, MutationRow row) {
-        return ("CREATE".equals(row.operation()) || "DUPLICATE".equals(row.operation())) && aggregateReceipt(row.mutationId()) != null
+        return ("CREATE".equals(row.operation()) || "DUPLICATE".equals(row.operation()) || "RENAME".equals(row.operation()))
+            && aggregateReceipt(row.mutationId()) != null
             && aggregatePublished(row.mutationId()) && validAggregateSource(source, row);
     }
 
@@ -2758,6 +2772,12 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         if (row != null && "DUPLICATE".equals(row.operation())) return validAggregateDuplicate(source, row);
         if (!compatibleCoreCatalogSourceReceipt(source, row)) {
             return false;
+        if (row != null && "RENAME".equals(row.operation())) {
+            AggregateReceipt receipt = aggregateReceipt(row.mutationId());
+            return compatibleCoreCatalogSourceReceipt(source, row) && receipt != null && receipt.metadata() != null
+                && receipt.renameName() != null && hasDisplayName(receipt.metadata(), source.resource(), receipt.renameName())
+                && row.fingerprint().equals(fingerprint(command(row), row.actorId()));
+        }
         }
         if (!"CREATE".equals(row.operation()) || row.expectedRevision() != 0L || row.resultRevision() < 1L
             || !row.mutationId().equals(source.mutationId()) || !row.requestedResource().equals(row.responseResource())
@@ -2807,23 +2827,22 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     }
 
     private void recoverCommittedAggregateCreates() throws StorageFailure {
-        if (recoveryBlocked || !coreAuthority.available()) {
+        if (recoveryBlocked) {
             return;
         }
         AuthorityState admitted = storage.read();
         List<MutationRow> unpublished = admitted.aggregateOutbox.values().stream()
             .filter(row -> !admitted.startupPending.containsKey(locator(row.responseResource())))
-            .filter(row -> row.resultCorePayloadKind() != null).toList();
+            .filter(row -> row.resultCorePayloadKind() == null ? "RENAME".equals(row.operation()) : coreAuthority.available()).toList();
         for (MutationRow row : unpublished) {
             try {
                 ServerResourceLocator resource = locator(row.responseResource());
-                if (!isCoreResource(resource) || row.resultPayload() == null) {
-                    throw new IllegalStateException("Unpublished aggregate Core receipt identity is invalid");
-                }
-                CoreState original = coreState(coreBoundary.decode(CanonicalJson.canonicalBytes(
-                    corePayload(row.resultPayload())), resource));
-                if (!validAggregateSource(original, row)) {
-                    throw new IllegalStateException("Unpublished aggregate Core receipt evidence is invalid");
+                if (isCoreResource(resource)) {
+                    if (!validAggregateSource(aggregateCoreState(row), row)) {
+                        throw new IllegalStateException("Unpublished aggregate Core receipt evidence is invalid");
+                    }
+                } else {
+                    verifiedGenericReceipt(row);
                 }
                 if (!publishAggregateCommitted(row)) {
                     throw new IllegalStateException("Committed aggregate Core publication remains pending");
@@ -3223,7 +3242,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     Optional<FlowResourceMutationLease> acquired = registry.mutationAdmission().tryAcquire(keys,
                         row.mutationId().toString(), FlowResourceMutationAdmission.AdmissionKind.NEW);
                     if (acquired.isPresent()) try (FlowResourceMutationLease lease = acquired.orElseThrow()) {
-                        if (isCoreResource(command.responseResource()) && command.presentation() == null) recoverCore(row, lease);
+                        if (isCoreResource(command.responseResource()) && !command.aggregate()) recoverCore(row, lease);
                         else recover(row, lease);
                     }
                 }
@@ -3245,7 +3264,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     private ProtocolEnvelopeDispatchResult reconcilePending(ProtocolEnvelope<Map<String, Object>> envelope, Command command,
                                                               MutationRow row, FlowResourceMutationLease lease) {
         try {
-            if (isCoreResource(command.responseResource())) {
+            if (isCoreResource(command.responseResource()) && !command.aggregate()) {
                 recoverCore(row, lease);
             } else {
                 recover(row, lease);
@@ -4120,11 +4139,11 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             return;
         }
         State precondition = validateStoredPrecondition(command, row);
-        if (command.presentation() != null) {
+        if (command.aggregate()) {
             Outcome outcome = recoveryOutcome(command, row, precondition);
             AggregateCreateState aggregate;
             try {
-                aggregate = applyAggregateCreate(command, outcome, row.actorId(), lease);
+                aggregate = applyAggregate(command, outcome, row.actorId(), lease);
             } catch (AggregateResourceCreateStorage.PreCommitRejection rejection) {
                 finishRejected(row, rejection.errorCode(), rejection.getMessage());
                 TemporaryLifecycleDiagnostics.event("pending_receipt_recovery", 0L,
@@ -4133,6 +4152,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 return;
             }
             verifyPostApplyPrecondition(command, row);
+            } catch (ResourceRevisionConflictException conflict) {
+                if (command.renameName() == null) throw conflict;
+                finishRenameConflict(command, row);
+                return;
             publishAggregateCommitted(commitAggregateApplied(row, aggregate));
             return;
         }
@@ -4346,6 +4369,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         }
         if (operation instanceof ResourceActivateRequest activate) {
             ServerResourceLocator resource = canonicalResource(activate.resource());
+        if (operation instanceof ResourceRenameRequest rename) {
+            return new Command("RENAME", rename.resource(), null, rename.resource(), rename.mutationId(), rename.expectedRevision(),
+                null, null, null, null, Map.of(), rename.newName());
+        }
             return new Command("ACTIVATE", resource, null, resource, activate.mutationId(), activate.expectedRevision(),
                 null, null, activate.targetState(), null);
         }
@@ -4407,7 +4434,8 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             locator(row.responseResource()), row.mutationId(), row.expectedRevision(),
             row.resultPayload() == null ? null : payload(gson.fromJson(row.resultPayload(), Map.class)),
             row.resultHash() == null || row.resultHash().isBlank() ? null : new ContentHash(row.resultHash()), row.targetActivationState(),
-            aggregate == null ? null : aggregate.presentation(), mutationCopies(row.mutationId()));
+            aggregate == null ? null : aggregate.presentation(), mutationCopies(row.mutationId()),
+            aggregate == null ? null : aggregate.renameName());
     }
 
     private Map<String, Object> payload(Object value) {
@@ -4475,6 +4503,13 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                         activationState(command.payload(), requested.activationState()));
             case "DELETE" -> requested == null || requested.deleted()
                 ? new Outcome(Status.NOT_FOUND, command.responseResource(), hash(requested), requested != null && requested.deleted(), payload(requested), requested,
+            case "RENAME" -> requested == null || requested.deleted()
+                ? new Outcome(Status.NOT_FOUND, command.responseResource(), hash(requested), requested != null && requested.deleted(),
+                    payload(requested), requested, requested == null ? null : requested.activationState())
+                : requested.revision() != command.expectedRevision()
+                    ? new Outcome(Status.REVISION_CONFLICT, command.responseResource(), hash(requested), false,
+                        renamePrimaryPayload(requested), requested, requested.activationState())
+                    : pendingRename(command, requested);
                     requested == null ? null : requested.activationState())
                 : requested.revision() != command.expectedRevision()
                     ? new Outcome(Status.REVISION_CONFLICT, command.responseResource(), hash(requested), requested.deleted(), payload(requested), requested,
@@ -4511,6 +4546,47 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
 
     private CanonicalPayload<Map<String, Object>> projectedActivation(State current, ResourceActivationState target) {
         if (current == null || current.deleted()) {
+    private Outcome pendingRename(Command command, State requested) {
+        long revision = resultRevision(requested.revision());
+        Map<String, Object> payload = renamePrimaryPayload(requested);
+        if (isCoreResource(requested.resource())) {
+            String encoded = AssetFileFormat.withResourceIdentity(CanonicalJson.canonicalize(payload),
+                requested.resource().resourceType().value(), revision, command.mutationId().toString());
+            CanonicalPayload<Map<String, Object>> canonical = canonical(encoded);
+            coreBoundary.decode(CanonicalJson.canonicalBytes(canonical.value()), requested.resource());
+            return pending(command, canonical.value(), false, revision, canonical.checksum(), requested.activationState());
+        }
+        return pending(command, payload, false, revision, hash(requested), requested.activationState());
+    }
+
+    private Map<String, Object> renamePrimaryPayload(State state) {
+        return isCoreResource(state.resource()) ? synchronizeCore(state.resource()).payload() : payload(state);
+    }
+
+    private ProtocolEnvelopeDispatchResult settleRenameConflict(ProtocolEnvelope<Map<String, Object>> envelope,
+                                                                 Command command, MutationRow pending) {
+        return storedResponse(envelope, command.kind(), finishRenameConflict(command, pending));
+    }
+
+    private MutationRow finishRenameConflict(Command command, MutationRow pending) {
+        ServerResourceLocator resource = command.responseResource();
+        State current;
+        Map<String, Object> payload;
+        if (isCoreResource(resource)) {
+            CoreState core = coreAuthority.load(resource).map(this::coreState).orElse(null);
+            current = core == null ? null : corePersistedState(core);
+            payload = core == null ? null : core.payload();
+        } else {
+            current = authoritativeState(resource);
+            payload = payload(current);
+        }
+        if (current == null || current.deleted()) {
+            return finishRejected(pending, ProtocolRejectionCode.RESOURCE_NOT_FOUND.legacyValue(), "Resource was not found");
+        }
+        return finishTerminal(pending, new Outcome(Status.REVISION_CONFLICT, resource, hash(current), false,
+            payload, current, current.activationState()));
+    }
+
             throw new IllegalStateException("An activation result requires a live resource");
         }
         LinkedHashMap<String, Object> projected = new LinkedHashMap<>(payload(current));
@@ -4562,13 +4638,14 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         values.put("source", command.source() == null ? "" : command.source().canonicalText());
         values.put("targetActivationState", command.activationState() == null ? "" : command.activationState().wireName());
         values.put("expectedRevision", command.expectedRevision());
-        values.put("payload", "DUPLICATE".equals(command.operationName()) || command.payload() == null
+        values.put("payload", "DUPLICATE".equals(command.operationName()) || command.renameName() != null || command.payload() == null
             ? "" : payloadCodec.canonicalInput(command.payload()));
         values.put("presentation", command.presentation() == null ? Map.of() : Map.of(
             "displayName", command.presentation().displayName(), "path", command.presentation().path(),
             "sortOrder", command.presentation().sortOrder()));
         if (!command.copies().isEmpty()) values.put("copies", command.copies().entrySet().stream()
             .sorted(Map.Entry.comparingByKey()).map(entry -> Map.of("source", entry.getKey().canonicalText(),
+        if (command.renameName() != null) values.put("displayName", command.renameName());
                 "target", entry.getValue().canonicalText())).toList());
         return CanonicalJson.sha256(ResourcePayloadCodec.MUTATION_FINGERPRINT_HASH_DOMAIN, values);
     }
@@ -4579,16 +4656,19 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         long now = Instant.now().toEpochMilli();
         MutationRow row = new MutationRow(command.mutationId(), actorId, fingerprint, command.operationName(),
             command.resource().canonicalText(), command.responseResource().canonicalText(),
+        State renameBaseline = command.renameName() == null ? null : state(command.responseResource());
             command.source() == null ? null : command.source().canonicalText(),
             command.responseResource().canonicalText(), null, command.expectedRevision(), preconditionHash == null ? "" : preconditionHash,
             Status.PENDING, outcome.resultRevision(), command.mutationId().toString(),
             outcome.resultHash().canonicalText(), false, outcome.resultActivationState(),
-            payloadCodec.canonicalInput(outcome.resultPayload()), 0L, "", "", now, now);
+            payloadCodec.canonicalInput(outcome.resultPayload()), 0L, "", "", now, now,
+            renameBaseline == null ? null : renameBaseline.assetHash(), renameBaseline == null ? null : renameBaseline.corePayloadHash(),
+            renameBaseline == null ? null : renameBaseline.corePayloadKind(), null, null, null);
         try {
             storage.begin();
             writeMutation(row, false, command);
             writeAggregateReceipt(new AggregateReceipt(command.mutationId(), command.presentation(),
-                projectMetadataResource(), null));
+                projectMetadataResource(), null, command.renameName()));
             storage.commit();
             TemporaryLifecycleDiagnostics.event("aggregate_create_receipt", started,
                 TemporaryLifecycleDiagnostics.with(diagnosticIdentity(command, null, null), "outcome", "pending"));
@@ -4606,6 +4686,49 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
 
     private AggregateCreateState applyAggregateCreate(Command command, Outcome outcome, String clientId,
                                                       FlowResourceMutationLease lease) {
+    private AggregateCreateState applyAggregate(Command command, Outcome outcome, String clientId,
+                                                FlowResourceMutationLease lease) {
+        if (command.renameName() == null) {
+            return applyAggregateCreate(command, outcome, clientId, lease);
+        }
+        ServerResourceLocator resource = command.responseResource();
+        registry.renameResource(resource, command.renameName(), command.mutationId(), command.expectedRevision(), lease);
+        State primary;
+        String primaryPayload;
+        if (isCoreResource(resource)) {
+            CoreState core = coreState(coreAuthority.load(resource).orElseThrow());
+            primary = corePersistedState(core);
+            primaryPayload = payloadCodec.canonicalInput(core.payload());
+        } else {
+            primary = authoritativeState(resource);
+            primaryPayload = primary == null ? null : primary.payload();
+        }
+        State metadata = authoritativeState(projectMetadataResource());
+        State previousMetadata = state(projectMetadataResource());
+        long metadataRevision = resultRevision(previousMetadata == null ? 0L : previousMetadata.revision());
+        if (primary == null || primary.deleted() || !command.mutationId().equals(primary.mutationId())
+            || primary.revision() != outcome.resultRevision() || !outcome.resultHash().canonicalText().equals(primary.payloadHash())
+            || primary.activationState() != outcome.resultActivationState()
+            || metadata == null || metadata.deleted() || !command.mutationId().equals(metadata.mutationId())
+            || metadata.revision() != metadataRevision || !hasDisplayName(metadata, resource, command.renameName())) {
+            throw new IllegalStateException("Committed rename differs from its typed mutation");
+        }
+        if (!isCoreResource(resource)) {
+            completePostCommitRecovery(resource, primary.mutationId(), primary.revision(), false);
+        }
+        return new AggregateCreateState(primary, metadata, primaryPayload);
+    }
+
+    private boolean hasDisplayName(State metadata, ServerResourceLocator resource, String displayName) {
+        Object resources = payload(metadata).get("resources");
+        if (!(resources instanceof List<?> entries)) {
+            return false;
+        }
+        return entries.stream().anyMatch(entry -> entry instanceof Map<?, ?> fields
+            && resource.resourceType().value().equals(fields.get("type")) && resource.id().equals(fields.get("id"))
+            && displayName.equals(fields.get("displayName")));
+    }
+
         FlowResourceMutationContext context = new FlowResourceMutationContext("protocol", "", "", clientId, lease,
             command.mutationId(), outcome.resultRevision() - 1L, outcome.resultHash().canonicalText());
         Object value = aggregateCreateValue(command);
@@ -4712,7 +4835,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             throw new IllegalStateException("Aggregate resource create receipt is missing");
         }
         AggregateReceipt receipt = new AggregateReceipt(row.mutationId(), pendingReceipt.presentation(),
-            aggregate.projectMetadata().resource(), aggregate.projectMetadata());
+            aggregate.projectMetadata().resource(), aggregate.projectMetadata(), pendingReceipt.renameName());
         try {
             storage.begin();
             writeState(primary);
@@ -4814,7 +4937,8 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     private void writeAggregateReceipt(AggregateReceipt receipt) throws StorageFailure {
         storage.update(candidate -> {
             AggregateReceipt previous = candidate.aggregates.get(receipt.mutationId());
-            if (previous != null && !previous.presentation().equals(receipt.presentation())) {
+            if (previous != null && (!Objects.equals(previous.presentation(), receipt.presentation())
+                || !Objects.equals(previous.renameName(), receipt.renameName()))) {
                 throw new IllegalStateException("Aggregate resource presentation intent changed");
             }
             candidate.aggregates.put(receipt.mutationId(), receipt);
@@ -5730,7 +5854,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             }
             keys.add(new FlowResourceKey(command.responseResource().resourceType().value(), command.responseResource().id()));
             FlowResourceAdapter<Object> responseAdapter = adapter(command.responseResource());
-            if (command.presentation() != null || "DUPLICATE".equals(command.operationName())
+            if (command.aggregate() || "DUPLICATE".equals(command.operationName())
                 && responseAdapter != null && responseAdapter.supportsAggregateCreate()) {
                 keys.add(new FlowResourceKey(PROJECT_METADATA_TYPE, serverId.canonicalText()));
             }
@@ -5759,7 +5883,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 if (resources.contains(row.requestedResource()) || resources.contains(row.responseResource())
                     || row.sourceResource() != null && resources.contains(row.sourceResource())
                     || row.targetResource() != null && resources.contains(row.targetResource())
-                    || metadata && admitted.aggregates.containsKey(row.mutationId())) return true;
+                    || admitted.aggregates.containsKey(row.mutationId()) && (metadata || isProjectMetadata(command.responseResource()))) return true;
                 if (metadata && "DUPLICATE".equals(row.operation())) {
                     FlowResourceAdapter<Object> adapter = adapter(locator(row.responseResource()));
                     if (adapter != null && adapter.supportsAggregateCreate()) return true;
@@ -5793,14 +5917,15 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         }
         AggregateReceipt aggregate = aggregateReceipt(row.mutationId());
         if (aggregate != null) {
-            if (kind != ResourceOperationKind.CREATE && kind != ResourceOperationKind.DUPLICATE || aggregate.metadata() == null) {
+            if (kind != ResourceOperationKind.CREATE && kind != ResourceOperationKind.DUPLICATE
+                && kind != ResourceOperationKind.RENAME || aggregate.metadata() == null) {
                 throw new IllegalStateException("Aggregate resource create receipt is incomplete");
             }
             if (!publishAggregateCommitted(row)) {
                 return unavailable(ProtocolRejectionCode.RESOURCE_MUTATION_PENDING,
                     "Resource mutation publication is awaiting retry");
             }
-            if (kind == ResourceOperationKind.DUPLICATE) {
+            if (kind == ResourceOperationKind.DUPLICATE || kind == ResourceOperationKind.RENAME) {
                 return ProtocolEnvelopeDispatchResult.handled(response(envelope, kind, document, ProtocolEnvelope.Kind.ACK,
                     ProtocolEnvelope.Status.OK, new ProtocolBody.ResourceDocumentResponse(kind, document, bodyUnknown(envelope))));
             }
@@ -5856,7 +5981,14 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     }
                 }
             }
-            aggregateCreateStorage.publishCommitted(locator(row.responseResource()), row.mutationId());
+            if ("RENAME".equals(row.operation())) {
+                registry.publishRenameCommitted(locator(row.responseResource()), row.mutationId(), row.actorId(), authorityEpoch.current());
+                if (usageIndexCurrent() && !isCoreResource(locator(row.responseResource()))) {
+                    usageIndex.admit(document(row));
+                }
+            } else {
+                aggregateCreateStorage.publishCommitted(locator(row.responseResource()), row.mutationId());
+            }
             markAggregatePublished(row.mutationId());
             TemporaryLifecycleDiagnostics.event("aggregate_create_publication", started,
                 TemporaryLifecycleDiagnostics.with(diagnosticIdentity(row), "outcome", "published"));
@@ -6275,6 +6407,9 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         }
         if (operation instanceof ResourceDuplicateRequest duplicate
             && (duplicate.presentation() != null || !duplicate.copies().isEmpty())
+        if (operation instanceof ResourceRenameRequest && !envelope.capabilities().contains(ResourceRenameRequest.CAPABILITY)) {
+            return false;
+        }
             && !envelope.capabilities().contains(ResourceDuplicateRequest.COPY_CAPABILITY)) return false;
         return ("resource." + operation.kind().name().toLowerCase(Locale.ROOT))
             .equals(envelope.operation().id().value());
@@ -6295,6 +6430,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             case ResourceDeleteRequest delete -> delete.resource();
             case ResourceDuplicateRequest duplicate -> duplicate.target();
             case ResourceActivateRequest activate -> activate.resource();
+            case ResourceRenameRequest rename -> rename.resource();
             default -> null;
         };
     }
@@ -6828,6 +6964,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     || !admitted.mutations.containsKey(receipt.mutationId())
                     || admitted.aggregates.putIfAbsent(receipt.mutationId(), receipt) != null) {
                     throw new IOException("Aggregate resource receipt identity is invalid");
+                    || "RENAME".equals(admitted.mutations.get(receipt.mutationId()).operation()) != (receipt.renameName() != null)
                 }
                 if (receipt.metadata() != null) validateState(receipt.metadata());
             }
@@ -7228,6 +7365,8 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 aggregateByResource.computeIfAbsent(mutationResources.get(row.mutationId()), ignored -> new ArrayList<>()).add(row);
             }
             indexed = true;
+                AggregateReceipt receipt = aggregates.get(row.mutationId());
+                aggregateByResource.computeIfAbsent(receipt.metadataResource(), ignored -> new ArrayList<>()).add(row);
         }
 
         private AuthorityState() {
@@ -7281,13 +7420,22 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     private record Command(String operationName, ServerResourceLocator resource, ServerResourceLocator source,
                            ServerResourceLocator responseResource, UUID mutationId, long expectedRevision,
                            Map<String, Object> payload, ContentHash payloadHash, ResourceActivationState activationState,
-                           ResourcePresentationIntent presentation, Map<ServerResourceLocator, ServerResourceLocator> copies) {
+                           ResourcePresentationIntent presentation, Map<ServerResourceLocator, ServerResourceLocator> copies,
+                           String renameName) {
         private Command {
             copies = copies == null || copies.isEmpty() ? Map.of() : CoreResourceCopies.identities(source, responseResource, copies);
         }
 
         private Command(String operationName, ServerResourceLocator resource, ServerResourceLocator source,
                         ServerResourceLocator responseResource, UUID mutationId, long expectedRevision,
+        private Command(String operationName, ServerResourceLocator resource, ServerResourceLocator source,
+                        ServerResourceLocator responseResource, UUID mutationId, long expectedRevision,
+                        Map<String, Object> payload, ContentHash payloadHash, ResourceActivationState activationState,
+                        ResourcePresentationIntent presentation, Map<ServerResourceLocator, ServerResourceLocator> copies) {
+            this(operationName, resource, source, responseResource, mutationId, expectedRevision, payload, payloadHash,
+                activationState, presentation, copies, null);
+        }
+
                         Map<String, Object> payload, ContentHash payloadHash, ResourceActivationState activationState,
                         ResourcePresentationIntent presentation) {
             this(operationName, resource, source, responseResource, mutationId, expectedRevision, payload, payloadHash,
@@ -7296,6 +7444,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
 
         private ResourceOperationKind kind() {
             return ResourceOperationKind.valueOf(operationName);
+        private boolean aggregate() {
+            return presentation != null || renameName != null;
+        }
+
         }
 
         private ServerResourceLocator target() {
@@ -7379,10 +7531,20 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     }
 
     private record AggregateReceipt(UUID mutationId, ResourcePresentationIntent presentation,
-                                    ServerResourceLocator metadataResource, State metadata) {
+                                    ServerResourceLocator metadataResource, State metadata, String renameName) {
+        private AggregateReceipt(UUID mutationId, ResourcePresentationIntent presentation,
+                                 ServerResourceLocator metadataResource, State metadata) {
+            this(mutationId, presentation, metadataResource, metadata, null);
+        }
+
         private AggregateReceipt {
             mutationId = Objects.requireNonNull(mutationId, "mutationId");
-            presentation = Objects.requireNonNull(presentation, "presentation");
+            if ((presentation == null) == (renameName == null)) {
+                throw new IllegalArgumentException("Aggregate receipt requires one presentation mutation");
+            }
+            if (renameName != null && !renameName.equals(ResourceRenameRequest.normalizeDisplayName(renameName))) {
+                throw new IllegalArgumentException("Aggregate rename display name is not canonical");
+            }
             metadataResource = Objects.requireNonNull(metadataResource, "metadataResource");
             if (!PROJECT_METADATA_TYPE.equals(metadataResource.resourceType().value())
                 || !PROTOCOL_OWNER.equals(metadataResource.owner())

@@ -1604,6 +1604,16 @@ public class FlowResourcePacketRouter {
             }
 
             @Override
+            public boolean supportsProjectResourceRename() {
+                return storage != null;
+            }
+
+            @Override
+            public void renameProjectResource(ServerResourceLocator resource, String displayName, UUID mutationId, long expectedRevision) {
+                storage.renameProjectResource(resource, displayName, mutationId, expectedRevision);
+            }
+
+            @Override
             public void save(String value, UUID mutationId, long expectedRevision) {
                 storage.saveProjectMetadata(value, mutationId, expectedRevision);
             }

@@ -34,13 +34,13 @@ class ReSyncProtocolInventoryTest {
         assertEquals("server-durable-when-advertised", envelope.get("resourceAuthority"));
         assertEquals(Map.of("generation", ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION.generation(),
             "minor", ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION.minor()), envelope.get("resourceContractVersion"));
-        assertEquals(List.of("option_queries", "qa", "resource_activation", "resource_authoring", "resource_create_presentation", "resource_schemas"),
+        assertEquals(List.of("option_queries", "qa", "resource_activation", "resource_authoring", "resource_copy_identity", "resource_create_presentation", "resource_rename", "resource_schemas", "resource_usages"),
             envelope.get("resourceCapabilities"));
         assertEquals(Map.of("read", "compatibility-projection", "save", "blocked", "delete", "blocked"),
             envelope.get("legacyResourceRoutes"));
         assertEquals(Map.of("read", List.of("list", "query", "load"),
-                "mutate", List.of("create", "save", "delete", "duplicate", "activate"),
-                "unsupported", List.of("rename", "move", "subscribe")), envelope.get("resourceOperations"));
+                "mutate", List.of("create", "save", "delete", "duplicate", "activate", "rename"),
+                "unsupported", List.of("move", "subscribe")), envelope.get("resourceOperations"));
         Map<String, Object> legacy = ReSyncProtocolInventory.snapshot().stream()
             .filter(item -> "FLOW_PACKET_REQUEST".equals(item.get("id")))
             .findFirst()

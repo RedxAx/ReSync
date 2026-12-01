@@ -6,6 +6,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import org.bukkit.plugin.java.JavaPlugin;
 import restudio.flow.data.FlowGraph;
 import restudio.flow.data.FlowNode;
@@ -3992,6 +3993,99 @@ public class FlowStorage {
     public synchronized void saveProjectMetadata(String json) {
         ResourceIdentity current = readProjectMetadataIdentity(projectMetadataResourceId());
         saveProjectMetadata(json, UUID.randomUUID(), current == null ? 0L : current.revision());
+    }
+
+    public synchronized void renameProjectResource(ServerResourceLocator resource, String displayName, UUID mutationId,
+                                                   long expectedRevision) {
+        requireResourceMutationRequest(mutationId, expectedRevision);
+        if (!Objects.equals(serverId, resource.serverId())) {
+            throw new IllegalArgumentException("Resource server does not match project storage");
+        }
+        try (AssetPersistenceGate.MutationLease ignored = requirePersistenceMutationOpen()) {
+            AssetTransactionCoordinator coordinator = requireAssetTransactions();
+            AssetTransactionCoordinator.Snapshot snapshot = coordinator.read(Function.identity());
+            AssetTransactionCoordinator.AssetKey key = assetKey(resource.resourceType().value(), resource.id());
+            long revision = Math.addExact(expectedRevision, 1L);
+            JsonObject scope = new JsonObject();
+            scope.addProperty("operation", "resource-rename");
+            scope.addProperty("resource", resource.canonicalText());
+            scope.addProperty("displayName", displayName);
+            try {
+                var retained = coordinator.mutation(mutationId).orElse(null);
+                if (retained != null) {
+                    AssetTransactionCoordinator.ExpectedState result = retained.result().states().get(key);
+                    ResourceIdentity metadata = projectMetadataIdentity(snapshot, projectMetadataResourceId());
+                    if (!scope.equals(retained.intent().get("scope")) || !(result instanceof AssetTransactionCoordinator.Live)
+                        || result.revision() != revision || !snapshot.state(key).filter(result::equals).isPresent()
+                        || !snapshot.mutationId(key).filter(mutationId::equals).isPresent()
+                        || metadata == null || metadata.deleted() || !mutationId.toString().equals(metadata.mutationId())) {
+                        throw new IllegalStateException("Resource rename replay differs from its committed lineage");
+                    }
+                    return;
+                }
+                AssetTransactionCoordinator.ExpectedState state = snapshot.state(key)
+                    .orElse(AssetTransactionCoordinator.Missing.INSTANCE);
+                if (!(state instanceof AssetTransactionCoordinator.Live live) || live.revision() != expectedRevision) {
+                    throw new ResourceRevisionConflictException(resource.id(), expectedRevision, state.revision());
+                }
+                Path path = snapshot.path(key).orElseThrow();
+                requireCoreStoragePath(assetsDir.toPath(), path);
+                String content = StorageSafety.readUtf8(path);
+                JsonObject asset = JsonParser.parseString(content).getAsJsonObject();
+                if (!live.hash().equals(StorageSafety.sha256(content)) || !AssetFileFormat.verify(asset)
+                    || !key.id().equals(AssetFileFormat.contentId(asset))
+                    || !new JsonPrimitive(key.type()).equals(asset.get(AssetFileFormat.RESOURCE_TYPE))) {
+                    throw new IOException("Resource payload differs from the committed typed asset");
+                }
+                String updated = AssetFileFormat.withResourceIdentity(content, key.type(), revision, mutationId.toString());
+                String metadataJson = renamedProjectMetadata(snapshot, key, path, displayName);
+                List<AssetTransactionCoordinator.ProjectDelta> deltas = projectDeltas(snapshot, metadataJson);
+                String metadataId = projectMetadataResourceId();
+                ResourceIdentity previous = projectMetadataIdentity(snapshot, metadataId);
+                long metadataRevision = Math.addExact(previous == null ? 0L : previous.revision(), 1L);
+                String metadataHash = canonicalProjectMetadataPayloadHash(
+                    canonicalProjectMetadataJson(projectMetadataAfter(snapshot, deltas)));
+                String lineage = projectMetadataLineage(metadataId, metadataRevision, mutationId, metadataHash, false);
+                List<AssetTransactionCoordinator.AssetDelta> changes = List.of(
+                    AssetTransactionCoordinator.AssetDelta.write(key, path, live, updated.getBytes(StandardCharsets.UTF_8)),
+                    AssetTransactionCoordinator.AssetDelta.write(projectMetadataLineageKey(), projectMetadataLineageFile(),
+                        snapshot.state(projectMetadataLineageKey()).orElse(AssetTransactionCoordinator.Missing.INSTANCE),
+                        lineage.getBytes(StandardCharsets.UTF_8)));
+                AssetTransactionCoordinator.TransactionRequest request = new AssetTransactionCoordinator.TransactionRequest(
+                    mutationId, snapshot.project(), changes, deltas);
+                coordinator.transactWithScope(request, scope);
+            } catch (IOException failure) {
+                throw new IllegalStateException("Failed To Rename Resource " + key.canonical(), failure);
+            }
+        }
+    }
+
+    private String renamedProjectMetadata(AssetTransactionCoordinator.Snapshot snapshot, AssetTransactionCoordinator.AssetKey key,
+                                          Path path, String displayName) {
+        JsonObject metadata = snapshot.metadata().document();
+        if (!metadata.has("resources") || metadata.get("resources").isJsonNull()) {
+            metadata.add("resources", new JsonArray());
+        }
+        JsonArray entries = metadata.getAsJsonArray("resources");
+        JsonObject entry = null;
+        for (JsonElement value : entries) {
+            if (value.isJsonObject() && new JsonPrimitive(key.type()).equals(value.getAsJsonObject().get("type"))
+                && new JsonPrimitive(key.id()).equals(value.getAsJsonObject().get("id"))) {
+                if (entry != null) {
+                    throw new IllegalStateException("Duplicate typed project resource presentation");
+                }
+                entry = value.getAsJsonObject();
+            }
+        }
+        if (entry == null) {
+            entry = new JsonObject();
+            entry.addProperty("type", key.type());
+            entry.addProperty("id", key.id());
+            entry.addProperty("path", assetFilePath(path));
+            entries.add(entry);
+        }
+        entry.addProperty("displayName", displayName);
+        return metadata.toString();
     }
 
     public synchronized void saveProjectMetadata(String json, UUID mutationId, long expectedRevision) {

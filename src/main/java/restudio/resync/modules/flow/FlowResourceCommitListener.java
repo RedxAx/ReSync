@@ -19,6 +19,11 @@ public interface FlowResourceCommitListener {
         saved(type, resourceId, payload);
     }
 
+    default void savedRevision(String type, String resourceId, String payload, FlowResourceMutationStamp stamp,
+                               String actorId, long authorityEpoch) {
+        saved(type, resourceId, payload);
+    }
+
     void deleted(String type, String resourceId);
 
     default void deleted(Session session, String type, String resourceId) {

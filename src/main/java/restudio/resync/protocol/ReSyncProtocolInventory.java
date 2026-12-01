@@ -83,8 +83,8 @@ public final class ReSyncProtocolInventory {
             .toList());
         item.put("resourceOperations", Map.of(
             "read", List.of("list", "query", "load"),
-            "mutate", List.of("create", "save", "delete", "duplicate", "activate"),
-            "unsupported", List.of("rename", "move", "subscribe")));
+            "mutate", List.of("create", "save", "delete", "duplicate", "activate", "rename"),
+            "unsupported", List.of("move", "subscribe")));
         item.put("aggregateCreate", Map.of(
             "version", Map.of("generation", 1, "minor", 2),
             "capability", ReSyncProtocolContract.RESOURCE_CREATE_PRESENTATION_CAPABILITY.id().value(),

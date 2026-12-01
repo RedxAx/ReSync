@@ -732,7 +732,9 @@ class FlowResourceProtocolEnvelopeHandlerTest {
              operation instanceof ResourceRenameRequest rename ? rename.mutationId()
                 : operation instanceof ResourceMoveRequest move ? move.mutationId() : null,
             ContractRef.of(new OwnerId("restudio.resync"), OperationId.of("resource." + operation.kind().name().toLowerCase(Locale.ROOT))),
-            Set.of(ContractRef.of(new OwnerId("restudio.resync"), new CapabilityId("resources"))),
+            operation instanceof ResourceRenameRequest
+                ? Set.of(ContractRef.of(new OwnerId("restudio.resync"), new CapabilityId("resources")), ResourceRenameRequest.CAPABILITY)
+                : Set.of(ContractRef.of(new OwnerId("restudio.resync"), new CapabilityId("resources"))),
             ContractRef.of(new OwnerId("restudio.resync"), new ResourceTypeId("resource.document")),
             null,
             null,

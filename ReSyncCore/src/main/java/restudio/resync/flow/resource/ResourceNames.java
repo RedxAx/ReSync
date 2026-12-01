@@ -17,12 +17,13 @@ public final class ResourceNames {
         public Entry {
             path = path == null ? "" : path.replace('\\', '/').strip();
             name = name == null ? "" : name.strip();
-            if ((name.isEmpty() || name.equals(key.id()) || opaque(name)) && path.endsWith(".json")) {
-                String file = path.substring(path.lastIndexOf('/') + 1);
-                file = file.substring(0, file.length() - 5);
-                if (!file.isBlank() && !file.equals(key.id())) name = file;
+            if (name.isEmpty() || name.equals(key.id())) {
+                if (path.endsWith(".json")) {
+                    String file = path.substring(path.lastIndexOf('/') + 1, path.length() - 5);
+                    if (!file.isBlank() && !file.equals(key.id())) name = file;
+                }
+                if (name.isEmpty() || opaque(name)) name = opaque(key.id()) ? "Unnamed Resource" : key.id();
             }
-            if (name.isEmpty() || opaque(name)) name = opaque(key.id()) ? "Unnamed Resource" : key.id();
         }
 
         public String address() {

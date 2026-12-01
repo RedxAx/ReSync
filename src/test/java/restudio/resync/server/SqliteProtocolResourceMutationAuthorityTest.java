@@ -1548,6 +1548,8 @@ class FileProtocolResourceMutationAuthorityTest {
                 ReSyncProtocolContract.RESOURCE_CREATE_PRESENTATION_CAPABILITY)
             : operation instanceof ResourceActivateRequest
             ? Set.of(ContractRef.of(new OwnerId("restudio.resync"), new CapabilityId("resources")), ReSyncProtocolContract.RESOURCE_ACTIVATION_CAPABILITY)
+            : operation instanceof ResourceRenameRequest
+            ? Set.of(ContractRef.of(new OwnerId("restudio.resync"), new CapabilityId("resources")), ResourceRenameRequest.CAPABILITY)
             : Set.of(ContractRef.of(new OwnerId("restudio.resync"), new CapabilityId("resources")));
         long authorityEpoch = switch (operation.kind()) {
             case CREATE, SAVE, DELETE, DUPLICATE, RENAME, MOVE, ACTIVATE -> 1L;

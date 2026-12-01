@@ -89,6 +89,7 @@ import restudio.resync.server.TemporaryLifecycleDiagnostics;
 import restudio.resync.modules.flow.FlowPlaceholderPreviewHandler;
 import restudio.resync.modules.flow.FlowResourcePacketRouter;
 import restudio.resync.modules.flow.FlowResourceCommitListener;
+import restudio.resync.modules.flow.FlowResourceMutationStamp;
 import restudio.resync.modules.flow.FlowResourceRegistry;
 import restudio.resync.modules.flow.FlowWorkspaceService;
 import restudio.resync.modules.flow.FlowWorkspaceDocumentProvider;
@@ -706,15 +707,21 @@ public class FlowModule implements Module {
         resources.setCommitListener(new FlowResourceCommitListener() {
             @Override
             public void saved(String type, String resourceId, String payload) {
-                workspaces.resourceSaved(type, resourceId, payload);
-                collaboration.saved(type, resourceId, payload);
-                refreshSharedResource(type, resourceId, false);
+                saved(null, type, resourceId, payload);
             }
 
             @Override
             public void saved(Session session, String type, String resourceId, String payload) {
                 workspaces.resourceSaved(type, resourceId, payload);
                 collaboration.saved(session, type, resourceId, payload);
+                refreshSharedResource(type, resourceId, false);
+            }
+
+            @Override
+            public void savedRevision(String type, String resourceId, String payload, FlowResourceMutationStamp stamp,
+                                      String actorId, long authorityEpoch) {
+                workspaces.resourceSaved(type, resourceId, payload);
+                collaboration.savedRevision(type, resourceId, payload, stamp, actorId, authorityEpoch);
                 refreshSharedResource(type, resourceId, false);
             }
 

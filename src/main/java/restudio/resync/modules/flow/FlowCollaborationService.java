@@ -172,6 +172,18 @@ public final class FlowCollaborationService implements FlowResourceCommitListene
         publishResource(session != null ? session : actor.get(), true, type, resourceId, "");
     }
 
+    public void savedRevision(String type, String resourceId, String payload, FlowResourceMutationStamp stamp,
+                              String actorId, long authorityEpoch) {
+        if (resourceEventsSuppressed.get()) {
+            return;
+        }
+        Session source = actor.get();
+        ResourceEvent event = new ResourceEvent(type, resourceId, payload, source != null ? source.getSessionId() : "",
+            source != null ? source.getCollaborationIdentity() : null, System.currentTimeMillis(), Long.toString(stamp.revision()),
+            stamp.mutationId().toString(), stamp.deleted(), Long.toString(authorityEpoch), actorId);
+        sendResourceEvent(stamp.deleted(), gson.toJson(event));
+    }
+
     private Presence presence(Session session, Update update) {
         CollaborationIdentity identity = session.getCollaborationIdentity();
         boolean customColor = update.color() != null;
@@ -237,7 +249,7 @@ public final class FlowCollaborationService implements FlowResourceCommitListene
             return;
         }
         ResourceEvent event = new ResourceEvent(safe(type, 64), safe(resourceId, 256), payload != null ? payload : "",
-            source != null ? source.getSessionId() : "", source != null ? source.getCollaborationIdentity() : null, System.currentTimeMillis());
+            source != null ? source.getSessionId() : "", source != null ? source.getCollaborationIdentity() : null, System.currentTimeMillis(), null, null, null, null, null);
         String json = gson.toJson(event);
         sendResourceEvent(deleted, json);
     }
@@ -278,7 +290,8 @@ public final class FlowCollaborationService implements FlowResourceCommitListene
     }
 
     private record ResourceEvent(String type, String resourceId, String payload, String authorSessionId,
-                                 CollaborationIdentity author, long changedAt) {
+                                 CollaborationIdentity author, long changedAt, String revision, String mutationId, Boolean deleted,
+                                 String authorityEpoch, String actorId) {
     }
 
     record CoreResourceEvent(String type, String resourceId, long revision, String mutationId, boolean deleted,

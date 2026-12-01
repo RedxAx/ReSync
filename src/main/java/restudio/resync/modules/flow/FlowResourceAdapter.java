@@ -137,6 +137,14 @@ public interface FlowResourceAdapter<T> {
         throw authoritativeMutationIdentityUnavailable();
     }
 
+    default boolean supportsProjectResourceRename() {
+        return false;
+    }
+
+    default void renameProjectResource(ServerResourceLocator resource, String displayName, UUID mutationId, long expectedRevision) {
+        throw new UnsupportedOperationException("Project resource rename is unavailable");
+    }
+
     default boolean supportsAggregateCreate() {
         return false;
     }

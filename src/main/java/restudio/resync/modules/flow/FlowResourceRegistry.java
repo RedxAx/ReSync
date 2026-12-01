@@ -377,15 +377,23 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
 
     @Override
     public void publishCommitted(ServerResourceLocator resource, UUID mutationId) {
+        publishCommitted(resource, mutationId, null);
+    }
+
+    public void publishRenameCommitted(ServerResourceLocator resource, UUID mutationId, String actorId, long authorityEpoch) {
+        publishCommitted(resource, mutationId, new RenamePublication(mutationId, actorId, authorityEpoch));
+    }
+
+    private void publishCommitted(ServerResourceLocator resource, UUID mutationId, RenamePublication rename) {
         FlowResourceRegistry activeRegistry = activeRegistry();
         if (activeRegistry != this) {
-            activeRegistry.publishCommitted(resource, mutationId);
+            activeRegistry.publishCommitted(resource, mutationId, rename);
             return;
         }
         Objects.requireNonNull(resource, "Aggregate create resource is required");
         Objects.requireNonNull(mutationId, "Aggregate create mutation ID is required");
         if (isCoreGraphResource(resource)) {
-            publishAggregateProjectMetadata(resource, mutationId);
+            publishAggregateProjectMetadata(resource, mutationId, rename);
             return;
         }
         ResourceRegistration registration = registration(resource.resourceType().value());
@@ -405,7 +413,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             if (publicationFailure != null) {
                 throw publicationFailure;
             }
-            publishAggregateProjectMetadata(resource, mutationId);
+            publishAggregateProjectMetadata(resource, mutationId, rename);
             return;
         }
         if (!resource.id().equals(adapter.id(current))) {
@@ -415,14 +423,14 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
         if (!refresh.succeeded()) {
             throw new IllegalStateException("Aggregate create publication failed: " + refresh.error());
         }
-        RuntimeException publicationFailure = publishSessionSaved(null, adapter, current);
+        RuntimeException publicationFailure = publishSessionSaved(null, adapter, current, rename);
         if (publicationFailure != null) {
             throw publicationFailure;
         }
-        publishAggregateProjectMetadata(resource, mutationId);
+        publishAggregateProjectMetadata(resource, mutationId, rename);
     }
 
-    private void publishAggregateProjectMetadata(ServerResourceLocator resource, UUID mutationId) {
+    private void publishAggregateProjectMetadata(ServerResourceLocator resource, UUID mutationId, RenamePublication rename) {
         long started = TemporaryLifecycleDiagnostics.start();
         Map<String, Object> identity = TemporaryLifecycleDiagnostics.identity(resource.serverId(),
             "project_metadata:" + resource.serverId().canonicalText(), mutationId, null, null, null, null, null);
@@ -441,7 +449,7 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
         TemporaryLifecycleDiagnostics.event("aggregate_create_metadata_refresh", refreshStarted,
             TemporaryLifecycleDiagnostics.with(identity, "outcome", "published"));
         long publicationStarted = TemporaryLifecycleDiagnostics.start();
-        RuntimeException publicationFailure = publishSessionSaved(null, adapter, current);
+        RuntimeException publicationFailure = publishSessionSaved(null, adapter, current, rename);
         TemporaryLifecycleDiagnostics.event("aggregate_create_metadata_publication", publicationStarted,
             TemporaryLifecycleDiagnostics.with(identity, "outcome", publicationFailure == null ? "published" : "failed"));
         if (publicationFailure != null) {
@@ -1248,11 +1256,43 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
         return registration != null ? protocolOwner(registration) : "";
     }
 
+    public boolean supportsResourceRename(ServerResourceLocator resource) {
+        return resource != null && CORE_GRAPH_OWNER.equals(resource.owner())
+            && protocolSupports(resource.resourceType().value(), "rename");
+    }
+
+    private boolean supportsProjectRename(String typeId) {
+        FlowResourceAdapter<?> metadata = get(ReSyncResourceCatalog.PROJECT_METADATA);
+        if (metadata == null || !metadata.supportsProjectResourceRename()) return false;
+        if (isCoreGraphType(typeId)) return coreGraphAggregateCreateAvailable();
+        ResourceRegistration registration = registration(typeId);
+        return registration != null && "builtin".equals(registration.owner())
+            && registration.adapter().descriptor().enabled() && registration.adapter().durable()
+            && registration.adapter().supportsAggregateCreate();
+    }
+
+    public void renameResource(ServerResourceLocator resource, String displayName, UUID mutationId, long expectedRevision,
+                               FlowResourceMutationLease lease) {
+        FlowResourceRegistry active = activeRegistry();
+        if (active != this) {
+            active.renameResource(resource, displayName, mutationId, expectedRevision, lease);
+            return;
+        }
+        if (!supportsResourceRename(resource)) throw new UnsupportedOperationException("Project resource rename is unavailable");
+        if (lease == null || lease.admission() != mutationAdmission || !mutationId.toString().equals(lease.mutationId())
+            || !lease.owns(resource.resourceType().value(), resource.id())
+            || !lease.owns(ReSyncResourceCatalog.PROJECT_METADATA, resource.serverId().canonicalText())) {
+            throw new IllegalStateException("Resource rename requires both typed mutation keys");
+        }
+        get(ReSyncResourceCatalog.PROJECT_METADATA).renameProjectResource(resource, displayName, mutationId, expectedRevision);
+    }
+
     public boolean protocolSupports(String typeId, String operation) {
         FlowResourceRegistry activeRegistry = activeRegistry();
         if (activeRegistry != this) {
             return activeRegistry.protocolSupports(typeId, operation);
         }
+        if ("rename".equalsIgnoreCase(operation)) return supportsProjectRename(typeId);
         if (isCoreGraphType(typeId)) {
             return operation != null && CORE_PROTOCOL_OPERATIONS.contains(operation.toLowerCase(Locale.ROOT));
         }
@@ -2933,16 +2973,18 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
         metadata.setIdentityRules(adapter.identityRules());
         metadata.setLifecycle(adapter.lifecycle());
         metadata.setCatalogSource(adapter.catalogSource());
-        metadata.setOperations(adapter.supportedOperations().stream().sorted(String.CASE_INSENSITIVE_ORDER).toList());
-        metadata.setOperationAvailability(operationAvailability(adapter));
+        Set<String> operations = new HashSet<>(adapter.supportedOperations());
+        if (supportsProjectRename(resource.typeId())) operations.add("rename");
+        else operations.remove("rename");
+        metadata.setOperations(operations.stream().sorted(String.CASE_INSENSITIVE_ORDER).toList());
+        metadata.setOperationAvailability(operationAvailability(adapter, operations));
         metadata.setAuthoritativeService(adapter.authoritativeService());
         metadata.setChangeEvents(adapter.changeEvents());
         metadata.setActiveRefresh(adapter.activeRefresh());
         return metadata;
     }
 
-    private Map<String, String> operationAvailability(FlowResourceAdapter<?> adapter) {
-        Set<String> supported = adapter.supportedOperations();
+    private Map<String, String> operationAvailability(FlowResourceAdapter<?> adapter, Set<String> supported) {
         Map<String, String> availability = new LinkedHashMap<>();
         for (String operation : STANDARD_OPERATIONS) {
             availability.put(operation, supported.contains(operation) ? "available" : adapter.unsupportedOperationReason(operation));
@@ -3099,7 +3141,15 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
         }
     }
 
+    private record RenamePublication(UUID mutationId, String actorId, long authorityEpoch) {
+    }
+
     private <T> RuntimeException publishSessionSaved(Session session, FlowResourceAdapter<T> adapter, T value) {
+        return publishSessionSaved(session, adapter, value, null);
+    }
+
+    private <T> RuntimeException publishSessionSaved(Session session, FlowResourceAdapter<T> adapter, T value,
+                                                     RenamePublication rename) {
         String type;
         String resourceId;
         String payload;
@@ -3119,7 +3169,13 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
             failure = appendFailure(failure, exception);
         }
         try {
-            if (session != null) {
+            if (rename != null) {
+                FlowResourceMutationStamp stamp = adapter.readMutationStamp(resourceId);
+                if (stamp == null || stamp.deleted() || !rename.mutationId().equals(stamp.mutationId())) {
+                    throw new IllegalStateException("Resource rename publication differs from its committed revision");
+                }
+                commitListener.get().savedRevision(type, resourceId, payload, stamp, rename.actorId(), rename.authorityEpoch());
+            } else if (session != null) {
                 commitListener.get().saved(session, type, resourceId, payload);
             } else {
                 commitListener.get().saved(type, resourceId, payload);

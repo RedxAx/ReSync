@@ -30,6 +30,7 @@ import restudio.resync.flow.protocol.ResourceListRequest;
 import restudio.resync.flow.protocol.ResourceLoadRequest;
 import restudio.resync.flow.protocol.ResourceOperation;
 import restudio.resync.flow.protocol.ResourcePresentationIntent;
+import restudio.resync.flow.protocol.ResourceRenameRequest;
 import restudio.resync.flow.protocol.ResourceSaveRequest;
 import restudio.resync.flow.resource.ResourcePayloadCodec;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
@@ -66,6 +67,9 @@ public final class QaResourceAdapter {
     private static final Set<ContractRef<CapabilityId>> CAPABILITIES = Set.of(
         ContractRef.of(OWNER, CapabilityId.of("resources")), ReSyncProtocolContract.RESOURCE_ACTIVATION_CAPABILITY,
         ReSyncProtocolContract.RESOURCE_CREATE_PRESENTATION_CAPABILITY);
+    private static final Set<ContractRef<CapabilityId>> RENAME_CAPABILITIES = Set.of(
+        ContractRef.of(OWNER, CapabilityId.of("resources")), ReSyncProtocolContract.RESOURCE_ACTIVATION_CAPABILITY,
+        ResourceRenameRequest.CAPABILITY);
     private static final Map<String, Object> DESCRIPTION = PAYLOAD.normalize(Map.of(
         "operations", List.of(
             operation("catalog.inspect", "Inspect admitted node identities and exact pin contracts",
@@ -83,8 +87,8 @@ public final class QaResourceAdapter {
                 List.of("type", "sourceId", "targetId", "expectedRevision", "mutationId"), List.of()),
             operation("resource.activate", "Set a resource to active or inactive when its revision matches",
                 List.of("type", "id", "expectedRevision", "activationState", "mutationId"), List.of()),
-            Map.of("id", "resource.rename", "description", "Durable presentation rename is unavailable", "supported", false,
-                "input", Map.of("required", List.of(), "optional", List.of())),
+            operation("resource.rename", "Change the display name of a resource when its revision matches",
+                List.of("type", "id", "newName", "expectedRevision", "mutationId"), List.of()),
             operation("payload.canonicalize", "Normalize a JSON resource payload and return the checksum required for create or save",
                 List.of("payload"), List.of())),
         "permission", "resync.qa",
@@ -139,11 +143,6 @@ public final class QaResourceAdapter {
         try {
             if (ProtocolRequestAuthority.trustedOperatorId(actor) == null) {
                 throw new SecurityException("ReSync QA permission and server thread admission are required");
-            }
-            if ("rename".equals(operation)) {
-                result.complete(failure(ProtocolRejectionCode.RESOURCE_OPERATION_UNSUPPORTED,
-                    "Resource adapters do not expose a durable presentation rename transaction"));
-                return;
             }
             ServerId currentServer = serverId.get();
             CatalogSnapshot currentCatalog = catalog.get();
@@ -393,9 +392,9 @@ public final class QaResourceAdapter {
             throw new IllegalArgumentException("Resource type is unavailable: " + typeId);
         }
         ContractRef<ResourceTypeId> type = ContractRef.of("builtin".equals(typeOwner) ? OWNER : OwnerId.of(typeOwner), ResourceTypeId.of(typeId));
-        UUID mutationId = Set.of("create", "save", "delete", "duplicate", "activate").contains(operation)
+        UUID mutationId = Set.of("create", "save", "delete", "duplicate", "activate", "rename").contains(operation)
             ? uuid(input, "mutationId", true) : null;
-        long revision = Set.of("save", "delete", "duplicate", "activate").contains(operation)
+        long revision = Set.of("save", "delete", "duplicate", "activate", "rename").contains(operation)
             ? number(input, "expectedRevision", true, 0L) : 0L;
         ServerResourceLocator locator = "list".equals(operation) ? null
             : new ServerResourceLocator(server, type, text(input, "duplicate".equals(operation) ? "targetId" : "id", true));
@@ -408,6 +407,7 @@ public final class QaResourceAdapter {
             case "delete" -> new ResourceDeleteRequest(locator, revision, mutationId);
             case "duplicate" -> new ResourceDuplicateRequest(new ServerResourceLocator(server, type, text(input, "sourceId", true)),
                 locator, revision, mutationId);
+            case "rename" -> new ResourceRenameRequest(locator, revision, text(input, "newName", true), mutationId);
             case "activate" -> new ResourceActivateRequest(locator, revision,
                 ResourceActivationState.fromWireName(text(input, "activationState", true)), mutationId);
             default -> throw new IllegalArgumentException("Resource operation is unsupported: " + operation);
@@ -422,7 +422,7 @@ public final class QaResourceAdapter {
         UUID traceId = input.containsKey("traceId") ? uuid(input, "traceId", true) : correlationId;
         return new ProtocolEnvelope<>(ProtocolEnvelope.Kind.REQUEST, ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION,
             UUID.randomUUID(), requestId, correlationId, traceId, server, locator, revision, admittedEpoch, mutationId,
-            ContractRef.of(OWNER, OperationId.of("resource." + operation)), CAPABILITIES,
+            ContractRef.of(OWNER, OperationId.of("resource." + operation)), body instanceof ResourceRenameRequest ? RENAME_CAPABILITIES : CAPABILITIES,
             ContractRef.of(OWNER, ResourceTypeId.of("list".equals(operation) ? "resource.page" : "resource.document")),
             null, hash, false, null, snapshot.contentChecksum(), snapshot.bindingManifestHash(), null, null,
             0L, ProtocolEnvelope.Status.ACCEPTED, List.of(), Map.of(), new ProtocolBody.ResourceRequest(body));

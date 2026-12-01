@@ -134,8 +134,8 @@
     ],
     "outputs": [
       {"id": "loop", "displayName": "Loop", "name": "loop", "direction": "output", "pinType": "FLOW", "dataType": "execution", "description": "Runs the loop body for the current iteration."},
-      {"id": "done", "displayName": "Done", "name": "done", "direction": "output", "pinType": "FLOW", "dataType": "execution", "description": "Continues when the condition becomes false or the safety limit is reached."},
-      {"id": "completed", "displayName": "Completed", "name": "completed", "direction": "output", "dataType": "boolean", "description": "Reports whether the loop completed without hitting its safety limit."},
+      {"id": "done", "displayName": "Done", "name": "done", "direction": "output", "pinType": "FLOW", "dataType": "execution", "description": "Continues when the condition becomes false, the safety limit is reached, or Break stops the loop."},
+      {"id": "completed", "displayName": "Completed", "name": "completed", "direction": "output", "dataType": "boolean", "description": "Reports true when the condition becomes false and false when Break or the safety limit stops the loop."},
       {"id": "index", "displayName": "Index", "name": "index", "direction": "output", "dataType": "number", "description": "Reports the zero-based index of the current or final iteration."}
     ]
   },
@@ -334,7 +334,7 @@
       {"id": "completed", "displayName": "Completed", "name": "completed", "direction": "output", "dataType": "boolean", "description": "Reports whether every list value was visited."},
       {"id": "index", "displayName": "Index", "name": "index", "direction": "output", "dataType": "number", "description": "Reports the zero-based index of the current list value."},
       {"id": "element", "displayName": "Element", "name": "element", "direction": "output", "dataType": "type:t", "description": "Reports the current list value."},
-      {"id": "done", "displayName": "Done", "name": "done", "direction": "output", "pinType": "FLOW", "dataType": "execution", "description": "Continues after every list value has been visited."}
+      {"id": "done", "displayName": "Done", "name": "done", "direction": "output", "pinType": "FLOW", "dataType": "execution", "description": "Continues when the list is exhausted or Break stops the loop."}
     ]
   },
   {
@@ -376,7 +376,8 @@
       {"id": "completed", "displayName": "Completed", "name": "completed", "direction": "output", "dataType": "boolean", "description": "Reports whether every player captured at loop start was visited."},
       {"id": "index", "displayName": "Index", "name": "index", "direction": "output", "dataType": "number", "description": "Reports the zero-based index of the current player."},
       {"id": "player", "displayName": "Player", "name": "player", "direction": "output", "dataType": "player", "description": "Reports the current player."},
-      {"id": "done", "displayName": "Done", "name": "done", "direction": "output", "pinType": "FLOW", "dataType": "execution", "description": "Continues after every captured player has been visited."}
+      {"id": "targets", "displayName": "Players", "name": "targets", "direction": "output", "dataType": "list<player>", "description": "Reports the players captured when the loop starts in iteration order."},
+      {"id": "done", "displayName": "Done", "name": "done", "direction": "output", "pinType": "FLOW", "dataType": "execution", "description": "Continues when the player list is exhausted or Break stops the loop."}
     ]
   },
   {
@@ -415,14 +416,15 @@
     "inputs": [
       {"id": "flow", "displayName": "Flow", "name": "flow", "direction": "input", "pinType": "FLOW", "dataType": "execution", "description": "Starts the nearby entity loop when execution reaches this node."},
       {"id": "radius", "displayName": "Radius", "name": "radius", "direction": "input", "dataType": "number", "defaultValue": 10, "constraints": {"min": 0, "max": 128}, "description": "Sets the horizontal and vertical search radius around the center."},
-      {"id": "center", "displayName": "Center", "name": "center", "direction": "input", "dataType": "location", "description": "Sets the location used to find nearby entities. The triggering player location is used when omitted."}
+      {"id": "center", "displayName": "Center", "name": "center", "direction": "input", "dataType": "location", "optional": true, "description": "Sets the location used to find nearby entities. The triggering player location is used when omitted."}
     ],
     "outputs": [
       {"id": "loop", "displayName": "Loop", "name": "loop", "direction": "output", "pinType": "FLOW", "dataType": "execution", "description": "Runs the loop body for the current entity."},
       {"id": "completed", "displayName": "Completed", "name": "completed", "direction": "output", "dataType": "boolean", "description": "Reports whether every entity captured at loop start was visited."},
       {"id": "index", "displayName": "Index", "name": "index", "direction": "output", "dataType": "number", "description": "Reports the zero-based index of the current entity."},
       {"id": "entity", "displayName": "Entity", "name": "entity", "direction": "output", "dataType": "entity", "description": "Reports the current nearby entity."},
-      {"id": "done", "displayName": "Done", "name": "done", "direction": "output", "pinType": "FLOW", "dataType": "execution", "description": "Continues after every captured entity has been visited."}
+      {"id": "targets", "displayName": "Entities", "name": "targets", "direction": "output", "dataType": "list<entity>", "description": "Reports the entities captured when the loop starts in iteration order."},
+      {"id": "done", "displayName": "Done", "name": "done", "direction": "output", "pinType": "FLOW", "dataType": "execution", "description": "Continues when the entity list is exhausted or Break stops the loop."}
     ]
   }
 ]

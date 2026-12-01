@@ -718,13 +718,15 @@ class CompiledExecutionRunnerLoopTest {
         NodeInstanceId branchSource = node(22);
         NodeInstanceId selected = node(23);
         NodeInstanceId other = node(24);
+        NodeInstanceId skippedData = node(25);
         PinId output = PinId.of("output");
         PinId input = PinId.of("input");
         RuntimeOperationDescriptor dataSourceOperation = actionOperation("loop_count", List.of(pin(output, false, TEXT)));
         RuntimeOperationDescriptor dataTargetOperation = actionOperation("data-target", List.of(pin(input, true, TEXT)));
         RuntimeOperationDescriptor branchSourceOperation = actionOperation("branch-source", List.of(pin(output, false, EXECUTION)), Set.of("selected", "other"));
         RuntimeOperationDescriptor selectedOperation = actionOperation("selected", List.of(pin(FLOW, true, EXECUTION)));
-        RuntimeOperationDescriptor otherOperation = actionOperation("other", List.of(pin(FLOW, true, EXECUTION)));
+        RuntimeOperationDescriptor otherOperation = actionOperation("other", List.of(pin(FLOW, true, EXECUTION), pin(input, true, TEXT)));
+        RuntimeOperationDescriptor skippedDataOperation = actionOperation("skipped-data", List.of(pin(output, false, TEXT)));
         List<String> invoked = new CopyOnWriteArrayList<>();
         AtomicReference<TypedValue> received = new AtomicReference<>();
         RuntimeBindingRegistry registry = registry(
@@ -748,6 +750,9 @@ class CompiledExecutionRunnerLoopTest {
             binding(otherOperation, invocation -> {
                 invoked.add("other");
                 return CompletableFuture.completedFuture(RuntimeResult.success());
+            }),
+            binding(skippedDataOperation, invocation -> {
+                throw new IllegalStateException("Data On The Unselected Branch Was Evaluated");
             }));
         GraphEndpoint dataEndpoint = new GraphEndpoint(dataTarget, input);
         GraphEndpoint selectedEndpoint = new GraphEndpoint(selected, FLOW);
@@ -757,11 +762,13 @@ class CompiledExecutionRunnerLoopTest {
             step(dataTarget, dataTargetOperation, Map.of(), Map.of()),
             step(branchSource, branchSourceOperation, Map.of(), Map.of(output, List.of(selectedEndpoint, otherEndpoint))),
             step(selected, selectedOperation, Map.of(), Map.of()),
-            step(other, otherOperation, Map.of(), Map.of()));
+            step(other, otherOperation, Map.of(), Map.of()),
+            step(skippedData, skippedDataOperation, Map.of(), Map.of(output, List.of(new GraphEndpoint(other, input)))));
         List<GraphConnection> connections = List.of(
             connection("data", dataSource, output, dataTarget, input),
             branchConnection("selected", branchSource, output, "selected", selected, FLOW),
-            branchConnection("other", branchSource, output, "other", other, FLOW));
+            branchConnection("other", branchSource, output, "other", other, FLOW),
+            connection("skipped-data", skippedData, output, other, input));
 
         CompiledExecutionRunner.ExecutionResult result = new CompiledExecutionRunner(registry, authority())
             .execute(plan(steps, connections)).toCompletableFuture().get(5, TimeUnit.SECONDS);

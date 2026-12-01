@@ -923,8 +923,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     private Map<String, Object> authoringDiagnostic(Diagnostic diagnostic) {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("code", diagnostic.code());
+        result.put("severity", diagnostic.severity().name());
         result.put("message", boundedAuthoringText(diagnostic.message()));
         result.put("remediation", boundedAuthoringText(diagnostic.remediation()));
+        if (diagnostic.evidence().get("nodeInstanceId") instanceof String nodeId) result.put("nodeId", nodeId);
         for (String field : List.of("nodeId", "pinId", "sourceId", "value", "reason", "branchId", "elementId")) {
             Object value = diagnostic.evidence().get(field);
             if (value instanceof String text) result.put(field, boundedAuthoringText(text));
@@ -1027,11 +1029,11 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     @Override
     public boolean supports(ResourceOperation operation) {
         ServerResourceLocator resource = operationResource(operation);
-        if (isCoreResource(resource)) {
-            return operation.kind() == ResourceOperationKind.CREATE || operation.kind() == ResourceOperationKind.SAVE
         if (operation instanceof ResourceRenameRequest) {
             return registry.supportsResourceRename(resource);
         }
+        if (isCoreResource(resource)) {
+            return operation.kind() == ResourceOperationKind.CREATE || operation.kind() == ResourceOperationKind.SAVE
                 || operation.kind() == ResourceOperationKind.DELETE || operation.kind() == ResourceOperationKind.DUPLICATE
                 || operation.kind() == ResourceOperationKind.ACTIVATE;
         }
@@ -2770,14 +2772,14 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
 
     private boolean validAggregateSource(CoreState source, MutationRow row) {
         if (row != null && "DUPLICATE".equals(row.operation())) return validAggregateDuplicate(source, row);
-        if (!compatibleCoreCatalogSourceReceipt(source, row)) {
-            return false;
         if (row != null && "RENAME".equals(row.operation())) {
             AggregateReceipt receipt = aggregateReceipt(row.mutationId());
             return compatibleCoreCatalogSourceReceipt(source, row) && receipt != null && receipt.metadata() != null
                 && receipt.renameName() != null && hasDisplayName(receipt.metadata(), source.resource(), receipt.renameName())
                 && row.fingerprint().equals(fingerprint(command(row), row.actorId()));
         }
+        if (!compatibleCoreCatalogSourceReceipt(source, row)) {
+            return false;
         }
         if (!"CREATE".equals(row.operation()) || row.expectedRevision() != 0L || row.resultRevision() < 1L
             || !row.mutationId().equals(source.mutationId()) || !row.requestedResource().equals(row.responseResource())
@@ -4150,12 +4152,12 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     TemporaryLifecycleDiagnostics.with(diagnosticIdentity(row), "outcome", "rejected",
                         "failure", rejection.getClass().getSimpleName()));
                 return;
-            }
-            verifyPostApplyPrecondition(command, row);
             } catch (ResourceRevisionConflictException conflict) {
                 if (command.renameName() == null) throw conflict;
                 finishRenameConflict(command, row);
                 return;
+            }
+            verifyPostApplyPrecondition(command, row);
             publishAggregateCommitted(commitAggregateApplied(row, aggregate));
             return;
         }
@@ -4367,12 +4369,12 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             return new Command("DUPLICATE", target, source, target, duplicate.mutationId(), duplicate.expectedRevision(),
                 null, null, null, canonicalCreatePresentation(target, duplicate.presentation()), duplicate.copies());
         }
-        if (operation instanceof ResourceActivateRequest activate) {
-            ServerResourceLocator resource = canonicalResource(activate.resource());
         if (operation instanceof ResourceRenameRequest rename) {
             return new Command("RENAME", rename.resource(), null, rename.resource(), rename.mutationId(), rename.expectedRevision(),
                 null, null, null, null, Map.of(), rename.newName());
         }
+        if (operation instanceof ResourceActivateRequest activate) {
+            ServerResourceLocator resource = canonicalResource(activate.resource());
             return new Command("ACTIVATE", resource, null, resource, activate.mutationId(), activate.expectedRevision(),
                 null, null, activate.targetState(), null);
         }
@@ -4501,8 +4503,6 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                         requested.activationState())
                     : pending(command, command.payload(), false, requested.revision() + 1, command.payloadHash(),
                         activationState(command.payload(), requested.activationState()));
-            case "DELETE" -> requested == null || requested.deleted()
-                ? new Outcome(Status.NOT_FOUND, command.responseResource(), hash(requested), requested != null && requested.deleted(), payload(requested), requested,
             case "RENAME" -> requested == null || requested.deleted()
                 ? new Outcome(Status.NOT_FOUND, command.responseResource(), hash(requested), requested != null && requested.deleted(),
                     payload(requested), requested, requested == null ? null : requested.activationState())
@@ -4510,6 +4510,8 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     ? new Outcome(Status.REVISION_CONFLICT, command.responseResource(), hash(requested), false,
                         renamePrimaryPayload(requested), requested, requested.activationState())
                     : pendingRename(command, requested);
+            case "DELETE" -> requested == null || requested.deleted()
+                ? new Outcome(Status.NOT_FOUND, command.responseResource(), hash(requested), requested != null && requested.deleted(), payload(requested), requested,
                     requested == null ? null : requested.activationState())
                 : requested.revision() != command.expectedRevision()
                     ? new Outcome(Status.REVISION_CONFLICT, command.responseResource(), hash(requested), requested.deleted(), payload(requested), requested,
@@ -4544,8 +4546,6 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         return pending(command, projected.value(), false, requested.revision() + 1, projected.checksum(), command.activationState());
     }
 
-    private CanonicalPayload<Map<String, Object>> projectedActivation(State current, ResourceActivationState target) {
-        if (current == null || current.deleted()) {
     private Outcome pendingRename(Command command, State requested) {
         long revision = resultRevision(requested.revision());
         Map<String, Object> payload = renamePrimaryPayload(requested);
@@ -4587,6 +4587,8 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             payload, current, current.activationState()));
     }
 
+    private CanonicalPayload<Map<String, Object>> projectedActivation(State current, ResourceActivationState target) {
+        if (current == null || current.deleted()) {
             throw new IllegalStateException("An activation result requires a live resource");
         }
         LinkedHashMap<String, Object> projected = new LinkedHashMap<>(payload(current));
@@ -4643,9 +4645,9 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         values.put("presentation", command.presentation() == null ? Map.of() : Map.of(
             "displayName", command.presentation().displayName(), "path", command.presentation().path(),
             "sortOrder", command.presentation().sortOrder()));
+        if (command.renameName() != null) values.put("displayName", command.renameName());
         if (!command.copies().isEmpty()) values.put("copies", command.copies().entrySet().stream()
             .sorted(Map.Entry.comparingByKey()).map(entry -> Map.of("source", entry.getKey().canonicalText(),
-        if (command.renameName() != null) values.put("displayName", command.renameName());
                 "target", entry.getValue().canonicalText())).toList());
         return CanonicalJson.sha256(ResourcePayloadCodec.MUTATION_FINGERPRINT_HASH_DOMAIN, values);
     }
@@ -4654,9 +4656,9 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                                                String preconditionHash, Outcome outcome) {
         long started = TemporaryLifecycleDiagnostics.start();
         long now = Instant.now().toEpochMilli();
+        State renameBaseline = command.renameName() == null ? null : state(command.responseResource());
         MutationRow row = new MutationRow(command.mutationId(), actorId, fingerprint, command.operationName(),
             command.resource().canonicalText(), command.responseResource().canonicalText(),
-        State renameBaseline = command.renameName() == null ? null : state(command.responseResource());
             command.source() == null ? null : command.source().canonicalText(),
             command.responseResource().canonicalText(), null, command.expectedRevision(), preconditionHash == null ? "" : preconditionHash,
             Status.PENDING, outcome.resultRevision(), command.mutationId().toString(),
@@ -4684,8 +4686,6 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         }
     }
 
-    private AggregateCreateState applyAggregateCreate(Command command, Outcome outcome, String clientId,
-                                                      FlowResourceMutationLease lease) {
     private AggregateCreateState applyAggregate(Command command, Outcome outcome, String clientId,
                                                 FlowResourceMutationLease lease) {
         if (command.renameName() == null) {
@@ -4729,6 +4729,8 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             && displayName.equals(fields.get("displayName")));
     }
 
+    private AggregateCreateState applyAggregateCreate(Command command, Outcome outcome, String clientId,
+                                                      FlowResourceMutationLease lease) {
         FlowResourceMutationContext context = new FlowResourceMutationContext("protocol", "", "", clientId, lease,
             command.mutationId(), outcome.resultRevision() - 1L, outcome.resultHash().canonicalText());
         Object value = aggregateCreateValue(command);
@@ -6405,11 +6407,11 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             || !capabilitiesSupported(envelope.capabilities())) {
             return false;
         }
-        if (operation instanceof ResourceDuplicateRequest duplicate
-            && (duplicate.presentation() != null || !duplicate.copies().isEmpty())
         if (operation instanceof ResourceRenameRequest && !envelope.capabilities().contains(ResourceRenameRequest.CAPABILITY)) {
             return false;
         }
+        if (operation instanceof ResourceDuplicateRequest duplicate
+            && (duplicate.presentation() != null || !duplicate.copies().isEmpty())
             && !envelope.capabilities().contains(ResourceDuplicateRequest.COPY_CAPABILITY)) return false;
         return ("resource." + operation.kind().name().toLowerCase(Locale.ROOT))
             .equals(envelope.operation().id().value());
@@ -6428,9 +6430,9 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             case ResourceCreateRequest<?> create -> create.resource();
             case ResourceSaveRequest<?> save -> save.resource();
             case ResourceDeleteRequest delete -> delete.resource();
+            case ResourceRenameRequest rename -> rename.resource();
             case ResourceDuplicateRequest duplicate -> duplicate.target();
             case ResourceActivateRequest activate -> activate.resource();
-            case ResourceRenameRequest rename -> rename.resource();
             default -> null;
         };
     }
@@ -6962,9 +6964,9 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             for (AggregateReceipt receipt : document.aggregates()) {
                 if (receipt == null || !projectMetadataResource(serverId).equals(receipt.metadataResource())
                     || !admitted.mutations.containsKey(receipt.mutationId())
+                    || "RENAME".equals(admitted.mutations.get(receipt.mutationId()).operation()) != (receipt.renameName() != null)
                     || admitted.aggregates.putIfAbsent(receipt.mutationId(), receipt) != null) {
                     throw new IOException("Aggregate resource receipt identity is invalid");
-                    || "RENAME".equals(admitted.mutations.get(receipt.mutationId()).operation()) != (receipt.renameName() != null)
                 }
                 if (receipt.metadata() != null) validateState(receipt.metadata());
             }
@@ -7363,10 +7365,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             }
             for (MutationRow row : aggregateOutbox.values()) {
                 aggregateByResource.computeIfAbsent(mutationResources.get(row.mutationId()), ignored -> new ArrayList<>()).add(row);
-            }
-            indexed = true;
                 AggregateReceipt receipt = aggregates.get(row.mutationId());
                 aggregateByResource.computeIfAbsent(receipt.metadataResource(), ignored -> new ArrayList<>()).add(row);
+            }
+            indexed = true;
         }
 
         private AuthorityState() {
@@ -7428,26 +7430,26 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
 
         private Command(String operationName, ServerResourceLocator resource, ServerResourceLocator source,
                         ServerResourceLocator responseResource, UUID mutationId, long expectedRevision,
-        private Command(String operationName, ServerResourceLocator resource, ServerResourceLocator source,
-                        ServerResourceLocator responseResource, UUID mutationId, long expectedRevision,
                         Map<String, Object> payload, ContentHash payloadHash, ResourceActivationState activationState,
                         ResourcePresentationIntent presentation, Map<ServerResourceLocator, ServerResourceLocator> copies) {
             this(operationName, resource, source, responseResource, mutationId, expectedRevision, payload, payloadHash,
                 activationState, presentation, copies, null);
         }
 
+        private Command(String operationName, ServerResourceLocator resource, ServerResourceLocator source,
+                        ServerResourceLocator responseResource, UUID mutationId, long expectedRevision,
                         Map<String, Object> payload, ContentHash payloadHash, ResourceActivationState activationState,
                         ResourcePresentationIntent presentation) {
             this(operationName, resource, source, responseResource, mutationId, expectedRevision, payload, payloadHash,
                 activationState, presentation, Map.of());
         }
 
-        private ResourceOperationKind kind() {
-            return ResourceOperationKind.valueOf(operationName);
         private boolean aggregate() {
             return presentation != null || renameName != null;
         }
 
+        private ResourceOperationKind kind() {
+            return ResourceOperationKind.valueOf(operationName);
         }
 
         private ServerResourceLocator target() {

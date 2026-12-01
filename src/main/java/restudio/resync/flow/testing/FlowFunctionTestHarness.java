@@ -22,6 +22,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 
 public final class FlowFunctionTestHarness {
     @FunctionalInterface
@@ -101,6 +102,18 @@ public final class FlowFunctionTestHarness {
     }
 
     public CompletableFuture<Result> run(FlowGraph function, Fixture fixture) {
+        return run(fixture, (normalized, eventVariables) -> authenticatedRunner != null
+            ? normalized.principal() == null || normalized.invocationId() == null
+                ? CompletableFuture.failedFuture(new IllegalArgumentException(
+                    "Authenticated Function Tests Require A Trusted Principal And Invocation ID"))
+                : authenticatedRunner.execute(function, normalized.player(), normalized.event(), normalized.inputs(),
+                    eventVariables, normalized.principal(), normalized.invocationId(), normalized.runtimeContext(),
+                    normalized.requestedDeadlineMillis())
+            : runner.execute(function, normalized.player(), normalized.event(), normalized.inputs(), eventVariables));
+    }
+
+    public CompletableFuture<Result> run(Fixture fixture,
+                                         BiFunction<Fixture, Map<String, Object>, CompletableFuture<Map<String, Object>>> execute) {
         Fixture normalizedFixture = fixture != null ? fixture : new Fixture("Fixture", Map.of(), Map.of(), Map.of(), null, null, Duration.ofSeconds(5));
         long started = System.nanoTime();
         Map<String, Object> eventVariables = new LinkedHashMap<>(normalizedFixture.serverContext());
@@ -109,14 +122,7 @@ public final class FlowFunctionTestHarness {
         eventVariables.put("test.clock.zone", clock.getZone().getId());
         CompletableFuture<Map<String, Object>> execution;
         try {
-            execution = authenticatedRunner != null
-                ? normalizedFixture.principal() == null || normalizedFixture.invocationId() == null
-                    ? CompletableFuture.failedFuture(new IllegalArgumentException(
-                        "Authenticated Function Tests Require A Trusted Principal And Invocation ID"))
-                    : authenticatedRunner.execute(function, normalizedFixture.player(), normalizedFixture.event(),
-                        normalizedFixture.inputs(), immutableMap(eventVariables), normalizedFixture.principal(),
-                        normalizedFixture.invocationId(), normalizedFixture.runtimeContext(), normalizedFixture.requestedDeadlineMillis())
-                : runner.execute(function, normalizedFixture.player(), normalizedFixture.event(), normalizedFixture.inputs(), immutableMap(eventVariables));
+            execution = execute.apply(normalizedFixture, immutableMap(eventVariables));
         } catch (Throwable error) {
             return CompletableFuture.completedFuture(failureResult(normalizedFixture, error, started));
         }

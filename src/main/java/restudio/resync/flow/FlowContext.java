@@ -346,6 +346,10 @@ public class FlowContext {
         return cancellationToken != null && cancellationToken.isCancelled();
     }
 
+    public boolean usesCompiledRunner() {
+        return cancellationToken != null;
+    }
+
     public void haltContinuation() {
         continuationHalted = true;
     }

@@ -7,6 +7,9 @@ public class FlowDebugSession {
     private final String sessionId;
     private final String graphId;
     private final String executionId;
+    private final String resourceType;
+    private final long revision;
+    private final Runnable cancel;
     private volatile String currentGraphId;
     private volatile String currentNodeId;
     private volatile String currentNodeType;
@@ -21,10 +24,29 @@ public class FlowDebugSession {
     private volatile long updatedAt = System.currentTimeMillis();
 
     public FlowDebugSession(String sessionId, String graphId, String executionId) {
+        this(sessionId, graphId, executionId, "", -1L, () -> {});
+    }
+
+    public FlowDebugSession(String sessionId, String graphId, String executionId, String resourceType, long revision, Runnable cancel) {
         this.sessionId = sessionId;
         this.graphId = graphId;
         this.executionId = executionId;
+        this.resourceType = resourceType;
+        this.revision = revision;
+        this.cancel = cancel;
         this.currentGraphId = graphId;
+    }
+
+    public String getResourceType() {
+        return resourceType;
+    }
+
+    public long getRevision() {
+        return revision;
+    }
+
+    public void cancel() {
+        cancel.run();
     }
 
     public String getSessionId() {

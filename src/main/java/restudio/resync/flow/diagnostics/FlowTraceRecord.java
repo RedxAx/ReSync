@@ -4,6 +4,8 @@ public class FlowTraceRecord {
     private long sequence;
     private long timestamp;
     private String graphId;
+    private String resourceType;
+    private String graphRevision;
     private String executionId;
     private String nodeId;
     private String nodeType;
@@ -45,6 +47,14 @@ public class FlowTraceRecord {
 
     public void setGraphId(String graphId) {
         this.graphId = graphId;
+    }
+
+    public void setResourceType(String resourceType) {
+        this.resourceType = resourceType;
+    }
+
+    public void setGraphRevision(String graphRevision) {
+        this.graphRevision = graphRevision;
     }
 
     public String getExecutionId() {

@@ -205,6 +205,8 @@ public final class CompiledExecutionStep {
     public record LoopControl(Kind kind, PinId entryInput, PinId sourceInput, PinId bodyOutput, PinId doneOutput,
                               PinId indexOutput, PinId elementOutput, PinId completedOutput, TypeExpr sourceType,
                               TypeExpr elementType, List<NodeInstanceId> bodySteps, List<NodeInstanceId> conditionSteps) {
+        public static final PinId SNAPSHOT_OUTPUT = PinId.of("targets");
+
         public LoopControl(Kind kind, PinId entryInput, PinId sourceInput, PinId bodyOutput, PinId doneOutput,
                            PinId indexOutput, PinId elementOutput, PinId completedOutput, TypeExpr sourceType,
                            TypeExpr elementType, List<NodeInstanceId> bodySteps) {
@@ -215,7 +217,11 @@ public final class CompiledExecutionStep {
         public LoopControl {
             kind = Objects.requireNonNull(kind, "loop kind");
             entryInput = Objects.requireNonNull(entryInput, "loop entry input");
-            sourceInput = Objects.requireNonNull(sourceInput, "loop source input");
+            if (kind == Kind.FOR_EACH_SNAPSHOT) {
+                if (sourceInput != null) throw new IllegalArgumentException("Snapshot Loops Have An Output Source");
+            } else {
+                sourceInput = Objects.requireNonNull(sourceInput, "loop source input");
+            }
             bodyOutput = Objects.requireNonNull(bodyOutput, "loop body output");
             doneOutput = Objects.requireNonNull(doneOutput, "loop done output");
             indexOutput = Objects.requireNonNull(indexOutput, "loop index output");
@@ -223,10 +229,10 @@ public final class CompiledExecutionStep {
             sourceType = Objects.requireNonNull(sourceType, "loop source type");
             bodySteps = List.copyOf(Objects.requireNonNull(bodySteps, "loop body steps"));
             conditionSteps = List.copyOf(Objects.requireNonNull(conditionSteps, "loop condition steps"));
-            if (kind != Kind.FOR_EACH && (elementOutput != null || elementType != null)) {
+            if (!kind.iteratesElements() && (elementOutput != null || elementType != null)) {
                 throw new IllegalArgumentException("This Loop Control Cannot Declare An Element Output");
             }
-            if (kind == Kind.FOR_EACH && (elementOutput == null || elementType == null)) {
+            if (kind.iteratesElements() && (elementOutput == null || elementType == null)) {
                 throw new IllegalArgumentException("For Each Loop Control Requires An Element Output");
             }
             if (bodySteps.stream().distinct().count() != bodySteps.size()
@@ -245,7 +251,11 @@ public final class CompiledExecutionStep {
             LinkedHashMap<String, Object> values = new LinkedHashMap<>();
             values.put("kind", kind.name());
             values.put("entryInput", entryInput.canonicalText());
-            values.put("sourceInput", sourceInput.canonicalText());
+            if (kind == Kind.FOR_EACH_SNAPSHOT) {
+                values.put("sourceOutput", SNAPSHOT_OUTPUT.canonicalText());
+            } else {
+                values.put("sourceInput", sourceInput.canonicalText());
+            }
             values.put("bodyOutput", bodyOutput.canonicalText());
             values.put("doneOutput", doneOutput.canonicalText());
             values.put("indexOutput", indexOutput.canonicalText());
@@ -267,7 +277,12 @@ public final class CompiledExecutionStep {
         public enum Kind {
             COUNT,
             FOR_EACH,
-            WHILE
+            FOR_EACH_SNAPSHOT,
+            WHILE;
+
+            public boolean iteratesElements() {
+                return this == FOR_EACH || this == FOR_EACH_SNAPSHOT;
+            }
         }
     }
 }

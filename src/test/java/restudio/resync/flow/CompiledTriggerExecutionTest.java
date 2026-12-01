@@ -84,6 +84,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -560,7 +561,7 @@ class CompiledTriggerExecutionTest {
     }
 
     @Test
-    void blockCompletionIsRecordedOnceAfterBothMatchingInvocationsFinish() throws Exception {
+    void blockCompletionIsRecordedOnceAfterAllMatchingStartsFinish() throws Exception {
         var server = MockBukkit.mock();
         var plugin = MockBukkit.createMockPlugin();
         CompletableFuture<RuntimeResult> first = new CompletableFuture<>();
@@ -568,31 +569,49 @@ class CompiledTriggerExecutionTest {
         AtomicInteger calls = new AtomicInteger();
         Fixture fixture = fixture((executor, invocation) -> calls.getAndIncrement() == 0 ? first : second);
         GraphDocument original = fixture.storage().getCoreGraph("flow", fixture.graph().getId()).orElseThrow().graphDocument();
+        GraphNode extra = new GraphNode(NodeInstanceId.deterministic("event-test-extra-start"),
+            original.nodes().getFirst().definition(), 1, Map.of());
+        GraphDocument twoStarts = new GraphDocument(original.resource(), 2, original.catalogBinding(),
+            List.of(original.nodes().getFirst(), extra), original.connections());
+        fixture.storage().saveCoreGraph(twoStarts, ResourceActivationState.ACTIVE, UUID.randomUUID(), 1);
         ServerResourceLocator secondResource = new ServerResourceLocator(original.resource().serverId(),
             original.resource().type(), "second-event-test");
         GraphDocument secondDocument = new GraphDocument(secondResource, 1, original.catalogBinding(), original.nodes(), original.connections());
         fixture.storage().saveCoreGraph(secondDocument, ResourceActivationState.ACTIVE, UUID.randomUUID(), 0);
         fixture.plans().initialize();
         fixture.execution().prepare(fixture.storage().getGraph("flow", secondResource.id()));
+        TriggerRegistry registry = new TriggerRegistry(plugin);
+        String context = "restudio.resync/event.block.break";
+        registry.setBindings(List.of(
+            new TriggerBinding("first-break", original.resource().id(), TriggerType.EVENT, context),
+            new TriggerBinding("second-break", secondResource.id(), TriggerType.EVENT, context)));
         GlobalTriggers triggers = new GlobalTriggers(fixture.storage(), fixture.executor(), new TriggerRegistry(plugin), null);
         triggers.setCompiledExecution(fixture.execution());
         NodeDefinition definition = new NodeDefinition.Builder("event.block.break", "Block Break", NodeDefinition.NodeCategory.EVENT)
             .owner("restudio.resync").trigger(true).eventType(BlockBreakEvent.class.getName()).build();
         new FlowEventRegistry(triggers.getTriggerDispatcher()).registerFromJson(List.of(definition));
-        triggers.registerTrigger("restudio.resync/event.block.break", fixture.graph().getId());
-        triggers.registerTrigger("restudio.resync/event.block.break", secondResource.id());
+        triggers.refreshBindings();
         TemporaryLifecycleDiagnostics.resetExecutionTimings();
         try {
             BlockBreakEvent event = new BlockBreakEvent(server.addSimpleWorld("completion").getBlockAt(0, 64, 0), server.addPlayer());
+            var observation = triggers.getTriggerDispatcher().observeEvent(event);
             server.getPluginManager().callEvent(event);
+            observation.close();
             assertEquals(1L, TemporaryLifecycleDiagnostics.executionTiming(TemporaryLifecycleDiagnostics.ExecutionPhase.BLOCK_DISPATCH).observed());
             assertEquals(0L, TemporaryLifecycleDiagnostics.executionTiming(TemporaryLifecycleDiagnostics.ExecutionPhase.EVENT_COMPLETION).observed());
             server.getScheduler().performOneTick();
-            assertEquals(2, calls.get(), fixture.diagnostics()::toString);
+            assertEquals(3, calls.get(), fixture.diagnostics()::toString);
             first.complete(RuntimeResult.success());
             assertEquals(0L, TemporaryLifecycleDiagnostics.executionTiming(TemporaryLifecycleDiagnostics.ExecutionPhase.EVENT_COMPLETION).observed());
             second.complete(RuntimeResult.success());
             assertEquals(1L, TemporaryLifecycleDiagnostics.executionTiming(TemporaryLifecycleDiagnostics.ExecutionPhase.EVENT_COMPLETION).observed());
+            var runs = (List<?>) observation.completion().toCompletableFuture().join().get("invocations");
+            assertEquals(3, runs.size());
+            assertEquals(Set.of(fixture.start(), extra.instanceId().canonicalText()), runs.stream()
+                .map(run -> (Map<?, ?>) run)
+                .filter(run -> original.resource().id().equals(run.get("resourceId")))
+                .map(run -> run.get("startNodeId"))
+                .collect(Collectors.toSet()));
             assertEquals(0, fixture.plans().activeLeaseCount());
         } finally {
             first.complete(RuntimeResult.success());

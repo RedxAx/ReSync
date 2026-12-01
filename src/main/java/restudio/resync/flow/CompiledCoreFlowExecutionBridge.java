@@ -180,6 +180,10 @@ public final class CompiledCoreFlowExecutionBridge implements FlowExecutionBridg
         return runner.prepare(plan, startNodeId);
     }
 
+    public void setDebugObserver(CompiledExecutionRunner.Observer observer) {
+        runner.setObserver(observer);
+    }
+
     public CompiledExecutionRunner.FunctionExecutionHandle executeFunctionObserved(FunctionSourceDocument source,
             NodeInstanceId entry, FunctionInputMap inputs, RuntimeCancellationToken cancellation,
             CompiledRuntimeContext context, CorrelationId invocationId, long deadlineMillis) {

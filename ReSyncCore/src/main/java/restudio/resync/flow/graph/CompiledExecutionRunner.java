@@ -62,8 +62,10 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -82,6 +84,26 @@ public final class CompiledExecutionRunner {
     private final Supplier<CatalogRuntimeActivation.ActivationRecord> activationSupplier;
     private final AtomicInteger activeInvocations = new AtomicInteger();
     private final AtomicLong templatePreparations = new AtomicLong();
+    private volatile Observer observer;
+
+    public interface Observer {
+        default boolean enabled() { return true; }
+
+        default CompletionStage<Void> before(CompiledExecutionPlan plan, CorrelationId invocation, CompiledExecutionStep step,
+            Map<PinId, TypedValue> inputs, RuntimeCancellationToken cancellation, CompiledRuntimeContext runtimeContext) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        default void after(CompiledExecutionPlan plan, CorrelationId invocation, CompiledExecutionStep step, RuntimeResult result) {}
+
+        default void traversed(CompiledExecutionPlan plan, CorrelationId invocation, GraphConnection connection) {}
+
+        default void finished(CompiledExecutionPlan plan, CorrelationId invocation, Throwable failure) {}
+    }
+
+    public void setObserver(Observer observer) {
+        this.observer = observer;
+    }
 
     public CompiledExecutionRunner(RuntimeBindingRegistry registry, RuntimeAuthority authority) {
         this(null, registry, authority, null);
@@ -262,9 +284,11 @@ public final class CompiledExecutionRunner {
                 .put(endpoint, Objects.requireNonNull(value, "Injected Input Value Is Required")));
             Map<GraphEndpoint, TypedValue> outputs = new LinkedHashMap<>();
             RuntimePlanLease executionLease = lease;
-            ExecutionFrame rootFrame = new ExecutionFrame(results, routedInputs, activatedExecutionInputs, outputs);
+            ExecutionFrame rootFrame = new ExecutionFrame(null, null, FramePath.root(), results, routedInputs, activatedExecutionInputs, outputs);
+            Observer activeObserver = observer;
+            if (activeObserver != null && !activeObserver.enabled()) activeObserver = null;
             ExecutionMachine machine = new ExecutionMachine(template, executionLease, cancellationToken, runtimeContext,
-                invocationId, computedDeadline, function);
+                invocationId, computedDeadline, function, activeObserver);
             CompletableFuture<ExecutionResult> execution = machine.execute(rootFrame);
             execution.whenComplete((ignored, failure) -> {
                 try {
@@ -383,6 +407,8 @@ public final class CompiledExecutionRunner {
         private final Map<GraphEndpoint, List<RoutedConnection>> routes;
         private final Map<NodeInstanceId, TemplateBinding> templates;
         private final Map<NodeInstanceId, Set<PinId>> executionInputs;
+        private final Set<NodeInstanceId> demandNodes;
+        private final Map<NodeInstanceId, List<CompiledExecutionStep>> dataDependencies;
         private final Set<NodeInstanceId> invocationStarts;
         private final List<RuntimeLeaseInput.BindingRequirement> requirements;
         private final RuntimeRegistrySnapshot runtimeSnapshot;
@@ -413,16 +439,38 @@ public final class CompiledExecutionRunner {
             this.routes = routes;
             this.templates = templates;
             this.executionInputs = executionInputs;
-            this.invocationStarts = invocationStarts;
+            Set<NodeInstanceId> flowSources = routes.entrySet().stream()
+                .filter(entry -> entry.getValue().stream().anyMatch(route -> EXECUTION_TYPE.equals(route.targetType())))
+                .map(entry -> entry.getKey().nodeId()).collect(Collectors.toSet());
+            LinkedHashSet<NodeInstanceId> demand = new LinkedHashSet<>();
+            Map<NodeInstanceId, Set<NodeInstanceId>> upstream = new HashMap<>();
+            routes.forEach((output, outgoing) -> {
+                CompiledExecutionStep step = stepsByNode.get(output.nodeId());
+                if (!executionInputs.containsKey(output.nodeId()) && !flowSources.contains(output.nodeId()) && readOnly(step)) {
+                    outgoing.stream().filter(route -> !EXECUTION_TYPE.equals(route.targetType())).forEach(route -> {
+                        demand.add(output.nodeId());
+                        upstream.computeIfAbsent(route.connection().target().nodeId(), ignored -> new LinkedHashSet<>())
+                            .add(output.nodeId());
+                    });
+                }
+            });
+            this.demandNodes = Set.copyOf(demand);
+            this.dataDependencies = upstream.entrySet().stream().collect(Collectors.toUnmodifiableMap(Map.Entry::getKey,
+                entry -> entry.getValue().stream().sorted().map(stepsByNode::get).toList()));
+            this.invocationStarts = startNodeId != null ? invocationStarts
+                : invocationStarts.stream().filter(start -> !demand.contains(start)).collect(Collectors.toUnmodifiableSet());
             this.requirements = requirements;
             this.runtimeSnapshot = runtimeSnapshot;
             this.loopOwnership = loopOwnership;
             this.rootSteps = rootSteps;
+            Map<NodeInstanceId, Integer> order = new HashMap<>();
+            for (int index = 0; index < scoped.size(); index++) order.put(scoped.get(index).nodeId(), index);
             LinkedHashMap<NodeInstanceId, List<CompiledExecutionStep>> bodies = new LinkedHashMap<>();
             LinkedHashMap<NodeInstanceId, List<CompiledExecutionStep>> conditions = new LinkedHashMap<>();
             for (CompiledExecutionStep step : scoped) {
                 if (step.loopControl() != null) {
-                    bodies.put(step.nodeId(), resolveSteps(step.loopControl().bodySteps(), stepsByNode));
+                    bodies.put(step.nodeId(), resolveSteps(step.loopControl().bodySteps(), stepsByNode).stream()
+                        .sorted(Comparator.comparingInt(candidate -> order.get(candidate.nodeId()))).toList());
                     conditions.put(step.nodeId(), resolveSteps(step.loopControl().conditionSteps(), stepsByNode));
                 }
             }
@@ -455,6 +503,11 @@ public final class CompiledExecutionRunner {
         public Set<NodeInstanceId> pureNodes() {
             return pureNodes;
         }
+    }
+
+    private static boolean readOnly(CompiledExecutionStep step) {
+        return step.semantics() != null && (step.semantics().effect() == RuntimeSemantics.Effect.PURE
+            || step.semantics().effect() == RuntimeSemantics.Effect.STATE_READING);
     }
 
     private long planBudget(List<CompiledExecutionStep> steps, RuntimeRegistrySnapshot runtimeSnapshot,
@@ -532,9 +585,12 @@ public final class CompiledExecutionRunner {
         private final CorrelationId invocationId;
         private final long deadlineMillis;
         private final FunctionState function;
+        private final Observer observer;
         private final Map<GraphEndpoint, List<RoutedConnection>> routes;
         private final Map<NodeInstanceId, TemplateBinding> templateBindings;
         private final Map<NodeInstanceId, Set<PinId>> executionInputs;
+        private final Set<NodeInstanceId> demandNodes;
+        private final Map<NodeInstanceId, List<CompiledExecutionStep>> dataDependencies;
         private final Set<NodeInstanceId> invocationStarts;
         private final LoopOwnership loopOwnership;
         private final List<CompiledExecutionStep> rootSteps;
@@ -546,7 +602,7 @@ public final class CompiledExecutionRunner {
 
         private ExecutionMachine(ExecutionTemplate template, RuntimePlanLease lease,
                                  RuntimeCancellationToken cancellationToken, CompiledRuntimeContext runtimeContext,
-                                 CorrelationId invocationId, long deadlineMillis, FunctionState function) {
+                                 CorrelationId invocationId, long deadlineMillis, FunctionState function, Observer observer) {
             this.plan = template.plan;
             this.lease = lease;
             this.cancellationToken = cancellationToken;
@@ -554,9 +610,12 @@ public final class CompiledExecutionRunner {
             this.invocationId = invocationId;
             this.deadlineMillis = deadlineMillis;
             this.function = function;
+            this.observer = observer;
             this.routes = template.routes;
             this.templateBindings = template.templates;
             this.executionInputs = template.executionInputs;
+            this.demandNodes = template.demandNodes;
+            this.dataDependencies = template.dataDependencies;
             this.invocationStarts = template.invocationStarts;
             this.loopOwnership = template.loopOwnership;
             this.rootSteps = template.rootSteps;
@@ -565,6 +624,12 @@ public final class CompiledExecutionRunner {
         }
 
         private CompletableFuture<ExecutionResult> execute(ExecutionFrame frame) {
+            if (observer != null) {
+                completion.whenComplete((result, failure) -> observer.finished(plan, invocationId,
+                    failure != null ? failure : result.failure() == null ? null
+                        : new IllegalStateException(Objects.toString(result.failure().diagnostic().evidence().get("reason"),
+                            result.failure().diagnostic().code()))));
+            }
             schedule(() -> runSteps(rootSteps, 0, frame, FramePath.root(), invocationStarts, outcome -> {
                 if (outcome.successful()) {
                     completion.complete(ExecutionResult.success(frame.results, frame.outputs));
@@ -577,8 +642,17 @@ public final class CompiledExecutionRunner {
 
         private void runSteps(List<CompiledExecutionStep> steps, int startIndex, ExecutionFrame frame, FramePath path,
                               Set<NodeInstanceId> starts, Consumer<FlowOutcome> finished) {
+            runSteps(steps, startIndex, frame, path, starts, false, finished);
+        }
+
+        private void runSteps(List<CompiledExecutionStep> steps, int startIndex, ExecutionFrame frame, FramePath path,
+                              Set<NodeInstanceId> starts, boolean evaluateAll, Consumer<FlowOutcome> finished) {
+            if (frame.loopSignal != null) {
+                finished.accept(FlowOutcome.success());
+                return;
+            }
             int index = startIndex;
-            while (index < steps.size() && !active(steps.get(index), frame, starts)) {
+            while (!evaluateAll && index < steps.size() && !active(steps.get(index), frame, starts)) {
                 index++;
             }
             if (index >= steps.size()) {
@@ -586,30 +660,59 @@ public final class CompiledExecutionRunner {
                 return;
             }
             CompiledExecutionStep step = steps.get(index);
-            FlowOutcome boundary = boundaryFailure(step, "Runtime Execution Stopped Before Step Admission");
-            if (boundary != null) {
-                finished.accept(boundary);
-                return;
-            }
-            if (!budget.admit()) {
-                finished.accept(failureOutcome(step, "RUNTIME.INVALID_INVOCATION",
-                    "Compiled Execution Operation Budget Was Exhausted", RuntimeResult.Status.FAILURE));
-                return;
-            }
             int nextIndex = index + 1;
-            invoke(step, frame, path, outcome -> {
+            admit(step, frame, path, outcome -> {
                 if (!outcome.successful()) {
                     finished.accept(outcome);
                     return;
                 }
-                schedule(() -> runSteps(steps, nextIndex, frame, path, starts, finished));
+                schedule(() -> runSteps(steps, nextIndex, frame, path, starts, evaluateAll, finished));
             });
         }
 
         private boolean active(CompiledExecutionStep step, ExecutionFrame frame, Set<NodeInstanceId> starts) {
             Set<PinId> inputs = executionInputs.getOrDefault(step.nodeId(), Set.of());
-            return starts.contains(step.nodeId()) || inputs.isEmpty()
+            return starts.contains(step.nodeId()) || inputs.isEmpty() && !demandNodes.contains(step.nodeId())
                 || inputs.stream().anyMatch(frame.activatedExecutionInputs.getOrDefault(step.nodeId(), Set.of())::contains);
+        }
+
+        private void admit(CompiledExecutionStep step, ExecutionFrame frame, FramePath path, Consumer<FlowOutcome> finished) {
+            FlowOutcome boundary = boundaryFailure(step, "Runtime Execution Stopped Before Step Admission");
+            if (boundary != null) {
+                finished.accept(boundary);
+            } else if (!budget.admit()) {
+                finished.accept(failureOutcome(step, "RUNTIME.INVALID_INVOCATION",
+                    "Compiled Execution Operation Budget Was Exhausted", RuntimeResult.Status.FAILURE));
+            } else {
+                invoke(step, frame, path, outcome -> {
+                    if (outcome.successful() && demandNodes.contains(step.nodeId())) frame.evaluatedData.add(step.nodeId());
+                    finished.accept(outcome);
+                });
+            }
+        }
+
+        private void resolveData(List<CompiledExecutionStep> sources, int index, ExecutionFrame frame, FramePath path,
+                                 Consumer<FlowOutcome> finished) {
+            if (index == sources.size()) {
+                finished.accept(FlowOutcome.success());
+                return;
+            }
+            CompiledExecutionStep source = sources.get(index);
+            NodeInstanceId owner = loopOwnership.owner(source.nodeId());
+            ExecutionFrame scope = frame;
+            while (!Objects.equals(scope.owner, owner) && scope.parent != null) {
+                scope = scope.parent;
+            }
+            if (!Objects.equals(scope.owner, owner) || scope.evaluatedData.contains(source.nodeId())) {
+                schedule(() -> resolveData(sources, index + 1, frame, path, finished));
+                return;
+            }
+            ExecutionFrame sourceFrame = scope;
+            FramePath sourcePath = scope == frame ? path : scope.path;
+            schedule(() -> admit(source, sourceFrame, sourcePath, outcome -> {
+                if (!outcome.successful()) finished.accept(outcome);
+                else schedule(() -> resolveData(sources, index + 1, frame, path, finished));
+            }));
         }
 
         private void invoke(CompiledExecutionStep step, ExecutionFrame frame, FramePath path, Consumer<FlowOutcome> finished) {
@@ -618,16 +721,35 @@ public final class CompiledExecutionRunner {
                 return;
             }
             invokeOperation(step, frame, path, Map.of(), finished, operation -> {
-                Map<PinId, TypedValue> inputs = operation.inputs();
                 RuntimeResult result = operation.result();
                 if (step.loopControl() != null) {
-                    LoopSequence sequence = loopSequence(step, inputs);
+                    LoopSequence sequence = loopSequence(step, operation);
                     if (sequence == null) {
                         finished.accept(failureOutcome(step, "RUNTIME.INVALID_INVOCATION",
                             "Compiled Loop Source Input Is Invalid", RuntimeResult.Status.FAILURE));
                         return;
                     }
-                    runLoop(step, sequence, 0, frame, path, finished);
+                    if (step.loopControl().kind() == CompiledExecutionStep.LoopControl.Kind.FOR_EACH_SNAPSHOT) {
+                        PinId output = CompiledExecutionStep.LoopControl.SNAPSHOT_OUTPUT;
+                        routeSynthetic(step, List.of(new EmittedValue(output, result.outputs().get(output))), 0,
+                            frame, path, routed -> {
+                                if (routed.successful()) runLoop(step, sequence, 0, frame, path, finished);
+                                else finished.accept(routed);
+                            });
+                    } else {
+                        runLoop(step, sequence, 0, frame, path, finished);
+                    }
+                    return;
+                }
+                LoopSignal signal = loopSignal(step);
+                if (signal != null) {
+                    if (path.isRoot()) {
+                        finished.accept(failureOutcome(step, "RUNTIME.INVALID_INVOCATION",
+                            "Loop Control Requires An Active Loop Body", RuntimeResult.Status.FAILURE));
+                    } else {
+                        frame.loopSignal = signal;
+                        finished.accept(FlowOutcome.success());
+                    }
                     return;
                 }
                 Map<PinId, TypedValue> outputs = outputValues(step, result);
@@ -641,8 +763,22 @@ public final class CompiledExecutionRunner {
         private void invokeOperation(CompiledExecutionStep step, ExecutionFrame frame, FramePath path,
                                      Map<PinId, TypedValue> overrides, Consumer<FlowOutcome> finished,
                                      Consumer<OperationResult> accepted) {
+            List<CompiledExecutionStep> sources = dataDependencies.getOrDefault(step.nodeId(), List.of());
+            if (sources.isEmpty()) {
+                invokeResolvedOperation(step, frame, path, overrides, finished, accepted);
+                return;
+            }
+            resolveData(sources, 0, frame, path, resolved -> {
+                if (resolved.successful()) invokeResolvedOperation(step, frame, path, overrides, finished, accepted);
+                else finished.accept(resolved);
+            });
+        }
+
+        private void invokeResolvedOperation(CompiledExecutionStep step, ExecutionFrame frame, FramePath path,
+                                             Map<PinId, TypedValue> overrides, Consumer<FlowOutcome> finished,
+                                             Consumer<OperationResult> accepted) {
             Map<PinId, TypedValue> inputs = new LinkedHashMap<>(step.inputBindings());
-            Map<GraphEndpoint, TypedValue> endpoints = frame.routedInputs.getOrDefault(step.nodeId(), Map.of());
+            Map<GraphEndpoint, TypedValue> endpoints = frame.inputs(step.nodeId());
             Map<PinId, TypedValue> routed = new LinkedHashMap<>();
             endpoints.forEach((endpoint, value) -> routed.put(endpoint.pinId(), value));
             inputs.putAll(routed);
@@ -669,6 +805,46 @@ public final class CompiledExecutionRunner {
                 .withInvocationId(invocationId)
                 .withRoutedInputs(endpoints.entrySet().stream().filter(entry -> inputs.containsKey(entry.getKey().pinId()))
                     .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, entry -> inputs.get(entry.getKey().pinId()))));
+            if (observer != null) {
+                awaitObservation(step, inputs, finished, () -> executeOperation(step, frame, invocation, inputs,
+                    functionInputs, finished, accepted));
+            } else {
+                executeOperation(step, frame, invocation, inputs, functionInputs, finished, accepted);
+            }
+        }
+
+        private void awaitObservation(CompiledExecutionStep step, Map<PinId, TypedValue> inputs,
+                                      Consumer<FlowOutcome> finished, Runnable execute) {
+            CompletionStage<Void> pause;
+            try {
+                pause = observer.before(plan, invocationId, step, Map.copyOf(inputs), cancellationToken, runtimeContext);
+            } catch (RuntimeException failure) {
+                pause = CompletableFuture.failedFuture(failure);
+            }
+            CompletableFuture<Void> admission = new CompletableFuture<>();
+            pause.whenComplete((ignored, failure) -> {
+                if (failure == null) admission.complete(null);
+                else admission.completeExceptionally(failure);
+            });
+            RuntimeCancellationToken.Registration registration = cancellationToken.onCancel(() -> admission.complete(null));
+            if (deadlineMillis != RuntimeExecutionContext.NO_DEADLINE) {
+                admission.orTimeout(Math.max(0, deadlineMillis - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
+            }
+            admission.whenComplete((ignored, failure) -> {
+                registration.close();
+                schedule(() -> {
+                    FlowOutcome boundary = boundaryFailure(step, "Runtime Execution Stopped While Paused");
+                    if (boundary != null) finished.accept(boundary);
+                    else if (failure != null) finished.accept(failureOutcome(step, "RUNTIME.HANDLER_FAILURE",
+                        Objects.toString(failure.getMessage(), "Execution Observer Failed"), RuntimeResult.Status.FAILURE));
+                    else execute.run();
+                });
+            });
+        }
+
+        private void executeOperation(CompiledExecutionStep step, ExecutionFrame frame, RuntimeInvocation invocation,
+                                      Map<PinId, TypedValue> inputs, Map<PinId, TypedValue> functionInputs,
+                                      Consumer<FlowOutcome> finished, Consumer<OperationResult> accepted) {
             CompletionStage<RuntimeResult> resultStage = lease.execute(invocation);
             resultStage.whenComplete((result, failure) -> schedule(() -> {
                 if (failure != null) {
@@ -676,6 +852,7 @@ public final class CompiledExecutionRunner {
                     return;
                 }
                 frame.results.put(step.nodeId(), result);
+                if (observer != null) observer.after(plan, invocationId, step, result);
                 if (!result.successful()) {
                     finished.accept(FlowOutcome.from(result));
                     return;
@@ -702,7 +879,7 @@ public final class CompiledExecutionRunner {
             }
             FramePath iterationPath = parentPath.child(step.stepId(), ordinal);
             List<CompiledExecutionStep> conditions = ordinal == 0 ? List.of() : loopConditions.get(step.nodeId());
-            runSteps(conditions, 0, frame, iterationPath, Set.of(), evaluated -> {
+            runSteps(conditions, 0, frame, iterationPath, Set.of(), true, evaluated -> {
                 if (!evaluated.successful()) {
                     finished.accept(evaluated);
                     return;
@@ -719,9 +896,13 @@ public final class CompiledExecutionRunner {
                         completeLoop(step, frame, parentPath, true, finished);
                         return;
                     }
-                    runLoopBody(step, null, ordinal, frame, parentPath, body -> {
+                    runLoopBody(step, null, ordinal, frame, parentPath, (body, signal) -> {
                         if (!body.successful()) {
                             finished.accept(body);
+                            return;
+                        }
+                        if (signal == LoopSignal.BREAK) {
+                            completeLoop(step, frame, parentPath, false, finished);
                             return;
                         }
                         schedule(() -> runWhile(step, admitted, ordinal + 1, frame, parentPath, finished));
@@ -730,9 +911,11 @@ public final class CompiledExecutionRunner {
             });
         }
 
-        private LoopSequence loopSequence(CompiledExecutionStep step, Map<PinId, TypedValue> inputs) {
+        private LoopSequence loopSequence(CompiledExecutionStep step, OperationResult operation) {
             CompiledExecutionStep.LoopControl control = step.loopControl();
-            TypedValue source = inputs.get(control.sourceInput());
+            TypedValue source = control.kind() == CompiledExecutionStep.LoopControl.Kind.FOR_EACH_SNAPSHOT
+                ? operation.result().outputs().get(CompiledExecutionStep.LoopControl.SNAPSHOT_OUTPUT)
+                : operation.inputs().get(control.sourceInput());
             if (source == null || source.state() != TypedValue.State.VALUE || !control.sourceType().equals(source.type())) {
                 return null;
             }
@@ -752,9 +935,13 @@ public final class CompiledExecutionRunner {
                 completeLoop(step, frame, parentPath, finished);
                 return;
             }
-            runLoopBody(step, sequence, ordinal, frame, parentPath, body -> {
+            runLoopBody(step, sequence, ordinal, frame, parentPath, (body, signal) -> {
                 if (!body.successful()) {
                     finished.accept(body);
+                    return;
+                }
+                if (signal == LoopSignal.BREAK) {
+                    completeLoop(step, frame, parentPath, false, finished);
                     return;
                 }
                 schedule(() -> runLoop(step, sequence, ordinal + 1, frame, parentPath, finished));
@@ -762,23 +949,23 @@ public final class CompiledExecutionRunner {
         }
 
         private void runLoopBody(CompiledExecutionStep step, LoopSequence sequence, int ordinal, ExecutionFrame frame,
-                                 FramePath parentPath, Consumer<FlowOutcome> finished) {
+                                 FramePath parentPath, BiConsumer<FlowOutcome, LoopSignal> finished) {
             FlowOutcome boundary = boundaryFailure(step, "Runtime Execution Stopped Before Loop Iteration Admission");
             if (boundary != null) {
-                finished.accept(boundary);
+                finished.accept(boundary, null);
                 return;
             }
             if (!budget.admit()) {
                 finished.accept(failureOutcome(step, "RUNTIME.INVALID_INVOCATION",
-                    "Compiled Execution Operation Budget Was Exhausted", RuntimeResult.Status.FAILURE));
+                    "Compiled Execution Operation Budget Was Exhausted", RuntimeResult.Status.FAILURE), null);
                 return;
             }
             CompiledExecutionStep.LoopControl control = step.loopControl();
-            ExecutionFrame iteration = ExecutionFrame.iteration(frame);
             FramePath iterationPath = parentPath.child(step.stepId(), ordinal);
+            ExecutionFrame iteration = ExecutionFrame.iteration(frame, step.nodeId(), iterationPath);
             ArrayList<EmittedValue> dynamic = new ArrayList<>();
             dynamic.add(new EmittedValue(control.indexOutput(), TypedValue.value(NUMBER_TYPE, BigDecimal.valueOf(ordinal))));
-            if (control.kind() == CompiledExecutionStep.LoopControl.Kind.FOR_EACH) {
+            if (control.kind().iteratesElements()) {
                 Object element = sequence.element(ordinal);
                 TypedValue elementValue = element == null
                     ? TypedValue.nullValue(control.elementType()) : TypedValue.value(control.elementType(), element);
@@ -788,18 +975,18 @@ public final class CompiledExecutionRunner {
             routeSynthetic(step, dynamic, 0, iteration, iterationPath, routed -> {
                 if (!routed.successful()) {
                     mergeFailedIteration(frame, iteration);
-                    finished.accept(routed);
+                    finished.accept(routed, null);
                     return;
                 }
                 List<CompiledExecutionStep> body = loopBodies.get(step.nodeId());
                 schedule(() -> runSteps(body, 0, iteration, iterationPath, Set.of(), bodyOutcome -> {
                     if (!bodyOutcome.successful()) {
                         mergeFailedIteration(frame, iteration);
-                        finished.accept(bodyOutcome);
+                        finished.accept(bodyOutcome, null);
                         return;
                     }
                     mergeSuccessfulIteration(step, frame, iteration);
-                    finished.accept(FlowOutcome.success());
+                    finished.accept(FlowOutcome.success(), iteration.loopSignal);
                 }));
             });
         }
@@ -907,6 +1094,7 @@ public final class CompiledExecutionRunner {
                     frame.activatedExecutionInputs.computeIfAbsent(target.nodeId(), ignored -> new LinkedHashSet<>())
                         .add(target.pinId());
                 }
+                if (observer != null && converted.value().hasValue()) observer.traversed(plan, invocationId, route.connection());
                 schedule(() -> routeConnections(step, outgoing, nextIndex, value, branch, frame, path, finished));
             });
         }
@@ -1048,6 +1236,16 @@ public final class CompiledExecutionRunner {
 
     private record OperationResult(Map<PinId, TypedValue> inputs, Map<PinId, TypedValue> functionInputs, RuntimeResult result) {}
 
+    private static LoopSignal loopSignal(CompiledExecutionStep step) {
+        return switch (GraphCompiler.controlOperation(step.handler())) {
+            case "break_loop" -> LoopSignal.BREAK;
+            case "continue_loop" -> LoopSignal.CONTINUE;
+            default -> null;
+        };
+    }
+
+    private enum LoopSignal { BREAK, CONTINUE }
+
     private static BigInteger integral(Object value) {
         try {
             return switch (value) {
@@ -1073,25 +1271,43 @@ public final class CompiledExecutionRunner {
     }
 
     private static final class ExecutionFrame {
+        private final ExecutionFrame parent;
+        private final NodeInstanceId owner;
+        private final FramePath path;
         private final Map<NodeInstanceId, RuntimeResult> results;
         private final Map<NodeInstanceId, Map<GraphEndpoint, TypedValue>> routedInputs;
         private final Map<NodeInstanceId, Set<PinId>> activatedExecutionInputs;
         private final Map<GraphEndpoint, TypedValue> outputs;
+        private final Set<NodeInstanceId> evaluatedData = new LinkedHashSet<>();
+        private LoopSignal loopSignal;
 
-        private ExecutionFrame(Map<NodeInstanceId, RuntimeResult> results,
+        private ExecutionFrame(ExecutionFrame parent, NodeInstanceId owner, FramePath path, Map<NodeInstanceId, RuntimeResult> results,
                                Map<NodeInstanceId, Map<GraphEndpoint, TypedValue>> routedInputs,
                                Map<NodeInstanceId, Set<PinId>> activatedExecutionInputs,
                                Map<GraphEndpoint, TypedValue> outputs) {
+            this.parent = parent;
+            this.owner = owner;
+            this.path = path;
             this.results = results;
             this.routedInputs = routedInputs;
             this.activatedExecutionInputs = activatedExecutionInputs;
             this.outputs = outputs;
         }
 
-        private static ExecutionFrame iteration(ExecutionFrame parent) {
-            LinkedHashMap<NodeInstanceId, Map<GraphEndpoint, TypedValue>> inherited = new LinkedHashMap<>();
-            parent.routedInputs.forEach((nodeId, inputs) -> inherited.put(nodeId, new LinkedHashMap<>(inputs)));
-            return new ExecutionFrame(new LinkedHashMap<>(), inherited, new LinkedHashMap<>(), new LinkedHashMap<>());
+        private Map<GraphEndpoint, TypedValue> inputs(NodeInstanceId node) {
+            Map<GraphEndpoint, TypedValue> local = routedInputs.getOrDefault(node, Map.of());
+            if (parent == null) return local;
+            Map<GraphEndpoint, TypedValue> inherited = parent.inputs(node);
+            if (inherited.isEmpty()) return local;
+            if (local.isEmpty()) return inherited;
+            Map<GraphEndpoint, TypedValue> combined = new LinkedHashMap<>(inherited);
+            combined.putAll(local);
+            return combined;
+        }
+
+        private static ExecutionFrame iteration(ExecutionFrame parent, NodeInstanceId owner, FramePath path) {
+            return new ExecutionFrame(parent, owner, path, new LinkedHashMap<>(), new LinkedHashMap<>(),
+                new LinkedHashMap<>(), new LinkedHashMap<>());
         }
     }
 
@@ -1374,6 +1590,10 @@ public final class CompiledExecutionRunner {
 
         private boolean bodyOwned(NodeInstanceId nodeId) {
             return directOwners.containsKey(nodeId);
+        }
+
+        private NodeInstanceId owner(NodeInstanceId nodeId) {
+            return directOwners.get(nodeId);
         }
 
         private Set<NodeInstanceId> descendants(NodeInstanceId controller) {
@@ -1813,6 +2033,7 @@ public final class CompiledExecutionRunner {
         });
         Map<NodeInstanceId, Integer> indegree = new HashMap<>();
         Map<NodeInstanceId, List<NodeInstanceId>> outgoing = new HashMap<>();
+        Map<NodeInstanceId, Map<PinId, List<NodeInstanceId>>> flow = new HashMap<>();
         byNode.keySet().forEach(node -> indegree.put(node, 0));
         plan.connections().stream().sorted(Comparator.comparing(connection -> connection.connectionId().canonicalText())).forEach(connection -> {
             if (!byNode.containsKey(connection.source().nodeId()) || !byNode.containsKey(connection.target().nodeId())) {
@@ -1820,7 +2041,13 @@ public final class CompiledExecutionRunner {
             }
             indegree.compute(connection.target().nodeId(), (ignored, count) -> count + 1);
             outgoing.computeIfAbsent(connection.source().nodeId(), ignored -> new ArrayList<>()).add(connection.target().nodeId());
+            TypedValue input = byNode.get(connection.target().nodeId()).inputBindings().get(connection.target().pinId());
+            if (input != null && EXECUTION_TYPE.equals(input.type())) {
+                flow.computeIfAbsent(connection.source().nodeId(), ignored -> new TreeMap<>())
+                    .computeIfAbsent(connection.source().pinId(), ignored -> new ArrayList<>()).add(connection.target().nodeId());
+            }
         });
+        Map<NodeInstanceId, List<BranchGate>> gates = branchGates(plan.steps(), flow, indegree);
         ArrayDeque<NodeInstanceId> ready = new ArrayDeque<>(indegree.entrySet().stream()
             .filter(entry -> entry.getValue() == 0)
             .map(Map.Entry::getKey)
@@ -1831,16 +2058,71 @@ public final class CompiledExecutionRunner {
             NodeInstanceId node = ready.removeFirst();
             ordered.add(byNode.get(node));
             outgoing.getOrDefault(node, List.of()).stream().sorted(Comparator.comparing(NodeInstanceId::canonicalText)).forEach(target -> {
-                int remaining = indegree.compute(target, (ignored, count) -> count - 1);
-                if (remaining == 0) {
-                    ready.add(target);
-                }
+                addReady(target, indegree, ready);
             });
+            for (BranchGate gate : gates.getOrDefault(node, List.of())) {
+                if (gate.complete()) gate.next.forEach(target -> addReady(target, indegree, ready));
+            }
         }
         if (ordered.size() != byNode.size()) {
-            throw new IllegalArgumentException("Compiled Execution Plan Contains A Cycle");
+            throw new IllegalArgumentException(gates.isEmpty() ? "Compiled Execution Plan Contains A Cycle"
+                : "Branch All Pin Order Conflicts With Graph Dependencies");
         }
         return List.copyOf(ordered);
+    }
+
+    private static void addReady(NodeInstanceId target, Map<NodeInstanceId, Integer> indegree, ArrayDeque<NodeInstanceId> ready) {
+        if (indegree.compute(target, (ignored, count) -> count - 1) == 0) ready.addLast(target);
+    }
+
+    private static Map<NodeInstanceId, List<BranchGate>> branchGates(List<CompiledExecutionStep> steps,
+        Map<NodeInstanceId, Map<PinId, List<NodeInstanceId>>> flow, Map<NodeInstanceId, Integer> indegree) {
+        Map<NodeInstanceId, List<BranchGate>> gates = new HashMap<>();
+        for (CompiledExecutionStep step : steps) {
+            if (!"branch_all".equals(GraphCompiler.controlOperation(step.handler()))) continue;
+            List<List<NodeInstanceId>> targets = flow.getOrDefault(step.nodeId(), Map.of()).entrySet().stream()
+                .filter(entry -> entry.getKey().value().startsWith("branch_")).map(Map.Entry::getValue).toList();
+            if (targets.size() < 2) continue;
+            List<Set<NodeInstanceId>> branches = targets.stream().map(roots -> branchReach(roots, flow)).toList();
+            Map<NodeInstanceId, Integer> membership = new HashMap<>();
+            branches.forEach(branch -> branch.forEach(node -> membership.merge(node, 1, Integer::sum)));
+            List<NodeInstanceId> previous = List.of();
+            for (Set<NodeInstanceId> branch : branches) {
+                List<NodeInstanceId> exclusive = branch.stream().filter(node -> membership.get(node) == 1).sorted().toList();
+                if (exclusive.isEmpty()) continue;
+                if (!previous.isEmpty()) {
+                    BranchGate gate = new BranchGate(previous.size(), exclusive);
+                    previous.forEach(node -> gates.computeIfAbsent(node, ignored -> new ArrayList<>()).add(gate));
+                    exclusive.forEach(node -> indegree.merge(node, 1, Integer::sum));
+                }
+                previous = exclusive;
+            }
+        }
+        return gates;
+    }
+
+    private static Set<NodeInstanceId> branchReach(List<NodeInstanceId> roots, Map<NodeInstanceId, Map<PinId, List<NodeInstanceId>>> flow) {
+        Set<NodeInstanceId> reached = new LinkedHashSet<>();
+        ArrayDeque<NodeInstanceId> queue = new ArrayDeque<>(roots);
+        while (!queue.isEmpty()) {
+            NodeInstanceId node = queue.removeFirst();
+            if (reached.add(node)) flow.getOrDefault(node, Map.of()).values().forEach(queue::addAll);
+        }
+        return reached;
+    }
+
+    private static final class BranchGate {
+        private int remaining;
+        private final List<NodeInstanceId> next;
+
+        private BranchGate(int remaining, List<NodeInstanceId> next) {
+            this.remaining = remaining;
+            this.next = next;
+        }
+
+        private boolean complete() {
+            return --remaining == 0;
+        }
     }
 
     public record ExecutionResult(Status status, Map<NodeInstanceId, RuntimeResult> nodeResults,

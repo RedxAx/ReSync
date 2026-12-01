@@ -17,6 +17,7 @@ import restudio.resync.flow.triggers.TriggerRegistry;
 import restudio.resync.flow.triggers.TriggerType;
 import restudio.resync.server.TemporaryLifecycleDiagnostics;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -32,16 +33,16 @@ public class SystemEventListener implements Listener {
     private final AtomicInteger tickCounter = new AtomicInteger(0);
     private volatile CompiledTriggerExecution compiledExecution;
     
-    private final Map<String, String> serverStartTriggers = new ConcurrentHashMap<>();
-    private final Map<String, String> serverStopTriggers = new ConcurrentHashMap<>();
-    private final Map<String, String> pluginEnableTriggers = new ConcurrentHashMap<>();
-    private final Map<String, String> pluginDisableTriggers = new ConcurrentHashMap<>();
-    private final Map<String, String> worldLoadTriggers = new ConcurrentHashMap<>();
-    private final Map<String, String> worldUnloadTriggers = new ConcurrentHashMap<>();
-    private final Map<String, String> chunkLoadTriggers = new ConcurrentHashMap<>();
-    private final Map<String, String> chunkUnloadTriggers = new ConcurrentHashMap<>();
-    private final Map<String, String> serverTickTriggers = new ConcurrentHashMap<>();
-    private final Map<String, String> serverSaveTriggers = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> serverStartTriggers = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> serverStopTriggers = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> pluginEnableTriggers = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> pluginDisableTriggers = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> worldLoadTriggers = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> worldUnloadTriggers = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> chunkLoadTriggers = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> chunkUnloadTriggers = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> serverTickTriggers = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> serverSaveTriggers = new ConcurrentHashMap<>();
     private final Map<String, GraphSnapshot> graphSnapshots = new ConcurrentHashMap<>();
     
     private record GraphSnapshot(CoreGraphStorageBoundary.Decoded source, FlowGraph graph) {
@@ -106,11 +107,8 @@ public class SystemEventListener implements Listener {
             removeFlowBindings(flowId);
             return;
         }
-        String startNode = findStartNodeForEvent(graph, eventType);
-        if (startNode == null) {
-            startNode = findStartNode(graph);
-        }
-        if (startNode == null) {
+        List<String> starts = startNodes(graph, eventType);
+        if (starts.isEmpty()) {
             warnRegistration(flowId, eventType, "TRIGGER.START_NODE_UNAVAILABLE", "start-node-unavailable");
             removeFlowBindings(flowId);
             return;
@@ -130,43 +128,43 @@ public class SystemEventListener implements Listener {
         switch (key) {
             case "event:server_start":
             case "server_start":
-                serverStartTriggers.put(flowId, startNode);
+                serverStartTriggers.put(flowId, starts);
                 break;
             case "event:server_stop":
             case "server_stop":
-                serverStopTriggers.put(flowId, startNode);
+                serverStopTriggers.put(flowId, starts);
                 break;
             case "event:plugin_enable":
             case "plugin_enable":
-                pluginEnableTriggers.put(flowId, startNode);
+                pluginEnableTriggers.put(flowId, starts);
                 break;
             case "event:plugin_disable":
             case "plugin_disable":
-                pluginDisableTriggers.put(flowId, startNode);
+                pluginDisableTriggers.put(flowId, starts);
                 break;
             case "event:world_load":
             case "world_load":
-                worldLoadTriggers.put(flowId, startNode);
+                worldLoadTriggers.put(flowId, starts);
                 break;
             case "event:world_unload":
             case "world_unload":
-                worldUnloadTriggers.put(flowId, startNode);
+                worldUnloadTriggers.put(flowId, starts);
                 break;
             case "event:chunk_load":
             case "chunk_load":
-                chunkLoadTriggers.put(flowId, startNode);
+                chunkLoadTriggers.put(flowId, starts);
                 break;
             case "event:chunk_unload":
             case "chunk_unload":
-                chunkUnloadTriggers.put(flowId, startNode);
+                chunkUnloadTriggers.put(flowId, starts);
                 break;
             case "event:server_tick":
             case "server_tick":
-                serverTickTriggers.put(flowId, startNode);
+                serverTickTriggers.put(flowId, starts);
                 break;
             case "event:server_save":
             case "server_save":
-                serverSaveTriggers.put(flowId, startNode);
+                serverSaveTriggers.put(flowId, starts);
                 break;
             default:
                 warnRegistration(flowId, eventType, "TRIGGER.EVENT_TYPE_UNAVAILABLE", "event-type-unavailable");
@@ -311,8 +309,10 @@ public class SystemEventListener implements Listener {
         }
     }
 
-    private void dispatch(String flowId, String startNodeId, String eventType, Event event, Map<String, Object> eventVars) {
-        dispatch(flowId, startNodeId, eventType, event, eventVars, null);
+    private void dispatch(String flowId, List<String> starts, String eventType, Event event, Map<String, Object> eventVars) {
+        for (String start : starts) {
+            dispatch(flowId, start, eventType, event, eventVars, null);
+        }
     }
 
     public void refreshGraph(String flowId) {
@@ -339,17 +339,14 @@ public class SystemEventListener implements Listener {
                 }
             }
             boolean retained = false;
-            for (Map.Entry<String, Map<String, String>> entry : eventBindings().entrySet()) {
-                Map<String, String> bindings = entry.getValue();
+            for (Map.Entry<String, Map<String, List<String>>> entry : eventBindings().entrySet()) {
+                Map<String, List<String>> bindings = entry.getValue();
                 if (bindings.containsKey(flowId)) {
-                    String start = findStartNodeForEvent(graph, entry.getKey());
-                    if (start == null) {
-                        start = findStartNode(graph);
-                    }
-                    if (start == null) {
+                    List<String> starts = startNodes(graph, entry.getKey());
+                    if (starts.isEmpty()) {
                         bindings.remove(flowId);
                     } else {
-                        bindings.put(flowId, start);
+                        bindings.put(flowId, starts);
                         retained = true;
                     }
                 }
@@ -413,7 +410,7 @@ public class SystemEventListener implements Listener {
     
     @EventHandler
     public void onServerLoad(ServerLoadEvent event) {
-        for (Map.Entry<String, String> entry : serverStartTriggers.entrySet()) {
+        for (Map.Entry<String, List<String>> entry : serverStartTriggers.entrySet()) {
             Map<String, Object> eventVars = new HashMap<>();
             eventVars.put("event.server_name", Bukkit.getServer().getName());
             dispatch(entry.getKey(), entry.getValue(), "server_start", event, eventVars);
@@ -424,7 +421,7 @@ public class SystemEventListener implements Listener {
     public void onPluginDisable(PluginDisableEvent event) {
         Plugin plugin = event.getPlugin();
         
-        for (Map.Entry<String, String> entry : pluginDisableTriggers.entrySet()) {
+        for (Map.Entry<String, List<String>> entry : pluginDisableTriggers.entrySet()) {
             Map<String, Object> eventVars = new HashMap<>();
             eventVars.put("event.plugin_name", plugin.getName());
             eventVars.put("event.plugin_instance", pluginIdentity(plugin));
@@ -440,7 +437,7 @@ public class SystemEventListener implements Listener {
     public void onPluginEnable(PluginEnableEvent event) {
         Plugin plugin = event.getPlugin();
         
-        for (Map.Entry<String, String> entry : pluginEnableTriggers.entrySet()) {
+        for (Map.Entry<String, List<String>> entry : pluginEnableTriggers.entrySet()) {
             Map<String, Object> eventVars = new HashMap<>();
             eventVars.put("event.plugin_name", plugin.getName());
             dispatch(entry.getKey(), entry.getValue(), "plugin_enable", event, eventVars);
@@ -449,7 +446,7 @@ public class SystemEventListener implements Listener {
     
     @EventHandler
     public void onWorldLoad(WorldLoadEvent event) {
-        for (Map.Entry<String, String> entry : worldLoadTriggers.entrySet()) {
+        for (Map.Entry<String, List<String>> entry : worldLoadTriggers.entrySet()) {
             Map<String, Object> eventVars = new HashMap<>();
             eventVars.put("event.world_name", event.getWorld().getName());
             dispatch(entry.getKey(), entry.getValue(), "world_load", event, eventVars);
@@ -458,7 +455,7 @@ public class SystemEventListener implements Listener {
     
     @EventHandler
     public void onWorldUnload(WorldUnloadEvent event) {
-        for (Map.Entry<String, String> entry : worldUnloadTriggers.entrySet()) {
+        for (Map.Entry<String, List<String>> entry : worldUnloadTriggers.entrySet()) {
             Map<String, Object> eventVars = new HashMap<>();
             eventVars.put("event.world_name", event.getWorld().getName());
             dispatch(entry.getKey(), entry.getValue(), "world_unload", event, eventVars);
@@ -467,7 +464,7 @@ public class SystemEventListener implements Listener {
     
     @EventHandler
     public void onChunkLoad(ChunkLoadEvent event) {
-        for (Map.Entry<String, String> entry : chunkLoadTriggers.entrySet()) {
+        for (Map.Entry<String, List<String>> entry : chunkLoadTriggers.entrySet()) {
             Map<String, Object> eventVars = new HashMap<>();
             eventVars.put("event.chunk_x", event.getChunk().getX());
             eventVars.put("event.chunk_z", event.getChunk().getZ());
@@ -477,7 +474,7 @@ public class SystemEventListener implements Listener {
     
     @EventHandler
     public void onChunkUnload(ChunkUnloadEvent event) {
-        for (Map.Entry<String, String> entry : chunkUnloadTriggers.entrySet()) {
+        for (Map.Entry<String, List<String>> entry : chunkUnloadTriggers.entrySet()) {
             Map<String, Object> eventVars = new HashMap<>();
             eventVars.put("event.chunk_x", event.getChunk().getX());
             eventVars.put("event.chunk_z", event.getChunk().getZ());
@@ -488,7 +485,7 @@ public class SystemEventListener implements Listener {
     public void tick() {
         int tick = tickCounter.incrementAndGet();
         
-        for (Map.Entry<String, String> entry : serverTickTriggers.entrySet()) {
+        for (Map.Entry<String, List<String>> entry : serverTickTriggers.entrySet()) {
             Map<String, Object> eventVars = new HashMap<>();
             eventVars.put("event.tick_number", tick);
             dispatch(entry.getKey(), entry.getValue(), "server_tick", null, eventVars);
@@ -496,7 +493,7 @@ public class SystemEventListener implements Listener {
     }
 
     public void onServerStop() {
-        for (Map.Entry<String, String> entry : serverStopTriggers.entrySet()) {
+        for (Map.Entry<String, List<String>> entry : serverStopTriggers.entrySet()) {
             Map<String, Object> eventVars = new HashMap<>();
             eventVars.put("event.server_name", Bukkit.getServer().getName());
             dispatch(entry.getKey(), entry.getValue(), "server_stop", null, eventVars);
@@ -505,14 +502,14 @@ public class SystemEventListener implements Listener {
     
     @EventHandler
     public void onWorldSave(WorldSaveEvent event) {
-        for (Map.Entry<String, String> entry : serverSaveTriggers.entrySet()) {
+        for (Map.Entry<String, List<String>> entry : serverSaveTriggers.entrySet()) {
             Map<String, Object> eventVars = new HashMap<>();
             eventVars.put("event.world_name", event.getWorld().getName());
             dispatch(entry.getKey(), entry.getValue(), "server_save", event, eventVars);
         }
     }
     
-    private Map<String, Map<String, String>> eventBindings() {
+    private Map<String, Map<String, List<String>>> eventBindings() {
         return Map.of("server_start", serverStartTriggers, "server_stop", serverStopTriggers,
             "plugin_enable", pluginEnableTriggers, "plugin_disable", pluginDisableTriggers,
             "world_load", worldLoadTriggers, "world_unload", worldUnloadTriggers,
@@ -520,20 +517,34 @@ public class SystemEventListener implements Listener {
             "server_tick", serverTickTriggers, "server_save", serverSaveTriggers);
     }
 
-    private String findStartNodeForEvent(GraphSnapshot graph, String eventType) {
-        if (graph.source() == null) {
-            return findStartNodeForEvent(graph.graph(), eventType);
+    private List<String> startNodes(GraphSnapshot graph, String eventType) {
+        if (graph.source() != null) {
+            List<String> matches = findTypedStartNodes(graph, eventType);
+            if (!matches.isEmpty()) {
+                return matches;
+            }
+        } else {
+            String match = findStartNodeForEvent(graph.graph(), eventType);
+            if (match != null) {
+                return List.of(match);
+            }
         }
+        String fallback = findStartNode(graph);
+        return fallback == null ? List.of() : List.of(fallback);
+    }
+
+    private List<String> findTypedStartNodes(GraphSnapshot graph, String eventType) {
         String expected = normalizeEventKey(eventType);
+        List<String> starts = new ArrayList<>();
         for (GraphNode node : graph.source().graphDocument().nodes()) {
             String type = node.definition().canonicalText();
             String context = executor == null ? null : executor.eventBindingContext(type);
             if (expected.equals(normalizeEventKey(node.definition().id().value()))
                 || expected.equals(normalizeEventKey(context))) {
-                return node.instanceId().canonicalText();
+                starts.add(node.instanceId().canonicalText());
             }
         }
-        return null;
+        return List.copyOf(starts);
     }
 
     private String findStartNode(GraphSnapshot graph) {

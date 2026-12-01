@@ -1,7 +1,10 @@
 package restudio.resync.flow.handler.generic;
 
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
 import restudio.flow.data.FlowNode;
 import restudio.resync.flow.FlowContext;
+import restudio.resync.flow.graph.CompiledExecutionStep;
 import restudio.resync.flow.handler.HandlerRegistry;
 import restudio.resync.flow.handler.NodeHandler;
 import restudio.resync.flow.registry.NodeDefinition;
@@ -62,8 +65,19 @@ public class FlowControlHandler implements NodeHandler {
 
         operations.put("loop_count", FlowControlHandler::admitCompiledLoop);
         operations.put("loop_for_each", FlowControlHandler::admitCompiledLoop);
-        operations.put("loop_for_each_player", FlowControlHandler::admitCompiledLoop);
-        operations.put("loop_for_each_entity", FlowControlHandler::admitCompiledLoop);
+        operations.put("loop_for_each_player", (ctx, node) -> ctx.setOutput(node,
+            CompiledExecutionStep.LoopControl.SNAPSHOT_OUTPUT.value(), List.copyOf(Bukkit.getOnlinePlayers())));
+        operations.put("loop_for_each_entity", (ctx, node) -> {
+            Location center = ctx.getInputValue(node, "center", Location.class);
+            if (center == null && ctx.getPlayer() != null) center = ctx.getPlayer().getLocation();
+            if (center == null || center.getWorld() == null) throw new IllegalArgumentException("Entity loop center must have a world");
+            double radius = ctx.getInputValue(node, "radius", Double.class, 10.0);
+            if (!Double.isFinite(radius) || radius < 0 || radius > 128) {
+                throw new IllegalArgumentException("Entity loop radius must be between 0 and 128");
+            }
+            ctx.setOutput(node, CompiledExecutionStep.LoopControl.SNAPSHOT_OUTPUT.value(),
+                List.copyOf(center.getWorld().getNearbyEntities(center, radius, radius, radius)));
+        });
         operations.put("loop_while", (ctx, node) -> {
             int interval = ctx.getInputValue(node, "interval_ticks", Integer.class, 1);
             int maximum = ctx.getInputValue(node, "max_iterations", Integer.class, 0);
@@ -75,6 +89,7 @@ public class FlowControlHandler implements NodeHandler {
         });
 
         operations.put("break_loop", (ctx, node) -> {
+            if (ctx.usesCompiledRunner()) return;
             if (!ctx.getRuntime().requestLoopBreak()) {
                 throw new IllegalStateException("Break can only run inside a loop");
             }
@@ -82,6 +97,7 @@ public class FlowControlHandler implements NodeHandler {
         });
 
         operations.put("continue_loop", (ctx, node) -> {
+            if (ctx.usesCompiledRunner()) return;
             if (!ctx.getRuntime().requestLoopContinue()) {
                 throw new IllegalStateException("Continue can only run inside a loop");
             }

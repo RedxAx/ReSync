@@ -12,6 +12,7 @@ import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.EventExecutor;
 import restudio.resync.flow.CoreGraphStorageBoundary;
+import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.graph.GraphNode;
 import restudio.resync.flow.identity.PinId;
 import restudio.resync.flow.protocol.ResourceActivationState;
@@ -35,6 +36,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CancellationException;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 public class TriggerDispatcher implements Listener {
@@ -46,7 +48,7 @@ public class TriggerDispatcher implements Listener {
     private final Map<String, TriggerEntry> entriesByLookup = new ConcurrentHashMap<>();
     private final Map<ContractRef<NodeId>, TriggerEntry> entriesByDefinition = new ConcurrentHashMap<>();
     private final Set<TriggerEntry> entries = ConcurrentHashMap.newKeySet();
-    private final Map<String, CoreGraphStorageBoundary.Decoded> graphSnapshots = new ConcurrentHashMap<>();
+    private final Map<String, EventGraph> graphSnapshots = new ConcurrentHashMap<>();
     private volatile CompiledTriggerExecution compiledExecution;
     private boolean definitionAdmissionOpen = true;
     private final Map<Event, EventObservation> eventObservations = Collections.synchronizedMap(new IdentityHashMap<>());
@@ -91,8 +93,8 @@ public class TriggerDispatcher implements Listener {
     public void setCompiledExecution(CompiledTriggerExecution compiledExecution) {
         this.compiledExecution = compiledExecution;
         if (compiledExecution != null) {
-            for (Map.Entry<String, CoreGraphStorageBoundary.Decoded> entry : Map.copyOf(graphSnapshots).entrySet()) {
-                prepare(entry.getKey(), entry.getValue(), compiledExecution);
+            for (Map.Entry<String, EventGraph> entry : Map.copyOf(graphSnapshots).entrySet()) {
+                prepare(entry.getKey(), entry.getValue().source(), compiledExecution);
             }
         }
     }
@@ -105,7 +107,15 @@ public class TriggerDispatcher implements Listener {
         return entries.stream().sorted(Comparator.comparing(entry -> entry.eventType)).map(entry -> Map.<String, Object>of(
             "eventType", entry.eventType, "nodeType", entry.nodeType, "eventClass", entry.eventClass.getName(),
             "priority", entry.priority.name(), "ignoreCancelled", entry.ignoreCancelled,
-            "bindings", Map.copyOf(entry.triggerMap))).toList();
+            "bindings", describeStartNodes(entry.targets))).toList();
+    }
+
+    private static Map<String, List<String>> describeStartNodes(Set<EventTarget> targets) {
+        Map<String, List<String>> starts = new TreeMap<>();
+        targets.stream().sorted(Comparator.comparing(EventTarget::startNodeId)).forEach(target ->
+            starts.computeIfAbsent(target.flowId(), ignored -> new ArrayList<>()).add(target.startNodeId()));
+        starts.replaceAll((flowId, ids) -> List.copyOf(ids));
+        return Map.copyOf(starts);
     }
 
     public EventObservation observeEvent(Event event) {
@@ -153,14 +163,14 @@ public class TriggerDispatcher implements Listener {
             return;
         }
 
-        ConcurrentHashMap<String, String> triggerMap = new ConcurrentHashMap<>();
+        Set<EventTarget> targets = ConcurrentHashMap.newKeySet();
         Method getPlayer = findMethod(eventClass, "getPlayer");
         Method getEntity = findMethod(eventClass, "getEntity");
         Method getWhoClicked = findMethod(eventClass, "getWhoClicked");
         Method getDefinitionId = findMethod(eventClass, "getDefinitionId");
         Method getEventType = findMethod(eventClass, "getEventType");
         TriggerEntry entry = new TriggerEntry(eventType, nodeType, eventClass, priority,
-                ignoreCancelled, variableExtractor, playerExtractor, triggerMap,
+                ignoreCancelled, variableExtractor, playerExtractor, targets,
                 getPlayer, getEntity, getWhoClicked, getDefinitionId, getEventType, aliases);
         entries.add(entry);
         indexEntryLookups(entry, eventType, nodeType, aliases);
@@ -178,7 +188,7 @@ public class TriggerDispatcher implements Listener {
             return;
         }
         Set<String> managed = managedNodeTypes == null ? Set.of() : Set.copyOf(managedNodeTypes);
-        Map<String, Map<String, String>> bindings = snapshotBindings();
+        Map<String, Set<EventTarget>> bindings = snapshotBindings();
         List<ManagedDefinition> previous = entries.stream().map(TriggerEntry::definition).toList();
         List<ManagedDefinition> retained = entries.stream()
             .filter(entry -> !managed.contains(entry.nodeType))
@@ -216,21 +226,22 @@ public class TriggerDispatcher implements Listener {
         }
     }
 
-    private void restoreBindings(Map<String, Map<String, String>> bindings) {
-        bindings.forEach((eventType, values) -> values.forEach((flowId, startNodeId) -> registerBinding(eventType, flowId, startNodeId)));
+    private void restoreBindings(Map<String, Set<EventTarget>> bindings) {
+        bindings.forEach((eventType, targets) -> describeStartNodes(targets).forEach((flowId, starts) ->
+            registerBindings(eventType, flowId, starts, graphSource(flowId))));
     }
 
-    private Map<String, Map<String, String>> snapshotBindings() {
-        Map<String, Map<String, String>> bindings = new LinkedHashMap<>();
+    private Map<String, Set<EventTarget>> snapshotBindings() {
+        Map<String, Set<EventTarget>> bindings = new LinkedHashMap<>();
         for (TriggerEntry entry : entries) {
-            bindings.computeIfAbsent(entry.eventType, ignored -> new LinkedHashMap<>()).putAll(entry.triggerMap);
+            bindings.computeIfAbsent(entry.eventType, ignored -> new LinkedHashSet<>()).addAll(entry.targets);
         }
         return bindings;
     }
 
     private void dispatch(TriggerEntry entry, Event event) {
         long started = System.nanoTime();
-        boolean measured = event instanceof BlockBreakEvent && !entry.triggerMap.isEmpty();
+        boolean measured = event instanceof BlockBreakEvent && !entry.targets.isEmpty();
         try {
             CompletableFuture<Void> completion = dispatchEvent(entry, event);
             EventObservation observation = eventObservations.get(event);
@@ -276,13 +287,13 @@ public class TriggerDispatcher implements Listener {
             }
         } catch (RuntimeException failure) {
             EventObservation observation = eventObservations.get(event);
-            if (observation != null && entry.triggerMap.isEmpty()) {
+            if (observation != null && entry.targets.isEmpty()) {
                 observation.reject(entry, "", "", CorrelationId.random(), "TRIGGER.CONTEXT_REJECTED", "event-extraction-failed");
             }
-            for (Map.Entry<String, String> trigger : entry.triggerMap.entrySet()) {
+            for (EventTarget trigger : entry.targets) {
                 CorrelationId invocationId = CorrelationId.random();
                 if (observation != null) {
-                    observation.reject(entry, trigger.getKey(), trigger.getValue(), invocationId,
+                    observation.reject(entry, trigger.flowId(), trigger.startNodeId(), invocationId,
                         "TRIGGER.CONTEXT_REJECTED", "event-extraction-failed");
                 }
                 long started = TemporaryLifecycleDiagnostics.start();
@@ -290,7 +301,7 @@ public class TriggerDispatcher implements Listener {
                 TemporaryLifecycleDiagnostics.event("trigger_ingress", started, ingress);
                 TemporaryLifecycleDiagnostics.terminal("trigger_execution_terminal", started, ingress, "failed",
                     "TRIGGER.CONTEXT_REJECTED", "event-extraction-failed");
-                CompiledTriggerExecution.warnInvocation("event|" + trigger.getKey() + "|TRIGGER.CONTEXT_REJECTED",
+                CompiledTriggerExecution.warnInvocation("event|" + trigger.flowId() + "|TRIGGER.CONTEXT_REJECTED",
                     "Event trigger invocation failed correlationId=" + invocationId.canonicalText()
                         + " diagnosticCode=TRIGGER.CONTEXT_REJECTED");
             }
@@ -300,7 +311,7 @@ public class TriggerDispatcher implements Listener {
         List<DeferredInvocation> deferred = new ArrayList<>();
         List<CompletableFuture<Void>> completions = new ArrayList<>();
         CompiledRuntimeContextAdapter.Result eventSnapshot = null;
-        for (Map.Entry<String, String> trigger : entry.triggerMap.entrySet()) {
+        for (EventTarget trigger : entry.targets) {
             CompiledCoreFlowExecutionBridge.ExecutionObservation invocationObservation = null;
             CorrelationId invocationId = CorrelationId.random();
             long started = TemporaryLifecycleDiagnostics.start();
@@ -310,21 +321,22 @@ public class TriggerDispatcher implements Listener {
             String failureCode = "TRIGGER.GRAPH_UNAVAILABLE";
             String failureReason = "graph-resolution-failed";
             try {
-                CoreGraphStorageBoundary.Decoded graph = graphSnapshots.get(trigger.getKey());
+                EventGraph snapshot = graphSnapshots.get(trigger.flowId());
+                CoreGraphStorageBoundary.Decoded graph = snapshot != null ? snapshot.source() : null;
                 if (graph == null || graph.envelope().assetActivationState() != ResourceActivationState.ACTIVE) {
                     rejectObservation(event, entry, trigger, invocationId, "TRIGGER.GRAPH_UNAVAILABLE",
                         graph == null ? "graph-unavailable" : "graph-disabled");
                     TemporaryLifecycleDiagnostics.event("trigger_ingress", started, ingress);
                     TemporaryLifecycleDiagnostics.terminal("trigger_execution_terminal", started, ingress, "rejected",
                         "TRIGGER.GRAPH_UNAVAILABLE", graph == null ? "graph-unavailable" : "graph-disabled");
-                    CompiledTriggerExecution.warnInvocation("event|" + trigger.getKey() + "|TRIGGER.GRAPH_UNAVAILABLE",
+                    CompiledTriggerExecution.warnInvocation("event|" + trigger.flowId() + "|TRIGGER.GRAPH_UNAVAILABLE",
                         "Event trigger invocation rejected correlationId=" + invocationId.canonicalText()
                             + " diagnosticCode=TRIGGER.GRAPH_UNAVAILABLE");
                     continue;
                 }
                 failureCode = "TRIGGER.BINDING_REJECTED";
                 failureReason = "binding-match-failed";
-                if (!matchesAutomationBinding(entry, graph, trigger.getValue(), event)) {
+                if (!matchesAutomationBinding(entry, snapshot.filters().get(trigger.startNodeId()), event)) {
                     continue;
                 }
                 TemporaryLifecycleDiagnostics.event("trigger_ingress", started, ingress);
@@ -332,7 +344,7 @@ public class TriggerDispatcher implements Listener {
 
                 Map<String, Object> identity = TemporaryLifecycleDiagnostics.with(ingress,
                     "revision", graph.envelope().assetRevision(),
-                    "startNodeId", trigger.getValue(), "graphHash", graph.envelope().assetHash().canonicalText(), "outcome", "matched");
+                    "startNodeId", trigger.startNodeId(), "graphHash", graph.envelope().assetHash().canonicalText(), "outcome", "matched");
                 terminalIdentity = identity;
                 TemporaryLifecycleDiagnostics.event("trigger_binding_selected", started,
                     TemporaryLifecycleDiagnostics.with(identity, "outcome", "selected"));
@@ -362,7 +374,7 @@ public class TriggerDispatcher implements Listener {
                     if (eventObservation != null || !synchronousWindow) {
                         invocationObservation = execution.observeInvocation(invocationId);
                         if (eventObservation != null) {
-                            eventObservation.invocation(entry, graph, trigger.getValue(), invocationObservation);
+                            eventObservation.invocation(entry, graph, trigger.startNodeId(), invocationObservation);
                         }
                     }
                     failureCode = "TRIGGER.EXECUTOR_REJECTED";
@@ -370,7 +382,7 @@ public class TriggerDispatcher implements Listener {
                     if (synchronousWindow) {
                         eventSnapshot = null;
                         long phaseStarted = System.nanoTime();
-                        CompletableFuture<Void> future = execution.executeSource(graph, trigger.getValue(), player, event, eventVars,
+                        CompletableFuture<Void> future = execution.executeSource(graph, trigger.startNodeId(), player, event, eventVars,
                             null, invocationId, RuntimeExecutionContext.NO_DEADLINE);
                         if (invocationObservation != null) {
                             CompiledCoreFlowExecutionBridge.ExecutionObservation ownedObservation = invocationObservation;
@@ -378,19 +390,19 @@ public class TriggerDispatcher implements Listener {
                         }
                         completions.add(future);
                         TemporaryLifecycleDiagnostics.synchronousCancellationPrefix(System.nanoTime() - phaseStarted);
-                        execution.observe(future, invocationId, "event:" + trigger.getKey());
+                        execution.observe(future, invocationId, "event:" + trigger.flowId());
                     } else {
                         if (eventSnapshot == null) {
                             eventSnapshot = execution.snapshotEvent(player, event, eventVars);
                         }
-                        deferred.add(new DeferredInvocation(execution, graph, trigger.getValue(), player,
-                            eventSnapshot, invocationId, "event:" + trigger.getKey(), invocationObservation));
+                        deferred.add(new DeferredInvocation(execution, graph, trigger.startNodeId(), player,
+                            eventSnapshot, invocationId, "event:" + trigger.flowId(), invocationObservation));
                     }
                 } else {
                     rejectObservation(event, entry, trigger, invocationId, "TRIGGER.EXECUTOR_UNAVAILABLE", "compiled-executor-unavailable");
                     TemporaryLifecycleDiagnostics.terminal("trigger_execution_terminal", started, identity, "rejected",
                         "TRIGGER.EXECUTOR_UNAVAILABLE", "compiled-executor-unavailable");
-                    CompiledTriggerExecution.warnInvocation("event|" + trigger.getKey() + "|TRIGGER.EXECUTOR_UNAVAILABLE",
+                    CompiledTriggerExecution.warnInvocation("event|" + trigger.flowId() + "|TRIGGER.EXECUTOR_UNAVAILABLE",
                         "Event trigger invocation rejected correlationId=" + invocationId.canonicalText()
                             + " diagnosticCode=TRIGGER.EXECUTOR_UNAVAILABLE");
                 }
@@ -404,7 +416,7 @@ public class TriggerDispatcher implements Listener {
                 }
                 TemporaryLifecycleDiagnostics.terminal("trigger_execution_terminal", started, terminalIdentity, "failed",
                     failureCode, failureReason);
-                CompiledTriggerExecution.warnInvocation("event|" + trigger.getKey() + "|" + failureCode,
+                CompiledTriggerExecution.warnInvocation("event|" + trigger.flowId() + "|" + failureCode,
                     "Event trigger invocation failed correlationId=" + invocationId.canonicalText()
                         + " diagnosticCode=" + failureCode);
             }
@@ -437,53 +449,59 @@ public class TriggerDispatcher implements Listener {
         return CompletableFuture.allOf(completions.toArray(CompletableFuture[]::new));
     }
 
-    private void rejectObservation(Event event, TriggerEntry entry, Map.Entry<String, String> trigger,
+    private void rejectObservation(Event event, TriggerEntry entry, EventTarget trigger,
             CorrelationId invocationId, String code, String reason) {
         EventObservation observation = eventObservations.get(event);
         if (observation != null) {
-            observation.reject(entry, trigger.getKey(), trigger.getValue(), invocationId, code, reason);
+            observation.reject(entry, trigger.flowId(), trigger.startNodeId(), invocationId, code, reason);
         }
     }
 
-    private Map<String, Object> ingressIdentity(TriggerEntry entry, Map.Entry<String, String> trigger,
+    private Map<String, Object> ingressIdentity(TriggerEntry entry, EventTarget trigger,
                                                 CorrelationId invocationId) {
         return TemporaryLifecycleDiagnostics.with(
-            TemporaryLifecycleDiagnostics.identity(null, "flow:" + trigger.getKey(), "trigger-execution", null, null,
+            TemporaryLifecycleDiagnostics.identity(null, "flow:" + trigger.flowId(), "trigger-execution", null, null,
                 invocationId, null, null, null, null),
             "source", "event", "eventType", entry.eventType, "bindingDefinition", entry.nodeType,
-            "startNodeId", trigger.getValue(), "outcome", "matched");
+            "startNodeId", trigger.startNodeId(), "outcome", "matched");
     }
 
-    private boolean matchesAutomationBinding(TriggerEntry entry, CoreGraphStorageBoundary.Decoded graph, String startNodeId, Event event) {
-        if (graph == null || startNodeId == null || event == null) {
-            return true;
-        }
-        GraphNode node = graph.graphDocument().nodes().stream()
-            .filter(candidate -> candidate.instanceId().canonicalText().equals(startNodeId)).findFirst().orElse(null);
-        if (node == null) {
+    private boolean matchesAutomationBinding(TriggerEntry entry, EventFilter filter, Event event) {
+        if (filter == null) {
             return false;
         }
-        Method definitionGetter = entry.cachedDefinitionId;
-        if (definitionGetter != null) {
-            String selected = "";
-            for (String pin : List.of("variable", "timer", "schedule")) {
-                if (node.values().containsKey(PinId.of(pin))) {
-                    selected = AutomationReferences.id(inputValue(node, pin));
-                    break;
-                }
-            }
-            Object actual = invoke(definitionGetter, event);
-            if (!selected.isBlank() && (actual == null || !selected.equals(actual.toString()))) {
+        if (entry.cachedDefinitionId != null && !filter.definitionId().isBlank()) {
+            Object actual = invoke(entry.cachedDefinitionId, event);
+            if (actual == null || !filter.definitionId().equals(actual.toString())) {
                 return false;
             }
         }
-        Method eventTypeGetter = entry.cachedEventType;
-        Object selectedType = "event.schedule".equals(node.definition().id().value()) ? "fired" : inputValue(node, "event");
-        if (eventTypeGetter != null && selectedType != null && !selectedType.toString().isBlank()) {
-            Object actual = invoke(eventTypeGetter, event);
-            return actual != null && normalizedValue(selectedType).equals(normalizedValue(actual));
+        if (entry.cachedEventType != null && !filter.eventType().isBlank()) {
+            Object actual = invoke(entry.cachedEventType, event);
+            return actual != null && filter.eventType().equals(normalizedValue(actual));
         }
         return true;
+    }
+
+    private EventGraph cacheGraph(String flowId, CoreGraphStorageBoundary.Decoded source) {
+        return graphSnapshots.compute(flowId, (ignored, current) -> {
+            if (current != null && current.source().envelope().equals(source.envelope())) {
+                return current;
+            }
+            Map<String, EventFilter> filters = new LinkedHashMap<>();
+            for (GraphNode node : source.graphDocument().nodes()) {
+                String selected = "";
+                for (String pin : List.of("variable", "timer", "schedule")) {
+                    if (node.values().containsKey(PinId.of(pin))) {
+                        selected = AutomationReferences.id(inputValue(node, pin));
+                        break;
+                    }
+                }
+                Object event = "event.schedule".equals(node.definition().id().value()) ? "fired" : inputValue(node, "event");
+                filters.put(node.instanceId().canonicalText(), new EventFilter(node.definition(), selected, normalizedValue(event)));
+            }
+            return new EventGraph(source, Map.copyOf(filters));
+        });
     }
 
     private Object inputValue(GraphNode node, String pin) {
@@ -508,28 +526,61 @@ public class TriggerDispatcher implements Listener {
     }
 
     public void registerBinding(String eventType, String flowId, String startNodeId) {
+        registerBindings(eventType, flowId, List.of(startNodeId), graphSource(flowId));
+    }
+
+    private CoreGraphStorageBoundary.Decoded graphSource(String flowId) {
+        return storage != null && storage.hasCoreGraphAuthority() ? storage.getCoreGraph("flow", flowId).orElse(null) : null;
+    }
+
+    public void registerBindings(String eventType, String flowId, List<String> starts, CoreGraphStorageBoundary.Decoded graph) {
         TriggerEntry entry = resolveEntry(eventType);
-        if (entry != null) {
-            if (storage != null && storage.hasCoreGraphAuthority()) {
-                CoreGraphStorageBoundary.Decoded graph = storage.getCoreGraph("flow", flowId).orElse(null);
-                if (!prepare(flowId, graph, compiledExecution)) {
-                    return;
-                }
-                graphSnapshots.put(flowId, graph);
+        if (entry == null) {
+            return;
+        }
+        if (storage != null && storage.hasCoreGraphAuthority()) {
+            if (!prepare(flowId, graph, compiledExecution)) {
+                return;
             }
-            entry.triggerMap.put(flowId, startNodeId);
+            cacheGraph(flowId, graph);
+        }
+        for (String start : starts) {
+            entry.targets.add(new EventTarget(flowId, start));
         }
     }
 
-    public void refreshGraph(String flowId) {
+    public void refreshGraph(String flowId, BiFunction<GraphDocument, String, List<String>> resolveStarts) {
         if (flowId == null || flowId.isBlank()) {
             return;
         }
-        CoreGraphStorageBoundary.Decoded graph = storage.getCoreGraph("flow", flowId).orElse(null);
+        EventGraph previous = graphSnapshots.get(flowId);
+        if (previous == null) {
+            return;
+        }
+        CoreGraphStorageBoundary.Decoded graph = graphSource(flowId);
         if (!prepare(flowId, graph, compiledExecution)) {
             return;
         }
-        graphSnapshots.put(flowId, graph);
+        EventGraph snapshot = cacheGraph(flowId, graph);
+        for (TriggerEntry entry : entries) {
+            if (entry.targets.stream().noneMatch(target -> flowId.equals(target.flowId()))) {
+                continue;
+            }
+            Set<String> starts = Set.copyOf(resolveStarts.apply(graph.graphDocument(), entry.eventType));
+            if (starts.isEmpty()) {
+                entry.targets.removeIf(target -> flowId.equals(target.flowId())
+                    && !sameDefinition(previous, snapshot, target.startNodeId()));
+                continue;
+            }
+            entry.targets.removeIf(target -> flowId.equals(target.flowId()) && !starts.contains(target.startNodeId()));
+            starts.forEach(start -> entry.targets.add(new EventTarget(flowId, start)));
+        }
+    }
+
+    private static boolean sameDefinition(EventGraph previous, EventGraph current, String start) {
+        EventFilter before = previous.filters().get(start);
+        EventFilter after = current.filters().get(start);
+        return before != null && after != null && before.definition().equals(after.definition());
     }
 
     private boolean prepare(String flowId, CoreGraphStorageBoundary.Decoded graph, CompiledTriggerExecution execution) {
@@ -552,7 +603,7 @@ public class TriggerDispatcher implements Listener {
 
     public void unregisterBinding(String flowId) {
         for (TriggerEntry entry : entries) {
-            entry.triggerMap.remove(flowId);
+            entry.targets.removeIf(target -> flowId.equals(target.flowId()));
         }
         graphSnapshots.remove(flowId);
         CompiledTriggerExecution execution = compiledExecution;
@@ -563,7 +614,7 @@ public class TriggerDispatcher implements Listener {
 
     public void clearBindings() {
         for (TriggerEntry entry : entries) {
-            entry.triggerMap.clear();
+            entry.targets.clear();
         }
         graphSnapshots.clear();
     }
@@ -834,6 +885,12 @@ public class TriggerDispatcher implements Listener {
         }
     }
 
+    private record EventTarget(String flowId, String startNodeId) {}
+
+    private record EventGraph(CoreGraphStorageBoundary.Decoded source, Map<String, EventFilter> filters) {}
+
+    private record EventFilter(ContractRef<NodeId> definition, String definitionId, String eventType) {}
+
     private static class TriggerEntry {
         final String eventType;
         final String nodeType;
@@ -842,7 +899,7 @@ public class TriggerDispatcher implements Listener {
         final boolean ignoreCancelled;
         final Function<Event, Map<String, Object>> variableExtractor;
         final Function<Event, Player> playerExtractor;
-        final ConcurrentHashMap<String, String> triggerMap;
+        final Set<EventTarget> targets;
         final Method cachedGetPlayer;
         final Method cachedGetEntity;
         final Method cachedGetWhoClicked;
@@ -854,7 +911,7 @@ public class TriggerDispatcher implements Listener {
                      EventPriority priority, boolean ignoreCancelled,
                      Function<Event, Map<String, Object>> variableExtractor,
                      Function<Event, Player> playerExtractor,
-                     ConcurrentHashMap<String, String> triggerMap,
+                     Set<EventTarget> targets,
                      Method cachedGetPlayer, Method cachedGetEntity, Method cachedGetWhoClicked,
                      Method cachedDefinitionId, Method cachedEventType,
                      String[] aliases) {
@@ -865,7 +922,7 @@ public class TriggerDispatcher implements Listener {
             this.ignoreCancelled = ignoreCancelled;
             this.variableExtractor = variableExtractor;
             this.playerExtractor = playerExtractor;
-            this.triggerMap = triggerMap;
+            this.targets = targets;
             this.cachedGetPlayer = cachedGetPlayer;
             this.cachedGetEntity = cachedGetEntity;
             this.cachedGetWhoClicked = cachedGetWhoClicked;

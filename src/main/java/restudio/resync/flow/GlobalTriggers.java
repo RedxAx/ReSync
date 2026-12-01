@@ -346,37 +346,37 @@ public class GlobalTriggers implements Listener {
             Log.warn("[ReSync] Failed to load flow for trigger: " + flowId);
             return;
         }
-        String startNode = findTypedStartNodeForEvent(source.graphDocument(), eventType);
-        if (startNode == null && !eventType.contains("/")) {
-            startNode = executor.findStartNode(source.graphDocument());
+        List<String> starts = findTypedStartNodesForEvent(source.graphDocument(), eventType);
+        if (starts.isEmpty() && !eventType.contains("/")) {
+            String fallback = executor.findStartNode(source.graphDocument());
+            if (fallback != null) {
+                starts = List.of(fallback);
+            }
         }
-        if (startNode == null) {
+        if (starts.isEmpty()) {
             Log.warn("[ReSync] No event node found for trigger: " + eventType + " in flow: " + flowId);
             return;
         }
-        triggerDispatcher.registerBinding(eventType.toLowerCase(Locale.ROOT), flowId, startNode);
+        triggerDispatcher.registerBindings(eventType.toLowerCase(Locale.ROOT), flowId, starts, source);
     }
 
-    private String findTypedStartNodeForEvent(GraphDocument graph, String eventType) {
+    private List<String> findTypedStartNodesForEvent(GraphDocument graph, String eventType) {
         if (eventType != null && eventType.contains("/")) {
             if (!triggerDispatcher.hasEventType(eventType)) {
-                return null;
+                return List.of();
             }
             return graph.nodes().stream().filter(node -> eventType.equals(node.definition().canonicalText())
                 || eventType.equals(executor.eventBindingContext(node.definition().canonicalText())))
-                .map(node -> node.instanceId().canonicalText()).findFirst().orElse(null);
+                .map(node -> node.instanceId().canonicalText()).toList();
         }
         String requested = normalizeEventKey(eventType);
         String canonical = triggerDispatcher.resolveEventType(requested);
-        for (var node : graph.nodes()) {
+        return graph.nodes().stream().filter(node -> {
             String normalized = normalizeEventKey(node.definition().id().value());
-            if (normalized != null && (requested != null && requested.equals(normalized)
+            return normalized != null && (requested != null && requested.equals(normalized)
                 || canonical != null && (canonical.equals(normalized)
-                    || canonical.equals(triggerDispatcher.resolveEventType(normalized))))) {
-                return node.instanceId().canonicalText();
-            }
-        }
-        return null;
+                    || canonical.equals(triggerDispatcher.resolveEventType(normalized))));
+        }).map(node -> node.instanceId().canonicalText()).toList();
     }
 
     private String normalizeCommandLabel(String label) {
@@ -1090,7 +1090,7 @@ public class GlobalTriggers implements Listener {
         if (!runtimeBindingsActive) {
             return;
         }
-        triggerDispatcher.refreshGraph(graphId);
+        triggerDispatcher.refreshGraph(graphId, this::findTypedStartNodesForEvent);
         if (systemEventListener != null) {
             systemEventListener.refreshGraph(graphId);
         }

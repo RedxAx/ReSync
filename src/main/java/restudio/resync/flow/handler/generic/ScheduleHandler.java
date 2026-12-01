@@ -12,18 +12,23 @@ import restudio.flow.data.FlowOperationResult;
 import restudio.flow.data.FlowTypeRef;
 import restudio.resync.Log;
 import restudio.resync.ReSync;
+import restudio.resync.flow.CompiledTriggerExecution;
+import restudio.resync.flow.CoreGraphStorageBoundary;
 import restudio.resync.flow.FlowContext;
 import restudio.resync.flow.FlowExecutor;
 import restudio.resync.flow.FlowStorage;
 import restudio.resync.flow.FlowValueCodecRegistry;
 import restudio.resync.flow.FunctionCallSupport;
+import restudio.resync.flow.graph.ScheduleFlowEntry;
 import restudio.resync.flow.identity.CorrelationId;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.FunctionParameterId;
+import restudio.resync.flow.identity.NodeInstanceId;
 import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.ResourceTypeId;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
+import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.runtime.RuntimeExecutionContext;
 import restudio.resync.flow.runtime.RuntimePrincipal;
 import restudio.resync.flow.runtime.RuntimePrincipalAuthority;
@@ -38,6 +43,7 @@ import restudio.resync.flow.automation.ScheduleDefinition;
 import restudio.resync.flow.automation.event.ScheduleFiredEvent;
 import restudio.resync.flow.handler.HandlerRegistry;
 import restudio.resync.flow.handler.NodeHandler;
+import restudio.resync.resources.ReSyncResourceCatalog;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -66,7 +72,10 @@ public class ScheduleHandler implements NodeHandler {
     private final RuntimePrincipalAuthority principalAuthority;
     private final ServerId serverId;
     private static final OwnerId CORE_GRAPH_OWNER = OwnerId.of("restudio.resync");
+    private static final ContractRef<ResourceTypeId> SCHEDULE_TYPE = ContractRef.of(CORE_GRAPH_OWNER,
+        ResourceTypeId.of(ReSyncResourceCatalog.SCHEDULE_DEFINITION));
     private static final Set<String> GRAPH_TYPES = Set.of("flow", "function", "command");
+    private volatile CompiledTriggerExecution compiledExecution;
     private volatile RuntimePrincipal persistentSchedulePrincipal;
 
     public ScheduleHandler(FlowStorage flowStorage) {
@@ -183,6 +192,10 @@ public class ScheduleHandler implements NodeHandler {
 
     public void registerTo(HandlerRegistry registry) {
         registry.register("ScheduleHandler", this);
+    }
+
+    public void setCompiledExecution(CompiledTriggerExecution execution) {
+        compiledExecution = execution;
     }
 
     @Override
@@ -332,17 +345,18 @@ public class ScheduleHandler implements NodeHandler {
 
     private void scheduleDefinition(FlowContext context, FlowNode node) {
         String definitionId = AutomationReferences.id(context.getInputValue(node, "schedule", Object.class, null));
+        if (!definitionId.isBlank()) {
+            context.setOutput(node, "output_schedule", scheduleReference(definitionId));
+        }
         ScheduleDefinition definition = definitions.schedule(definitionId);
         Object ownerValue = automationOwnerValue(context, node, definition);
         AutomationOwner owner = AutomationOwner.resolve(definition.scope(), context, ownerValue);
         ServerResourceLocator targetLocator = targetLocator(definition);
-        FlowGraph target = targetGraph(targetLocator);
-        if (target == null) {
-            throw new IllegalArgumentException("Schedule target not found: " + targetLocator.canonicalText());
-        }
-        Map<String, Object> arguments = definition.targetType() == ScheduleDefinition.TargetType.FUNCTION
-            ? captureFunctionArguments(context, node, target, definition.persistent()) : captureArgumentsMap(context, node, definition.persistent());
-        int signatureVersion = target.getFunctionVersion();
+        ScheduleTarget target = requireTarget(definition, targetLocator);
+        Map<String, Object> arguments = target.function() != null
+            ? captureFunctionArguments(context, node, target.function(), definition.persistent())
+            : captureArgumentsMap(context, node, definition.persistent());
+        int signatureVersion = target.function() != null ? target.function().getFunctionVersion() : 0;
         UUID scheduledPlayerId = context.getPlayer() != null ? context.getPlayer().getUniqueId() : playerId(owner, definition);
         FlowExecutor executor = requireExecutor(context);
         FlowExecutor.FunctionInvocationContext functionContext = schedulingFunctionContext(context, executor);
@@ -359,7 +373,6 @@ public class ScheduleHandler implements NodeHandler {
             functionContext != null ? functionContext.principal().canonical() : null,
             functionContext != null ? functionContext.sessionReference() : null, targetLocator));
         Map<String, Object> task = result.task().value();
-        context.setOutput(node, "output_schedule", definitions.reference(definition));
         context.setOutput(node, "task", task);
         context.setOutput(node, "scheduled", result.started() || result.keptExisting());
         setResult(context, node, FlowOperationResult.success(task));
@@ -370,10 +383,7 @@ public class ScheduleHandler implements NodeHandler {
             ScheduleDefinition definition = definitions.schedule(state.definitionId());
             AutomationOwner owner = new AutomationOwner(state.ownerId(), state.ownerId());
             ServerResourceLocator targetLocator = restoredTargetLocator(state, definition);
-            FlowGraph target = targetGraph(targetLocator);
-            if (target == null) {
-                throw new IllegalArgumentException("Schedule target not found: " + targetLocator.canonicalText());
-            }
+            requireTarget(definition, targetLocator);
             Timing timing;
             try {
                 timing = timing(definition);
@@ -415,13 +425,11 @@ public class ScheduleHandler implements NodeHandler {
                 if (!automationTasks.canInvoke(admitted)) {
                     return CompletableFuture.failedFuture(new IllegalStateException("Schedule Task Is No Longer Active"));
                 }
-                FlowGraph currentTarget = targetGraph(targetLocator);
-                if (currentTarget == null) {
-                    return CompletableFuture.failedFuture(new IllegalStateException("Schedule target not found: " + targetLocator.canonicalText()));
-                }
-                if (definition.targetType() == ScheduleDefinition.TargetType.FUNCTION && currentTarget.getFunctionVersion() != signatureVersion) {
+                ScheduleTarget target = requireTarget(definition, targetLocator);
+                FlowGraph function = target.function();
+                if (function != null && function.getFunctionVersion() != signatureVersion) {
                     return CompletableFuture.failedFuture(new IllegalStateException(
-                        "Function signature changed from version " + signatureVersion + " to " + currentTarget.getFunctionVersion()
+                        "Function signature changed from version " + signatureVersion + " to " + function.getFunctionVersion()
                             + "; open the Schedule node and reconnect its arguments"));
                 }
                 Player player = scheduledPlayerId != null ? Bukkit.getPlayer(scheduledPlayerId) : null;
@@ -437,63 +445,68 @@ public class ScheduleHandler implements NodeHandler {
                     }
                 }
                 Map<String, Object> scheduleContext = new LinkedHashMap<>();
+                ServerResourceLocator schedule = scheduleReference(definition.id());
                 scheduleContext.put("schedule.task", stableScheduleTask(task));
-                scheduleContext.put("schedule.definition", definitions.reference(definition));
+                scheduleContext.put("schedule.definition", schedule);
                 scheduleContext.put("schedule.fired_at", task.nextRun());
                 scheduleContext.put("schedule.arguments", arguments);
-                if (definition.targetType() == ScheduleDefinition.TargetType.FUNCTION) {
+                if (function != null) {
                     FlowExecutor.FunctionInvocationContext invocation = functionInvocationForSchedule(executor, player,
                         scheduleContext, scheduledFunctionContext, key, task.runCount(), definition.persistent(),
                         creatorPrincipal, creatorSessionReference, task.taskId());
-                    Map<String, Object> inputs = runtimeArguments(currentTarget, arguments);
+                    Map<String, Object> inputs = runtimeArguments(function, arguments);
                     if (!automationTasks.canInvoke(admitted)) {
                         return CompletableFuture.failedFuture(new IllegalStateException("Schedule Task Is No Longer Active"));
                     }
-                    CompletableFuture<Map<String, Object>> function = invocation == null
-                        ? executor.executeFunction(currentTarget, player, null, inputs, scheduleContext)
-                        : executor.executeFunction(currentTarget, player, null, inputs, scheduleContext,
+                    CompletableFuture<Map<String, Object>> result = invocation == null
+                        ? executor.executeFunction(function, player, null, inputs, scheduleContext)
+                        : executor.executeFunction(function, player, null, inputs, scheduleContext,
                             invocation, admitted.cancellation());
-                    return function
-                        .thenApply(result -> (Object) result);
+                    return result.thenApply(values -> (Object) values);
                 }
-                if (definition.targetType() == ScheduleDefinition.TargetType.COMMAND) {
-                    return invokeAdmitted(admitted,
-                        () -> executor.execute(currentTarget, player, null, scheduleContext).thenApply(ignored -> (Object) Map.of()));
+                ScheduleFiredEvent event = null;
+                if (target.scheduleEvent()) {
+                    Map<String, Object> taskValue = task.value();
+                    event = new ScheduleFiredEvent(definitions.reference(definition), taskValue, owner.value(), arguments);
+                    scheduleContext.put("event.schedule", schedule);
+                    scheduleContext.put("event.task", taskValue);
+                    scheduleContext.put("event.owner", owner.value());
+                    scheduleContext.put("event.arguments", arguments);
+                    scheduleContext.put("event.firedAt", task.lastRun());
+                    scheduleContext.put("event.runCount", task.runCount());
                 }
-                String eventEntry = currentTarget.getNodes().entrySet().stream().filter(entry -> entry.getValue() != null)
-                    .filter(entry -> "event.schedule".equals(entry.getValue().getType()))
-                    .filter(entry -> definition.id().equals(AutomationReferences.id(
-                        entry.getValue().getInputValues() != null ? entry.getValue().getInputValues().get("schedule") : null)))
-                    .map(Map.Entry::getKey).findFirst().orElse(null);
-                if (eventEntry == null) {
-                    if (!definition.id().startsWith("migrated.schedule.")) {
-                        return CompletableFuture.failedFuture(new IllegalStateException(
-                            "Target Flow requires a Schedule Event selecting " + definition.name()));
-                    }
-                    return invokeAdmitted(admitted,
-                        () -> executor.execute(currentTarget, player, null, scheduleContext).thenApply(ignored -> (Object) Map.of()));
+                RuntimePrincipal principal = definition.persistent() ? persistentSchedulePrincipal()
+                    : scheduledFunctionContext != null ? scheduledFunctionContext.principal() : null;
+                if (definition.persistent() && principal == null) {
+                    return CompletableFuture.failedFuture(new IllegalStateException("Persistent schedule principal is unavailable"));
                 }
-                Map<String, Object> taskValue = task.value();
-                ScheduleFiredEvent event = new ScheduleFiredEvent(definitions.reference(definition), taskValue, owner.value(), arguments);
-                Map<String, Object> eventContext = new LinkedHashMap<>(scheduleContext);
-                eventContext.put("event.schedule", definitions.reference(definition));
-                eventContext.put("event.task", taskValue);
-                eventContext.put("event.owner", owner.value());
-                eventContext.put("event.arguments", arguments);
-                eventContext.put("event.firedAt", task.lastRun());
-                eventContext.put("event.runCount", task.runCount());
-                return invokeAdmitted(admitted,
-                    () -> executor.execute(currentTarget, eventEntry, player, event, eventContext).thenApply(ignored -> (Object) Map.of()));
+                return executeTarget(admitted, target, player, event, scheduleContext, principal);
             });
         };
     }
 
-    private CompletableFuture<Object> invokeAdmitted(AutomationTaskService.Invocation admitted,
-                                                     Supplier<CompletableFuture<Object>> action) {
-        if (!automationTasks.canInvoke(admitted)) {
-            return CompletableFuture.failedFuture(new IllegalStateException("Schedule Task Is No Longer Active"));
+    private CompletableFuture<Object> executeTarget(AutomationTaskService.Invocation admitted, ScheduleTarget target,
+                                                     Player player, ScheduleFiredEvent event, Map<String, Object> context,
+                                                     RuntimePrincipal principal) {
+        CompiledTriggerExecution execution = compiledExecution;
+        AutomationTaskService.TaskSnapshot task = admitted.task();
+        String invocationKey = "schedule-trigger|" + task.taskId() + "|" + task.runCount();
+        List<CompletableFuture<Void>> executions = new ArrayList<>();
+        for (String startNodeId : target.startNodeIds()) {
+            if (!automationTasks.canInvoke(admitted)) {
+                executions.add(CompletableFuture.failedFuture(new IllegalStateException("Schedule Task Is No Longer Active")));
+                break;
+            }
+            CorrelationId invocationId = CorrelationId.deterministic(target.scheduleEvent()
+                ? invocationKey + "|" + startNodeId : invocationKey);
+            try {
+                executions.add(execution.executeSource(target.source(), startNodeId, player, event, context, principal,
+                    invocationId, RuntimeExecutionContext.NO_DEADLINE));
+            } catch (RuntimeException failure) {
+                executions.add(CompletableFuture.failedFuture(failure));
+            }
         }
-        return invokeAction(action);
+        return CompletableFuture.allOf(executions.toArray(CompletableFuture[]::new)).thenApply(ignored -> Map.of());
     }
 
     private ServerResourceLocator targetLocator(ScheduleDefinition definition) {
@@ -574,6 +587,40 @@ public class ScheduleHandler implements NodeHandler {
             return null;
         }
         return graph;
+    }
+
+    private record ScheduleTarget(FlowGraph function, CoreGraphStorageBoundary.Decoded source, List<String> startNodeIds,
+                                  boolean scheduleEvent) {}
+
+    private ScheduleTarget requireTarget(ScheduleDefinition definition, ServerResourceLocator locator) {
+        if (definition.targetType() == ScheduleDefinition.TargetType.FUNCTION) {
+            FlowGraph function = targetGraph(locator);
+            if (function == null) throw new IllegalArgumentException("Schedule target not found: " + locator.canonicalText());
+            return new ScheduleTarget(function, null, List.of(), false);
+        }
+        CompiledTriggerExecution execution = compiledExecution;
+        if (execution == null) throw new IllegalStateException("Compiled schedule execution is unavailable");
+        CoreGraphStorageBoundary.Decoded source = execution.source(locator.resourceType().value(), locator.id())
+            .orElseThrow(() -> new IllegalArgumentException("Schedule target not found: " + locator.canonicalText()));
+        if (source.envelope().assetActivationState() != ResourceActivationState.ACTIVE) {
+            throw new IllegalArgumentException("Activate the target before starting the schedule");
+        }
+        if (definition.targetType() == ScheduleDefinition.TargetType.FLOW) {
+            List<String> entryIds = ScheduleFlowEntry.findAll(source.graphDocument(), definition.id()).stream()
+                .map(NodeInstanceId::canonicalText).toList();
+            if (!entryIds.isEmpty()) return new ScheduleTarget(null, source, entryIds, true);
+            if (ScheduleFlowEntry.required(definition.id())) {
+                throw new IllegalArgumentException("Target Flow requires a Schedule Event selecting " + definition.name());
+            }
+        }
+        String startNodeId = execution.findStartNode(source);
+        if (startNodeId == null) throw new IllegalArgumentException("Schedule target has no executable start node");
+        return new ScheduleTarget(null, source, List.of(startNodeId), false);
+    }
+
+    private ServerResourceLocator scheduleReference(String id) {
+        if (serverId == null) throw new IllegalStateException("Schedule reference requires an authoritative server ID");
+        return new ServerResourceLocator(serverId, SCHEDULE_TYPE, id);
     }
 
     Map<String, Object> stableScheduleTask(AutomationTaskService.TaskSnapshot task) {

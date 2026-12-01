@@ -2833,6 +2833,14 @@ public class FlowModule implements Module {
                 continue;
             }
             TypedValue value = runtimeVariable(context.variables(), runtimeName, pinName);
+            if (value == null) {
+                for (NodeDefinition.PinMapping mapping : definition.getOutputMappings()) {
+                    if (pinName.equals(mapping.target()) || runtimeName.equals(mapping.target())) {
+                        value = context.variables().get(mapping.source());
+                        if (value != null) break;
+                    }
+                }
+            }
             if (value != null) {
                 values.put(pinName, legacyValue(value));
             }
@@ -3641,7 +3649,7 @@ public class FlowModule implements Module {
     }
 
     private void handleDebugCommand(Session session, ByteBuffer buffer) {
-        if (debugService == null) {
+        if (debugService == null || !trustedDebugSession(session)) {
             sender.sendDebugSnapshot(session, Map.of("type", "snapshot", "enabled", false));
             return;
         }
@@ -3662,8 +3670,15 @@ public class FlowModule implements Module {
             case "stepOut" -> debugService.resume(string(root, "sessionId"), "Step Out", "out");
             case "stop" -> debugService.stop(string(root, "sessionId"));
             case "clear" -> debugService.clear();
-            case "breakpoints" -> debugService.setBreakpoints(string(root, "graphId"), nodeSet(root.get("nodeIds")));
-            case "testRun" -> startDebugTestRun(session, root);
+            case "breakpoints" -> debugService.setBreakpoints(string(root, "resourceType"), string(root, "graphId"),
+                nodeSet(root.get("nodeIds")));
+            case "testRun" -> {
+                String error = startDebugTestRun(session, root);
+                if (error != null) {
+                    sendDebugRunError(session, error);
+                    return;
+                }
+            }
             default -> {
             }
         }
@@ -3695,11 +3710,29 @@ public class FlowModule implements Module {
             sendFunctionTestFailure(session, requestId, graphId, "AUTHORIZATION_DENIED", "The client principal is not trusted");
             return;
         }
-        FlowGraph graph;
+        FlowGraph graph = null;
+        FunctionSourceDocument source = null;
         try {
-            graph = request.has("graph") && request.get("graph").isJsonObject()
-                ? FlowSerializer.deserialize(request.get("graph").toString())
-                : graphId != null && !graphId.isBlank() ? storage.getGraph(graphId) : null;
+            if (request.has("sourceRevision") && request.has("sourceChecksum") && !request.has("graph")) {
+                long revision = Long.parseLong(string(request, "sourceRevision"));
+                String checksum = string(request, "sourceChecksum");
+                var stored = storage.getCoreGraph(ReSyncResourceCatalog.FUNCTION, graphId).orElse(null);
+                source = stored == null ? null : stored.functionSourceDocument();
+                if (source == null || revision <= 0 || source.graph().revision() != revision
+                    || !source.checksum().canonicalText().equals(checksum)) {
+                    sendFunctionTestFailure(session, requestId, graphId, "FUNCTION_REVISION_CHANGED",
+                        "The saved Function changed. Reopen it and try again.");
+                    return;
+                }
+                if (stored.envelope().assetActivationState() != ResourceActivationState.ACTIVE) {
+                    sendFunctionTestFailure(session, requestId, graphId, "FUNCTION_DISABLED", "Enable the Function before testing it.");
+                    return;
+                }
+            } else {
+                graph = request.has("graph") && request.get("graph").isJsonObject()
+                    ? FlowSerializer.deserialize(request.get("graph").toString())
+                    : graphId != null && !graphId.isBlank() ? storage.getGraph(ReSyncResourceCatalog.FUNCTION, graphId) : null;
+            }
         } catch (RuntimeException exception) {
             sendFunctionTestFailure(session, requestId, graphId, "INVALID_FUNCTION_GRAPH", "Function graph is invalid");
             return;
@@ -3708,13 +3741,21 @@ public class FlowModule implements Module {
             sendFunctionTestFailure(session, requestId, graphId, "EXECUTOR_UNAVAILABLE", "Flow executor is unavailable");
             return;
         }
-        if (graph == null || !graph.isFunction()) {
+        if (source == null && (graph == null || !graph.isFunction())) {
             sendFunctionTestFailure(session, requestId, graphId, "FUNCTION_NOT_FOUND", "Function not found: " + graphId);
             return;
         }
-        Map<String, Object> inputs = objectMap(request.get("inputs"));
-        Map<String, Object> expectedOutputs = objectMap(request.get("expectedOutputs"));
-        Map<String, Object> serverContext = new LinkedHashMap<>(objectMap(request.get("serverContext")));
+        Map<String, Object> inputs;
+        Map<String, Object> expectedOutputs;
+        Map<String, Object> serverContext;
+        try {
+            inputs = objectMap(request.get("inputs"));
+            expectedOutputs = objectMap(request.get("expectedOutputs"));
+            serverContext = new LinkedHashMap<>(objectMap(request.get("serverContext")));
+        } catch (RuntimeException exception) {
+            sendFunctionTestFailure(session, requestId, graphId, "INVALID_FIXTURE", "Function fixture values are invalid");
+            return;
+        }
         serverContext.put("runtime.sessionId", session.getSessionId());
         serverContext.put("runtime.clientId", session.getIdentity().clientId());
         long timeoutMillis = Math.clamp(longValue(request, "timeoutMillis", 5000L), 1L, 30000L);
@@ -3738,7 +3779,12 @@ public class FlowModule implements Module {
         FlowFunctionTestHarness.Fixture fixture = new FlowFunctionTestHarness.Fixture(defaultText(string(request, "name"), "Fixture"), inputs,
             expectedOutputs, serverContext, null, null, Duration.ofMillis(timeoutMillis), principal, invocationId, null,
             requestedDeadline);
-        harness.run(graph, fixture).whenComplete((result, failure) -> {
+        FunctionSourceDocument committedSource = source;
+        var completion = committedSource == null ? harness.run(graph, fixture)
+            : harness.run(fixture, (test, variables) -> executor.executeFunctionSource(committedSource, null, null,
+                test.inputs(), variables, executor.functionInvocationContext(null, null, variables, principal,
+                    invocationId, requestedDeadline)));
+        completion.whenComplete((result, failure) -> {
             if (failure != null) {
                 sendFunctionTestFailure(session, requestId, graphId, "FUNCTION_TEST_FAILED", failure.getMessage());
                 return;
@@ -3814,7 +3860,7 @@ public class FlowModule implements Module {
         if (element == null || !element.isJsonObject()) {
             return Map.of();
         }
-        Map<?, ?> values = gson.fromJson(element, Map.class);
+        Map<?, ?> values = (Map<?, ?>) CanonicalJson.parse(element.toString());
         Map<String, Object> result = new LinkedHashMap<>();
         values.forEach((key, value) -> result.put(String.valueOf(key), value));
         return result;
@@ -3843,38 +3889,56 @@ public class FlowModule implements Module {
         }
     }
 
-    private void startDebugTestRun(Session session, JsonObject root) {
+    private String startDebugTestRun(Session session, JsonObject root) {
         if (compiledTriggerExecution == null || runtimePrincipalAuthority == null || !trustedDebugSession(session)) {
-            return;
+            return "The Graph Runtime Is Unavailable";
         }
         RuntimePrincipal principal = runtimePrincipalAuthority.issueAuthenticatedClient(session.getIdentity().clientId());
         if (!runtimePrincipalAuthority.trusts(principal, runtimePrincipalAuthority.authority())) {
-            return;
+            return "The Run Is Not Authorized";
         }
+        String type = string(root, "resourceType");
         String graphId = string(root, "graphId");
-        FlowGraph graph = graphId != null && !graphId.isBlank() ? storage.getGraph(graphId) : null;
-        if (graph == null) {
-            return;
+        var source = Set.of("flow", "command").contains(type) && graphId != null && !graphId.isBlank()
+            ? storage.getCoreGraph(type, graphId).orElse(null) : null;
+        if (source == null || source.graphDocument() == null) {
+            return "The Saved Graph Is Unavailable";
         }
+        if (source.envelope().assetRevision() != longValue(root, "revision", -1L)
+            || !source.envelope().assetHash().canonicalText().equals(string(root, "checksum"))) {
+            return "The Saved Graph Changed. Reopen It Before Running";
+        }
+
         String nodeId = string(root, "nodeId");
-        if (nodeId == null || nodeId.isBlank()) {
-            nodeId = firstExecutableNode(graph);
+        if (nodeId == null || nodeId.isBlank() || source.graphDocument().nodes().stream()
+            .noneMatch(node -> node.instanceId().canonicalText().equals(nodeId))) {
+            return "Choose An Entry Node From The Saved Graph";
         }
-        if (nodeId != null && !nodeId.isBlank()) {
-            CorrelationId invocationId = debugInvocationId(root);
-            if (invocationId != null) {
-                long timeoutMillis = Math.clamp(longValue(root, "timeoutMillis", 5000L), 1L, 30000L);
-                long requestedDeadline;
-                try {
-                    requestedDeadline = stableRequestedDeadline(session, principal, invocationId, root, timeoutMillis);
-                } catch (IllegalArgumentException exception) {
-                    return;
+        CorrelationId invocationId = debugInvocationId(root);
+        if (invocationId == null) {
+            return "The Run ID Is Invalid";
+        }
+        long timeoutMillis = Math.clamp(longValue(root, "timeoutMillis", 5000L), 1L, 30000L);
+        long requestedDeadline;
+        try {
+            requestedDeadline = stableRequestedDeadline(session, principal, invocationId, root, timeoutMillis);
+        } catch (IllegalArgumentException exception) {
+            return "The Run Deadline Is Invalid";
+        }
+        compiledTriggerExecution.executeSource(source, nodeId, null, null,
+            Map.of("runtime.sessionId", session.getSessionId(), "runtime.clientId", session.getIdentity().clientId()),
+            principal, invocationId, requestedDeadline).whenComplete((ignored, failure) -> {
+                if (failure != null) {
+                    sendDebugRunError(session, defaultText(failure.getMessage(), "The Graph Run Failed"));
                 }
-                compiledTriggerExecution.execute(graph, nodeId, null, null,
-                    Map.of("runtime.sessionId", session.getSessionId(), "runtime.clientId", session.getIdentity().clientId()),
-                    principal, invocationId, requestedDeadline);
-            }
-        }
+            });
+        return null;
+    }
+
+    private void sendDebugRunError(Session session, String error) {
+        Map<String, Object> snapshot = debugService.snapshot();
+        snapshot.put("testError", error);
+        sender.sendDebugSnapshot(session, snapshot);
     }
 
     private boolean trustedDebugSession(Session session) {
@@ -3960,19 +4024,6 @@ public class FlowModule implements Module {
             trustedInvocationDeadlines.keySet().stream().findFirst().ifPresent(trustedInvocationDeadlines::remove);
         }
         return previous == null ? candidate : previous;
-    }
-
-    private String firstExecutableNode(FlowGraph graph) {
-        if (graph == null || graph.getNodes() == null || graph.getNodes().isEmpty()) {
-            return null;
-        }
-        for (Map.Entry<String, FlowNode> entry : graph.getNodes().entrySet()) {
-            if (entry.getValue() != null && entry.getValue().getType() != null
-                && (entry.getValue().getType().startsWith("event.") || entry.getValue().getType().startsWith("event:"))) {
-                return entry.getKey();
-            }
-        }
-        return graph.getNodes().keySet().stream().sorted(String.CASE_INSENSITIVE_ORDER).findFirst().orElse(null);
     }
 
     private Set<String> nodeSet(JsonElement element) {

@@ -560,8 +560,10 @@ public class FlowRuntimeModule implements Module {
             resourceRegistry, graphValidationRegistry, Clock.systemUTC(), this::reportGraphValidation, legacyRuntimeGate);
         storage.setGraphValidator(graphValidator);
         traceService = new FlowTraceService(500);
-        debugService = new FlowDebugService(traceService);
         executor = new FlowExecutor(handlerRegistry, nodeDefinitionRegistry, typeAdapterRegistry, new HashMap<>(), legacyRuntimeGate);
+        FlowExecutor debugExecutor = executor;
+        debugService = new FlowDebugService(traceService,
+            (runtimeContext, invocation) -> debugExecutor.liveEventScope(runtimeContext, invocation) != null);
         startupAdmissionFence = executor.fenceAdmissions();
         if (typedFunctionSourceProvider != null || typedFunctionCapabilityProvider != null) {
             compiledFunctionBridge = new CompiledFunctionExecutionBridge(typedFunctionSourceProvider, typedFunctionCapabilityProvider);
@@ -662,6 +664,7 @@ public class FlowRuntimeModule implements Module {
             runtimeAuthority,
             runtimePrincipal,
             compiledPlanRepository);
+        compiledBridge.setDebugObserver(debugService);
         compiledPlanRepository.bindTemplateCompiler(compiledBridge::prepare);
         compiledPlanRepository.bindMetadataCompiler(compiledMetadataProvider::provide);
         if (typedFunctionSourceProvider == null && typedFunctionCapabilityProvider == null) {
@@ -680,6 +683,7 @@ public class FlowRuntimeModule implements Module {
             runtimePrincipalAuthority,
             compiledPlanRepository);
         delegate.setCompiledTriggerExecution(compiledTriggerExecution);
+        scheduleHandler.setCompiledExecution(compiledTriggerExecution);
         delegate.setRuntimePrincipalAuthority(runtimePrincipalAuthority);
         globalTriggers.setCompiledExecution(compiledTriggerExecution);
         runtimeFlowDispatcher.setCompiledExecution(compiledTriggerExecution);
@@ -2448,7 +2452,7 @@ public class FlowRuntimeModule implements Module {
             item.put("jsonStorage", resource.jsonStorageSupported());
             item.put("catalog", optionCatalogRegistry != null && optionCatalogRegistry.contains("server:resync:" + resource.typeId()));
             item.put("adapter", adapter != null);
-            item.put("operations", adapter != null ? adapter.supportedOperations().stream().sorted(String.CASE_INSENSITIVE_ORDER).toList() : List.of());
+            item.put("operations", resourceMetadata != null ? resourceMetadata.getOperations() : List.of());
             item.put("operationAvailability", resourceMetadata != null ? resourceMetadata.getOperationAvailability() : Map.of());
             item.put("lifecycle", adapter != null ? adapter.lifecycle() : "unavailable");
             item.put("durable", adapter != null && adapter.durable());
@@ -2797,6 +2801,11 @@ public class FlowRuntimeModule implements Module {
         });
         failure = cleanupFailure(failure, () -> {
             if (flowEventRegistry != null) flowEventRegistry.closeActivation();
+        });
+        FlowDebugService debugger = debugService;
+        debugService = null;
+        failure = cleanupFailure(failure, () -> {
+            if (debugger != null) debugger.close();
         });
         executor = null;
         failure = cleanupFailure(failure, () -> {

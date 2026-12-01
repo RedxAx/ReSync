@@ -164,7 +164,7 @@ class GraphCompilerLoopControlTest {
 
     @Test
     void executorOnlyLoopsFailCompilationBeforeRuntimeDispatch() {
-        for (String operation : List.of("loop_for_each_player", "loop_for_each_entity")) {
+        for (String operation : List.of("loop", "loop_interval")) {
             CatalogSnapshot catalog = catalog(descriptor("executor-loop", LOOP_CAPABILITY, operation,
                 List.of(pin("flow", CatalogNodeDescriptor.Direction.INPUT, EXECUTION))));
             GraphDocument graph = graph(catalog, List.of(node(LOOP, "executor-loop")), List.of());

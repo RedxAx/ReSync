@@ -357,7 +357,7 @@ public class ChatModule implements Module, Listener, ReSyncNetworkAgent.Listener
     public CompletionStage<Void> onEventReceived(NetworkEvent event) {
         ReSyncNetworkAgent agent = networkAgent;
         ChatPolicy policy = networkPolicy;
-        if (agent == null || !policy.enabled() || !NetworkEventTopics.CHAT.equals(event.channel()) || !NETWORK_CHAT_SUBJECT.equals(event.subject()) || agent.nodeId().equals(event.originNodeId()) || !rememberNetworkChat(event.eventId())) {
+        if (agent == null || !policy.enabled() || !NetworkEventTopics.CHAT.equals(event.channel()) || !NETWORK_CHAT_SUBJECT.equals(event.subject()) || agent.nodeId().equals(event.originNodeId())) {
             return CompletableFuture.completedFuture(null);
         }
         NetworkChatMessage message;
@@ -377,7 +377,10 @@ public class ChatModule implements Module, Listener, ReSyncNetworkAgent.Listener
                     delivered.complete(null);
                     return;
                 }
-                deliverNetworkChat(message);
+                if (!receivedNetworkChat(event.eventId())) {
+                    deliverNetworkChat(message);
+                    rememberNetworkChat(event.eventId());
+                }
                 delivered.complete(null);
             } catch (RuntimeException exception) {
                 delivered.completeExceptionally(exception);
@@ -703,17 +706,20 @@ public class ChatModule implements Module, Listener, ReSyncNetworkAgent.Listener
         }
     }
 
-    private boolean rememberNetworkChat(String eventId) {
+    private boolean receivedNetworkChat(String eventId) {
         synchronized (recentNetworkChatOrder) {
-            if (!recentNetworkChat.add(eventId)) {
-                return false;
-            }
+            return recentNetworkChat.contains(eventId);
+        }
+    }
+
+    private void rememberNetworkChat(String eventId) {
+        synchronized (recentNetworkChatOrder) {
+            recentNetworkChat.add(eventId);
             recentNetworkChatOrder.addLast(eventId);
             while (recentNetworkChatOrder.size() > RECENT_NETWORK_CHAT_LIMIT) {
                 recentNetworkChat.remove(recentNetworkChatOrder.removeFirst());
             }
         }
-        return true;
     }
 
     private String rootMessage(Throwable throwable) {

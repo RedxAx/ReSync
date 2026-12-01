@@ -315,14 +315,20 @@ public final class GraphCompiler {
             .filter(Objects::nonNull)
             .toList();
         List<NodeInstanceId> order = topologicalOrder(graph, scopes.isEmpty() ? null : scopes.getFirst().controller);
-        if (scopes.isEmpty()) {
-            return Map.of();
-        }
-        GraphTopology topology = new GraphTopology(graph, definitions);
-        for (LoopScope scope : scopes) {
-            deriveScope(scope, topology);
+        if (!scopes.isEmpty()) {
+            GraphTopology topology = new GraphTopology(graph, definitions);
+            for (LoopScope scope : scopes) {
+                deriveScope(scope, topology);
+            }
         }
         validateScopeRelations(scopes);
+        for (GraphNode node : graph.nodes()) {
+            String operation = controlOperation(definitions.get(node.instanceId()).handler());
+            if ((operation.equals("break_loop") || operation.equals("continue_loop"))
+                && scopes.stream().noneMatch(scope -> scope.body.contains(node.instanceId()))) {
+                throw invalidLoopScope(node.instanceId(), "Connect Break Or Continue Inside The Body Of A Loop");
+            }
+        }
         LinkedHashMap<NodeInstanceId, CompiledExecutionStep.LoopControl> controls = new LinkedHashMap<>();
         for (LoopScope scope : scopes) {
             LinkedHashSet<NodeInstanceId> immediate = new LinkedHashSet<>(scope.body);
@@ -338,14 +344,13 @@ public final class GraphCompiler {
     }
 
     private static LoopScope loopScope(GraphNode node, CatalogNodeDescriptor definition) {
-        CatalogNodeDescriptor.Handler handler = definition.handler();
-        if (!handler.capability().equals(LOOP_CAPABILITY) || !handler.operation().owner().equals(LOOP_OWNER)) {
-            return null;
-        }
-        String operation = handler.operation().id().canonicalText();
-        if (Set.of("loop", "loop_for_each_player", "loop_for_each_entity", "loop_interval").contains(operation)) {
+        String operation = controlOperation(definition.handler());
+        if (Set.of("loop", "loop_interval").contains(operation)) {
             throw new LoopCompilationException("GRAPH.RUNTIME_BINDING_UNAVAILABLE", node.instanceId(), null,
                 "Loop Operation Is Unavailable In The Compiled Runtime: " + operation);
+        }
+        if (operation.equals("loop_for_each_player") || operation.equals("loop_for_each_entity")) {
+            return snapshotLoop(node.instanceId(), definition, operation.equals("loop_for_each_player"));
         }
         if (!Set.of("loop_count", "loop_for_each", "loop_while").contains(operation)) {
             return null;
@@ -377,6 +382,30 @@ public final class GraphCompiler {
         requirePin(node.instanceId(), pins, ELEMENT_OUTPUT, CatalogNodeDescriptor.Direction.OUTPUT, listType.element());
         return new LoopScope(node.instanceId(), CompiledExecutionStep.LoopControl.Kind.FOR_EACH, LIST_INPUT, ELEMENT_OUTPUT,
             source.type(), listType.element());
+    }
+
+    static String controlOperation(CatalogNodeDescriptor.Handler handler) {
+        return handler.capability().equals(LOOP_CAPABILITY) && handler.operation().owner().equals(LOOP_OWNER)
+            ? handler.operation().id().canonicalText() : "";
+    }
+
+    private static LoopScope snapshotLoop(NodeInstanceId node, CatalogNodeDescriptor definition, boolean player) {
+        PinId output = PinId.of(player ? "player" : "entity");
+        PinId snapshot = CompiledExecutionStep.LoopControl.SNAPSHOT_OUTPUT;
+        Set<PinId> expected = new HashSet<>(Set.of(ENTRY_INPUT, BODY_OUTPUT, DONE_OUTPUT, INDEX_OUTPUT,
+            COMPLETED_OUTPUT, output, snapshot));
+        if (!player) expected.addAll(Set.of(PinId.of("center"), PinId.of("radius")));
+        Map<PinId, CatalogNodeDescriptor.Pin> pins = exactPins(node, definition, expected);
+        requirePin(node, pins, ENTRY_INPUT, CatalogNodeDescriptor.Direction.INPUT, EXECUTION_TYPE);
+        requirePin(node, pins, BODY_OUTPUT, CatalogNodeDescriptor.Direction.OUTPUT, EXECUTION_TYPE);
+        requirePin(node, pins, DONE_OUTPUT, CatalogNodeDescriptor.Direction.OUTPUT, EXECUTION_TYPE);
+        requirePin(node, pins, INDEX_OUTPUT, CatalogNodeDescriptor.Direction.OUTPUT, NUMBER_TYPE);
+        requirePin(node, pins, COMPLETED_OUTPUT, CatalogNodeDescriptor.Direction.OUTPUT, BOOLEAN_TYPE);
+        TypeExpr element = TypeExpr.named(TypeReference.of("builtin", output.value()));
+        TypeExpr source = new TypeExpr.ListType(element);
+        requirePin(node, pins, output, CatalogNodeDescriptor.Direction.OUTPUT, element);
+        requirePin(node, pins, snapshot, CatalogNodeDescriptor.Direction.OUTPUT, source);
+        return new LoopScope(node, CompiledExecutionStep.LoopControl.Kind.FOR_EACH_SNAPSHOT, null, output, source, element);
     }
 
     private static Map<PinId, CatalogNodeDescriptor.Pin> exactPins(NodeInstanceId nodeId, CatalogNodeDescriptor definition,
@@ -437,7 +466,9 @@ public final class GraphCompiler {
                     }
                 } else if (connection.source().nodeId().equals(scope.controller)) {
                     if (!connection.source().pinId().equals(INDEX_OUTPUT)
-                        && !Objects.equals(connection.source().pinId(), scope.elementOutput)) {
+                        && !Objects.equals(connection.source().pinId(), scope.elementOutput)
+                        && !(scope.kind == CompiledExecutionStep.LoopControl.Kind.FOR_EACH_SNAPSHOT
+                            && connection.source().pinId().equals(CompiledExecutionStep.LoopControl.SNAPSHOT_OUTPUT))) {
                         throw invalidLoopScope(scope.controller, "Body Uses Non-Iteration Controller Data");
                     }
                 } else if (!ancestors.contains(connection.source().nodeId())) {

@@ -3,6 +3,7 @@ package restudio.resync.flow.automation;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -55,7 +56,7 @@ class AutomationTaskServiceTest {
     }
 
     @Test
-    void persistentPausedTimerRestoresItsRemainingDuration() {
+    void previousJournalRestoresPausedTimerWithItsRemainingDuration() throws IOException {
         Path file = temporaryDirectory.resolve("automation.json");
         AutomationTaskService first = service(Instant.parse("2026-07-28T12:00:00Z"), file);
         TimerDefinition definition = timer("persistent_round", true);
@@ -64,6 +65,7 @@ class AutomationTaskServiceTest {
         first.startTimer(definition, owner, 45_000L, 0L);
         long remaining = first.pause(key).remaining();
         first.shutdown();
+        Files.delete(file);
 
         AutomationTaskService restored = service(Instant.parse("2026-07-28T12:10:00Z"), file);
         restored.restorePersistentTimers(ignored -> definition);

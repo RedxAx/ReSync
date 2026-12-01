@@ -41,15 +41,15 @@ public final class PersistentVariableStore implements CloseablePersistencePartic
     public PersistentVariableStore(Path scopeRoot) {
         this.scopeRoot = prepareScope(scopeRoot);
         Path file = persistenceFile(this.scopeRoot);
+        this.activeBinding = new Binding(file, new RecoverableJsonStore(file, GSON));
         try {
             validateFile(file);
-            if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
-                new RecoverableJsonStore(file, GSON).save(GSON.toJsonTree(Map.of(), MAP_TYPE));
+            if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS) && activeBinding.store().load() == null) {
+                activeBinding.store().save(GSON.toJsonTree(Map.of(), MAP_TYPE));
             }
         } catch (IOException | RuntimeException exception) {
             throw new IllegalArgumentException("Persistent variable store cannot be initialized: " + file, exception);
         }
-        this.activeBinding = new Binding(file, new RecoverableJsonStore(file, GSON));
         loadIfNeeded();
     }
 

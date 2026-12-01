@@ -19,6 +19,22 @@ class PersistentVariableStoreTest {
     Path temporary;
 
     @Test
+    void startupRestoresThePreviousJournalWhenTheCurrentFileIsMissing() throws Exception {
+        PersistentVariableStore store = new PersistentVariableStore(temporary);
+        store.set("global.score", 4D);
+        store.close();
+        Path file = store.root();
+        String previous = Files.readString(file.resolveSibling(file.getFileName() + ".previous"));
+        Files.delete(file);
+
+        PersistentVariableStore reopened = new PersistentVariableStore(temporary);
+
+        assertEquals(Map.of("global.score", 4D), reopened.getAll());
+        assertEquals(previous, Files.readString(file));
+        reopened.close();
+    }
+
+    @Test
     void quiesceResumeAndRebindUseAStagedCandidateAndPreserveTheSourceOnFailure() throws Exception {
         Path source = Files.createDirectory(temporary.resolve("source"));
         PersistentVariableStore store = new PersistentVariableStore(source);

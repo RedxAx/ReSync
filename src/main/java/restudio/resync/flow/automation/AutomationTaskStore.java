@@ -16,6 +16,7 @@ import restudio.resync.storage.RecoverableJsonStore;
 import java.io.IOException;
 import java.lang.reflect.Type;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -44,11 +45,8 @@ final class AutomationTaskStore {
     }
 
     synchronized List<AutomationTaskService.PersistentTask> loadStrict() throws IOException {
-        if (file == null || !Files.exists(file)) {
+        if (store == null || Files.isRegularFile(file.getParent(), LinkOption.NOFOLLOW_LINKS)) {
             return List.of();
-        }
-        if (!Files.isRegularFile(file) || Files.isSymbolicLink(file)) {
-            throw new IOException("Automation task journal must be a regular non-symbolic-link file: " + file);
         }
         try {
             List<AutomationTaskService.PersistentTask> states = GSON.fromJson(normalizeTargetPayload(store.load()), STATE_LIST);

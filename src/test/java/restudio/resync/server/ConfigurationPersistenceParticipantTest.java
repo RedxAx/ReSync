@@ -116,22 +116,35 @@ class ConfigurationPersistenceParticipantTest {
     }
 
     @Test
-    void deferredActivationPreservesExistingUnknownPropertiesAndBytesUntilCommit() throws Exception {
+    void startupRebindPreservesStagedDefaultsAndRejectsAnExternalChange() throws Exception {
         Path config = temporary.resolve("plugins/ReSync/config.properties");
         Files.createDirectories(config.getParent());
         String existing = "# keep this file stable until activation\ncustom.unknown=value\nenabled=true\n";
         Files.writeString(config, existing);
 
         ReSyncConfig loaded = ConfigLoader.load(config.toString());
+        var participant = loaded.getPersistenceParticipant();
+        String stagedApiKey = participant.properties().getProperty("api-key");
+        participant.quiesce();
+        participant.rebind(config.getParent());
+        participant.resume();
 
         assertEquals(existing, Files.readString(config));
-        assertEquals("value", loaded.getPersistenceParticipant().properties().getProperty("custom.unknown"));
+        assertEquals("value", participant.properties().getProperty("custom.unknown"));
+        assertEquals(stagedApiKey, participant.properties().getProperty("api-key"));
 
-        loaded.getPersistenceParticipant().activateAndFlush();
+        String edited = existing + "# operator edit\n";
+        Files.writeString(config, edited);
+        assertThrows(IOException.class, participant::activateAndFlush);
+        assertEquals(edited, Files.readString(config));
+        Files.writeString(config, existing);
+        participant.activateAndFlush();
 
         Properties persisted = new ConfigurationPersistenceParticipant(config.getParent()).loadProperties();
         assertEquals("value", persisted.getProperty("custom.unknown"));
         assertEquals("true", persisted.getProperty("enabled"));
+        assertEquals("127.0.0.1", persisted.getProperty("bind-host"));
+        assertEquals(stagedApiKey, persisted.getProperty("api-key"));
     }
 
     @Test

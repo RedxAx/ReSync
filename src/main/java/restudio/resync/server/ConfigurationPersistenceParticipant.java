@@ -4,13 +4,14 @@ import restudio.resync.migration.MigrationPaths;
 import restudio.resync.migration.RebindablePersistenceParticipant;
 import restudio.resync.storage.StorageSafety;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
@@ -27,6 +28,7 @@ public final class ConfigurationPersistenceParticipant
     private final Properties properties = new Properties();
     private final Properties durableProperties = new Properties();
     private boolean durabilityDeferred;
+    private byte[] deferredConfig;
     private PersistenceState persistenceState = PersistenceState.OPEN;
 
     public ConfigurationPersistenceParticipant(Path scopeRoot) throws IOException {
@@ -41,9 +43,11 @@ public final class ConfigurationPersistenceParticipant
         this.scopeRoot = prepareScope(scopeRoot);
         this.file = requireConfigPath(this.scopeRoot, configFile);
         this.fileName = this.file.getFileName().toString();
-        this.properties.putAll(readProperties(this.file, false));
+        byte[] existing = readConfig(this.file, false);
+        this.properties.putAll(decodeProperties(this.file, existing));
         this.durableProperties.putAll(this.properties);
         this.durabilityDeferred = !durabilityEnabled;
+        this.deferredConfig = durabilityDeferred ? existing : null;
     }
 
     @Override
@@ -133,12 +137,14 @@ public final class ConfigurationPersistenceParticipant
             return;
         }
         Path activeFile = requireActiveFile();
-        if (!properties.equals(durableProperties) || !Files.exists(activeFile, LinkOption.NOFOLLOW_LINKS)) {
+        requireDeferredConfig(readConfig(activeFile, false));
+        if (!properties.equals(durableProperties) || deferredConfig == null) {
             StorageSafety.writeBytesAtomic(activeFile, encode(properties));
         }
         durableProperties.clear();
         durableProperties.putAll(properties);
         durabilityDeferred = false;
+        deferredConfig = null;
     }
 
     @Override
@@ -163,14 +169,25 @@ public final class ConfigurationPersistenceParticipant
         }
         Path scope = MigrationPaths.requireDirectory(activeRoot, "activeRoot");
         Path candidate = requireConfigPath(scope, scope.resolve(fileName));
-        boolean candidateExists = Files.exists(candidate, LinkOption.NOFOLLOW_LINKS);
-        Properties candidateProperties = readProperties(candidate, !durabilityDeferred);
+        byte[] candidateConfig = readConfig(candidate, !durabilityDeferred);
+        if (durabilityDeferred && candidate.equals(file)) {
+            requireDeferredConfig(candidateConfig);
+            return;
+        }
+        Properties candidateProperties = decodeProperties(candidate, candidateConfig);
         file = candidate;
-        if (candidateExists) {
+        if (durabilityDeferred) deferredConfig = candidateConfig;
+        if (candidateConfig != null) {
             durableProperties.clear();
             durableProperties.putAll(candidateProperties);
             properties.clear();
             properties.putAll(candidateProperties);
+        }
+    }
+
+    private void requireDeferredConfig(byte[] current) throws IOException {
+        if (!Arrays.equals(deferredConfig, current)) {
+            throw new IOException("Configuration file changed during startup");
         }
     }
 
@@ -223,6 +240,10 @@ public final class ConfigurationPersistenceParticipant
     }
 
     private static Properties readProperties(Path file, boolean required) throws IOException {
+        return decodeProperties(file, readConfig(file, required));
+    }
+
+    private static byte[] readConfig(Path file, boolean required) throws IOException {
         Path normalized = MigrationPaths.requirePath(file, "configuration file");
         Path parent = normalized.getParent();
         if (parent == null) {
@@ -237,16 +258,23 @@ public final class ConfigurationPersistenceParticipant
             if (required) {
                 throw new IOException("Configuration file does not exist: " + normalized);
             }
-            return new Properties();
+            return null;
         }
         if (!Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(normalized)) {
             throw new IOException("Configuration file must be a regular non-symbolic-link file: " + normalized);
         }
+        try (var input = Files.newInputStream(normalized, LinkOption.NOFOLLOW_LINKS)) {
+            return input.readAllBytes();
+        }
+    }
+
+    private static Properties decodeProperties(Path file, byte[] bytes) throws IOException {
         Properties loaded = new Properties();
-        try (InputStream input = Files.newInputStream(normalized)) {
-            loaded.load(input);
+        if (bytes == null) return loaded;
+        try {
+            loaded.load(new ByteArrayInputStream(bytes));
         } catch (IllegalArgumentException exception) {
-            throw new IOException("Configuration file contains invalid properties: " + normalized, exception);
+            throw new IOException("Configuration file contains invalid properties: " + file, exception);
         }
         return loaded;
     }

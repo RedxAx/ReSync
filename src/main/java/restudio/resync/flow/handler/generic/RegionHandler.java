@@ -12,7 +12,19 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
+import org.bukkit.block.data.Bisected;
 import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.Directional;
+import org.bukkit.block.data.FaceAttachable;
+import org.bukkit.block.data.Hangable;
+import org.bukkit.block.data.MultipleFacing;
+import org.bukkit.block.data.Rail;
+import org.bukkit.block.data.type.Bell;
+import org.bukkit.block.data.type.PointedDripstone;
+import org.bukkit.block.data.type.Slab;
+import org.bukkit.block.structure.Mirror;
+import org.bukkit.block.structure.StructureRotation;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 import restudio.flow.data.FlowNode;
@@ -33,6 +45,7 @@ import java.io.StringReader;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -653,117 +666,11 @@ public class RegionHandler implements NodeHandler {
             ctx.setOutput(node, "count", count[0]);
         });
 
-        operations.put("region_mirror_x", (ctx, node) -> {
-            String clipboardId = ctx.getInputValue(node, "clipboard_id", String.class, "default");
-            ClipboardData data = clipboards.get(clipboardId);
-            if (data == null) throw new IllegalArgumentException("Region clipboard was not found");
-
-            Runnable task = () -> {
-                String[][][] newBlockTypes = new String[data.sizeY][data.sizeX][data.sizeZ];
-                String[][][] newBlockDataStrings = new String[data.sizeY][data.sizeX][data.sizeZ];
-                for (int y = 0; y < data.sizeY; y++) {
-                    for (int x = 0; x < data.sizeX; x++) {
-                        for (int z = 0; z < data.sizeZ; z++) {
-                            newBlockTypes[y][x][z] = data.blockTypes[y][data.sizeX - 1 - x][z];
-                            newBlockDataStrings[y][x][z] = data.blockDataStrings[y][data.sizeX - 1 - x][z];
-                        }
-                    }
-                }
-                clipboards.put(clipboardId, new ClipboardData(newBlockTypes, newBlockDataStrings, data.minX, data.minY, data.minZ, data.sizeX, data.sizeY, data.sizeZ));
-            };
-
-            task.run();
-        });
-
-        operations.put("region_mirror_y", (ctx, node) -> {
-            String clipboardId = ctx.getInputValue(node, "clipboard_id", String.class, "default");
-            ClipboardData data = clipboards.get(clipboardId);
-            if (data == null) throw new IllegalArgumentException("Region clipboard was not found");
-
-            Runnable task = () -> {
-                String[][][] newBlockTypes = new String[data.sizeY][data.sizeX][data.sizeZ];
-                String[][][] newBlockDataStrings = new String[data.sizeY][data.sizeX][data.sizeZ];
-                for (int y = 0; y < data.sizeY; y++) {
-                    for (int x = 0; x < data.sizeX; x++) {
-                        for (int z = 0; z < data.sizeZ; z++) {
-                            newBlockTypes[y][x][z] = data.blockTypes[data.sizeY - 1 - y][x][z];
-                            newBlockDataStrings[y][x][z] = data.blockDataStrings[data.sizeY - 1 - y][x][z];
-                        }
-                    }
-                }
-                clipboards.put(clipboardId, new ClipboardData(newBlockTypes, newBlockDataStrings, data.minX, data.minY, data.minZ, data.sizeX, data.sizeY, data.sizeZ));
-            };
-
-            task.run();
-        });
-
-        operations.put("region_mirror_z", (ctx, node) -> {
-            String clipboardId = ctx.getInputValue(node, "clipboard_id", String.class, "default");
-            ClipboardData data = clipboards.get(clipboardId);
-            if (data == null) throw new IllegalArgumentException("Region clipboard was not found");
-
-            Runnable task = () -> {
-                String[][][] newBlockTypes = new String[data.sizeY][data.sizeX][data.sizeZ];
-                String[][][] newBlockDataStrings = new String[data.sizeY][data.sizeX][data.sizeZ];
-                for (int y = 0; y < data.sizeY; y++) {
-                    for (int x = 0; x < data.sizeX; x++) {
-                        for (int z = 0; z < data.sizeZ; z++) {
-                            newBlockTypes[y][x][z] = data.blockTypes[y][x][data.sizeZ - 1 - z];
-                            newBlockDataStrings[y][x][z] = data.blockDataStrings[y][x][data.sizeZ - 1 - z];
-                        }
-                    }
-                }
-                clipboards.put(clipboardId, new ClipboardData(newBlockTypes, newBlockDataStrings, data.minX, data.minY, data.minZ, data.sizeX, data.sizeY, data.sizeZ));
-            };
-
-            task.run();
-        });
-
-        operations.put("region_rotate_90", (ctx, node) -> {
-            String clipboardId = ctx.getInputValue(node, "clipboard_id", String.class, "default");
-            ClipboardData data = clipboards.get(clipboardId);
-            if (data == null) throw new IllegalArgumentException("Region clipboard was not found");
-
-            Runnable task = () -> {
-                int newSizeX = data.sizeZ;
-                int newSizeZ = data.sizeX;
-                String[][][] newBlockTypes = new String[data.sizeY][newSizeX][newSizeZ];
-                String[][][] newBlockDataStrings = new String[data.sizeY][newSizeX][newSizeZ];
-                for (int y = 0; y < data.sizeY; y++) {
-                    for (int x = 0; x < newSizeX; x++) {
-                        for (int z = 0; z < newSizeZ; z++) {
-                            newBlockTypes[y][x][z] = data.blockTypes[y][data.sizeX - 1 - z][x];
-                            newBlockDataStrings[y][x][z] = data.blockDataStrings[y][data.sizeX - 1 - z][x];
-                        }
-                    }
-                }
-                clipboards.put(clipboardId, new ClipboardData(newBlockTypes, newBlockDataStrings, data.minX, data.minY, data.minZ, newSizeX, data.sizeY, newSizeZ));
-            };
-
-            task.run();
-        });
-
-        operations.put("region_rotate_180", (ctx, node) -> {
-            String clipboardId = ctx.getInputValue(node, "clipboard_id", String.class, "default");
-            ClipboardData data = clipboards.get(clipboardId);
-            if (data == null) throw new IllegalArgumentException("Region clipboard was not found");
-
-            Runnable task = () -> {
-                String[][][] newBlockTypes = new String[data.sizeY][data.sizeX][data.sizeZ];
-                String[][][] newBlockDataStrings = new String[data.sizeY][data.sizeX][data.sizeZ];
-                for (int y = 0; y < data.sizeY; y++) {
-                    for (int x = 0; x < data.sizeX; x++) {
-                        for (int z = 0; z < data.sizeZ; z++) {
-                            newBlockTypes[y][x][z] = data.blockTypes[y][data.sizeX - 1 - x][data.sizeZ - 1 - z];
-                            newBlockDataStrings[y][x][z] = data.blockDataStrings[y][data.sizeX - 1 - x][data.sizeZ - 1 - z];
-                        }
-                    }
-                }
-                clipboards.put(clipboardId, new ClipboardData(newBlockTypes, newBlockDataStrings, data.minX, data.minY, data.minZ, data.sizeX, data.sizeY, data.sizeZ));
-            };
-
-            task.run();
-        });
+        operations.put("region_mirror_x", (ctx, node) -> transformClipboard(ctx, node, ClipboardTransform.MIRROR_X));
+        operations.put("region_mirror_y", (ctx, node) -> transformClipboard(ctx, node, ClipboardTransform.MIRROR_Y));
+        operations.put("region_mirror_z", (ctx, node) -> transformClipboard(ctx, node, ClipboardTransform.MIRROR_Z));
+        operations.put("region_rotate_90", (ctx, node) -> transformClipboard(ctx, node, ClipboardTransform.ROTATE_90));
+        operations.put("region_rotate_180", (ctx, node) -> transformClipboard(ctx, node, ClipboardTransform.ROTATE_180));
 
         operations.put("region_move", (ctx, node) -> {
             Location minLoc = ctx.getInputValue(node, "min_location", Location.class, null);
@@ -961,109 +868,25 @@ public class RegionHandler implements NodeHandler {
         });
 
         operations.put("region_rotate", (ctx, node) -> {
-            String clipboardId = ctx.getInputValue(node, "clipboard_id", String.class, "default");
-            Integer degrees = ctx.getInputValue(node, "degrees", Integer.class, 90);
-            ClipboardData data = clipboards.get(clipboardId);
-            if (data == null) throw new IllegalArgumentException("Region clipboard was not found");
-            int deg = degrees != null ? degrees : 90;
-            if (deg != 90 && deg != 180 && deg != 270) {
-                throw new IllegalArgumentException("Region rotation must be 90, 180, or 270 degrees");
-            }
-
-            Runnable task = () -> {
-                if (deg == 90) {
-                    int newSizeX = data.sizeZ;
-                    int newSizeZ = data.sizeX;
-                    String[][][] newBlockTypes = new String[data.sizeY][newSizeX][newSizeZ];
-                    String[][][] newBlockDataStrings = new String[data.sizeY][newSizeX][newSizeZ];
-                    for (int y = 0; y < data.sizeY; y++) {
-                        for (int x = 0; x < newSizeX; x++) {
-                            for (int z = 0; z < newSizeZ; z++) {
-                                newBlockTypes[y][x][z] = data.blockTypes[y][data.sizeX - 1 - z][x];
-                                newBlockDataStrings[y][x][z] = data.blockDataStrings[y][data.sizeX - 1 - z][x];
-                            }
-                        }
-                    }
-                    clipboards.put(clipboardId, new ClipboardData(newBlockTypes, newBlockDataStrings, data.minX, data.minY, data.minZ, newSizeX, data.sizeY, newSizeZ));
-                } else if (deg == 180) {
-                    String[][][] newBlockTypes = new String[data.sizeY][data.sizeX][data.sizeZ];
-                    String[][][] newBlockDataStrings = new String[data.sizeY][data.sizeX][data.sizeZ];
-                    for (int y = 0; y < data.sizeY; y++) {
-                        for (int x = 0; x < data.sizeX; x++) {
-                            for (int z = 0; z < data.sizeZ; z++) {
-                                newBlockTypes[y][x][z] = data.blockTypes[y][data.sizeX - 1 - x][data.sizeZ - 1 - z];
-                                newBlockDataStrings[y][x][z] = data.blockDataStrings[y][data.sizeX - 1 - x][data.sizeZ - 1 - z];
-                            }
-                        }
-                    }
-                    clipboards.put(clipboardId, new ClipboardData(newBlockTypes, newBlockDataStrings, data.minX, data.minY, data.minZ, data.sizeX, data.sizeY, data.sizeZ));
-                } else if (deg == 270) {
-                    int newSizeX = data.sizeZ;
-                    int newSizeZ = data.sizeX;
-                    String[][][] newBlockTypes = new String[data.sizeY][newSizeX][newSizeZ];
-                    String[][][] newBlockDataStrings = new String[data.sizeY][newSizeX][newSizeZ];
-                    for (int y = 0; y < data.sizeY; y++) {
-                        for (int x = 0; x < newSizeX; x++) {
-                            for (int z = 0; z < newSizeZ; z++) {
-                                newBlockTypes[y][x][z] = data.blockTypes[y][z][data.sizeZ - 1 - x];
-                                newBlockDataStrings[y][x][z] = data.blockDataStrings[y][z][data.sizeZ - 1 - x];
-                            }
-                        }
-                    }
-                    clipboards.put(clipboardId, new ClipboardData(newBlockTypes, newBlockDataStrings, data.minX, data.minY, data.minZ, newSizeX, data.sizeY, newSizeZ));
-                }
+            int degrees = ctx.getInputValue(node, "degrees", Integer.class, 90);
+            ClipboardTransform transform = switch (degrees) {
+                case 90 -> ClipboardTransform.ROTATE_90;
+                case 180 -> ClipboardTransform.ROTATE_180;
+                case 270 -> ClipboardTransform.ROTATE_270;
+                default -> throw new IllegalArgumentException("Region rotation must be 90, 180, or 270 degrees");
             };
-
-            task.run();
+            transformClipboard(ctx, node, transform);
         });
 
         operations.put("region_mirror", (ctx, node) -> {
-            String clipboardId = ctx.getInputValue(node, "clipboard_id", String.class, "default");
             String axis = ctx.getInputValue(node, "axis", String.class, "x");
-            ClipboardData data = clipboards.get(clipboardId);
-            if (data == null || axis == null) throw new IllegalArgumentException("Region clipboard and mirror axis are required");
-
-            Runnable task = () -> {
-                String[][][] newBlockTypes = new String[data.sizeY][data.sizeX][data.sizeZ];
-                String[][][] newBlockDataStrings = new String[data.sizeY][data.sizeX][data.sizeZ];
-                switch (axis.toLowerCase()) {
-                    case "x":
-                        for (int y = 0; y < data.sizeY; y++) {
-                            for (int x = 0; x < data.sizeX; x++) {
-                                for (int z = 0; z < data.sizeZ; z++) {
-                                    newBlockTypes[y][x][z] = data.blockTypes[y][data.sizeX - 1 - x][z];
-                                    newBlockDataStrings[y][x][z] = data.blockDataStrings[y][data.sizeX - 1 - x][z];
-                                }
-                            }
-                        }
-                        break;
-                    case "y":
-                        for (int y = 0; y < data.sizeY; y++) {
-                            for (int x = 0; x < data.sizeX; x++) {
-                                for (int z = 0; z < data.sizeZ; z++) {
-                                    newBlockTypes[y][x][z] = data.blockTypes[data.sizeY - 1 - y][x][z];
-                                    newBlockDataStrings[y][x][z] = data.blockDataStrings[data.sizeY - 1 - y][x][z];
-                                }
-                            }
-                        }
-                        break;
-                    case "z":
-                        for (int y = 0; y < data.sizeY; y++) {
-                            for (int x = 0; x < data.sizeX; x++) {
-                                for (int z = 0; z < data.sizeZ; z++) {
-                                    newBlockTypes[y][x][z] = data.blockTypes[y][x][data.sizeZ - 1 - z];
-                                    newBlockDataStrings[y][x][z] = data.blockDataStrings[y][x][data.sizeZ - 1 - z];
-                                }
-                            }
-                        }
-                        break;
-                    default:
-                        throw new IllegalArgumentException("Unknown region mirror axis: " + axis);
-                }
-                clipboards.put(clipboardId, new ClipboardData(newBlockTypes, newBlockDataStrings, data.minX, data.minY, data.minZ, data.sizeX, data.sizeY, data.sizeZ));
+            ClipboardTransform transform = switch (axis.toLowerCase(Locale.ROOT)) {
+                case "x" -> ClipboardTransform.MIRROR_X;
+                case "y" -> ClipboardTransform.MIRROR_Y;
+                case "z" -> ClipboardTransform.MIRROR_Z;
+                default -> throw new IllegalArgumentException("Unknown region mirror axis: " + axis);
             };
-
-            task.run();
+            transformClipboard(ctx, node, transform);
         });
 
         operations.put("region_distribute", (ctx, node) -> {
@@ -1194,6 +1017,137 @@ public class RegionHandler implements NodeHandler {
             task.run();
         });
 
+    }
+
+    private void transformClipboard(FlowContext context, FlowNode node, ClipboardTransform transform) {
+        String clipboardId = context.getInputValue(node, "clipboard_id", String.class, "default");
+        ClipboardData data = clipboards.get(clipboardId);
+        if (data == null) throw new IllegalArgumentException("Region clipboard was not found");
+
+        int sizeX = transform.swapsHorizontalAxes() ? data.sizeZ : data.sizeX;
+        int sizeZ = transform.swapsHorizontalAxes() ? data.sizeX : data.sizeZ;
+        String[][][] blockTypes = new String[data.sizeY][sizeX][sizeZ];
+        String[][][] blockData = new String[data.sizeY][sizeX][sizeZ];
+        Map<String, String> orientations = new HashMap<>();
+        for (int y = 0; y < data.sizeY; y++) {
+            int targetY = transform == ClipboardTransform.MIRROR_Y ? data.sizeY - 1 - y : y;
+            for (int x = 0; x < data.sizeX; x++) {
+                for (int z = 0; z < data.sizeZ; z++) {
+                    int targetX = transform.targetX(x, z, data);
+                    int targetZ = transform.targetZ(x, z, data);
+                    blockTypes[targetY][targetX][targetZ] = data.blockTypes[y][x][z];
+                    blockData[targetY][targetX][targetZ] = orientations.computeIfAbsent(data.blockDataStrings[y][x][z],
+                        transform::orient);
+                }
+            }
+        }
+        clipboards.put(clipboardId, new ClipboardData(blockTypes, blockData, data.minX, data.minY, data.minZ,
+            sizeX, data.sizeY, sizeZ));
+    }
+
+    private enum ClipboardTransform {
+        ROTATE_90(StructureRotation.CLOCKWISE_90, Mirror.NONE),
+        ROTATE_180(StructureRotation.CLOCKWISE_180, Mirror.NONE),
+        ROTATE_270(StructureRotation.COUNTERCLOCKWISE_90, Mirror.NONE),
+        MIRROR_X(StructureRotation.NONE, Mirror.FRONT_BACK),
+        MIRROR_Y(StructureRotation.NONE, Mirror.NONE),
+        MIRROR_Z(StructureRotation.NONE, Mirror.LEFT_RIGHT);
+
+        private final StructureRotation rotation;
+        private final Mirror mirror;
+
+        ClipboardTransform(StructureRotation rotation, Mirror mirror) {
+            this.rotation = rotation;
+            this.mirror = mirror;
+        }
+
+        private boolean swapsHorizontalAxes() {
+            return this == ROTATE_90 || this == ROTATE_270;
+        }
+
+        private int targetX(int x, int z, ClipboardData data) {
+            return switch (this) {
+                case ROTATE_90 -> data.sizeZ - 1 - z;
+                case ROTATE_270 -> z;
+                case ROTATE_180, MIRROR_X -> data.sizeX - 1 - x;
+                case MIRROR_Y, MIRROR_Z -> x;
+            };
+        }
+
+        private int targetZ(int x, int z, ClipboardData data) {
+            return switch (this) {
+                case ROTATE_90 -> x;
+                case ROTATE_270 -> data.sizeX - 1 - x;
+                case ROTATE_180, MIRROR_Z -> data.sizeZ - 1 - z;
+                case MIRROR_X, MIRROR_Y -> z;
+            };
+        }
+
+        private String orient(String value) {
+            BlockData data = Bukkit.createBlockData(value);
+            if (this == MIRROR_Y) {
+                mirrorVertically(data);
+            } else if (rotation != StructureRotation.NONE) {
+                data.rotate(rotation);
+            } else {
+                data.mirror(mirror);
+            }
+            return data.getAsString();
+        }
+    }
+
+    private static void mirrorVertically(BlockData data) {
+        if (data instanceof Bisected block) {
+            block.setHalf(block.getHalf() == Bisected.Half.TOP ? Bisected.Half.BOTTOM : Bisected.Half.TOP);
+        }
+        if (data instanceof Slab block) {
+            switch (block.getType()) {
+                case TOP -> block.setType(Slab.Type.BOTTOM);
+                case BOTTOM -> block.setType(Slab.Type.TOP);
+                case DOUBLE -> {}
+            }
+        }
+        if (data instanceof Directional block) {
+            BlockFace face = block.getFacing();
+            if ((face == BlockFace.UP || face == BlockFace.DOWN) && block.getFaces().contains(face.getOppositeFace())) {
+                block.setFacing(face.getOppositeFace());
+            }
+        }
+        if (data instanceof PointedDripstone dripstone) {
+            dripstone.setVerticalDirection(dripstone.getVerticalDirection().getOppositeFace());
+        }
+        if (data instanceof FaceAttachable block) {
+            switch (block.getAttachedFace()) {
+                case FLOOR -> block.setAttachedFace(FaceAttachable.AttachedFace.CEILING);
+                case CEILING -> block.setAttachedFace(FaceAttachable.AttachedFace.FLOOR);
+                case WALL -> {}
+            }
+        }
+        if (data instanceof Bell bell) {
+            switch (bell.getAttachment()) {
+                case FLOOR -> bell.setAttachment(Bell.Attachment.CEILING);
+                case CEILING -> bell.setAttachment(Bell.Attachment.FLOOR);
+                case SINGLE_WALL, DOUBLE_WALL -> {}
+            }
+        }
+        if (data instanceof Hangable block) {
+            block.setHanging(!block.isHanging());
+        }
+        if (data instanceof MultipleFacing block && block.getAllowedFaces().containsAll(List.of(BlockFace.UP, BlockFace.DOWN))) {
+            boolean up = block.hasFace(BlockFace.UP);
+            block.setFace(BlockFace.UP, block.hasFace(BlockFace.DOWN));
+            block.setFace(BlockFace.DOWN, up);
+        }
+        if (data instanceof Rail rail) {
+            Rail.Shape shape = switch (rail.getShape()) {
+                case ASCENDING_EAST -> Rail.Shape.ASCENDING_WEST;
+                case ASCENDING_WEST -> Rail.Shape.ASCENDING_EAST;
+                case ASCENDING_NORTH -> Rail.Shape.ASCENDING_SOUTH;
+                case ASCENDING_SOUTH -> Rail.Shape.ASCENDING_NORTH;
+                default -> rail.getShape();
+            };
+            rail.setShape(shape);
+        }
     }
 
     public void registerTo(HandlerRegistry registry) {

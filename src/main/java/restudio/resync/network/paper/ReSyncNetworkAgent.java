@@ -136,6 +136,9 @@ public class ReSyncNetworkAgent {
     private final Map<String, PlayerTransfer> overflowedTransferResumes = new LinkedHashMap<>();
     private final ThreadLocal<Boolean> replayingTransferEvents = ThreadLocal.withInitial(() -> false);
     private final Set<Listener> listeners = new CopyOnWriteArraySet<>();
+    private final AtomicBoolean eventMaintenanceQueued = new AtomicBoolean();
+    private final NetworkEventReceiver eventReceiver = new NetworkEventReceiver(this::acknowledgeEvent, this::scheduleEventMaintenance,
+        (eventId, failure) -> Log.warn("ReSync network event " + eventId + " could not settle: " + rootMessage(failure)));
     private final Object lifecycleMonitor = new Object();
     private final ThreadPoolExecutor connections = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
         new ArrayBlockingQueue<>(64), work -> {
@@ -1075,6 +1078,7 @@ public class ReSyncNetworkAgent {
     private void checkConnection() {
         PaperNetworkEditors editor = editors;
         if (editor != null) editor.expire();
+        maintainEvents();
         Client current = client;
         if (stopping.get() || persistenceQuiesced.get() || current == null) return;
         if (!authorized.get() && System.nanoTime() - current.startedAt >= TimeUnit.MILLISECONDS.toNanos(CONNECT_TIMEOUT_MILLIS)) {
@@ -1151,19 +1155,26 @@ public class ReSyncNetworkAgent {
     }
 
     private CompletableFuture<NetworkFrame> request(String channel, NetworkFrameType type, byte[] payload, Set<String> scopes) {
+        return request(client, channel, type, payload, scopes);
+    }
+
+    private CompletableFuture<NetworkFrame> request(Client current, String channel, NetworkFrameType type, byte[] payload, Set<String> scopes) {
         NetworkPersistenceDrainController.Lease lease;
         try {
             lease = persistenceDrain.acquire("network-request:" + type.name());
         } catch (RuntimeException exception) {
             return CompletableFuture.failedFuture(exception);
         }
-        CompletableFuture<NetworkFrame> request = requestRaw(channel, type, payload, scopes);
+        CompletableFuture<NetworkFrame> request = requestRaw(current, channel, type, payload, scopes);
         return request.whenComplete((frame, throwable) -> lease.close());
     }
 
     private CompletableFuture<NetworkFrame> requestRaw(String channel, NetworkFrameType type, byte[] payload, Set<String> scopes) {
-        Client current = client;
-        if (!authorized.get() || current == null || !current.isOpen()) {
+        return requestRaw(client, channel, type, payload, scopes);
+    }
+
+    private CompletableFuture<NetworkFrame> requestRaw(Client current, String channel, NetworkFrameType type, byte[] payload, Set<String> scopes) {
+        if (current == null || current != client || !authorized.get() || !current.isOpen()) {
             return CompletableFuture.failedFuture(new IllegalStateException("ReSync Network Is Not Connected"));
         }
         String requestId = nextRequestId();
@@ -1203,7 +1214,7 @@ public class ReSyncNetworkAgent {
         return config.nodeId() + "-" + requestIds.incrementAndGet();
     }
 
-    private void handle(NetworkFrame frame) {
+    private void handle(Client current, NetworkFrame frame) {
         if (!frame.context().networkId().equals(config.networkId())) {
             throw new SecurityException("Network Hub Identity Does Not Match");
         }
@@ -1265,6 +1276,16 @@ public class ReSyncNetworkAgent {
             stateReconciler.reconcile(task).whenComplete((unused, throwable) -> respondToHub(frame, throwable));
             return;
         }
+        if (frame.type() == NetworkFrameType.EVENT_DELIVERY && frame.channel().equals(NetworkChannels.EVENTS)) {
+            NetworkEvent event = NetworkEventCodec.decodeEvent(frame.payload());
+            if (!event.networkId().equals(config.networkId())) {
+                throw new SecurityException("Network Event Identity Does Not Match");
+            }
+            if (authorized.get() && current.isOpen()) {
+                eventReceiver.receive(current.eventSession, event, listeners, Instant.now().toEpochMilli());
+            }
+            return;
+        }
         CompletableFuture<NetworkFrame> future = pendingRequests.remove(frame.context().requestId());
         if (future != null) {
             future.complete(frame);
@@ -1284,10 +1305,6 @@ public class ReSyncNetworkAgent {
         if (frame.type() == NetworkFrameType.RESOURCE_CHANGED && frame.channel().equals(NetworkChannels.RESOURCES)) {
             NetworkResource resource = NetworkResourceCodec.decodeResource(frame.payload());
             listeners.forEach(listener -> listener.onResourceChanged(resource));
-            return;
-        }
-        if (frame.type() == NetworkFrameType.EVENT_DELIVERY && frame.channel().equals(NetworkChannels.EVENTS)) {
-            deliverEvent(NetworkEventCodec.decodeEvent(frame.payload()));
             return;
         }
         if (frame.channel().equals(NetworkChannels.TRANSFER)) {
@@ -1784,29 +1801,36 @@ public class ReSyncNetworkAgent {
         });
     }
 
-    private void deliverEvent(NetworkEvent event) {
-        List<CompletableFuture<Void>> deliveries = new ArrayList<>();
-        for (Listener listener : listeners) {
-            try {
-                CompletionStage<Void> delivery = listener.onEventReceived(event);
-                if (delivery != null) {
-                    deliveries.add(delivery.toCompletableFuture());
-                }
-            } catch (RuntimeException exception) {
-                deliveries.add(CompletableFuture.failedFuture(exception));
-            }
-        }
-        if (deliveries.isEmpty()) {
-            return;
-        }
-        CompletableFuture.allOf(deliveries.toArray(new CompletableFuture[0])).thenCompose(unused -> acknowledgeEvent(event.eventId())).exceptionally(throwable -> {
-            Log.warn("ReSync network event delivery failed: " + rootMessage(throwable));
-            return null;
-        });
+    private void maintainEvents() {
+        Client current = client;
+        boolean active = current != null && current.isOpen() && authorized.get() && !stopping.get() && !persistenceQuiesced.get();
+        eventReceiver.maintain(active ? current.eventSession : null, Instant.now().toEpochMilli());
     }
 
-    private CompletableFuture<Void> acknowledgeEvent(String eventId) {
-        return request(NetworkChannels.EVENTS, NetworkFrameType.EVENT_ACK, NetworkEventCodec.encodeAcknowledgement(eventId), Set.of("events.consume")).thenApply(frame -> null);
+    private void scheduleEventMaintenance() {
+        if (stopping.get() || !eventMaintenanceQueued.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            connections.execute(() -> {
+                eventMaintenanceQueued.set(false);
+                maintainEvents();
+            });
+        } catch (RejectedExecutionException failure) {
+            eventMaintenanceQueued.set(false);
+        }
+    }
+
+    private CompletableFuture<Void> acknowledgeEvent(NetworkEventReceiver.Session session, String eventId) {
+        Client current = client;
+        if (current == null || current.eventSession != session) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Network Event Session Is No Longer Active"));
+        }
+        return request(current, NetworkChannels.EVENTS, NetworkFrameType.EVENT_ACK, NetworkEventCodec.encodeAcknowledgement(eventId), Set.of("events.consume")).thenAccept(frame -> {
+            if (frame.type() != NetworkFrameType.RESPONSE || !frame.channel().equals(NetworkChannels.EVENTS)) {
+                throw new IllegalStateException("Network Event Acknowledgement Response Is Invalid");
+            }
+        });
     }
 
     private void failPending(Throwable throwable) {
@@ -2073,6 +2097,7 @@ public class ReSyncNetworkAgent {
     }
 
     private final class Client extends WebSocketClient {
+        private final NetworkEventReceiver.Session eventSession = new NetworkEventReceiver.Session();
         private final long startedAt = System.nanoTime();
         private volatile long lastInbound = startedAt;
         private volatile boolean outputFull;
@@ -2147,7 +2172,7 @@ public class ReSyncNetworkAgent {
             enqueueConnection(() -> {
                 if (client != this) return;
                 try {
-                    handle(decoded);
+                    handle(this, decoded);
                     lastInbound = System.nanoTime();
                 } catch (RuntimeException exception) {
                     reportUnavailable(rootMessage(exception));

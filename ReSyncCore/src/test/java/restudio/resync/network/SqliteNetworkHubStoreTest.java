@@ -62,9 +62,12 @@ class FileNetworkHubStoreTest {
     }
 
     @Test
-    void storesCompareAndSetVariablesAndDurableEvents() {
-        try (FileNetworkHubStore store = store()) {
-            long now = 1_000;
+    void storesCompareAndSetVariablesAndDurableEvents() throws Exception {
+        Path database = temporaryDirectory.resolve("events.json");
+        long now = 1_000;
+        NetworkEvent event = new NetworkEvent("event-one", "network", NetworkChannels.EVENTS, "maintenance.changed", bytes("{}"), "proxy", now, now + 60_000);
+        try (FileNetworkHubStore store = new FileNetworkHubStore(database)) {
+            store.open().join();
             NetworkVariable first = new NetworkVariable("network", NetworkVariableScope.NETWORK, "", "maintenance", NetworkVariableType.BOOLEAN, bytes("false"), 0, 0, "proxy", now);
             NetworkVariable saved = store.compareAndSetVariable(first, 0).join();
 
@@ -74,14 +77,27 @@ class FileNetworkHubStoreTest {
             CompletionException conflict = assertThrows(CompletionException.class, () -> store.compareAndSetVariable(first, 0).join());
             assertInstanceOf(NetworkVariableConflictException.class, conflict.getCause());
 
-            NetworkEvent event = new NetworkEvent("event-one", "network", NetworkChannels.EVENTS, "maintenance.changed", bytes("{}"), "proxy", now, now + 60_000);
-            store.publishEvent(event).join();
+            long sequence = JsonParser.parseString(Files.readString(database)).getAsJsonObject().get("sequence").getAsLong();
+            assertEquals(event, store.publishAuditedEvent(event, now).join());
+            JsonObject published = JsonParser.parseString(Files.readString(database)).getAsJsonObject();
+            assertEquals(sequence + 1, published.get("sequence").getAsLong());
+            JsonObject audit = published.getAsJsonArray("audits").get(1).getAsJsonObject();
+            assertEquals("event.published", audit.get("action").getAsString());
+            assertEquals(NetworkPayloads.sha256(event.payload()), audit.get("detail").getAsString());
             NetworkEvent pending = store.pendingEvents("network", "lobby", 10, now).join().getFirst();
             assertEquals(event.eventId(), pending.eventId());
             assertArrayEquals(event.payload(), pending.payload());
             store.acknowledgeEvent(event.eventId(), "lobby", now + 1).join();
             assertTrue(store.pendingEvents("network", "lobby", 10, now + 2).join().isEmpty());
             assertEquals(event.eventId(), store.pendingEvents("network", "survival", 10, now + 2).join().getFirst().eventId());
+        }
+        byte[] committed = Files.readAllBytes(database);
+        try (FileNetworkHubStore store = new FileNetworkHubStore(database)) {
+            store.open().join();
+            assertEquals(event, store.publishAuditedEvent(event, now + 3).join());
+            assertTrue(store.eventAcknowledged("network", event.eventId(), "lobby").join());
+            assertFalse(store.eventAcknowledged("network", event.eventId(), "survival").join());
+            assertArrayEquals(committed, Files.readAllBytes(database));
         }
     }
 

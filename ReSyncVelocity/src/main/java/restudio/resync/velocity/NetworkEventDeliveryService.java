@@ -1,10 +1,10 @@
 package restudio.resync.velocity;
 
-import restudio.resync.network.NetworkEvent;
-import restudio.resync.network.NetworkPayloads;
 import restudio.resync.network.FileNetworkHubStore;
+import restudio.resync.network.NetworkEvent;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -15,6 +15,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
 
 final class NetworkEventDeliveryService {
+    private static final long RETRY_MILLIS = 2_000L;
+    private static final long MAXIMUM_RETRY_MILLIS = 30_000L;
     private final FileNetworkHubStore store;
     private final String networkId;
     private final int deliveryBatch;
@@ -31,7 +33,7 @@ final class NetworkEventDeliveryService {
     }
 
     CompletableFuture<NetworkEvent> publish(NetworkEvent event, long now) {
-        return store.publishEvent(event).thenCompose(stored -> store.appendAudit(networkId, event.originNodeId(), "event.published", stored.channel() + ":" + stored.subject(), NetworkPayloads.sha256(stored.payload()), now).thenApply(unused -> stored));
+        return store.publishAuditedEvent(event, now);
     }
 
     CompletableFuture<NetworkEvent> publishWithoutAudit(NetworkEvent event) {
@@ -48,7 +50,11 @@ final class NetworkEventDeliveryService {
         synchronized (monitor) {
             DeliveryState state = states.get(session);
             if (state == null || !state.inFlight.containsKey(eventId)) {
-                throw new SecurityException("Network Event Was Not Delivered To This Session");
+                return store.eventAcknowledged(networkId, eventId, session.nodeId()).thenAccept(acknowledged -> {
+                    if (!acknowledged) {
+                        throw new SecurityException("Network Event Was Not Delivered To This Session");
+                    }
+                });
             }
             CompletableFuture<Void> pending = state.acknowledgements.get(eventId);
             if (pending != null) {
@@ -83,13 +89,13 @@ final class NetworkEventDeliveryService {
         boolean query = false;
         synchronized (monitor) {
             state = states.computeIfAbsent(session, DeliveryState::new);
-            state.inFlight.entrySet().removeIf(entry -> entry.getValue() > 0 && entry.getValue() <= now);
-            if (state.inFlight.size() < deliveryBatch) {
+            if (state.inFlight.size() < deliveryBatch && state.queryRetryAt <= now) {
                 DeliveryState pending = queries.get(nodeId);
                 if (pending != null) {
                     pending.requested = session;
                 } else {
                     state.requested = null;
+                    state.queryRetryAt = 0;
                     queries.put(nodeId, state);
                     query = true;
                 }
@@ -116,25 +122,7 @@ final class NetworkEventDeliveryService {
                     target.failed(nodeId, failure);
                 }
             } else {
-                for (NetworkEvent event : events) {
-                    boolean[] admitted = {false};
-                    try {
-                        boolean sent = target.send(state.session, event, () -> admitted[0] = admit(state, event));
-                        if (!sent && admitted[0]) {
-                            synchronized (monitor) {
-                                state.inFlight.remove(event.eventId());
-                            }
-                        }
-                    } catch (RuntimeException exception) {
-                        if (admitted[0]) {
-                            synchronized (monitor) {
-                                state.inFlight.remove(event.eventId());
-                            }
-                        }
-                        target.failed(nodeId, exception);
-                        break;
-                    }
-                }
+                events.forEach(event -> send(state, event, null));
             }
         } finally {
             boolean active = target.matches(state.session);
@@ -143,6 +131,8 @@ final class NetworkEventDeliveryService {
                 queries.remove(nodeId, state);
                 if (!active) {
                     states.remove(state.session, state);
+                } else if (failure != null) {
+                    state.queryRetryAt = Instant.now().toEpochMilli() + RETRY_MILLIS;
                 }
                 retry = !active || state.requested != null && (failure == null || !state.session.equals(state.requested));
                 state.requested = null;
@@ -153,15 +143,66 @@ final class NetworkEventDeliveryService {
         }
     }
 
-    private boolean admit(DeliveryState state, NetworkEvent event) {
+    private void send(DeliveryState state, NetworkEvent event, Attempt previous) {
+        Attempt[] admitted = {null};
+        try {
+            if (target.send(state.session, event, () -> (admitted[0] = admit(state, event, previous)) != null)) {
+                return;
+            }
+        } catch (RuntimeException exception) {
+            target.failed(state.session.nodeId(), exception);
+        }
+        if (previous == null && admitted[0] != null) {
+            synchronized (monitor) {
+                if (state.inFlight.remove(event.eventId(), admitted[0])) {
+                    state.queryRetryAt = Instant.now().toEpochMilli() + RETRY_MILLIS;
+                }
+            }
+        }
+    }
+
+    private Attempt admit(DeliveryState state, NetworkEvent event, Attempt previous) {
         synchronized (monitor) {
             long now = Instant.now().toEpochMilli();
-            if (states.get(state.session) != state || state.inFlight.size() >= deliveryBatch || state.inFlight.containsKey(event.eventId()) || event.expiresAt() > 0 && event.expiresAt() <= now) {
-                return false;
+            if (states.get(state.session) != state || state.inFlight.get(event.eventId()) != previous || state.acknowledgements.containsKey(event.eventId()) || expired(event, now)) {
+                return null;
             }
-            state.inFlight.put(event.eventId(), event.expiresAt());
-            return true;
+            if (previous == null && state.inFlight.size() >= deliveryBatch) {
+                return null;
+            }
+            long delay = previous == null ? RETRY_MILLIS : Math.min(previous.delay() * 2, MAXIMUM_RETRY_MILLIS);
+            Attempt attempt = new Attempt(event, now + delay, delay);
+            state.inFlight.put(event.eventId(), attempt);
+            return attempt;
         }
+    }
+
+    void maintain(long now) {
+        List<DeliveryState> active;
+        synchronized (monitor) {
+            active = List.copyOf(states.values());
+        }
+        for (DeliveryState state : active) {
+            List<Attempt> due = new ArrayList<>();
+            boolean poll;
+            synchronized (monitor) {
+                boolean expired = state.inFlight.values().removeIf(attempt -> expired(attempt.event(), now));
+                poll = expired || state.queryRetryAt > 0 && state.queryRetryAt <= now;
+                for (Attempt attempt : state.inFlight.values()) {
+                    if (attempt.retryAt() <= now && !state.acknowledgements.containsKey(attempt.event().eventId())) {
+                        due.add(attempt);
+                    }
+                }
+            }
+            due.forEach(attempt -> send(state, attempt.event(), attempt));
+            if (poll) {
+                deliver(state.session.nodeId());
+            }
+        }
+    }
+
+    private static boolean expired(NetworkEvent event, long now) {
+        return event.expiresAt() > 0 && event.expiresAt() <= now;
     }
 
     void deliverAll() {
@@ -187,11 +228,15 @@ final class NetworkEventDeliveryService {
         }
     }
 
+    private record Attempt(NetworkEvent event, long retryAt, long delay) {
+    }
+
     private static final class DeliveryState {
         private final DeliverySession session;
-        private final Map<String, Long> inFlight = new HashMap<>();
+        private final Map<String, Attempt> inFlight = new HashMap<>();
         private final Map<String, CompletableFuture<Void>> acknowledgements = new HashMap<>();
         private DeliverySession requested;
+        private long queryRetryAt;
 
         private DeliveryState(DeliverySession session) {
             this.session = session;

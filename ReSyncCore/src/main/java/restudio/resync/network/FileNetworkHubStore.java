@@ -34,6 +34,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.TreeMap;
@@ -375,13 +376,29 @@ public final class FileNetworkHubStore implements NetworkHubStore {
 
     @Override
     public CompletableFuture<NetworkEvent> publishEvent(NetworkEvent event) {
+        return publishEvent(event, OptionalLong.empty());
+    }
+
+    public CompletableFuture<NetworkEvent> publishAuditedEvent(NetworkEvent event, long now) {
+        return publishEvent(event, OptionalLong.of(now));
+    }
+
+    private CompletableFuture<NetworkEvent> publishEvent(NetworkEvent event, OptionalLong auditTime) {
         NetworkPayloads.requireLimit(event.payload(), maximumEventBytes);
-        return write("Publish Network Event", state -> {
-            NetworkEvent old = state.events.putIfAbsent(event.eventId(), event);
-            if (old != null && !old.equals(event)) {
-                throw new NetworkStoreException("Event ID Is Already Used By Different Data");
+        return submit("Publish Network Event", () -> {
+            requireOpen();
+            NetworkEvent old = resident.events.get(event.eventId());
+            if (old != null) {
+                if (!old.equals(event)) {
+                    throw new NetworkStoreException("Event ID Is Already Used By Different Data");
+                }
+                return old;
             }
-            return old == null ? event : old;
+            return mutate(state -> {
+                state.events.put(event.eventId(), event);
+                auditTime.ifPresent(now -> audit(state, event.networkId(), event.originNodeId(), "event.published", event.channel() + ":" + event.subject(), NetworkPayloads.sha256(event.payload()), now));
+                return event;
+            });
         });
     }
 
@@ -404,6 +421,13 @@ public final class FileNetworkHubStore implements NetworkHubStore {
                 state.acknowledgements.put(key(event, consumer), new Acknowledgement(event, consumer, acknowledgedAt));
             }
             return null;
+        });
+    }
+
+    public CompletableFuture<Boolean> eventAcknowledged(String networkId, String eventId, String consumerId) {
+        return read("Read Network Event Acknowledgement", state -> {
+            NetworkEvent event = state.events.get(eventId);
+            return event != null && event.networkId().equals(networkId) && state.acknowledgements.containsKey(key(eventId, consumerId));
         });
     }
 

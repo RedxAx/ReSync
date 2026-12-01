@@ -222,7 +222,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
                 synchronized (sessionMonitor) {
                     WebSocket connection = connectionsByNode.get(nodeId);
                     Session session = connection == null ? null : sessions.get(connection);
-                    return session != null && isActiveSession(connection, session) && sessionScopes(session).contains("events.consume")
+                    return session != null && session.eventDeliveryReady && isActiveSession(connection, session) && sessionScopes(session).contains("events.consume")
                         ? session.delivery : null;
                 }
             }
@@ -433,6 +433,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
             synchronized (sessionMonitor) {
                 editors.expire();
             }
+            events.maintain(Instant.now().toEpochMilli());
         } catch (RuntimeException exception) {
             logger.warn("Failed to maintain network admissions", exception);
         }
@@ -717,7 +718,10 @@ public class ReSyncVelocityHub extends WebSocketServer {
                 return;
             }
             Set<String> scopes = sessionScopes(admitted);
-            send(connection, admitted, responseType, NetworkChannels.CONTROL, "session", credential.getBytes(StandardCharsets.UTF_8), scopes);
+            if (!send(connection, admitted, responseType, NetworkChannels.CONTROL, "session", credential.getBytes(StandardCharsets.UTF_8), scopes)) {
+                return;
+            }
+            admitted.eventDeliveryReady = true;
             if (scopes.contains("presence.read")) {
                 sendPresenceSnapshot(connection);
             }
@@ -2185,6 +2189,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
         private final String nodeId;
         private final Set<String> scopes;
         private volatile long lastHeartbeat = System.nanoTime();
+        private volatile boolean eventDeliveryReady;
 
         private Session(String nodeId, Set<String> scopes) {
             this.nodeId = nodeId;

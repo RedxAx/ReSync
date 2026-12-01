@@ -7,6 +7,7 @@ import org.mockbukkit.mockbukkit.MockBukkit;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import restudio.resync.migration.MigrationFence;
+import restudio.resync.network.NetworkEvent;
 import restudio.resync.network.NetworkTransferStatus;
 import restudio.resync.network.PlayerStateSnapshot;
 import restudio.resync.network.PlayerTransfer;
@@ -24,8 +25,10 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -35,6 +38,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -86,6 +90,58 @@ class ReSyncNetworkAgentTest {
 
         assertTrue(agent.shutdownAfterPreparation(() -> CompletableFuture.completedFuture(null))
             .toCompletableFuture().get(5, TimeUnit.SECONDS).completed());
+    }
+
+    @Test
+    void retriesFailedEventWorkAndLostAcknowledgementWithoutRepeatingCompletedListeners() {
+        NetworkEventReceiver.Session original = new NetworkEventReceiver.Session();
+        NetworkEventReceiver.Session replacement = new NetworkEventReceiver.Session();
+        List<NetworkEventReceiver.Session> acknowledgements = new ArrayList<>();
+        CompletableFuture<Void> lost = new CompletableFuture<>();
+        NetworkEventReceiver receiver = new NetworkEventReceiver((session, id) -> {
+            acknowledgements.add(session);
+            return acknowledgements.size() == 1 ? lost : CompletableFuture.completedFuture(null);
+        }, () -> {}, (id, failure) -> {});
+        AtomicInteger successfulCalls = new AtomicInteger();
+        AtomicInteger retriedCalls = new AtomicInteger();
+        CompletableFuture<Void> retriedWork = new CompletableFuture<>();
+        ReSyncNetworkAgent.Listener successful = new ReSyncNetworkAgent.Listener() {
+            @Override
+            public CompletionStage<Void> onEventReceived(NetworkEvent event) {
+                successfulCalls.incrementAndGet();
+                return CompletableFuture.completedFuture(null);
+            }
+        };
+        ReSyncNetworkAgent.Listener retrying = new ReSyncNetworkAgent.Listener() {
+            @Override
+            public CompletionStage<Void> onEventReceived(NetworkEvent event) {
+                return retriedCalls.incrementAndGet() == 1 ? CompletableFuture.failedFuture(new IllegalStateException("Temporary Failure")) : retriedWork;
+            }
+        };
+        ReSyncNetworkAgent.Listener uninterested = new ReSyncNetworkAgent.Listener() {
+            @Override
+            public CompletionStage<Void> onEventReceived(NetworkEvent event) {
+                return null;
+            }
+        };
+        Set<ReSyncNetworkAgent.Listener> listeners = Set.of(successful, retrying, uninterested);
+        NetworkEvent event = new NetworkEvent("event", "network", "flow", "test", new byte[0], "source", 1_000, 60_000);
+
+        receiver.receive(original, event, listeners, 1_000);
+        receiver.receive(original, event, listeners, 3_000);
+        retriedWork.complete(null);
+        receiver.maintain(replacement, 3_100);
+        assertTrue(acknowledgements.isEmpty());
+
+        receiver.receive(replacement, event, listeners, 3_200);
+        lost.completeExceptionally(new TimeoutException());
+        receiver.maintain(replacement, 3_300);
+        receiver.receive(replacement, event, listeners, 4_000);
+        assertEquals(List.of(replacement), acknowledgements);
+        receiver.maintain(replacement, 5_300);
+        assertEquals(List.of(replacement, replacement), acknowledgements);
+        assertEquals(1, successfulCalls.get());
+        assertEquals(2, retriedCalls.get());
     }
 
     @Test

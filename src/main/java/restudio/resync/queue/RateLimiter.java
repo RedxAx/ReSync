@@ -2,10 +2,10 @@ package restudio.resync.queue;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 
 public class RateLimiter {
-    private final ConcurrentHashMap<String, TokenBucket> buckets;
+    private static final Object GLOBAL = new Object();
+    private final ConcurrentHashMap<Object, TokenBucket> buckets;
     private final long defaultCapacity;
     private final long defaultRefillRate;
     private final long defaultRefillInterval;
@@ -22,7 +22,15 @@ public class RateLimiter {
     }
 
     public boolean tryConsume(String clientId, int tokens, long capacity, long refillRate, long refillInterval) {
-        TokenBucket bucket = buckets.computeIfAbsent(clientId, id -> 
+        return consume(clientId, tokens, capacity, refillRate, refillInterval);
+    }
+
+    public boolean tryConsumeGlobal(int tokens, long capacity, long refillRate, long refillInterval) {
+        return consume(GLOBAL, tokens, capacity, refillRate, refillInterval);
+    }
+
+    private boolean consume(Object key, int tokens, long capacity, long refillRate, long refillInterval) {
+        TokenBucket bucket = buckets.computeIfAbsent(key, id ->
             new TokenBucket(capacity, refillRate, refillInterval));
         return bucket.tryConsume(tokens);
     }
@@ -40,62 +48,45 @@ public class RateLimiter {
         return bucket != null ? bucket.getAvailableTokens() : 0;
     }
 
-    private static class TokenBucket {
-        private static final int YIELD_AFTER_CAS_FAILURES = 64;
-
+    private static final class TokenBucket {
         private final long capacity;
         private final long refillRate;
         private final long refillInterval;
-        private final AtomicLong tokens;
-        private final AtomicLong lastRefill;
+        private long tokens;
+        private long lastRefill;
 
         TokenBucket(long capacity, long refillRate, long refillInterval) {
+            if (refillInterval <= 0 || capacity < 0 || refillRate < 0) {
+                throw new IllegalArgumentException("Invalid token bucket limits");
+            }
             this.capacity = capacity;
             this.refillRate = refillRate;
             this.refillInterval = refillInterval;
-            this.tokens = new AtomicLong(capacity);
-            this.lastRefill = new AtomicLong(System.currentTimeMillis());
+            tokens = capacity;
+            lastRefill = TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
         }
 
-        public boolean tryConsume(int amount) {
-            int failures = 0;
-            while (true) {
-                refillIfNeeded();
-                long currentTokens = tokens.get();
-                if (currentTokens < amount) {
-                    return false;
-                }
-                if (tokens.compareAndSet(currentTokens, currentTokens - amount)) {
-                    return true;
-                }
-                failures++;
-                if (failures == YIELD_AFTER_CAS_FAILURES) {
-                    failures = 0;
-                    Thread.yield();
-                } else {
-                    Thread.onSpinWait();
-                }
-            }
+        synchronized boolean tryConsume(int amount) {
+            if (amount < 0) throw new IllegalArgumentException("Negative token cost");
+            refill();
+            if (tokens < amount) return false;
+            tokens -= amount;
+            return true;
         }
 
-        public long getAvailableTokens() {
-            refillIfNeeded();
-            return tokens.get();
+        synchronized long getAvailableTokens() {
+            refill();
+            return tokens;
         }
 
-        private void refillIfNeeded() {
-            long now = System.currentTimeMillis();
-            long last = lastRefill.get();
-
-            if (now - last >= refillInterval) {
-                if (lastRefill.compareAndSet(last, now)) {
-                    long elapsed = now - last;
-                    long additions = (elapsed / refillInterval) * refillRate;
-                    long currentTokens = tokens.get();
-                    long newTokens = Math.min(capacity, currentTokens + additions);
-                    tokens.set(newTokens);
-                }
-            }
+        private void refill() {
+            long now = TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
+            long elapsed = now - lastRefill;
+            if (elapsed < refillInterval) return;
+            long intervals = elapsed / refillInterval;
+            lastRefill += intervals * refillInterval;
+            long room = capacity - tokens;
+            tokens = refillRate > room / intervals ? capacity : tokens + intervals * refillRate;
         }
     }
 }

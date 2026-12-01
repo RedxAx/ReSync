@@ -2263,6 +2263,25 @@ public class ReSyncServer {
         }
     }
 
+    private boolean admitFrame(ConnectionInfo info, ProtocolIngress ingress, MessageType type, String clientId) {
+        int globalLimit = config.getQueue().getMaxGlobalRequests();
+        int clientLimit = config.getQueue().getMaxRequestsPerClient();
+        String reason;
+        if (!rateLimiter.tryConsumeGlobal(1, globalLimit, globalLimit, 1000)) {
+            reason = "Global rate limit exceeded";
+        } else if (!rateLimiter.tryConsume(clientId, 1, clientLimit, clientLimit, 1000)) {
+            reason = "Rate limit exceeded";
+        } else {
+            return true;
+        }
+        if (type == MessageType.PROTOCOL_ENVELOPE) {
+            sendProtocolTransportError(info, ingress, 429, reason);
+        } else {
+            sendError(info, 429, reason);
+        }
+        return false;
+    }
+
     public boolean onNetworkMessage(ConnectionInfo info, byte[] data) {
         if (info == null) return false;
         synchronized (info) {
@@ -2279,22 +2298,7 @@ public class ReSyncServer {
                 FrameHeader outerHeader = clientHeader(info, data);
                 messageType = outerHeader.getMessageType();
                 String clientId = info.getClientId() != null ? info.getClientId() : "network-" + info.getConnectionId();
-                if (!rateLimiter.tryConsume("global", 1, config.getQueue().getMaxGlobalRequests(), config.getQueue().getMaxGlobalRequests(), 1000)) {
-                    if (messageType == MessageType.PROTOCOL_ENVELOPE) {
-                        sendProtocolTransportError(info, protocolIngress, 429, "Global rate limit exceeded");
-                    } else {
-                        sendError(info, 429, "Global rate limit exceeded");
-                    }
-                    return false;
-                }
-                if (!rateLimiter.tryConsume(clientId, 1, config.getQueue().getMaxRequestsPerClient(), config.getQueue().getMaxRequestsPerClient(), 1000)) {
-                    if (messageType == MessageType.PROTOCOL_ENVELOPE) {
-                        sendProtocolTransportError(info, protocolIngress, 429, "Rate limit exceeded");
-                    } else {
-                        sendError(info, 429, "Rate limit exceeded");
-                    }
-                    return false;
-                }
+                if (!admitFrame(info, protocolIngress, messageType, clientId)) return false;
                 if (messageType == MessageType.PROTOCOL_ENVELOPE) {
                     if (protocolIngress == null) return false;
                     Session session = protocolIngress.session();
@@ -2382,22 +2386,7 @@ public class ReSyncServer {
             FrameHeader outerHeader = clientHeader(info, data);
             messageType = outerHeader.getMessageType();
             String clientId = info.getClientId() != null ? info.getClientId() : player.getUniqueId().toString();
-            if (!rateLimiter.tryConsume("global", 1, config.getQueue().getMaxGlobalRequests(), config.getQueue().getMaxGlobalRequests(), 1000)) {
-                if (messageType == MessageType.PROTOCOL_ENVELOPE) {
-                    sendProtocolTransportError(info, protocolIngress, 429, "Global rate limit exceeded");
-                } else {
-                    sendError(info, 429, "Global rate limit exceeded");
-                }
-                return;
-            }
-            if (!rateLimiter.tryConsume(clientId, 1, config.getQueue().getMaxRequestsPerClient(), config.getQueue().getMaxRequestsPerClient(), 1000)) {
-                if (messageType == MessageType.PROTOCOL_ENVELOPE) {
-                    sendProtocolTransportError(info, protocolIngress, 429, "Rate limit exceeded");
-                } else {
-                    sendError(info, 429, "Rate limit exceeded");
-                }
-                return;
-            }
+            if (!admitFrame(info, protocolIngress, messageType, clientId)) return;
             if (messageType == MessageType.PROTOCOL_ENVELOPE) {
                 if (!hasBridgeAccess(player)) {
                     sendProtocolResult(info, protocolIngress, ProtocolEnvelopeDispatchResult.rejected(
@@ -2452,22 +2441,7 @@ public class ReSyncServer {
             FrameHeader outerHeader = clientHeader(info, data);
             messageType = outerHeader.getMessageType();
             String clientId = info.getClientId() != null ? info.getClientId() : conn.getRemoteSocketAddress().toString();
-            if (!rateLimiter.tryConsume("global", 1, config.getQueue().getMaxGlobalRequests(), config.getQueue().getMaxGlobalRequests(), 1000)) {
-                if (messageType == MessageType.PROTOCOL_ENVELOPE) {
-                    sendProtocolTransportError(info, protocolIngress, 429, "Global rate limit exceeded");
-                } else {
-                    sendError(info, 429, "Global rate limit exceeded");
-                }
-                return;
-            }
-            if (!rateLimiter.tryConsume(clientId, 1, config.getQueue().getMaxRequestsPerClient(), config.getQueue().getMaxRequestsPerClient(), 1000)) {
-                if (messageType == MessageType.PROTOCOL_ENVELOPE) {
-                    sendProtocolTransportError(info, protocolIngress, 429, "Rate limit exceeded");
-                } else {
-                    sendError(info, 429, "Rate limit exceeded");
-                }
-                return;
-            }
+            if (!admitFrame(info, protocolIngress, messageType, clientId)) return;
             if (messageType == MessageType.PROTOCOL_ENVELOPE) {
                 handleEncodedProtocolEnvelope(info, data, this::decodeProtocolEnvelopeFrame, protocolIngress);
                 return;

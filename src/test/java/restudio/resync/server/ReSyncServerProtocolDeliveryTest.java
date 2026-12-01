@@ -185,6 +185,7 @@ class ReSyncServerProtocolDeliveryTest {
     void malformedBridgeProtocolIngressUsesTheFencedMailboxErrorPath() throws Exception {
         RecordingSender sender = new RecordingSender();
         try (Fixture fixture = new Fixture(sender)) {
+            fixture.connection.setClientId("global");
             fixture.server.onBridgeMessage(fixture.connection, allowedPlayer(), protocolFrame());
 
             fixture.mailbox.whenIdle().get(2, TimeUnit.SECONDS);
@@ -484,7 +485,7 @@ class ReSyncServerProtocolDeliveryTest {
         }
 
         private void exhaustGlobalRateLimit() {
-            assertTrue(rateLimiter.tryConsume("global", 1, 1, 1, TimeUnit.DAYS.toMillis(1)));
+            assertTrue(rateLimiter.tryConsumeGlobal(1, 1, 1, TimeUnit.DAYS.toMillis(1)));
         }
 
         @Override

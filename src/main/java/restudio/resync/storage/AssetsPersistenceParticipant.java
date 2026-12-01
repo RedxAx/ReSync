@@ -287,11 +287,11 @@ public final class AssetsPersistenceParticipant
             return;
         }
         AssetTransactionCoordinator active = coordinator;
+        active.healthCheck();
         synchronized (flowStorage) {
             synchronized (jsonStorage) {
                 synchronized (customContentStorage) {
                     synchronized (worldGenStorage) {
-                        active.healthCheck();
                         Path assetsRoot = MigrationPaths.requireDirectory(root(), "Shared assets root");
                         if (!assetsRoot.equals(active.canonicalRoot())) {
                             throw new IOException("Shared assets coordinator root does not match the active asset root");

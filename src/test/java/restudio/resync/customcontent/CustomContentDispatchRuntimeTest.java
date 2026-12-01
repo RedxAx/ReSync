@@ -120,6 +120,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -141,6 +143,7 @@ class CustomContentDispatchRuntimeTest {
     private final List<String> observedTriggers = new ArrayList<>();
     private final AtomicReference<CompiledRuntimeContext> observedContext = new AtomicReference<>();
     private final AtomicReference<TypedValue> observedBlock = new AtomicReference<>();
+    private final AtomicBoolean failNextCompilation = new AtomicBoolean();
     private final AtomicInteger compilations = new AtomicInteger();
     private final AtomicReference<CatalogRuntimeActivation.ActivationRecord> activation = new AtomicReference<>();
     private CustomContentStorage contentStorage;
@@ -151,6 +154,7 @@ class CustomContentDispatchRuntimeTest {
     private ServerCompiledPlanRepository plans;
     private FlowExecutor executor;
     private AssetTransactionCoordinator coordinator;
+    private AssetPersistenceGate gate;
     private RuntimeBindingRegistry bindings;
     private CatalogContribution contribution;
 
@@ -159,7 +163,7 @@ class CustomContentDispatchRuntimeTest {
         MockBukkit.mock();
         JavaPlugin plugin = MockBukkit.createMockPlugin();
         Path root = plugin.getDataFolder().toPath().toAbsolutePath().normalize();
-        AssetPersistenceGate gate = new AssetPersistenceGate(root);
+        gate = new AssetPersistenceGate(root);
         coordinator = AssetTransactionCoordinator.open(root.resolve("assets"), new Gson());
         CanonicalProjectMetadataFixture.seed(coordinator);
         ServerId server = CanonicalProjectMetadataFixture.serverId();
@@ -187,6 +191,9 @@ class CustomContentDispatchRuntimeTest {
             metadata, server, coordinator);
         plans = new ServerCompiledPlanRepository(contentExecution, activation::get, (graph, catalog, runtime) -> {
             compilations.incrementAndGet();
+            if (failNextCompilation.getAndSet(false)) {
+                throw new IllegalStateException("Temporary compiler failure");
+            }
             return new GraphCompiler(runtime).compile(graph, catalog);
         });
         CompiledCoreFlowExecutionBridge bridge = new CompiledCoreFlowExecutionBridge(activation::get, bindings,
@@ -383,6 +390,64 @@ class CustomContentDispatchRuntimeTest {
         assertNull(contentExecution.graph("resin"));
         service.dispatch("resin", "item.use", null, null, Map.of());
         assertEquals(1, observedTriggers.size());
+    }
+
+    @Test
+    void journalRecoveryReconcilesTheCommittedProjectionAfterPersistenceResumes() throws Exception {
+        saveContentGraph("resin", "item");
+        FlowGraph original = contentExecution.graph("resin");
+        long revision = original.getResourceRevision();
+        UUID mutationId = UUID.randomUUID();
+        CustomContentDefinition edited = contentStorage.get("resin");
+        edited.getGraph().getNodes().get("capture").getInputValues().put("label", "recovered");
+        List<UUID> delivered = new ArrayList<>();
+        coordinator.addListener(result -> {
+            try {
+                long visible = CompletableFuture.supplyAsync(() ->
+                    coordinator.read(AssetTransactionCoordinator.Snapshot::rootSequence)).get(2L, TimeUnit.SECONDS);
+                assertEquals(result.rootSequence(), visible);
+                delivered.add(result.mutationId());
+            } catch (Exception failure) {
+                throw new IllegalStateException(failure);
+            }
+        });
+        Path receipts = coordinator.canonicalRoot().resolve(".store/mutations.jsonl");
+        Path saved = Files.move(receipts, receipts.resolveSibling("saved-mutations.jsonl"));
+        Files.createDirectory(receipts);
+        try {
+            assertThrows(IllegalStateException.class, () -> contentStorage.save(edited, mutationId, revision));
+            assertTrue(coordinator.mutation(mutationId).isEmpty());
+            assertTrue(delivered.isEmpty());
+        } finally {
+            Files.delete(receipts);
+            Files.move(saved, receipts);
+        }
+
+        gate.quiesce();
+        coordinator.healthCheck();
+        assertTrue(coordinator.mutation(mutationId).isPresent());
+        assertEquals(List.of(mutationId), delivered);
+        assertTrue(coordinator.listenerFailures().isEmpty());
+        assertNull(contentExecution.graph("resin"));
+        failNextCompilation.set(true);
+        gate.resume();
+        assertNull(contentExecution.graph("resin"));
+        assertThrows(Exception.class, () -> contentExecution.execute(original, "missing", null, null, Map.of()).join());
+
+        contentStorage.save(edited, mutationId, revision);
+        assertEquals(List.of(mutationId), delivered);
+        assertNull(contentExecution.graph("resin"));
+
+        contentExecution.refreshCatalog();
+        FlowGraph recovered = contentExecution.graph("resin");
+        assertNotNull(recovered);
+        assertEquals(revision + 1L, recovered.getResourceRevision());
+        service.dispatch("resin", "item.use", null, null, Map.of());
+        assertEquals(List.of("resin:item.use:recovered"), observedTriggers);
+
+        contentStorage.save(edited, mutationId, revision);
+        assertEquals(List.of(mutationId), delivered);
+        assertSame(recovered, contentExecution.graph("resin"));
     }
 
     @Test

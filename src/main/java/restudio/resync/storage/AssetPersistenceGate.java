@@ -3,11 +3,14 @@ package restudio.resync.storage;
 import restudio.resync.migration.MigrationPaths;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public final class AssetPersistenceGate {
     private final ReentrantReadWriteLock fence = new ReentrantReadWriteLock(true);
+    private final List<Runnable> deferred = new ArrayList<>();
     private volatile State state = State.OPEN;
     private volatile Path scopeRoot;
 
@@ -44,11 +47,31 @@ public final class AssetPersistenceGate {
     }
 
     public void resume() {
+        List<Runnable> ready;
         fence.writeLock().lock();
         try {
             state = State.OPEN;
+            ready = List.copyOf(deferred);
+            deferred.clear();
         } finally {
             fence.writeLock().unlock();
+        }
+        ready.forEach(this::runWhenOpen);
+    }
+
+    public void runWhenOpen(Runnable task) {
+        Objects.requireNonNull(task, "task");
+        fence.readLock().lock();
+        try {
+            if (isOpen()) {
+                task.run();
+            } else {
+                synchronized (deferred) {
+                    deferred.add(task);
+                }
+            }
+        } finally {
+            fence.readLock().unlock();
         }
     }
 

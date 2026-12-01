@@ -30,6 +30,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -42,6 +43,7 @@ public final class CustomContentExecution implements CoreGraphResourceAuthority,
     private final ServerId serverId;
     private final CoreGraphStorageBoundary boundary = new CoreGraphStorageBoundary();
     private final Map<ServerResourceLocator, Projection> projections = new ConcurrentHashMap<>();
+    private final Set<ServerResourceLocator> pendingPlans = ConcurrentHashMap.newKeySet();
     private final AssetTransactionCoordinator.ListenerRegistration registration;
     private volatile ServerCompiledPlanRepository plans;
     private volatile CompiledTriggerExecution execution;
@@ -56,7 +58,8 @@ public final class CustomContentExecution implements CoreGraphResourceAuthority,
         this.metadata = Objects.requireNonNull(metadata, "Compiled metadata provider is required");
         this.serverId = Objects.requireNonNull(serverId, "Server identity is required");
         registration = coordinator.addListener(result -> result.states().keySet().stream()
-            .filter(key -> TYPE.equals(key.type())).forEach(key -> committed(key.id())));
+            .filter(key -> TYPE.equals(key.type())).forEach(key ->
+                storage.whenPersistenceOpen(() -> committed(key.id()))));
     }
 
     public synchronized void bind(ServerCompiledPlanRepository plans, CompiledTriggerExecution execution) {
@@ -68,39 +71,67 @@ public final class CustomContentExecution implements CoreGraphResourceAuthority,
     }
 
     public synchronized void refreshAll() {
+        refreshAll(false);
+    }
+
+    private void refreshAll(boolean reconcilePlans) {
         requireOpen();
         projections.clear();
         for (String id : storage.listIds()) {
-            prepare(id);
+            prepare(resource(id), reconcilePlans);
         }
         initialized = true;
     }
 
     public synchronized void refreshCatalog() {
-        List<ServerResourceLocator> previous = List.copyOf(projections.keySet());
-        refreshAll();
-        List<ServerResourceLocator> changed = new ArrayList<>(previous);
-        projections.keySet().stream().filter(resource -> !changed.contains(resource)).forEach(changed::add);
-        changed.forEach(plans::refreshProjection);
+        pendingPlans.addAll(projections.keySet());
+        refreshAll(true);
+        List.copyOf(pendingPlans).forEach(resource -> reconcilePlan(resource, true));
     }
 
     private synchronized void committed(String id) {
         if (closed || plans == null || !initialized) {
             return;
         }
-        projections.remove(resource(id));
-        try {
-            prepare(id);
-        } finally {
-            plans.reconcile(resource(id));
+        ServerResourceLocator resource = resource(id);
+        if (currentProjection(resource) == null) {
+            pendingPlans.add(resource);
+            projections.remove(resource);
+            prepare(resource, false);
+        }
+        if (pendingPlans.contains(resource)) {
+            reconcilePlan(resource, false);
         }
     }
 
-    private void prepare(String id) {
+    private void reconcilePlan(ServerResourceLocator resource, boolean catalogChanged) {
+        try {
+            if (catalogChanged) {
+                plans.refreshProjection(resource);
+            } else {
+                plans.reconcile(resource);
+            }
+            Projection candidate = projections.get(resource);
+            if (candidate == null || candidate == currentProjection(resource)
+                && plans.residentSource(resource, candidate.stamp().revision())
+                    .filter(plan -> plan.envelopeChecksum().equals(candidate.state().payloadChecksum())).isPresent()) {
+                pendingPlans.remove(resource);
+            }
+        } catch (RuntimeException failure) {
+            if (catalogChanged) {
+                throw failure;
+            }
+            Log.warn("Custom content compiled plan reconciliation failed for " + resource.id() + ": " + failure.getMessage(), failure);
+        }
+    }
+
+    private void prepare(ServerResourceLocator resource, boolean markPending) {
+        String id = resource.id();
         long started = TemporaryLifecycleDiagnostics.start();
-        Map<String, Object> identity = TemporaryLifecycleDiagnostics.identity(serverId, resource(id),
+        Map<String, Object> identity = TemporaryLifecycleDiagnostics.identity(serverId, resource,
             "custom-content-prepare", null, null, null, null, null, null, null);
         try {
+            AssetTransactionCoordinator.CommittedAsset source = storage.committedAsset(id);
             FlowResourceMutationStamp before = storage.readMutationStamp(id);
             if (before != null) {
                 identity = TemporaryLifecycleDiagnostics.with(identity, "revision", before.revision(), "mutationId", before.mutationId());
@@ -124,17 +155,20 @@ public final class CustomContentExecution implements CoreGraphResourceAuthority,
             GraphDocument document = metadata.projectCustomContent(graph);
             CoreGraphStorageBoundary.Decoded envelope = boundary.decode(boundary.encode(document,
                 new CoreGraphStorageBoundary.AssetMetadata(TYPE, before.revision(), before.mutationId().toString(),
-                    ResourceActivationState.ACTIVE)), resource(id));
+                    ResourceActivationState.ACTIVE)), resource);
             FlowGraph projection = executionProjection(document, before);
             projection.setResourceHash(envelope.envelope().assetHash().canonicalText());
-            if (!before.equals(storage.readMutationStamp(id))) {
+            if (source == null || !source.equals(storage.committedAsset(id))) {
                 throw new IllegalStateException("Custom content changed while preparing its compiled execution");
             }
-            projections.put(resource(id), new Projection(before, projection, CoreGraphResourceState.live(envelope)));
+            if (markPending) {
+                pendingPlans.add(resource);
+            }
+            projections.put(resource, new Projection(source, before, projection, CoreGraphResourceState.live(envelope)));
             TemporaryLifecycleDiagnostics.terminal("custom_content_prepare", started, identity, "success", null,
                 "Committed content projection prepared");
         } catch (RuntimeException failure) {
-            projections.remove(resource(id));
+            projections.remove(resource);
             if (failure instanceof CompiledGraphMetadataProvider.UnsupportedGraphException unsupported) {
                 Map<String, Object> diagnosticIdentity = identity;
                 unsupported.diagnostics().stream().limit(8).forEach(diagnostic ->
@@ -264,7 +298,9 @@ public final class CustomContentExecution implements CoreGraphResourceAuthority,
             return graphs.list(type);
         }
         requireOpen();
-        return new ArrayList<>(projections.values().stream().map(Projection::state).toList());
+        return new ArrayList<>(projections.values().stream()
+            .filter(projection -> projection.source().equals(storage.committedAsset(projection.stamp().id())))
+            .map(Projection::state).toList());
     }
 
     @Override
@@ -273,9 +309,7 @@ public final class CustomContentExecution implements CoreGraphResourceAuthority,
             return graphs.state(resource);
         }
         requireOpen();
-        Projection projection = projections.get(resource);
-        return projection != null && projection.stamp().equals(storage.readMutationStamp(resource.id()))
-            ? Optional.of(projection.state()) : Optional.empty();
+        return Optional.ofNullable(currentProjection(resource)).map(Projection::state);
     }
 
     @Override
@@ -301,6 +335,7 @@ public final class CustomContentExecution implements CoreGraphResourceAuthority,
         closed = true;
         registration.close();
         projections.clear();
+        pendingPlans.clear();
         execution = null;
     }
 
@@ -313,7 +348,14 @@ public final class CustomContentExecution implements CoreGraphResourceAuthority,
         if (closed || id == null || id.isBlank()) {
             return null;
         }
-        return projections.get(resource(id));
+        ServerResourceLocator resource = resource(id);
+        Projection projection = currentProjection(resource);
+        return pendingPlans.contains(resource) ? null : projection;
+    }
+
+    private Projection currentProjection(ServerResourceLocator resource) {
+        Projection projection = projections.get(resource);
+        return projection != null && projection.source().equals(storage.committedAsset(resource.id())) ? projection : null;
     }
 
     private ServerResourceLocator resource(String id) {
@@ -326,6 +368,7 @@ public final class CustomContentExecution implements CoreGraphResourceAuthority,
         }
     }
 
-    record Projection(FlowResourceMutationStamp stamp, FlowGraph graph, CoreGraphResourceState state) {
+    record Projection(AssetTransactionCoordinator.CommittedAsset source, FlowResourceMutationStamp stamp,
+                      FlowGraph graph, CoreGraphResourceState state) {
     }
 }

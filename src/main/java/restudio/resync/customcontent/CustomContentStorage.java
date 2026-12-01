@@ -530,6 +530,24 @@ public class CustomContentStorage implements AutoCloseable {
         return true;
     }
 
+    void whenPersistenceOpen(Runnable task) {
+        assetsGate.runWhenOpen(task);
+    }
+
+    AssetTransactionCoordinator.CommittedAsset committedAsset(String id) {
+        AssetTransactionCoordinator current = coordinator;
+        if (!assetsGate.isOpen() || closed || closing) {
+            return null;
+        }
+        try {
+            AssetTransactionCoordinator.CommittedAsset stamp = current.committedAsset(
+                new AssetTransactionCoordinator.AssetKey(ReSyncResourceCatalog.CUSTOM_CONTENT, id)).orElse(null);
+            return current == coordinator && assetsGate.isOpen() ? stamp : null;
+        } catch (IllegalStateException unavailable) {
+            return null;
+        }
+    }
+
     public FlowResourceMutationStamp readMutationStamp(String id) {
         String safeId = safeId(id, "read mutation stamp");
         if (safeId == null) {

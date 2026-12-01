@@ -142,6 +142,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         Objects.requireNonNull(request, "request");
         context.notificationLock.lock();
         try {
+            recoverAndNotify();
             lifecycle.readLock().lock();
             TransactionResult result;
             try {
@@ -205,18 +206,49 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
     }
 
     public void healthCheck() throws IOException {
+        boolean recoveryPending;
         lifecycle.readLock().lock();
         try {
             requireOpen();
             context.lock.writeLock().lock();
             try {
-                context.recover();
                 MigrationPaths.requireDirectory(context.root, "assetRoot");
+                recoveryPending = context.hasJournal();
             } finally {
                 context.lock.writeLock().unlock();
             }
         } finally {
             lifecycle.readLock().unlock();
+        }
+        if (recoveryPending) {
+            context.notificationLock.lock();
+            try {
+                recoverAndNotify();
+            } finally {
+                context.notificationLock.unlock();
+            }
+        }
+    }
+
+    private void recoverAndNotify() throws IOException {
+        if (!context.hasJournal()) {
+            return;
+        }
+        TransactionResult recovered;
+        lifecycle.readLock().lock();
+        try {
+            requireOpen();
+            context.lock.writeLock().lock();
+            try {
+                recovered = context.recover();
+            } finally {
+                context.lock.writeLock().unlock();
+            }
+        } finally {
+            lifecycle.readLock().unlock();
+        }
+        if (recovered != null) {
+            context.notifyListeners(recovered);
         }
     }
 
@@ -612,11 +644,14 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         }
 
         private void readState(JsonObject saved) throws IOException {
-            SavedState checked = validateState(saved);
-            sequence = checked.sequence();
-            project = checked.project();
-            projectLineage = checked.lineage();
-            resources = checked.resources();
+            applyState(validateState(saved));
+        }
+
+        private void applyState(SavedState saved) {
+            sequence = saved.sequence();
+            project = saved.project();
+            projectLineage = saved.lineage();
+            resources = saved.resources();
         }
 
         private JsonObject stateJson(long nextSequence, ExpectedProject nextProject, AssetMutationId nextLineage,
@@ -734,12 +769,6 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 offset += line.length;
             }
             return new MutationRecords(retained, bytes);
-        }
-
-        private void writeMutations(MutationRecords prepared) throws IOException {
-            StorageSafety.writeBytesAtomicStrict(mutationsFile, prepared.content());
-            mutations.clear();
-            mutations.putAll(prepared.values());
         }
 
         private void remember(MutationRecord mutation) {
@@ -1053,13 +1082,6 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             AssetMutationEffect.entering();
             StorageSafety.writeBytesAtomicStrict(journalFile, journalBytes);
             finish(journal);
-            sequence = nextSequence;
-            project = nextProject;
-            metadata = nextMetadata;
-            if (projectChanged || lineageChanged) {
-                projectLineage = lineage;
-            }
-            resources = next;
             legacyFacts.clear();
             Log.warn("Adopted external asset changes at startup");
         }
@@ -1381,7 +1403,6 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         }
 
         private TransactionResult transact(TransactionRequest request, JsonObject intentScope, Long expectedSequence) throws IOException {
-            recover();
             NormalizedRequest normalized = normalize(request, intentScope);
             MutationRecord existing = mutations.get(request.mutationId());
             if (existing != null) {
@@ -1509,13 +1530,6 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             AssetMutationEffect.entering();
             StorageSafety.writeBytesAtomicStrict(journalFile, journalBytes);
             finish(journal);
-            sequence = nextSequence;
-            project = nextProject;
-            projectLineage = nextLineage;
-            metadata = nextMetadata;
-            resources = nextResources;
-            remember(mutation);
-            publish();
             return result;
         }
 
@@ -1574,15 +1588,15 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 ? StorageSafety.sha256(readBytes(path, MAX_ASSET_BYTES)) : "";
         }
 
-        private void finish(JsonObject journal) throws IOException {
+        private TransactionResult finish(JsonObject journal) throws IOException {
             try {
-                finishChecked(journal);
+                return finishChecked(journal);
             } catch (RuntimeException invalid) {
                 throw new IOException("Invalid asset store journal", invalid);
             }
         }
 
-        private void finishChecked(JsonObject journal) throws IOException {
+        private TransactionResult finishChecked(JsonObject journal) throws IOException {
             if (!JOURNAL_FORMAT.equals(requiredString(journal, "format"))) {
                 throw new IOException("Unsupported asset journal format");
             }
@@ -1703,7 +1717,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                     gson.toJson(journal.getAsJsonObject("state")).getBytes(StandardCharsets.UTF_8));
             }
             AssetMutationEffect.entering();
-            writeMutations(prepared);
+            StorageSafety.writeBytesAtomicStrict(mutationsFile, prepared.content());
             if (journal.has("pruneDirectories")) {
                 JsonArray directories = journal.getAsJsonArray("pruneDirectories");
                 if (directories.size() > MAX_ENTRIES) throw new IOException("Asset directory cleanup exceeds the entry limit");
@@ -1723,6 +1737,12 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             }
             Files.delete(journalFile);
             StorageSafety.forceDirectory(store);
+            applyState(next);
+            metadata = mutation.projectAfter();
+            mutations.clear();
+            mutations.putAll(prepared.values());
+            publish();
+            return mutation.result();
         }
 
         private boolean internalDirectory(String path) {
@@ -1774,18 +1794,16 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             return hash;
         }
 
-        private void recover() throws IOException {
-            if (!Files.exists(journalFile, LinkOption.NOFOLLOW_LINKS)) {
-                return;
+        private boolean hasJournal() {
+            return Files.exists(journalFile, LinkOption.NOFOLLOW_LINKS);
+        }
+
+        private TransactionResult recover() throws IOException {
+            if (!hasJournal()) {
+                return null;
             }
             JsonObject journal = parseObject(readBytes(journalFile, MAX_DOCUMENT_BYTES), "Asset store journal");
-            finish(journal);
-            readState(parseObject(readBytes(stateFile, MAX_DOCUMENT_BYTES), "Asset store state"));
-            metadata = Files.isRegularFile(projectFile, LinkOption.NOFOLLOW_LINKS)
-                ? AssetProjectMetadata.of(parseObject(readBytes(projectFile, MAX_ASSET_BYTES), "Asset project metadata")) : metadata;
-            mutations.clear();
-            readMutations();
-            publish();
+            return finish(journal);
         }
 
         private MutationBytes liveBytes(MutationRecord mutation) throws IOException {

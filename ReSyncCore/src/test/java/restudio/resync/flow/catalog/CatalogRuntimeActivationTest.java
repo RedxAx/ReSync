@@ -400,6 +400,22 @@ class CatalogRuntimeActivationTest {
     }
 
     @Test
+    void generatedFunctionRemovalAllowsTheNextCatalogToActivate() {
+        OwnerId owner = OwnerId.of("restudio.resync");
+        TypeExpr execution = TypeExpr.named(TypeReference.of("builtin", "execution"));
+        List<CatalogNodeDescriptor.Pin> pins = List.of(pin(owner, "flow", CatalogNodeDescriptor.Direction.INPUT, execution, "Flow"),
+            pin(owner, "output_flow", CatalogNodeDescriptor.Direction.OUTPUT, execution, "Flow"));
+        PinFixture fixture = pinFixture(owner, node(owner, 1, "Function Call", pins, "custom_function_call",
+            Map.of("customFunctionIdentity", Map.of("owner", owner.value(), "namespace", "local", "id", "removed"))));
+        CatalogSnapshot candidate = compileEmpty(fixture.runtime(), 2);
+        CatalogRuntimeActivation activation = new CatalogRuntimeActivation(fixture.catalog(), fixture.runtime());
+
+        assertEquals(CatalogRuntimeActivation.ActivationStatus.COMMITTED,
+            activation.activate(candidate, fixture.registry().prepareReplacement(List.of(), List.of()), null).status());
+        assertTrue(activation.catalog().definition(ContractRef.of(owner, PIN_NODE)).isEmpty());
+    }
+
+    @Test
     void extensionNodeRemovalDoesNotRequireMigration() {
         PinFixture fixture = pinFixture();
         CatalogSnapshot candidate = compileEmpty(fixture.runtime(), 2);
@@ -582,10 +598,13 @@ class CatalogRuntimeActivationTest {
     }
 
     private static PinFixture pinFixture(OwnerId owner) {
-        RuntimeBindingRegistry registry = new RuntimeBindingRegistry();
-        CatalogNodeDescriptor initialNode = node(owner, 1, "Node", List.of(
+        return pinFixture(owner, node(owner, 1, "Node", List.of(
             pin(owner, "value", CatalogNodeDescriptor.Direction.INPUT, STRING, "Value"),
-            pin(owner, "result", CatalogNodeDescriptor.Direction.OUTPUT, STRING, "Result")));
+            pin(owner, "result", CatalogNodeDescriptor.Direction.OUTPUT, STRING, "Result"))));
+    }
+
+    private static PinFixture pinFixture(OwnerId owner, CatalogNodeDescriptor initialNode) {
+        RuntimeBindingRegistry registry = new RuntimeBindingRegistry();
         RuntimeOperationDescriptor requirement = requirement(owner, initialNode);
         ContractRef<ProviderId> provider = ContractRef.of(owner, ProviderId.of("provider"));
         registry.activate(new RuntimeProviderDescriptor(provider, "1.0.0", 0, 0, RuntimeSemantics.UnloadPolicy.DRAIN),
@@ -642,6 +661,11 @@ class CatalogRuntimeActivationTest {
 
     private static CatalogNodeDescriptor node(OwnerId owner, int schemaVersion, String displayName,
                                               List<CatalogNodeDescriptor.Pin> pins) {
+        return node(owner, schemaVersion, displayName, pins, "run", Map.of());
+    }
+
+    private static CatalogNodeDescriptor node(OwnerId owner, int schemaVersion, String displayName,
+                                              List<CatalogNodeDescriptor.Pin> pins, String operation, Map<String, Object> metadata) {
         ContractRef<CapabilityId> handler = ContractRef.of(owner, CapabilityId.of("execute"));
         return CatalogNodeDescriptor.builder(PIN_NODE)
             .schemaVersion(schemaVersion)
@@ -652,9 +676,10 @@ class CatalogRuntimeActivationTest {
             .branches(List.of(new CatalogNodeDescriptor.Branch(BranchId.of("failed"), "Failed",
                 "The operation failed.", List.of(new CatalogNodeDescriptor.Case(CaseId.of("failure"),
                     "Failure", "The operation reported a failure.")))))
-            .handler(new CatalogNodeDescriptor.Handler(handler, ContractRef.of(owner, OperationId.of("run"))))
+            .handler(new CatalogNodeDescriptor.Handler(handler, ContractRef.of(owner, OperationId.of(operation))))
             .semantics(semantics(owner))
             .requiredCapabilities(Set.of(handler))
+            .metadata(metadata)
             .build();
     }
 
@@ -685,7 +710,7 @@ class CatalogRuntimeActivationTest {
 
     private static RuntimeOperationDescriptor requirement(OwnerId owner, CatalogNodeDescriptor node) {
         return new RuntimeOperationDescriptor(ContractRef.of(owner, CapabilityId.of("execute")),
-            ContractRef.of(owner, OperationId.of("run")),
+            node.handler().operation(),
             node.pins().stream().map(pin -> new RuntimeOperationDescriptor.Pin(pin.id(),
                 pin.direction() == CatalogNodeDescriptor.Direction.INPUT
                     ? RuntimeOperationDescriptor.Direction.INPUT : RuntimeOperationDescriptor.Direction.OUTPUT,

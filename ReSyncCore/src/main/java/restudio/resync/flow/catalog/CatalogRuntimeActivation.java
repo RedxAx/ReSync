@@ -348,7 +348,8 @@ public final class CatalogRuntimeActivation {
             CatalogNodeDescriptor previous = entry.getValue();
             CatalogNodeDescriptor next = candidateNodes.get(identity);
             if (next == null) {
-                if (!isProtectedNodeOwner(identity)) {
+                if (!isProtectedNodeOwner(identity) || CORE_NODE_OWNER.equals(identity.ownerId())
+                    && CatalogFunctionShape.from(identity.ownerId(), previous).isPresent()) {
                     continue;
                 }
                 throw new IllegalArgumentException("Candidate Catalog Removes Node Pins Without A Complete Migration Edge");

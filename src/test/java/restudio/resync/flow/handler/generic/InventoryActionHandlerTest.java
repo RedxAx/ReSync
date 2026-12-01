@@ -1,6 +1,11 @@
 package restudio.resync.flow.handler.generic;
 
+import org.bukkit.Bukkit;
+import org.bukkit.Material;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.ItemStack;
 import org.junit.jupiter.api.Test;
+import org.mockbukkit.mockbukkit.MockBukkit;
 import restudio.flow.data.FlowNode;
 import restudio.resync.flow.FlowContext;
 import restudio.resync.flow.handler.HandlerRegistry;
@@ -12,6 +17,7 @@ import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.resources.ReSyncResourceCatalog;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -19,9 +25,33 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class InventoryActionHandlerTest {
+    @Test
+    void replacesInventoryFromDecodedSlotsWithoutLosingEmptySlots() {
+        MockBukkit.mock();
+        try {
+            Inventory inventory = Bukkit.createInventory(null, 9);
+            ItemStack first = new ItemStack(Material.STONE, 3);
+            ItemStack last = new ItemStack(Material.DIAMOND, 2);
+            inventory.setItem(1, new ItemStack(Material.DIRT));
+
+            execute("inventory_set_all_contents", Map.of("inventory", inventory,
+                "items_list", Arrays.asList(first, null, last)), Map.of());
+
+            assertEquals(first, inventory.getItem(0));
+            assertNull(inventory.getItem(1));
+            assertEquals(last, inventory.getItem(2));
+            assertThrows(IllegalArgumentException.class, () ->
+                execute("inventory_set_all_contents", Map.of("inventory", inventory, "items_list", List.of(first, "invalid")), Map.of()));
+            assertEquals(last, inventory.getItem(2));
+        } finally {
+            MockBukkit.unmock();
+        }
+    }
+
     @Test
     void componentFieldCopiesTheExistingObjectAndAcceptsAnyValueKind() {
         Map<String, Object> existing = Map.of("first", 1);

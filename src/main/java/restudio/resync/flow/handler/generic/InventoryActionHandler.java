@@ -146,9 +146,7 @@ public class InventoryActionHandler implements NodeHandler {
 
         operations.put("inventory_set_contents", (ctx, node) -> {
             Inventory inventory = requireOpenInventory(ctx, node);
-            ItemStack[] contents = ctx.getInputValue(node, "contents", ItemStack[].class, new ItemStack[0]);
-            if (contents.length > inventory.getSize()) throw new IllegalArgumentException("Inventory contents exceed the inventory size");
-            inventory.setContents(contents);
+            replaceContents(inventory, ctx.getInputValue(node, "contents", Object.class, null));
         });
 
         operations.put("inventory_add_item", (ctx, node) -> {
@@ -321,9 +319,7 @@ public class InventoryActionHandler implements NodeHandler {
 
         operations.put("inventory_set_all_contents", (ctx, node) -> {
             Inventory inventory = requireInventory(ctx, node, "inventory");
-            ItemStack[] contents = ctx.getInputValue(node, "items_list", ItemStack[].class, new ItemStack[0]);
-            if (contents.length > inventory.getSize()) throw new IllegalArgumentException("Inventory contents exceed the inventory size");
-            inventory.setContents(contents);
+            replaceContents(inventory, ctx.getInputValue(node, "items_list", Object.class, null));
         });
 
         operations.put("inventory_add_to_slot", (ctx, node) -> {
@@ -857,6 +853,24 @@ public class InventoryActionHandler implements NodeHandler {
 
     private static Inventory requireOpenInventory(FlowContext context, FlowNode node) {
         return requirePlayer(context, node).getOpenInventory().getTopInventory();
+    }
+
+    private static void replaceContents(Inventory inventory, Object input) {
+        List<?> slots = switch (input) {
+            case List<?> list -> list;
+            case ItemStack[] items -> Arrays.asList(items);
+            case null, default -> throw new IllegalArgumentException("Inventory contents must be a list of item slots");
+        };
+        if (slots.size() > inventory.getSize()) throw new IllegalArgumentException("Inventory contents exceed the inventory size");
+        ItemStack[] contents = new ItemStack[slots.size()];
+        int index = 0;
+        for (Object slot : slots) {
+            if (slot != null && !(slot instanceof ItemStack)) {
+                throw new IllegalArgumentException("Inventory slot " + index + " must contain an item or be empty");
+            }
+            contents[index++] = (ItemStack) slot;
+        }
+        inventory.setContents(contents);
     }
 
     private Inventory requireInventory(FlowContext context, FlowNode node, String inputName) {

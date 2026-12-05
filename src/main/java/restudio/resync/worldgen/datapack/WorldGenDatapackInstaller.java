@@ -51,6 +51,8 @@ public class WorldGenDatapackInstaller implements WorldGenInstalledDatapackCapab
     private static final String JOURNAL_TEMP_SUFFIX = ".tmp";
     private static final String BOOTSTRAP_SUFFIX = ".bootstrap";
     private static final String BOOTSTRAP_TEMP_SUFFIX = ".tmp";
+    private static final Set<String> NON_WORLD_SERVER_ENTRIES = Set.of(
+        "logs", "plugins", "cache", "libraries", "versions", "config", "bundler", "crash-reports");
     private final WorldRootProvider worldRootProvider;
     private final RuntimeVersionProvider runtimeVersionProvider;
     private final PackActivator packActivator;
@@ -970,7 +972,8 @@ public class WorldGenDatapackInstaller implements WorldGenInstalledDatapackCapab
             worlds = stream.toList();
         }
         for (Path entry : worlds) {
-            if (Files.isSymbolicLink(entry)) {
+            if (Files.isSymbolicLink(entry)
+                && !NON_WORLD_SERVER_ENTRIES.contains(entry.getFileName().toString().toLowerCase(Locale.ROOT))) {
                 throw new IOException("World Container Entry Cannot Be A Symbolic Link: " + entry);
             }
         }

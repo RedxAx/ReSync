@@ -37,6 +37,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -246,6 +247,7 @@ public class GlobalTriggers implements Listener {
             commandIndexReady = false;
         }
         storage.setTypedCommandResourceChangeListener(this::refreshCommand);
+        storage.setExternalCommandLabelValidator(this::validateCommandLabelsAvailable);
         try {
             refreshBindings();
         } catch (RuntimeException | Error failure) {
@@ -697,6 +699,7 @@ public class GlobalTriggers implements Listener {
         commandGeneration++;
         commandIndexReady = false;
         storage.setTypedCommandGraphChangeListener(null);
+        storage.setExternalCommandLabelValidator(null);
         CommandMap commandMap = resolveCommandMap();
         if (commandMap == null) {
             runtimeCommands.clear();
@@ -883,6 +886,32 @@ public class GlobalTriggers implements Listener {
         }
     }
 
+    private void validateCommandLabelsAvailable(TypedCommandGraphAdapter.CommandBinding candidate, String candidateId) {
+        if (!runtimeBindingsActive || candidate == null || !candidate.enabled() || candidate.labels().isEmpty()) {
+            return;
+        }
+        AtomicReference<String> collision = new AtomicReference<>();
+        primaryRefresh.accept(() -> {
+            CommandMap commandMap = resolveCommandMap();
+            if (commandMap == null) return;
+            Map<String, Command> knownCommands = resolveKnownCommands(commandMap);
+            if (knownCommands == null) return;
+            String pluginPrefix = plugin.getName().toLowerCase(Locale.ROOT) + ":";
+            for (String label : candidate.labels()) {
+                for (String key : List.of(label, pluginPrefix + label)) {
+                    Command owner = knownCommands.get(key);
+                    if (owner != null && !isRuntimeFlowCommand(owner)) {
+                        collision.set(label);
+                        return;
+                    }
+                }
+            }
+        });
+        if (collision.get() != null) {
+            throw new IllegalArgumentException("A server command already owns command label '/" + collision.get() + "'. Choose a different command name");
+        }
+    }
+
     private synchronized void installCommand(Map<String, CommandTrigger> commands, CommandTrigger previous,
                                                CommandTrigger next, long generation, CompiledTriggerExecution execution,
                                                FlowStorage.CommandResource resource, CommandAuthority authority) {
@@ -897,20 +926,25 @@ public class GlobalTriggers implements Listener {
         Set<String> labels = new LinkedHashSet<>();
         if (previous != null) labels.addAll(previous.binding.labels());
         if (next != null) labels.addAll(next.binding.labels());
+        String collidingLabel = null;
         if (knownCommands != null) {
             for (String label : labels) {
                 for (String key : List.of(label, pluginPrefix + label)) {
                     Command owner = knownCommands.get(key);
                     if (owner instanceof RuntimeFlowCommand owned && owned.trigger.flowId.equals(resource.id())) {
                         replacing.add(owned);
-                    } else if (owner != null && next != null && next.binding.labels().contains(label)) {
-                        throw new IllegalStateException("A server command already owns the committed command label");
+                    } else if (owner != null && next != null && next.binding.labels().contains(label) && collidingLabel == null) {
+                        collidingLabel = label;
                     }
                 }
             }
         }
-        RuntimeFlowCommand replacement = next == null ? null : new RuntimeFlowCommand(next);
+        RuntimeFlowCommand replacement = next == null || collidingLabel != null ? null : new RuntimeFlowCommand(next);
         replacing.forEach(command -> removeCommand(commandMap, knownCommands, pluginPrefix, command));
+        if (collidingLabel != null) {
+            Log.warn("Skipped typed command registration for " + resource.id()
+                + " because a server command already owns: " + collidingLabel);
+        }
         try {
             if (replacement != null) {
                 commandMap.register(plugin.getName().toLowerCase(Locale.ROOT), replacement);
@@ -919,7 +953,9 @@ public class GlobalTriggers implements Listener {
                 }
                 runtimeCommands.put(next.command, replacement);
             }
-            for (Player player : Bukkit.getOnlinePlayers()) player.updateCommands();
+            if (replacement != null || !replacing.isEmpty()) {
+                for (Player player : Bukkit.getOnlinePlayers()) player.updateCommands();
+            }
             requireCommandUpdate(commands, previous, generation, execution, resource, authority);
             if (next == null) commands.remove(resource.id());
             else commands.put(resource.id(), next);

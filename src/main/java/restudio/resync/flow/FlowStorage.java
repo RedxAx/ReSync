@@ -167,6 +167,7 @@ public class FlowStorage {
     private Function<FlowGraph, FlowGraphValidationResult> graphValidationFunction;
     private Consumer<GraphChange> graphChangeListener;
     private volatile Consumer<GraphChange> typedCommandGraphChangeListener;
+    private volatile BiConsumer<TypedCommandGraphAdapter.CommandBinding, String> externalCommandLabelValidator;
     private long typedCommandGraphChangeListenerGeneration;
     private final Set<TypedCommandRefreshProof> typedCommandRefreshProofs = new LinkedHashSet<>();
     private CommandIndex commandIndex;
@@ -1485,6 +1486,9 @@ public class FlowStorage {
         ServerResourceLocator payloadResource = graph != null ? graph.resource() : source.graph().resource();
         if (!resource.equals(payloadResource)) {
             throw new IllegalArgumentException("Core graph resource identity does not match storage identity");
+        }
+        if ("command".equals(type) && activationState == ResourceActivationState.ACTIVE) {
+            validateExternalCommandLabels(TypedCommandGraphAdapter.read(graph != null ? graph : source.graph(), true), safeId);
         }
         CoreSaveResult committed;
         synchronized (this) {
@@ -3035,6 +3039,17 @@ public class FlowStorage {
             typedCommandRefreshProofs.clear();
             typedCommandGraphChangeListener = listener;
             typedCommandGraphChangeListenerGeneration++;
+        }
+    }
+
+    public void setExternalCommandLabelValidator(BiConsumer<TypedCommandGraphAdapter.CommandBinding, String> validator) {
+        this.externalCommandLabelValidator = validator;
+    }
+
+    private void validateExternalCommandLabels(TypedCommandGraphAdapter.CommandBinding candidate, String candidateId) {
+        BiConsumer<TypedCommandGraphAdapter.CommandBinding, String> validator = externalCommandLabelValidator;
+        if (validator != null) {
+            validator.accept(candidate, candidateId);
         }
     }
 

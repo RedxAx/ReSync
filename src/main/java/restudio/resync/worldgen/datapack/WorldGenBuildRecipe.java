@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import org.bukkit.Bukkit;
+import restudio.resync.server.MinecraftRuntimeVersion;
 import restudio.resync.storage.StorageSafety;
 import restudio.resync.worldgen.contract.WorldGenGenerationMode;
 import restudio.resync.worldgen.contract.WorldGenTargetVersion;
@@ -106,7 +107,7 @@ public record WorldGenBuildRecipe(long revision, String minecraftVersion, String
         }
         if (version == null || version.isBlank()) {
             try {
-                version = Bukkit.getMinecraftVersion();
+                version = MinecraftRuntimeVersion.id();
             } catch (RuntimeException exception) {
                 version = "";
             }
@@ -116,7 +117,7 @@ public record WorldGenBuildRecipe(long revision, String minecraftVersion, String
 
     private static String detectedMinecraftVersion() {
         try {
-            String version = Bukkit.getMinecraftVersion();
+            String version = MinecraftRuntimeVersion.id();
             return version == null ? "" : version.trim();
         } catch (RuntimeException exception) {
             return "";

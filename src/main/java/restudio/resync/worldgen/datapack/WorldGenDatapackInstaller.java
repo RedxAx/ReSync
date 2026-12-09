@@ -8,6 +8,7 @@ import org.bukkit.Bukkit;
 import restudio.resync.filesystem.windows.WindowsFileIdentity;
 import restudio.resync.filesystem.windows.WindowsFileMutation;
 import restudio.resync.migration.MigrationFence;
+import restudio.resync.server.MinecraftRuntimeVersion;
 import restudio.resync.worldgen.contract.WorldGenTargetVersion;
 
 import java.io.IOException;
@@ -76,7 +77,7 @@ public class WorldGenDatapackInstaller implements WorldGenInstalledDatapackCapab
     public WorldGenDatapackInstaller() {
         this(
             () -> Bukkit.getWorldContainer().toPath(),
-            Bukkit::getMinecraftVersion,
+            MinecraftRuntimeVersion::id,
             new BukkitPackActivator(),
             DirectoryDurability.system(),
             new MigrationFence(),
@@ -87,7 +88,7 @@ public class WorldGenDatapackInstaller implements WorldGenInstalledDatapackCapab
     public WorldGenDatapackInstaller(MigrationFence mutationFence) {
         this(
             () -> Bukkit.getWorldContainer().toPath(),
-            Bukkit::getMinecraftVersion,
+            MinecraftRuntimeVersion::id,
             new BukkitPackActivator(),
             DirectoryDurability.system(),
             mutationFence,

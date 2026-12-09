@@ -235,6 +235,17 @@ class WorldGenDatapackCompilerTest {
         assertEquals(4, spawn.getAsJsonObject("count").get("max_inclusive").getAsInt());
         assertFalse(biome.has("spawners"));
         assertTrue(WorldGenVanillaCatalog.load(WorldGenTargetVersion.MINECRAFT_26_3).treeTypes().contains("TREE"));
+
+        project.getSettings().setDefaultBlock("minecraft:polished_calcite_bricks");
+        for (String version : List.of("26.4-rc-2", "26.4")) {
+            project.getSettings().setTargetVersion(version);
+            WorldGenDatapackBuild drop = new WorldGenDatapackCompiler(null).compile(project, output.resolve(version), 1L);
+            JsonObject dropNoise = json(drop.getFolder().resolve("data/resync_worldgen/worldgen/noise_settings/worldgen.json"));
+            assertEquals("129.0", drop.getDatapackVersion());
+            assertFalse(dropNoise.has("default_block"));
+            assertEquals("minecraft:polished_calcite_bricks", dropNoise.getAsJsonObject("material_rule").getAsJsonArray("sequence")
+                .get(1).getAsJsonObject().getAsJsonObject("result_state").get("id").getAsString());
+        }
     }
 
     @Test

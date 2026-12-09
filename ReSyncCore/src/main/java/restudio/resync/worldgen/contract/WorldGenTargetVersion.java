@@ -37,7 +37,23 @@ public enum WorldGenTargetVersion {
     MINECRAFT_26_3("26.3", 121, 0, WorldGenDatapackCapability.STRICT_JSON, WorldGenDatapackCapability.VERSIONED_PACK_METADATA,
         WorldGenDatapackCapability.FLAT_BIOME_CARVERS, WorldGenDatapackCapability.ENVIRONMENT_ATTRIBUTES, WorldGenDatapackCapability.WORLD_CLOCKS,
         WorldGenDatapackCapability.JAVA_25_RUNTIME, WorldGenDatapackCapability.FLAT_FEATURES, WorldGenDatapackCapability.MATERIAL_RULES,
-        WorldGenDatapackCapability.BIOME_SPAWN_ATTRIBUTES);
+        WorldGenDatapackCapability.BIOME_SPAWN_ATTRIBUTES),
+    MINECRAFT_26_4_SNAPSHOT_1("26.4-snapshot-1", 122, 0, MINECRAFT_26_3),
+    MINECRAFT_26_4_SNAPSHOT_2("26.4-snapshot-2", 122, 1, MINECRAFT_26_3),
+    MINECRAFT_26_4_SNAPSHOT_3("26.4-snapshot-3", 123, 0, MINECRAFT_26_3),
+    MINECRAFT_26_4_SNAPSHOT_4("26.4-snapshot-4", 124, 0, MINECRAFT_26_3),
+    MINECRAFT_26_4_SNAPSHOT_5("26.4-snapshot-5", 125, 0, MINECRAFT_26_3),
+    MINECRAFT_26_4_SNAPSHOT_6("26.4-snapshot-6", 125, 1, MINECRAFT_26_3),
+    MINECRAFT_26_4_SNAPSHOT_7("26.4-snapshot-7", 126, 0, MINECRAFT_26_3),
+    MINECRAFT_26_4_SNAPSHOT_8("26.4-snapshot-8", 127, 0, MINECRAFT_26_3),
+    MINECRAFT_26_4_SNAPSHOT_9("26.4-snapshot-9", 128, 0, MINECRAFT_26_3),
+    MINECRAFT_26_4_SNAPSHOT_10("26.4-snapshot-10", 128, 0, MINECRAFT_26_3),
+    MINECRAFT_26_4_PRE_1("26.4-pre-1", 128, 1, MINECRAFT_26_3),
+    MINECRAFT_26_4_PRE_2("26.4-pre-2", 128, 2, MINECRAFT_26_3),
+    MINECRAFT_26_4_PRE_3("26.4-pre-3", 128, 2, MINECRAFT_26_3),
+    MINECRAFT_26_4_RC_1("26.4-rc-1", 129, 0, MINECRAFT_26_3),
+    MINECRAFT_26_4_RC_2("26.4-rc-2", 129, 0, MINECRAFT_26_3),
+    MINECRAFT_26_4("26.4", 129, 0, MINECRAFT_26_3);
 
     public static final String OPTION_CONTEXT_KEY = "minecraft_version";
     public static final String AUTOMATIC = "auto";
@@ -49,12 +65,18 @@ public enum WorldGenTargetVersion {
     private final Set<WorldGenDatapackCapability> capabilities;
 
     WorldGenTargetVersion(String id, int datapackMajor, int datapackMinor, WorldGenDatapackCapability... capabilities) {
+        this(id, datapackMajor, datapackMinor, capabilities.length == 0 ? Set.of() : Set.copyOf(EnumSet.copyOf(List.of(capabilities))));
+    }
+
+    WorldGenTargetVersion(String id, int datapackMajor, int datapackMinor, WorldGenTargetVersion base) {
+        this(id, datapackMajor, datapackMinor, base.capabilities);
+    }
+
+    WorldGenTargetVersion(String id, int datapackMajor, int datapackMinor, Set<WorldGenDatapackCapability> capabilities) {
         this.id = id;
         this.datapackMajor = datapackMajor;
         this.datapackMinor = datapackMinor;
-        this.capabilities = capabilities.length == 0
-            ? Set.of()
-            : Set.copyOf(EnumSet.copyOf(List.of(capabilities)));
+        this.capabilities = capabilities;
     }
 
     public String id() {

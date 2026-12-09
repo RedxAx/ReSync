@@ -22,6 +22,7 @@ import restudio.resync.worldgen.runtime.FeaturePlacement.Feature;
 import restudio.resync.worldgen.runtime.FeaturePlacement.Kind;
 import restudio.resync.worldgen.runtime.PlacementRules;
 import restudio.resync.worldgen.registry.WorldGenNodeDefinition;
+import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.TreeType;
 import org.bukkit.block.data.BlockData;
@@ -116,6 +117,11 @@ public class PipelineCompiler {
         }
         project.rebuildIndices();
         WorldGenVanillaCatalog catalog = WorldGenVanillaCatalog.forProject(project);
+        var settings = project.getSettings();
+        catalog.requireBlock(settings.getDefaultBlock());
+        catalog.requireBlock(settings.getDefaultFluid());
+        Material defaultBlock = runtimeBlock(settings.getDefaultBlock(), Material.STONE);
+        Material defaultFluid = runtimeBlock(settings.getDefaultFluid(), Material.WATER);
         PipelineValidator.validateFields(project, legacyCompatibility, catalog);
         PipelineValidator.validateTerrainStage(project.getTerrainGraph(), legacyCompatibility, catalog);
         PipelineValidator.validateStage(project.getBiomeGraph(), WorldGenStage.BIOME, Set.of("output_biome"), true, legacyCompatibility, catalog);
@@ -134,17 +140,13 @@ public class PipelineCompiler {
         compileInto(compiled, "structure", project.getStructureGraph(), legacyCompatibility);
         compileInto(compiled, "spawn", project.getSpawnGraph(), legacyCompatibility);
         if (compiled.heightOutput == null && compiled.densityOutput == null) throw new CompilationException("Terrain Output Missing");
-        var settings = project.getSettings();
         BiomePolicyCompiler.Result biomePolicy = BiomePolicyCompiler.compile(project, legacyCompatibility, node -> spawnPlacementRules(node, compiled));
         TerrainPipeline pipeline = new TerrainPipeline(compiled.nodes, compiled.upstreams, compiled.outputNodes, compiled.heightOutput, compiled.densityOutput,
             compiled.continentalnessOutput, compiled.erosionOutput, compiled.weirdnessOutput, compiled.depthOutput,
             compiled.temperatureOutput, compiled.humidityOutput, compiled.biomeOutput, compiled.blockOutput, compiled.caveOutput, compiled.featureOutput, compiled.structureOutput, compiled.spawnOutput,
-            biomePolicy.policy(), settings == null ? 63 : settings.getSeaLevel(),
-            TerrainPipeline.material(settings == null ? "minecraft:stone" : settings.getDefaultBlock(), Material.STONE),
-            TerrainPipeline.material(settings == null ? "minecraft:water" : settings.getDefaultFluid(), Material.WATER),
-            biomePolicy.spawnRules(), settings == null ? StructureTerrainPolicy.DEFAULT
-                : new StructureTerrainPolicy(settings.isVanillaStructureTerrainSafety(), settings.getVanillaStructureSampleRadius(),
-                    settings.getVanillaStructureMaxHeightDelta()), compiled.fieldOutputs);
+            biomePolicy.policy(), settings.getSeaLevel(), defaultBlock, defaultFluid,
+            biomePolicy.spawnRules(), new StructureTerrainPolicy(settings.isVanillaStructureTerrainSafety(),
+                settings.getVanillaStructureSampleRadius(), settings.getVanillaStructureMaxHeightDelta()), compiled.fieldOutputs);
         pipeline.configureProfileSurfaces(profileSurfaces(project, compiled, legacyCompatibility));
         return pipeline;
     }
@@ -152,6 +154,13 @@ public class PipelineCompiler {
     private static boolean isVanilla(WorldGenProject project) {
         return project != null && project.getSettings() != null
             && WorldGenGenerationMode.resolve(project.getSettings().getGenerationMode()) == WorldGenGenerationMode.VANILLA;
+    }
+
+    private static Material runtimeBlock(String id, Material offlineDefault) {
+        Material material = TerrainPipeline.material(id, null);
+        if (material != null && material.isBlock()) return material;
+        if (Bukkit.getServer() == null) return offlineDefault;
+        throw new CompilationException("Block " + id + " Is Not Available On This Server");
     }
 
     public static TerrainPipeline compile(WorldGenGraph graph) {

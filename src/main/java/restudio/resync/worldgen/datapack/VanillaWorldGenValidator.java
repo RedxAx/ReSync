@@ -34,6 +34,8 @@ public final class VanillaWorldGenValidator {
         WorldGenNodeRegistry registry = WorldGenNodeRegistry.getInstance();
         if (!registry.hasDefinitions()) WorldGenNodeDefinitions.registerDefaults(registry);
         WorldGenVanillaCatalog catalog = WorldGenVanillaCatalog.forProject(project);
+        catalog.requireBlock(project.getSettings().getDefaultBlock());
+        catalog.requireBlock(project.getSettings().getDefaultFluid());
         PipelineValidator.validateFields(project, legacyCompatibility, catalog);
         if (project.getBiomeProfiles() != null) {
             for (var profile : project.getBiomeProfiles()) {

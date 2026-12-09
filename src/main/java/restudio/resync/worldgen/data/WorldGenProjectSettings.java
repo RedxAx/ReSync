@@ -1,6 +1,5 @@
 package restudio.resync.worldgen.data;
 
-import org.bukkit.Material;
 import restudio.resync.worldgen.contract.WorldGenGenerationMode;
 import restudio.resync.worldgen.contract.WorldGenTargetVersion;
 
@@ -10,6 +9,7 @@ import java.util.regex.Pattern;
 
 public class WorldGenProjectSettings {
     private static final Pattern NAMESPACE = Pattern.compile("[a-z0-9_.-]+");
+    private static final Pattern BLOCK_ID = Pattern.compile("(?:minecraft:)?[a-z0-9_]+", Pattern.CASE_INSENSITIVE);
     private String seedPolicy = "preview";
     private int minY = -64;
     private int maxY = 320;
@@ -48,8 +48,7 @@ public class WorldGenProjectSettings {
     }
 
     private static void validateMaterial(String value, String field) {
-        Material material = value == null ? null : Material.matchMaterial(value);
-        if (material == null || !material.isBlock()) throw new IllegalArgumentException(field + " requires an existing block material");
+        if (value == null || !BLOCK_ID.matcher(value).matches()) throw new IllegalArgumentException(field + " requires a Minecraft block ID");
     }
 
     public String getSeedPolicy() { return seedPolicy; }

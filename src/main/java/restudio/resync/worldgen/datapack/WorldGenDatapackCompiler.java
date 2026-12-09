@@ -5,8 +5,8 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import org.bukkit.Bukkit;
 import org.bukkit.plugin.Plugin;
+import restudio.resync.server.MinecraftRuntimeVersion;
 import restudio.resync.worldgen.WorldGenProjectStorage.RuntimeProject;
 import restudio.resync.worldgen.contract.WorldGenDatapackCapability;
 import restudio.resync.worldgen.contract.WorldGenGenerationMode;
@@ -76,7 +76,7 @@ public class WorldGenDatapackCompiler {
         BiomePolicyCompiler.Result biomePolicy = BiomePolicyCompiler.compile(project, true);
         String configuredVersion = settings.getTargetVersion();
         WorldGenTargetVersion target = WorldGenTargetVersion.AUTOMATIC.equalsIgnoreCase(configuredVersion)
-            ? WorldGenTargetVersion.resolve(configuredVersion, Bukkit.getMinecraftVersion())
+            ? WorldGenTargetVersion.resolve(configuredVersion, MinecraftRuntimeVersion.id())
             : WorldGenTargetVersion.require(configuredVersion);
         WorldGenVanillaCatalog catalog = WorldGenVanillaCatalog.load(target);
         validateVanillaReferences(project, settings, catalog);
@@ -266,7 +266,9 @@ public class WorldGenDatapackCompiler {
             };
             JsonObject value = catalog.noiseSettings(template);
             value.addProperty("sea_level", settings.getSeaLevel());
-            value.addProperty("default_block", block(settings.getDefaultBlock(), "minecraft:stone"));
+            if (value.has("default_block")) {
+                value.addProperty("default_block", block(settings.getDefaultBlock(), "minecraft:stone"));
+            }
             value.addProperty("default_fluid", block(settings.getDefaultFluid(), "minecraft:water"));
             value.add("noise", GSON.toJsonTree(Map.of("min_y", settings.getMinY(), "height", Math.max(384, settings.getMaxY() - settings.getMinY()))));
             value.add("material_rule", flatFeatureData(GSON.toJsonTree(surfaceRule(settings))));
@@ -569,7 +571,7 @@ public class WorldGenDatapackCompiler {
         if (result.has("type") && "minecraft:disk".equals(result.get("type").getAsString())) {
             JsonObject radius = result.getAsJsonObject("radius");
             if (radius.get("max_inclusive").getAsInt() > 8) {
-                throw new IllegalArgumentException("Disk Radius Cannot Exceed 8 In Minecraft 26.3");
+                throw new IllegalArgumentException("Disk Radius Cannot Exceed 8 For This Minecraft Version");
             }
         }
         return result;

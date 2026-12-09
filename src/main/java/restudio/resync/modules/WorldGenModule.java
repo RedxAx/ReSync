@@ -33,6 +33,7 @@ import restudio.resync.protocol.messages.SubscribeRequest;
 import restudio.resync.protocol.messages.UnsubscribeRequest;
 import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
 import restudio.resync.server.AuthorityEpoch;
+import restudio.resync.server.MinecraftRuntimeVersion;
 import restudio.resync.server.TemporaryLifecycleDiagnostics;
 import restudio.resync.storage.AssetPersistenceGate;
 import restudio.resync.storage.AssetTransactionCoordinator;
@@ -829,7 +830,7 @@ public class WorldGenModule implements Module {
                 "datapackSpawns", true,
                 "liveDatapackActivation", false,
                 "previewDatapackCompile", true,
-                "minecraftVersion", Bukkit.getMinecraftVersion(),
+                "minecraftVersion", MinecraftRuntimeVersion.id(),
                 "targetVersions", WorldGenTargetVersion.supportedIds()
             )
         )), projectListRevision());

@@ -3,6 +3,7 @@ package restudio.resync.worldgen.datapack;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import org.bukkit.Bukkit;
+import restudio.resync.server.MinecraftRuntimeVersion;
 import restudio.resync.worldgen.contract.WorldGenTargetVersion;
 import restudio.resync.worldgen.data.WorldGenProject;
 
@@ -95,7 +96,7 @@ public final class WorldGenVanillaCatalog {
     public static WorldGenVanillaCatalog forProject(WorldGenProject project) {
         String configured = project == null || project.getSettings() == null
             ? WorldGenTargetVersion.AUTOMATIC : project.getSettings().getTargetVersion();
-        String detected = Bukkit.getServer() == null ? WorldGenTargetVersion.DEFAULT.id() : Bukkit.getMinecraftVersion();
+        String detected = Bukkit.getServer() == null ? WorldGenTargetVersion.DEFAULT.id() : MinecraftRuntimeVersion.id();
         return load(WorldGenTargetVersion.resolve(configured, detected));
     }
 

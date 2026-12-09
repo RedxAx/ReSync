@@ -4320,7 +4320,7 @@ public class ReSyncServer {
         Map<String, Object> capabilities = new LinkedHashMap<>();
         long currentAuthorityEpoch = prepared == null ? currentAuthorityEpoch() : prepared.authorityEpoch();
         capabilities.put("authorityEpoch", currentAuthorityEpoch);
-        capabilities.put("paperVersion", Bukkit.getMinecraftVersion());
+        capabilities.put("paperVersion", MinecraftRuntimeVersion.id());
         capabilities.put("placeholderApi", Bukkit.getPluginManager().isPluginEnabled("PlaceholderAPI"));
         capabilities.put("protocolLib", Bukkit.getPluginManager().isPluginEnabled("ProtocolLib"));
         capabilities.put("recipeTypes", List.of("shaped", "shapeless", "furnace", "blasting", "smoking", "campfire", "stonecutting", "smithing_transform", "smithing_trim"));

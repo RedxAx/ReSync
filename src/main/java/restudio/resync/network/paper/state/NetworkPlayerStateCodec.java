@@ -20,6 +20,7 @@ import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
 import restudio.resync.network.paper.PaperPlayerDataMutationAdmission;
+import restudio.resync.server.MinecraftRuntimeVersion;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -96,7 +97,7 @@ public final class NetworkPlayerStateCodec {
         List<NetworkPlayerStateData.StatisticValue> statistics = config.statistics() ? statistics(player) : List.of();
         byte[] persistentData = config.persistentData() ? persistentData(player, config) : new byte[0];
         Map<String, NetworkPlayerStateData.LocationValue> locations = config.locationPolicy() == NetworkPlayerLocationPolicy.NEVER ? Map.of() : locations(player, config);
-        NetworkPlayerStateData data = new NetworkPlayerStateData(Bukkit.getMinecraftVersion(), Bukkit.getUnsafe().getDataVersion(), player.getGameMode().name(), player.getHealth(), player.getAbsorptionAmount(), player.getFoodLevel(), player.getSaturation(), player.getExhaustion(), player.getRemainingAir(), player.getFireTicks(), player.getFreezeTicks(), player.getExp(), player.getLevel(), player.getTotalExperience(), player.getAllowFlight(), player.isFlying(), player.getFlySpeed(), player.getWalkSpeed(), player.getInventory().getHeldItemSlot(), inventory, armor, offhand, cursor, enderChest, effects, attributes, advancements, recipes, statistics, persistentData, locations);
+        NetworkPlayerStateData data = new NetworkPlayerStateData(MinecraftRuntimeVersion.id(), Bukkit.getUnsafe().getDataVersion(), player.getGameMode().name(), player.getHealth(), player.getAbsorptionAmount(), player.getFoodLevel(), player.getSaturation(), player.getExhaustion(), player.getRemainingAir(), player.getFireTicks(), player.getFreezeTicks(), player.getExp(), player.getLevel(), player.getTotalExperience(), player.getAllowFlight(), player.isFlying(), player.getFlySpeed(), player.getWalkSpeed(), player.getInventory().getHeldItemSlot(), inventory, armor, offhand, cursor, enderChest, effects, attributes, advancements, recipes, statistics, persistentData, locations);
         return new Captured(families, data);
     }
 

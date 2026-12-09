@@ -25,6 +25,7 @@ import restudio.resync.runtime.PlayerNpcPacketRuntime;
 import restudio.resync.runtime.PlayerNpcRuntime;
 import restudio.resync.runtime.RuntimeNotificationService;
 import restudio.resync.runtime.ToastRuntime;
+import restudio.resync.server.MinecraftRuntimeVersion;
 
 public class PlayerNpcPacketModule implements Module {
     private static final ModuleMetadata METADATA = ModuleMetadata.of("playerNpcPackets", "PlayerNpcs");
@@ -38,6 +39,7 @@ public class PlayerNpcPacketModule implements Module {
     private Preload preload;
 
     public static void warmup(Plugin plugin) {
+        if (!supportsRuntime(MinecraftRuntimeVersion.id())) return;
         synchronized (LIFECYCLE) {
             if (owner != null && owner.plugin == plugin && !owner.cancelled) {
                 return;
@@ -277,6 +279,15 @@ public class PlayerNpcPacketModule implements Module {
         RuntimeNotificationService notifications = null;
         Preload attempt = null;
         try {
+            notifications = context.getService(RuntimeNotificationService.class);
+            if (notifications == null) {
+                notifications = new RuntimeNotificationService(context);
+                context.registerService(RuntimeNotificationService.class, notifications);
+            }
+            String minecraftVersion = MinecraftRuntimeVersion.id();
+            if (!supportsRuntime(minecraftVersion)) {
+                throw new IllegalStateException("PacketEvents does not support Minecraft " + minecraftVersion);
+            }
             preload = prepare(context.getPlugin());
             attempt = preload;
             synchronized (LIFECYCLE) {
@@ -286,11 +297,6 @@ public class PlayerNpcPacketModule implements Module {
                     throw new IllegalStateException("PacketEvents preload was already claimed");
                 }
                 preload.claimant = this;
-            }
-            notifications = context.getService(RuntimeNotificationService.class);
-            if (notifications == null) {
-                notifications = new RuntimeNotificationService(context);
-                context.registerService(RuntimeNotificationService.class, notifications);
             }
             try {
                 packetEvents = preload.ready.get(LOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS);
@@ -411,12 +417,19 @@ public class PlayerNpcPacketModule implements Module {
         }
     }
 
-    private boolean isUnsupportedServerVersion(ServerVersion version) {
+    private static boolean supportsRuntime(String id) {
+        for (ServerVersion version : ServerVersion.reversedValues()) {
+            if (!isUnsupportedServerVersion(version) && version.getReleaseName().equals(id)) return true;
+        }
+        return false;
+    }
+
+    private static boolean isUnsupportedServerVersion(ServerVersion version) {
         return version == ServerVersion.ERROR || version.isNewerThan(maxSupportedServerVersion());
     }
 
-    private ServerVersion maxSupportedServerVersion() {
-        return ServerVersion.V_26_3;
+    private static ServerVersion maxSupportedServerVersion() {
+        return ServerVersion.V_26_4;
     }
 
     private void assertCompatibility() {

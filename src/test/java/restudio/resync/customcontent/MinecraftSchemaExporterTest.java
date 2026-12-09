@@ -1,12 +1,15 @@
 package restudio.resync.customcontent;
 
 import org.junit.jupiter.api.Test;
+import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.metadata.MinecraftSchemaBundle;
 import restudio.resync.metadata.MinecraftSchemaBundle.ListValue;
+import restudio.resync.metadata.MinecraftSchemaBundle.MapValue;
 import restudio.resync.metadata.MinecraftSchemaBundle.OpaqueValue;
 import restudio.resync.metadata.MinecraftSchemaBundle.RecordValue;
 import restudio.resync.metadata.MinecraftSchemaBundle.RegistryReferenceValue;
 import restudio.resync.metadata.MinecraftSchemaBundle.RuntimeIdentity;
+import restudio.resync.metadata.MinecraftSchemaBundle.UnionValue;
 import restudio.resync.metadata.MinecraftSchemaBundleCodec;
 
 import java.util.List;
@@ -67,6 +70,22 @@ class MinecraftSchemaExporterTest {
         assertInstanceOf(OpaqueValue.class, schema.value());
         assertTrue(schema.evidence().stream().anyMatch(value -> value.kind().equals("runtime_shape_unavailable")));
         assertFalse(schema.evidence().stream().anyMatch(value -> value.kind().equals("sample_inference")));
+    }
+
+    @Test
+    void exportsRuntimeMapsWithNamespacedKeys() {
+        String component = "minecraft:future_component";
+        Map<String, Object> example = Map.of("values", Map.of("minecraft:block/mode", true, "minecraft:item/mode", "default"));
+        ItemAttributeSchemaService service = new ItemAttributeSchemaService(List.of(component), Map.of(component, example), true);
+        MinecraftSchemaBundle bundle = new MinecraftSchemaExporter(service).export("26.4-rc-2", "2026-12-07T15:22:00Z",
+            new RuntimeIdentity("paper", "26.4-rc-2", "Paper-46", "api"), List.of(), true);
+
+        MinecraftSchemaBundle.Schema schema = bundle.schemas().getFirst();
+        RecordValue record = assertInstanceOf(RecordValue.class, schema.value());
+        MapValue map = assertInstanceOf(MapValue.class, record.fields().getFirst().value());
+        assertEquals(2, assertInstanceOf(UnionValue.class, map.values()).alternatives().size());
+        assertEquals(JsonValue.fromJava(example), schema.examples().getFirst());
+        assertEquals(bundle, new MinecraftSchemaBundleCodec().decodeBytes(new MinecraftSchemaBundleCodec().encodeBytes(bundle)));
     }
 
     @Test

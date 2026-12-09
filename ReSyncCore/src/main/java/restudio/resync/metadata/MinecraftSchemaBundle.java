@@ -258,6 +258,10 @@ public record MinecraftSchemaBundle(int formatVersion, String minecraftVersion, 
             description = MetadataValidation.text(description, "Minecraft schema field description", 2_048);
             value = Objects.requireNonNull(value, "Minecraft schema field value is required");
         }
+
+        public static boolean acceptsName(String name) {
+            return name != null && FIELD_NAME.matcher(name).matches();
+        }
     }
 
     public record RecordValue(List<Field> fields, boolean additionalFields) implements Value {
@@ -419,7 +423,7 @@ public record MinecraftSchemaBundle(int formatVersion, String minecraftVersion, 
 
     private static String fieldName(String value) {
         String checked = MetadataValidation.text(value, "Minecraft schema field name", 128);
-        if (!FIELD_NAME.matcher(checked).matches()) {
+        if (!Field.acceptsName(checked)) {
             throw new IllegalArgumentException("Minecraft schema field name contains unsafe characters");
         }
         return checked;

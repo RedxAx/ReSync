@@ -28,6 +28,7 @@ import restudio.resync.metadata.MinecraftSchemaBundle.Schema;
 import restudio.resync.metadata.MinecraftSchemaBundle.SchemaKey;
 import restudio.resync.metadata.MinecraftSchemaBundle.UnionValue;
 import restudio.resync.metadata.MinecraftSchemaBundle.Value;
+import restudio.resync.server.MinecraftRuntimeVersion;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -38,6 +39,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 
 public final class MinecraftSchemaExporter {
     private static final CatalogId ATTRIBUTE_CATALOG = CatalogId.of("minecraft", "attribute");
@@ -53,7 +55,7 @@ public final class MinecraftSchemaExporter {
     }
 
     public MinecraftSchemaBundle export(String minecraftVersion, String createdAt) {
-        RuntimeIdentity runtime = new RuntimeIdentity("paper", Bukkit.getMinecraftVersion(), Bukkit.getVersion(),
+        RuntimeIdentity runtime = new RuntimeIdentity("paper", MinecraftRuntimeVersion.id(), Bukkit.getVersion(),
             Bukkit.getBukkitVersion());
         List<String> attributes = new ArrayList<>();
         for (Attribute attribute : Registry.ATTRIBUTE) {
@@ -85,9 +87,9 @@ public final class MinecraftSchemaExporter {
         Object sample = metadata.containsKey("defaultValue") ? metadata.get("defaultValue") : metadata.get("exampleValue");
         String editor = text(metadata.get("editor"), "schema");
         boolean observedShape = metadata.containsKey("defaultValue") || metadata.containsKey("exampleValue");
-        Value inferred = observedShape ? infer(metadata.get("schema"), sample)
+        Value semantic = semantic(item.value(), editor);
+        Value value = semantic != null ? semantic : observedShape ? infer(metadata.get("schema"), sample)
             : new OpaqueValue("Runtime component shape was not observed");
-        Value value = semantic(item.value(), editor, inferred);
         List<String> targets = texts(metadata.get("appliesTo"));
         boolean universal = targets.remove("any");
         if (universal) targets.clear();
@@ -100,7 +102,7 @@ public final class MinecraftSchemaExporter {
         }
         evidence.add(new Evidence(observedShape ? "sample_inference" : "runtime_shape_unavailable",
             "resync:item_component_schema", null));
-        if (semanticKnown(item.value(), editor)) {
+        if (semantic != null) {
             evidence.add(new Evidence("curated_semantic", "resync:minecraft_schema_exporter", null));
         }
         evidence.add(new Evidence("curated_presentation", "resync:item_attribute_ui_schema", null));
@@ -124,7 +126,7 @@ public final class MinecraftSchemaExporter {
             List.of(new Evidence("runtime_registry", source, null)), null, List.of(), false);
     }
 
-    private Value semantic(String id, String editor, Value inferred) {
+    private Value semantic(String id, String editor) {
         if ("presence".equals(editor)) return new PresenceValue();
         return switch (id) {
             case "minecraft:attribute_modifiers" -> new ListValue(attributeModifier(), null, null, false);
@@ -141,7 +143,7 @@ public final class MinecraftSchemaExporter {
             case "minecraft:trim" -> new RecordValue(List.of(
                 field("material", "Trim material.", registry("trim_material"), true),
                 field("pattern", "Trim pattern.", registry("trim_pattern"), true)), false);
-            default -> inferred;
+            default -> null;
         };
     }
 
@@ -152,17 +154,6 @@ public final class MinecraftSchemaExporter {
             field("operation", "Modifier operation.", new EnumValue(ATTRIBUTE_OPERATIONS), true),
             field("slot", "Equipment slot or slot group. Omit to target every slot.", new EnumValue(EQUIPMENT_SLOTS), false),
             field("id", "Stable modifier identity.", new ResourceLocationValue(), true)), false);
-    }
-
-    private static boolean semanticKnown(String id, String editor) {
-        if ("presence".equals(editor)) return true;
-        return switch (id) {
-            case "minecraft:attribute_modifiers", "minecraft:rarity", "minecraft:instrument", "minecraft:damage_type",
-                 "minecraft:item_model", "minecraft:provides_trim_material", "minecraft:provides_banner_patterns",
-                 "minecraft:dye", "minecraft:base_color", "minecraft:cushion/color", "minecraft:enchantments",
-                 "minecraft:stored_enchantments", "minecraft:trim" -> true;
-            default -> false;
-        };
     }
 
     private Value infer(Object raw, Object sample) {
@@ -183,13 +174,20 @@ public final class MinecraftSchemaExporter {
             return new RecordValue(List.of(), true);
         }
         Map<?, ?> samples = sample instanceof Map<?, ?> map ? map : Map.of();
-        List<Field> result = new ArrayList<>();
+        Map<String, Value> observed = new TreeMap<>();
         for (Map.Entry<?, ?> entry : fields.entrySet()) {
             if (entry.getKey() == null) continue;
             String name = entry.getKey().toString();
-            result.add(field(name, label(name) + ".", infer(entry.getValue(), samples.get(name)), false));
+            observed.put(name, infer(entry.getValue(), samples.get(name)));
         }
-        return new RecordValue(result, true);
+        if (observed.keySet().stream().allMatch(Field::acceptsName)) {
+            return new RecordValue(observed.entrySet().stream()
+                .map(entry -> field(entry.getKey(), label(entry.getKey()) + ".", entry.getValue(), false)).toList(), true);
+        }
+        List<Value> values = observed.values().stream().distinct().toList();
+        Value mapValue = values.size() == 1 ? values.getFirst() : values.size() <= 256 ? new UnionValue(values)
+            : new OpaqueValue("Runtime map sample exposes too many value shapes");
+        return new MapValue(mapValue, null, null, null);
     }
 
     private Value list(Object rawItems, Object sample) {

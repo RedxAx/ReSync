@@ -9,7 +9,7 @@ import java.util.Locale;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
-final class FlowResourceReferenceCodec {
+record FlowResourceReferenceCodec(String expectedServerId, boolean preserveLocators) {
     private static final Set<String> LEGACY_FIELDS = Set.of("kind", "id", "owner", "available", "metadata");
     private static final Set<String> LEGACY_DISCRIMINATOR_FIELDS = Set.of("kind", "owner", "available", "metadata");
     private static final Set<String> CANONICAL_FIELDS = Set.of("serverId", "type", "id", "key");
@@ -18,36 +18,33 @@ final class FlowResourceReferenceCodec {
     private static final Pattern LOCAL_ID = Pattern.compile("[a-z][a-z0-9]{0,31}(?:[._-][a-z0-9][a-z0-9]{0,31})*");
     private static final Pattern RESOURCE_ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
 
-    private FlowResourceReferenceCodec() {
-    }
-
-    static Object decode(Object value, String expectedServerId) {
+    Object decode(Object value) {
         if (value instanceof Map<?, ?> map) {
             if (isLegacyCandidate(map)) {
-                return decodeLegacy(map, expectedServerId);
+                return decodeLegacy(map);
             }
             if (isCanonicalCandidate(map)) {
-                return decodeCanonical(map, expectedServerId);
+                return decodeCanonical(map);
             }
-            return decodeMap(map, expectedServerId);
+            return decodeMap(map);
         }
         if (value instanceof List<?> list) {
             List<Object> decoded = new ArrayList<>(list.size());
             for (Object entry : list) {
-                decoded.add(decode(entry, expectedServerId));
+                decoded.add(decode(entry));
             }
             return decoded;
         }
         return value;
     }
 
-    static Map<String, Object> decodeMap(Map<?, ?> value, String expectedServerId) {
+    Map<String, Object> decodeMap(Map<?, ?> value) {
         Map<String, Object> decoded = new LinkedHashMap<>();
         for (Map.Entry<?, ?> entry : value.entrySet()) {
             if (!(entry.getKey() instanceof String key)) {
                 throw malformed("Resource value map keys must be strings");
             }
-            decoded.put(key, decode(entry.getValue(), expectedServerId));
+            decoded.put(key, decode(entry.getValue()));
         }
         return decoded;
     }
@@ -73,7 +70,7 @@ final class FlowResourceReferenceCodec {
             && !value.containsKey("type") && !value.containsKey("key");
     }
 
-    private static FlowResourceReference decodeLegacy(Map<?, ?> value, String expectedServerId) {
+    private FlowResourceReference decodeLegacy(Map<?, ?> value) {
         rejectCanonicalFields(value);
         String kind = text(value, "kind");
         String id = text(value, "id");
@@ -86,7 +83,7 @@ final class FlowResourceReferenceCodec {
         if (!(metadataValue instanceof Map<?, ?> metadata)) {
             throw malformed("Resource reference metadata must be an object");
         }
-        Map<String, Object> decodedMetadata = decodeMap(metadata, expectedServerId);
+        Map<String, Object> decodedMetadata = decodeMap(metadata);
         String metadataServerId = optionalText(decodedMetadata.get("serverId"), "metadata.serverId");
         String topLevelServerId = optionalText(value.get("serverId"), "serverId");
         if (metadataServerId != null && topLevelServerId != null && !metadataServerId.equals(topLevelServerId)) {
@@ -102,13 +99,13 @@ final class FlowResourceReferenceCodec {
                 throw malformed("Resource reference fields must be strings");
             }
             if (!LEGACY_FIELDS.contains(key) && !"serverId".equals(key)) {
-                decodedMetadata.putIfAbsent(key, decode(entry.getValue(), expectedServerId));
+                decodedMetadata.putIfAbsent(key, decode(entry.getValue()));
             }
         }
         return new FlowResourceReference(kind, id, owner, available, decodedMetadata);
     }
 
-    private static FlowResourceReference decodeCanonical(Map<?, ?> value, String expectedServerId) {
+    private Object decodeCanonical(Map<?, ?> value) {
         if (value.keySet().stream().anyMatch(key -> key instanceof String field && LEGACY_DISCRIMINATOR_FIELDS.contains(field))) {
             throw malformed("Resource reference cannot mix legacy and canonical identity fields");
         }
@@ -125,14 +122,17 @@ final class FlowResourceReferenceCodec {
         if (value.containsKey("key")) {
             validateKey(value.get("key"), owner, kind, id);
         }
+        if (preserveLocators) {
+            return decodeMap(value);
+        }
         Map<String, Object> metadata = new LinkedHashMap<>();
         metadata.put("serverId", serverId);
-        Map<String, Object> unknownType = unknown(type, Set.of("ownerId", "localId"), expectedServerId);
+        Map<String, Object> unknownType = unknown(type, Set.of("ownerId", "localId"));
         if (!unknownType.isEmpty()) {
             metadata.put("type", unknownType);
         }
         if (value.containsKey("key") && value.get("key") instanceof Map<?, ?> key) {
-            Map<String, Object> unknownKey = unknown(key, Set.of("type", "id"), expectedServerId);
+            Map<String, Object> unknownKey = unknown(key, Set.of("type", "id"));
             if (!unknownKey.isEmpty()) {
                 metadata.put("key", unknownKey);
             }
@@ -142,20 +142,20 @@ final class FlowResourceReferenceCodec {
                 throw malformed("Resource locator fields must be strings");
             }
             if (!CANONICAL_FIELDS.contains(field)) {
-                metadata.put(field, decode(entry.getValue(), expectedServerId));
+                metadata.put(field, decode(entry.getValue()));
             }
         }
         return new FlowResourceReference(kind, id, owner, true, metadata);
     }
 
-    private static Map<String, Object> unknown(Map<?, ?> value, Set<String> known, String expectedServerId) {
+    private Map<String, Object> unknown(Map<?, ?> value, Set<String> known) {
         Map<String, Object> result = new LinkedHashMap<>();
         for (Map.Entry<?, ?> entry : value.entrySet()) {
             if (!(entry.getKey() instanceof String field)) {
                 throw malformed("Resource identity fields must be strings");
             }
             if (!known.contains(field)) {
-                result.put(field, decode(entry.getValue(), expectedServerId));
+                result.put(field, decode(entry.getValue()));
             }
         }
         return result;

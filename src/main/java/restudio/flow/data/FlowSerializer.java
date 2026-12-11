@@ -121,24 +121,27 @@ public class FlowSerializer {
         if (graph == null) {
             return;
         }
+        JsonElement embedded = source.get("contentCoreGraph");
+        boolean projection = "custom_content".equals(graph.getResourceType()) && embedded != null && embedded.isJsonObject();
+        FlowResourceReferenceCodec references = new FlowResourceReferenceCodec(expectedServerId, projection);
         if (graph.getNodes() != null) {
             for (FlowNode node : graph.getNodes().values()) {
                 if (node == null) {
                     continue;
                 }
-                node.setInputValues(FlowResourceReferenceCodec.decodeMap(node.getInputValues(), expectedServerId));
-                node.setHandlerConfig(FlowResourceReferenceCodec.decodeMap(node.getHandlerConfigValues(), expectedServerId));
+                node.setInputValues(references.decodeMap(node.getInputValues()));
+                node.setHandlerConfig(references.decodeMap(node.getHandlerConfigValues()));
             }
         }
         if (graph.getLocalVariables() != null) {
             for (FlowVariable variable : graph.getLocalVariables()) {
                 if (variable != null) {
-                    variable.setInitialValue(FlowResourceReferenceCodec.decode(variable.getInitialValue(), expectedServerId));
+                    variable.setInitialValue(references.decode(variable.getInitialValue()));
                 }
             }
         }
         if (source.has("contentProperties") && !source.get("contentProperties").isJsonNull()) {
-            graph.setContentProperties(FlowResourceReferenceCodec.decodeMap(graph.getContentProperties(), expectedServerId));
+            graph.setContentProperties(references.decodeMap(graph.getContentProperties()));
         }
     }
 

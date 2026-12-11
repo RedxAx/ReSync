@@ -7,6 +7,7 @@ import org.junit.jupiter.api.io.TempDir;
 import restudio.flow.data.CustomContentDefinition;
 import restudio.flow.data.CustomContentGraphAdapter;
 import restudio.flow.data.FlowGraph;
+import restudio.flow.data.FlowNode;
 import restudio.flow.data.FlowSerializer;
 import restudio.resync.flow.ResourceRevisionConflictException;
 import restudio.resync.flow.protocol.ResourcePresentationIntent;
@@ -63,7 +64,6 @@ class CustomContentStorageMutationIdentityTest {
                     if (intended == null || intended.revision() != 1L || !expectedHash.equals(intended.payloadHash())) {
                         throw new IllegalArgumentException("The new graph has no admitted resource identity");
                     }
-                    return null;
                 });
 
                 storage.save(definition, SAVE_MUTATION, 0L, expectedHash);
@@ -79,7 +79,7 @@ class CustomContentStorageMutationIdentityTest {
     }
 
     @Test
-    void exactSaveRetainsEditorPassthroughPinIdentity() throws Exception {
+    void exactSaveRetainsEditorPassthroughAndResourceLocatorIdentity() throws Exception {
         AssetPersistenceGate gate = new AssetPersistenceGate(tempDir);
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(tempDir.resolve("assets"), new Gson())) {
             CanonicalProjectMetadataFixture.seed(coordinator);
@@ -105,6 +105,19 @@ class CustomContentStorageMutationIdentityTest {
                 FlowGraph.EditorPassthrough readback = storage.get("durable_item").getGraph().getEditorPassthroughs().getFirst();
                 assertEquals("nearby_player", readback.getInputPinId());
                 assertEquals("Nearby Player", readback.getInputPinDisplayName());
+
+                Map<String, Object> menu = Map.of("id", "gui", "serverId", CanonicalProjectMetadataFixture.serverId().canonicalText(),
+                    "type", Map.of("ownerId", "restudio.resync", "localId", "gui"));
+                FlowGraph graph = definition.getGraph();
+                graph.setResourceType("custom_content");
+                graph.getOpaqueProperties().put("contentCoreGraph", JsonParser.parseString("{\"revision\":1}"));
+                graph.getNodes().put("open", new FlowNode("restudio.resync:menu_open", 295, 120, Map.of("menu_id", menu)));
+                String submitted = FlowSerializer.serializeCustomContent(definition);
+                String submittedHash = ResourcePayloadCodecs.json().hashPayload(new Gson().fromJson(submitted, Map.class)).canonicalText();
+                storage.save(FlowSerializer.deserializeCustomContent(submitted), SECOND_SAVE_MUTATION, 1L, submittedHash);
+
+                assertEquals(submittedHash, storage.readMutationStamp("durable_item").payloadHash());
+                assertEquals(menu, storage.get("durable_item").getGraph().copy().getNodes().get("open").getInputValues().get("menu_id"));
             } finally {
                 gate.quiesce();
                 storage.close();

@@ -1,5 +1,6 @@
 package restudio.resync.server;
 
+import restudio.resync.Log;
 import restudio.resync.core.ConnectionInfo;
 import restudio.resync.core.Session;
 import restudio.resync.flow.protocol.ProtocolRejectionCode;
@@ -154,10 +155,20 @@ public final class ProtocolEnvelopeMailbox implements AutoCloseable {
                 boolean globalRequestLimit = admittedRequests >= limits.maxGlobalRequests();
                 boolean globalByteLimit = entry.payload.length > limits.maxGlobalBytes() - admittedBytes;
                 if (connectionRequestLimit || connectionByteLimit || globalRequestLimit || globalByteLimit) {
-                    rejection = rejection(ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE, "backpressure",
-                        Map.of("connectionRequestLimit", connectionRequestLimit,
-                            "connectionByteLimit", connectionByteLimit, "globalRequestLimit", globalRequestLimit,
-                            "globalByteLimit", globalByteLimit));
+                    String limit = connectionRequestLimit ? "connection requests" : connectionByteLimit ? "connection bytes"
+                        : globalRequestLimit ? "global requests" : "global bytes";
+                    Entry head = lane.queue.peekFirst();
+                    String operation = head == null ? "idle" : head.operation;
+                    long age = head == null ? 0L : elapsedMillis(head.admittedAt);
+                    long outbound = lane.queue.stream().filter(queued -> !queued.inbound).count();
+                    String detail = "Protocol envelope mailbox is busy (" + limit + ", requests=" + lane.requests
+                        + "/" + limits.maxRequestsPerConnection() + ", bytes=" + lane.bytes + "/" + limits.maxBytesPerConnection()
+                        + ", outbound=" + outbound + ", head=" + operation + ", ageMs=" + age + ")";
+                    rejection = new Rejection(Admission.rejected(ProtocolEnvelopeDispatchResult.rejected(
+                        ProtocolRejectionCode.RESOURCE_READ_UNAVAILABLE, detail)), "backpressure",
+                        Map.of("connectionRequestLimit", connectionRequestLimit, "connectionByteLimit", connectionByteLimit,
+                            "globalRequestLimit", globalRequestLimit, "globalByteLimit", globalByteLimit,
+                            "headOperation", operation, "requestAgeMs", age, "outboundCount", outbound));
                     schedule = false;
                 }
             }
@@ -350,7 +361,26 @@ public final class ProtocolEnvelopeMailbox implements AutoCloseable {
                 TemporaryLifecycleDiagnostics.with(diagnostic(lane, entry.payload.length, "failed"),
                     "failure", exception.getClass().getSimpleName()));
             settle(lane, entry, FrameSender.SendResult.CLOSED, false);
+        } catch (Error error) {
+            failLane(lane, entry, error);
+            throw error;
         }
+    }
+
+    private void failLane(Lane lane, Entry entry, Error error) {
+        boolean close;
+        CompletableFuture<Void> completion;
+        synchronized (admissionFence) {
+            if (lane.queue.peekFirst() != entry) return;
+            close = lanes.remove(lane.connection, lane);
+            if (close) closingGenerations.put(lane.connection, lane.generation);
+            lane.processing = false;
+            retireLocked(lane);
+            completion = idleCompletionLocked();
+        }
+        completeIdle(completion);
+        if (close) closeOwner(lane, 1011, "Protocol worker failed");
+        Log.error("ReSync protocol worker failed during " + entry.operation + " (" + error.getClass().getSimpleName() + ")");
     }
 
     private void dispatch(Lane lane, Entry entry) {
@@ -383,7 +413,7 @@ public final class ProtocolEnvelopeMailbox implements AutoCloseable {
             result = boundary.rejectPayload(decodedPayload, ProtocolRejectionCode.RESOURCE_REVISION_CONFLICT,
                 "Protocol envelope authority epoch changed before dispatch");
         } else if (result == null) {
-            result = boundary.dispatch(lane.connection, entry.session, decodedPayload);
+            result = boundary.dispatch(lane.connection, entry.session, decodedPayload, kind -> entry.operation = kind.name());
         }
         entry.result = result;
         TemporaryLifecycleDiagnostics.event("protocol_mailbox_dispatch", started,
@@ -432,7 +462,7 @@ public final class ProtocolEnvelopeMailbox implements AutoCloseable {
         completeIdle(completion);
         TemporaryLifecycleDiagnostics.event("protocol_mailbox_delivery", entry.admittedAt, diagnostic);
         if (closeOwner) {
-            closeOwner(lane);
+            closeOwner(lane, 1013, "Protocol delivery remained backpressured");
         }
         if (schedule) {
             execute(lane, delay);
@@ -570,9 +600,9 @@ public final class ProtocolEnvelopeMailbox implements AutoCloseable {
         }
     }
 
-    private void closeOwner(Lane lane) {
+    private void closeOwner(Lane lane, int code, String reason) {
         try {
-            lane.connection.getFrameSender().close(1013, "Protocol delivery remained backpressured");
+            lane.connection.getFrameSender().close(code, reason);
         } catch (RuntimeException exception) {
             TemporaryLifecycleDiagnostics.event("protocol_mailbox_delivery", 0L,
                 TemporaryLifecycleDiagnostics.with(diagnostic(lane, 0, "close_failed"),
@@ -622,7 +652,7 @@ public final class ProtocolEnvelopeMailbox implements AutoCloseable {
                 case "request_bytes" -> "Protocol envelope exceeds the mailbox request limit";
                 case "mailbox_state" -> "Protocol envelope admission is closed";
                 case "connection_generation" -> "Protocol envelope connection generation is unavailable";
-                default -> "Protocol envelope mailbox is busy";
+                default -> throw new IllegalArgumentException("Unknown mailbox admission phase");
             });
         return new Rejection(Admission.rejected(result), phase, gates == null ? Map.of() : Map.copyOf(gates));
     }
@@ -745,7 +775,8 @@ public final class ProtocolEnvelopeMailbox implements AutoCloseable {
         private final EventFence eventFence;
         private final DeliveryFactory deliveryFactory;
         private final String admittedThread = Thread.currentThread().getName();
-        private final long admittedAt = TemporaryLifecycleDiagnostics.start();
+        private final long admittedAt = System.nanoTime();
+        private volatile String operation;
         private volatile ProtocolEnvelopeDispatchResult result;
         private volatile PendingDelivery delivery;
         private int deliveryAttempts;
@@ -757,6 +788,7 @@ public final class ProtocolEnvelopeMailbox implements AutoCloseable {
             this.session = session;
             this.payload = payload;
             this.inbound = inbound;
+            this.operation = inbound ? "inbound" : "outbound";
             this.payloadDecoder = payloadDecoder;
             this.sessionFence = sessionFence;
             this.eventFence = eventFence;

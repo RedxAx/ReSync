@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 public final class ProtocolEnvelopeDispatchBoundary {
     private final ProtocolEnvelopeBoundary envelopeBoundary;
@@ -47,6 +48,11 @@ public final class ProtocolEnvelopeDispatchBoundary {
     }
 
     public ProtocolEnvelopeDispatchResult dispatch(ConnectionInfo connection, Session session, byte[] payload) {
+        return dispatch(connection, session, payload, ignored -> {});
+    }
+
+    ProtocolEnvelopeDispatchResult dispatch(ConnectionInfo connection, Session session, byte[] payload,
+                                            Consumer<ProtocolBody.BodyKind> decoded) {
         long started = TemporaryLifecycleDiagnostics.start();
         Map<String, Object> ingress = TemporaryLifecycleDiagnostics.with(
             TemporaryLifecycleDiagnostics.identity(null, "protocol", null, null, null, null, null, null),
@@ -65,6 +71,7 @@ public final class ProtocolEnvelopeDispatchBoundary {
                     "failure", exception.getClass().getSimpleName()));
             return reject(ProtocolRejectionCode.INVALID_PAYLOAD, "Protocol envelope payload is malformed");
         }
+        if (envelope.body() != null) decoded.accept(envelope.body().bodyKind());
         Map<String, Object> identity = diagnostic(connection, envelope);
         TemporaryLifecycleDiagnostics.event("protocol_dispatch_decode", started,
             TemporaryLifecycleDiagnostics.with(identity, "outcome", "accepted", "decoded", true,

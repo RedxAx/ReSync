@@ -226,6 +226,34 @@ class ProtocolEnvelopeMailboxTest {
     }
 
     @Test
+    void workerErrorReleasesTheBlockedLaneAndItsQueuedRequests() throws Exception {
+        ConnectionInfo connection = authenticatedConnection(4);
+        Session session = new Session("session", "client", connection);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger delivered = new AtomicInteger();
+        ProtocolEnvelopeDispatchBoundary boundary = new ProtocolEnvelopeDispatchBoundary((ignored, owner, request) -> {
+            entered.countDown();
+            await(release);
+            throw new AssertionError();
+        });
+        try (ProtocolEnvelopeMailbox mailbox = mailbox(boundary, 2, 4)) {
+            mailbox.activate(connection, session);
+            assertTrue(admit(mailbox, connection, session, delivered).accepted());
+            assertTrue(entered.await(1, TimeUnit.SECONDS));
+            assertTrue(admit(mailbox, connection, session, delivered).accepted());
+            assertTrue(admit(mailbox, connection, session, delivered).rejection().message().contains("head=CONTROL_REQUEST"));
+            release.countDown();
+            mailbox.whenIdle().get(2, TimeUnit.SECONDS);
+            assertEquals(0, mailbox.admittedByteCount());
+            assertEquals(0, delivered.get());
+            assertFalse(admit(mailbox, connection, session, delivered).accepted());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
     void decodesAnOuterBridgeFrameOnTheMailboxWorker() throws Exception {
         ConnectionInfo connection = authenticatedConnection(5);
         Session session = new Session("session", "client", connection);

@@ -1,8 +1,11 @@
 package restudio.resync.customcontent;
 
+import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
+import org.bukkit.World;
+import org.bukkit.block.Block;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
@@ -28,6 +31,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -35,6 +39,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 public class VanillaContentProvider implements CustomContentProvider {
@@ -43,6 +49,8 @@ public class VanillaContentProvider implements CustomContentProvider {
     private final NamespacedKey contentVersionKey;
     private final NamespacedKey instanceIdKey;
     private final ItemAttributeSchemaService attributeSchemaService;
+    private final Function<String, Material> blockMaterial;
+    private Predicate<Location> temporaryBlock = location -> false;
     private final Object persistenceMonitor = new Object();
     private Map<String, String> blocks = new LinkedHashMap<>();
     private volatile Map<String, String> publishedBlocks = Map.of();
@@ -77,6 +85,11 @@ public class VanillaContentProvider implements CustomContentProvider {
     }
 
     public VanillaContentProvider(JavaPlugin plugin, ItemAttributeSchemaService attributeSchemaService, Path dataRoot) {
+        this(plugin, attributeSchemaService, dataRoot, id -> null);
+    }
+
+    VanillaContentProvider(JavaPlugin plugin, ItemAttributeSchemaService attributeSchemaService, Path dataRoot, Function<String, Material> blockMaterial) {
+        this.blockMaterial = blockMaterial;
         if (plugin == null) {
             throw new IllegalArgumentException("Plugin cannot be null");
         }
@@ -202,12 +215,49 @@ public class VanillaContentProvider implements CustomContentProvider {
         return item;
     }
 
+    void setTemporaryBlockCheck(Predicate<Location> check) {
+        temporaryBlock = check;
+    }
+
     @Override
     public String identifyBlock(Location location) {
-        if (location == null || location.getWorld() == null) {
-            return null;
+        Map<String, String> snapshot = publishedBlocks;
+        if (snapshot.isEmpty() || location == null || !Bukkit.isPrimaryThread() || !location.isWorldLoaded()) return null;
+        String key = blockKey(location);
+        String id = snapshot.get(key);
+        if (id == null || !observable(location)) return null;
+        if (matchesBackingBlock(location, id)) return id;
+        removeMappings(snapshot, List.of(key));
+        return null;
+    }
+
+    boolean matchesPlacement(Location location, String id) {
+        return id.equals(publishedBlocks.get(blockKey(location))) && observable(location) && matchesBackingBlock(location, id);
+    }
+
+    private boolean observable(Location location) {
+        World world = location.getWorld();
+        return world.isChunkLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4)
+            && !temporaryBlock.test(location);
+    }
+
+    private boolean matchesBackingBlock(Location location, String id) {
+        Block block = location.getBlock();
+        Material actual = block.getType();
+        if (actual.isAir()) return false;
+        Material expected = blockMaterial.apply(id);
+        return expected == null || actual == expected || !actual.isItem() && block.getBlockData().getPlacementMaterial() == expected;
+    }
+
+    void reconcilePlacedBlocks(Collection<Location> locations) {
+        Map<String, String> snapshot = publishedBlocks;
+        List<String> stale = new ArrayList<>();
+        for (Location location : locations) {
+            String key = blockKey(location);
+            String id = snapshot.get(key);
+            if (id != null && observable(location) && !matchesBackingBlock(location, id)) stale.add(key);
         }
-        return publishedBlocks.get(blockKey(location));
+        if (!stale.isEmpty()) removeMappings(snapshot, stale);
     }
 
     @Override
@@ -218,6 +268,7 @@ public class VanillaContentProvider implements CustomContentProvider {
         synchronized (persistenceMonitor) {
             requireMutationAdmission();
             String key = blockKey(location);
+            if (!isValidWorldName(location.getWorld().getName())) throw new IllegalArgumentException("Custom block world identity is invalid");
             String id = definition.getId();
             if (id == null || !BLOCK_ID.matcher(id).matches()) {
                 throw new IllegalArgumentException("Custom block definition ID is required");
@@ -240,20 +291,39 @@ public class VanillaContentProvider implements CustomContentProvider {
 
     @Override
     public void clearPlacedBlock(Location location) {
-        if (location == null) {
-            return;
+        Map<String, String> snapshot = publishedBlocks;
+        if (location == null || snapshot.isEmpty()) return;
+        String key = blockKey(location);
+        if (snapshot.containsKey(key)) removeMappings(snapshot, List.of(key));
+    }
+
+    public boolean hasPlacedBlock(Block block) {
+        Map<String, String> snapshot = publishedBlocks;
+        return !snapshot.isEmpty() && snapshot.containsKey(blockKey(block.getLocation()));
+    }
+
+    void clearPlacedBlocks(Collection<Block> changed) {
+        Map<String, String> snapshot = publishedBlocks;
+        if (snapshot.isEmpty() || changed.isEmpty()) return;
+        List<String> removed = new ArrayList<>();
+        for (Block block : changed) {
+            String key = blockKey(block.getLocation());
+            if (snapshot.containsKey(key)) removed.add(key);
         }
+        if (!removed.isEmpty()) removeMappings(snapshot, removed);
+    }
+
+    private void removeMappings(Map<String, String> snapshot, Collection<String> keys) {
         synchronized (persistenceMonitor) {
+            if (publishedBlocks != snapshot) return;
             requireMutationAdmission();
-            String key = blockKey(location);
-            String previous = blocks.remove(key);
+            Map<String, String> next = new LinkedHashMap<>(blocks);
+            keys.forEach(next::remove);
             try {
-                writeBlocks(activeBinding.file(), blocks);
+                writeBlocks(activeBinding.file(), next);
+                blocks = next;
                 publishPlacedBlocks();
             } catch (IOException exception) {
-                if (previous != null) {
-                    blocks.put(key, previous);
-                }
                 persistenceFailure = exception;
                 throw new IllegalStateException("Failed to save custom blocks", exception);
             }
@@ -452,9 +522,6 @@ public class VanillaContentProvider implements CustomContentProvider {
             throw new IllegalArgumentException("Custom block world identity is required");
         }
         String world = location.getWorld().getName();
-        if (!isValidWorldName(world)) {
-            throw new IllegalArgumentException("Custom block world identity is invalid");
-        }
         int y = location.getBlockY();
         return world + ":" + location.getBlockX() + ":" + y + ":" + location.getBlockZ();
     }

@@ -5,6 +5,7 @@ import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.block.Block;
 import org.bukkit.entity.Animals;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Monster;
@@ -40,6 +41,7 @@ import restudio.resync.modules.flow.FlowResourceMutationStamp;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.Collections;
 import java.util.HashMap;
@@ -53,6 +55,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 
 public class CustomContentService implements Listener {
     private static final TypeExpr ITEMSTACK = TypeExpr.named(TypeReference.of("builtin", "itemstack"));
@@ -91,7 +94,7 @@ public class CustomContentService implements Listener {
         this.executor = executor;
         this.serverId = serverId;
         Path activeRoot = contentStorage.getAssetsPath().getParent();
-        this.vanillaProvider = new VanillaContentProvider(contentStorage.getPlugin(), attributeSchemaService, activeRoot);
+        this.vanillaProvider = new VanillaContentProvider(contentStorage.getPlugin(), attributeSchemaService, activeRoot, this::blockMaterial);
         this.itemReconciler = new CustomContentItemReconciler(contentStorage, this);
         registerProvider(vanillaProvider);
         if (Bukkit.getPluginManager().getPlugin("Nexo") != null) {
@@ -610,13 +613,23 @@ public class CustomContentService implements Listener {
             ? definition.getType().toLowerCase(Locale.ROOT) : "";
     }
 
+    public void setTemporaryBlockCheck(Predicate<Location> check) {
+        vanillaProvider.setTemporaryBlockCheck(Objects.requireNonNull(check));
+    }
+
+    private Material blockMaterial(String id) {
+        CompiledContentDefinition compiled = resident(id);
+        return compiled == null ? null : compiled.blockMaterial;
+    }
+
     public String identifyBlock(Location location) {
+        if (location == null || !Bukkit.isPrimaryThread() || !location.isWorldLoaded()
+            || !location.getWorld().isChunkLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4)) return null;
         for (CustomContentProvider provider : providers.values()) {
             if (provider.isAvailable()) {
                 String id = provider.identifyBlock(location);
-                if (id != null && contentStorage.get(id) != null) {
-                    return id;
-                }
+                CompiledContentDefinition compiled = id != null ? resident(id) : null;
+                if (compiled != null && "block".equalsIgnoreCase(compiled.definition.getType())) return id;
             }
         }
         return null;
@@ -632,6 +645,10 @@ public class CustomContentService implements Listener {
                 provider.clearPlacedBlock(location);
             }
         }
+    }
+
+    public void clearPlacedBlocks(Collection<Block> blocks) {
+        vanillaProvider.clearPlacedBlocks(blocks);
     }
 
     public void tick() {
@@ -903,8 +920,10 @@ public class CustomContentService implements Listener {
                 needs.add("target");
             }
         });
+        Material blockMaterial = "block".equalsIgnoreCase(definition.getType()) && "vanilla".equalsIgnoreCase(definition.getProvider())
+            ? Material.matchMaterial(definition.getMaterial()) : null;
         return new CompiledContentDefinition(definition, stamp, projectionHash, flows, Map.copyOf(targets), Map.copyOf(bindingsByTrigger),
-            startNodeId, Set.copyOf(needs));
+            startNodeId, Set.copyOf(needs), blockMaterial);
     }
 
     private FlowGraph graphFor(CompiledContentDefinition compiled, String flowId) {
@@ -1143,7 +1162,8 @@ public class CustomContentService implements Listener {
         Map<String, FlowGraph> targets,
         Map<String, List<CustomAbilityBinding>> bindingsByTrigger,
         String startNodeId,
-        Set<String> consumedStartPins
+        Set<String> consumedStartPins,
+        Material blockMaterial
     ) {
     }
 }

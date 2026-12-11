@@ -1,9 +1,11 @@
 package restudio.resync.customcontent;
 
 import org.bukkit.Bukkit;
+import org.bukkit.ExplosionResult;
 import org.bukkit.Location;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
+import org.bukkit.block.Block;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.LivingEntity;
@@ -16,9 +18,11 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.block.BlockRedstoneEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.entity.EntityPickupItemEvent;
 import org.bukkit.event.entity.EntityRemoveEvent;
 import org.bukkit.event.entity.EntityShootBowEvent;
@@ -38,6 +42,7 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.metadata.FixedMetadataValue;
 import org.bukkit.metadata.MetadataValue;
+import org.bukkit.util.BoundingBox;
 import org.bukkit.util.Vector;
 import restudio.resync.ReSync;
 import restudio.flow.data.CustomContentDefinition;
@@ -58,6 +63,8 @@ public class CustomContentListener implements Listener {
     private static final ThreadLocal<Integer> SUPPRESSED_PROJECTILE_DEPTH = ThreadLocal.withInitial(() -> 0);
     private static final String PROJECTILE_SOURCE = "resync-projectile-source";
     private static final NamespacedKey PROJECTILE_CONTENT_KEY = new NamespacedKey("resync", "projectile_content_id");
+    private static final double CONTACT_EPSILON = 1.0E-6;
+    private static final int PLACEMENTS_PER_TICK = 64;
     private static final double NEARBY_RANGE_SQUARED = 9.0;
     private final CustomContentStorage storage;
     private final CustomContentService service;
@@ -65,6 +72,8 @@ public class CustomContentListener implements Listener {
     private final Map<UUID, String> fullSetSnapshots = new ConcurrentHashMap<>();
     private Map<String, String> placedSnapshot = Map.of();
     private List<PlacedAnchor> placedAnchors = List.of();
+    private int nextPlacement;
+    private int placementDelay;
 
     public CustomContentListener(CustomContentStorage storage, CustomContentService service) {
         this.storage = storage;
@@ -200,9 +209,26 @@ public class CustomContentListener implements Listener {
         }
         String contentId = service.identifyItem(event.getItemInHand());
         CustomContentDefinition definition = contentId != null ? storage.get(contentId) : null;
-        if (definition != null && "block".equalsIgnoreCase(definition.getType())) {
-            service.markPlacedBlock(event.getBlockPlaced().getLocation(), definition);
+        Block placed = event.getBlockPlaced();
+        if (definition != null && "block".equalsIgnoreCase(definition.getType()) && !placed.getType().isAir()) {
+            service.markPlacedBlock(placed.getLocation(), definition);
+        } else if (service.getVanillaProvider().hasPlacedBlock(placed)) {
+            service.getVanillaProvider().clearPlacedBlock(placed.getLocation());
         }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBlockExplode(BlockExplodeEvent event) {
+        clearExplodedBlocks(event.getExplosionResult(), event.blockList());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityExplode(EntityExplodeEvent event) {
+        clearExplodedBlocks(event.getExplosionResult(), event.blockList());
+    }
+
+    private void clearExplodedBlocks(ExplosionResult result, List<Block> blocks) {
+        if (result == ExplosionResult.DESTROY || result == ExplosionResult.DESTROY_WITH_DECAY) service.clearPlacedBlocks(blocks);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -216,16 +242,36 @@ public class CustomContentListener implements Listener {
         }
     }
 
-    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onMove(PlayerMoveEvent event) {
-        if (event.getTo() == null || event.getFrom().getBlockX() == event.getTo().getBlockX() && event.getFrom().getBlockY() == event.getTo().getBlockY() && event.getFrom().getBlockZ() == event.getTo().getBlockZ()) {
-            return;
+        Location from = event.getFrom();
+        Location to = event.getTo();
+        if (to == null || from.getWorld() == to.getWorld() && from.getBlockX() == to.getBlockX() && from.getBlockZ() == to.getBlockZ()
+            && Math.abs(from.getY() - to.getY()) < CONTACT_EPSILON) return;
+        Location below = to.clone();
+        int y = Location.locToBlock(to.getY() - CONTACT_EPSILON);
+        below.setY(y);
+        if (!stepOn(event, below) && to.getY() - y <= 0.5 + CONTACT_EPSILON) {
+            below.setY(y - 1);
+            stepOn(event, below);
         }
-        Location below = event.getTo().clone().subtract(0, 1, 0);
-        String blockId = service.identifyBlock(below);
-        if (blockId != null) {
-            service.dispatch(blockId, "block.step_on", event.getPlayer(), event, baseVars(event.getPlayer(), event.getPlayer().getInventory().getItemInMainHand(), below, null, EquipmentSlot.HAND));
+    }
+
+    private boolean stepOn(PlayerMoveEvent event, Location below) {
+        String id = service.identifyBlock(below);
+        if (id == null) return false;
+        Player player = event.getPlayer();
+        double halfWidth = player.getWidth() * 0.5;
+        double x = below.getX() - below.getBlockX();
+        double z = below.getZ() - below.getBlockZ();
+        double y = event.getTo().getY() - below.getY();
+        for (BoundingBox box : below.getBlock().getCollisionShape().getBoundingBoxes()) {
+            if (Math.abs(box.getMaxY() - y) > CONTACT_EPSILON || box.getMaxX() <= x - halfWidth || box.getMinX() >= x + halfWidth
+                || box.getMaxZ() <= z - halfWidth || box.getMinZ() >= z + halfWidth) continue;
+            service.dispatch(id, "block.step_on", player, event, baseVars(player, player.getInventory().getItemInMainHand(), below, null, EquipmentSlot.HAND));
+            return true;
         }
+        return false;
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
@@ -456,10 +502,31 @@ public class CustomContentListener implements Listener {
         if (placedAnchors.isEmpty()) {
             return;
         }
+        reconcilePlacements();
         Map<String, Boolean> nearbyTriggers = new HashMap<>();
         Map<String, Boolean> tickTriggers = new HashMap<>();
         tickNearbyPlayers(nearbyTriggers);
         tickBoundBlocks(tickTriggers);
+    }
+
+    private void reconcilePlacements() {
+        if (placementDelay > 0) {
+            placementDelay--;
+            return;
+        }
+        List<Location> loaded = new ArrayList<>();
+        if (nextPlacement >= placedAnchors.size()) nextPlacement = 0;
+        int end = Math.min(nextPlacement + PLACEMENTS_PER_TICK, placedAnchors.size());
+        while (nextPlacement < end) {
+            PlacedAnchor anchor = placedAnchors.get(nextPlacement++);
+            World world = Bukkit.getWorld(anchor.worldName);
+            if (world != null) loaded.add(new Location(world, anchor.x, anchor.y, anchor.z));
+        }
+        if (nextPlacement >= placedAnchors.size()) {
+            nextPlacement = 0;
+            placementDelay = 20;
+        }
+        service.getVanillaProvider().reconcilePlacedBlocks(loaded);
     }
 
     private void tickNearbyPlayers(Map<String, Boolean> nearbyTriggers) {
@@ -488,18 +555,14 @@ public class CustomContentListener implements Listener {
                 if (dx * dx + dy * dy + dz * dz > NEARBY_RANGE_SQUARED) {
                     continue;
                 }
-                if (!world.isChunkLoaded(anchor.x >> 4, anchor.z >> 4)) {
-                    continue;
-                }
-                if (!cachedTrigger(nearbyTriggers, anchor.contentId, "block.nearby_player")) {
-                    continue;
-                }
+                if (!cachedTrigger(nearbyTriggers, anchor.contentId, "block.nearby_player")) continue;
+                Location location = new Location(world, anchor.x, anchor.y, anchor.z);
+                if (!service.getVanillaProvider().matchesPlacement(location, anchor.contentId)) continue;
                 CustomContentService.ActivationNeeds needs = service.activationNeeds(anchor.contentId);
                 if ((needs.item() || needs.instanceId()) && !resolvedHand) {
                     hand = player.getInventory().getItemInMainHand();
                     resolvedHand = true;
                 }
-                Location location = needs.location() || needs.block() ? new Location(world, anchor.x, anchor.y, anchor.z) : null;
                 service.dispatch(anchor.contentId, "block.nearby_player", player, null,
                     baseVars(player, needs.item() || needs.instanceId() ? hand : null, location, needs.target() ? player : null, null, needs));
             }
@@ -512,11 +575,10 @@ public class CustomContentListener implements Listener {
                 continue;
             }
             World world = Bukkit.getWorld(anchor.worldName);
-            if (world == null || !world.isChunkLoaded(anchor.x >> 4, anchor.z >> 4)) {
-                continue;
-            }
+            if (world == null) continue;
+            Location location = new Location(world, anchor.x, anchor.y, anchor.z);
+            if (!service.getVanillaProvider().matchesPlacement(location, anchor.contentId)) continue;
             CustomContentService.ActivationNeeds needs = service.activationNeeds(anchor.contentId);
-            Location location = needs.location() || needs.block() ? new Location(world, anchor.x, anchor.y, anchor.z) : null;
             Player nearest = null;
             double nearestDistance = Double.MAX_VALUE;
             for (Player player : world.getPlayers()) {

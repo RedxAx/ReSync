@@ -42,19 +42,27 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 
 public class BlockActionHandler implements NodeHandler {
     private static final long MAX_BLOCKS_PER_ACTION = 1_000_000L;
     private final Map<String, BiConsumer<FlowContext, FlowNode>> operations = new ConcurrentHashMap<>();
 
+    private final Function<Block, Runnable> detachTemporary;
+
     public BlockActionHandler() {
+        this(block -> null);
+    }
+
+    public BlockActionHandler(Function<Block, Runnable> detachTemporary) {
+        this.detachTemporary = detachTemporary;
         operations.put("block_set", (ctx, node) -> {
             Location location = ctx.getInputValue(node, "location", Location.class, null);
             if (location == null) throw new IllegalArgumentException("Block location is required");
             String materialName = ctx.getInputValue(node, "material", String.class, "STONE");
             Material material = Material.matchMaterial(materialName.toUpperCase());
             if (material == null) throw new IllegalArgumentException("Block material is invalid");
-            location.getBlock().setType(material);
+            setType(location.getBlock(), material);
         });
 
         operations.put("block_get", (ctx, node) -> {
@@ -78,7 +86,7 @@ public class BlockActionHandler implements NodeHandler {
             }
             Material newMaterial = Material.matchMaterial(newMaterialName.toUpperCase());
             if (newMaterial == null) throw new IllegalArgumentException("Replacement block material is invalid");
-            block.setType(newMaterial);
+            setType(block, newMaterial);
         });
 
         operations.put("block_fill", (ctx, node) -> {
@@ -88,21 +96,7 @@ public class BlockActionHandler implements NodeHandler {
             String materialName = ctx.getInputValue(node, "material", String.class, "STONE");
             Material material = Material.matchMaterial(materialName.toUpperCase());
             if (material == null) throw new IllegalArgumentException("Block material is invalid");
-            int minX = Math.min(minLoc.getBlockX(), maxLoc.getBlockX());
-            int minY = Math.min(minLoc.getBlockY(), maxLoc.getBlockY());
-            int minZ = Math.min(minLoc.getBlockZ(), maxLoc.getBlockZ());
-            int maxX = Math.max(minLoc.getBlockX(), maxLoc.getBlockX());
-            int maxY = Math.max(minLoc.getBlockY(), maxLoc.getBlockY());
-            int maxZ = Math.max(minLoc.getBlockZ(), maxLoc.getBlockZ());
-            World world = minLoc.getWorld();
-            if (world == null) throw new IllegalArgumentException("Block world is required");
-            for (int x = minX; x <= maxX; x++) {
-                for (int y = minY; y <= maxY; y++) {
-                    for (int z = minZ; z <= maxZ; z++) {
-                        world.getBlockAt(x, y, z).setType(material);
-                    }
-                }
-            }
+            fill(minLoc, maxLoc, null, material);
         });
 
         operations.put("block_replace_area", (ctx, node) -> {
@@ -115,30 +109,15 @@ public class BlockActionHandler implements NodeHandler {
             if (!oldMaterialName.isBlank() && oldMaterial == null) throw new IllegalArgumentException("Expected block material is invalid");
             Material newMaterial = Material.matchMaterial(newMaterialName.toUpperCase());
             if (newMaterial == null) throw new IllegalArgumentException("Replacement block material is invalid");
-            int minX = Math.min(minLoc.getBlockX(), maxLoc.getBlockX());
-            int minY = Math.min(minLoc.getBlockY(), maxLoc.getBlockY());
-            int minZ = Math.min(minLoc.getBlockZ(), maxLoc.getBlockZ());
-            int maxX = Math.max(minLoc.getBlockX(), maxLoc.getBlockX());
-            int maxY = Math.max(minLoc.getBlockY(), maxLoc.getBlockY());
-            int maxZ = Math.max(minLoc.getBlockZ(), maxLoc.getBlockZ());
-            World world = minLoc.getWorld();
-            if (world == null) throw new IllegalArgumentException("Block world is required");
-            for (int x = minX; x <= maxX; x++) {
-                for (int y = minY; y <= maxY; y++) {
-                    for (int z = minZ; z <= maxZ; z++) {
-                        Block block = world.getBlockAt(x, y, z);
-                        if (oldMaterial == null || block.getType() == oldMaterial) {
-                            block.setType(newMaterial);
-                        }
-                    }
-                }
-            }
+            fill(minLoc, maxLoc, oldMaterial, newMaterial);
         });
 
         operations.put("block_break_naturally", (ctx, node) -> {
             Location location = ctx.getInputValue(node, "location", Location.class, null);
             if (location == null) throw new IllegalArgumentException("Block location is required");
-            location.getBlock().breakNaturally();
+            try (BlockEdits edits = new BlockEdits(detachTemporary)) {
+                edits.breakNaturally(location.getBlock());
+            }
         });
 
         operations.put("block_drop_item", (ctx, node) -> {
@@ -180,7 +159,7 @@ public class BlockActionHandler implements NodeHandler {
             if (location == null) throw new IllegalArgumentException("Block location is required");
             Material material = Material.matchMaterial(materialName.toUpperCase());
             if (material == null) throw new IllegalArgumentException("Block material is invalid");
-            location.getBlock().setType(material);
+            setType(location.getBlock(), material);
         });
 
         operations.put("block_get_type", (ctx, node) -> {
@@ -515,14 +494,14 @@ public class BlockActionHandler implements NodeHandler {
             Block block = location.getBlock();
             ItemStack tool = ctx.getInputValue(node, "tool_item", ItemStack.class, null);
             Collection<ItemStack> drops = block.getDrops(tool);
-            block.setType(Material.AIR);
+            setType(block, Material.AIR);
             ctx.setOutput(node, "dropped_items_list", drops.toArray(new ItemStack[0]));
         });
 
         operations.put("block_break_instantly", (ctx, node) -> {
             Location location = ctx.getInputValue(node, "block_location", Location.class, null);
             if (location == null) throw new IllegalArgumentException("Block location is required");
-            location.getBlock().setType(Material.AIR);
+            setType(location.getBlock(), Material.AIR);
         });
 
         operations.put("block_get_drops", (ctx, node) -> {
@@ -549,7 +528,13 @@ public class BlockActionHandler implements NodeHandler {
             if (stateData.isEmpty()) throw new IllegalArgumentException("Block state data is required");
             Block block = location.getBlock();
             BlockData blockData = Bukkit.createBlockData(stateData);
+            boolean replacing = block.getType() != blockData.getMaterial();
             block.setBlockData(blockData);
+            if (replacing) {
+                try (BlockEdits edits = new BlockEdits(detachTemporary)) {
+                    edits.changed(block);
+                }
+            }
         });
 
         operations.put("block_is_solid", (ctx, node) -> {
@@ -575,6 +560,32 @@ public class BlockActionHandler implements NodeHandler {
         validateActionBudget(ctx, node, operation);
         op.accept(ctx, node);
         ctx.triggerOutput("flow");
+    }
+
+    private void setType(Block block, Material material) {
+        try (BlockEdits edits = new BlockEdits(detachTemporary)) {
+            edits.setType(block, material);
+        }
+    }
+
+    private void fill(Location first, Location second, Material from, Material to) {
+        World world = first.getWorld();
+        int minX = Math.min(first.getBlockX(), second.getBlockX());
+        int minY = Math.min(first.getBlockY(), second.getBlockY());
+        int minZ = Math.min(first.getBlockZ(), second.getBlockZ());
+        int maxX = Math.max(first.getBlockX(), second.getBlockX());
+        int maxY = Math.max(first.getBlockY(), second.getBlockY());
+        int maxZ = Math.max(first.getBlockZ(), second.getBlockZ());
+        try (BlockEdits edits = new BlockEdits(detachTemporary)) {
+            for (long x = minX; x <= maxX; x++) {
+                for (long y = minY; y <= maxY; y++) {
+                    for (long z = minZ; z <= maxZ; z++) {
+                        Block block = world.getBlockAt((int) x, (int) y, (int) z);
+                        if (from == null || block.getType() == from) edits.setType(block, to);
+                    }
+                }
+            }
+        }
     }
 
     private void requireRange(int value, int minimum, int maximum, String label) {

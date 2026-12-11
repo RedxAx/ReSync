@@ -2,6 +2,7 @@ package restudio.resync.customcontent;
 
 import com.google.gson.Gson;
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Arrow;
@@ -93,8 +94,7 @@ class CustomContentListenerTickTest {
         List<Location> placed = new ArrayList<>();
         for (int x = 0; x < 12; x++) {
             Location location = location(x, 64, 0);
-            load(location);
-            service.markPlacedBlock(location, nearby);
+            place(location, nearby);
             placed.add(location);
         }
         player.teleport(location(1.5, 64.0, 0.5));
@@ -119,8 +119,7 @@ class CustomContentListenerTickTest {
             new CustomAbilityBinding("pulse_nearby", "block.nearby_player", "pulse_flow"));
         storage.save(ticking);
         Location origin = location(0, 64, 0);
-        load(origin);
-        service.markPlacedBlock(origin, ticking);
+        place(origin, ticking);
         player.teleport(location(20.5, 64.0, 20.5));
         load(player.getLocation());
 
@@ -146,8 +145,7 @@ class CustomContentListenerTickTest {
         nearby.setFlowId(graph.getId());
         storage.save(nearby);
         Location origin = location(0, 64, 0);
-        load(origin);
-        service.markPlacedBlock(origin, nearby);
+        place(origin, nearby);
         player.teleport(location(0.5, 64.0, 0.5));
         load(player.getLocation());
 
@@ -176,8 +174,7 @@ class CustomContentListenerTickTest {
         nearby.setFlowId(graph.getId());
         storage.save(nearby);
         Location origin = location(0, 64, 0);
-        load(origin);
-        service.markPlacedBlock(origin, nearby);
+        place(origin, nearby);
         player.teleport(location(0.5, 64.0, 0.5));
         load(player.getLocation());
 
@@ -197,8 +194,7 @@ class CustomContentListenerTickTest {
         CustomContentDefinition definition = block("beacon");
         storage.save(definition);
         Location origin = location(0, 64, 0);
-        load(origin);
-        service.markPlacedBlock(origin, definition);
+        place(origin, definition);
         BlockBreakEvent broken = new BlockBreakEvent(origin.getBlock(), player);
         broken.setCancelled(true);
 
@@ -219,6 +215,33 @@ class CustomContentListenerTickTest {
         placed.setCancelled(false);
         listener.onBlockPlaced(placed);
         assertEquals("beacon", service.identifyBlock(origin));
+    }
+
+    @Test
+    void removedAndReplacedBlocksCannotFireOrRegainTheirPlacementIdentity() throws Exception {
+        CustomContentDefinition definition = block("beacon", new CustomAbilityBinding("tick", "block.tick", "beacon_flow"));
+        storage.save(definition);
+        Location broken = location(1, 64, 1);
+        Location replaced = location(2, 64, 1);
+        Location covered = location(3, 64, 1);
+        for (Location location : List.of(broken, replaced, covered)) place(location, definition);
+        broken.getBlock().setType(Material.AIR);
+        replaced.getBlock().setType(Material.DIRT);
+        covered.getBlock().setType(Material.ICE);
+        service.setTemporaryBlockCheck(covered::equals);
+
+        listener.tick();
+
+        assertEquals(0, count("beacon:block.tick"));
+        assertEquals(1, service.getVanillaProvider().getPlacedBlocks().size());
+        service.getVanillaProvider().healthCheckPersistence();
+        service.setTemporaryBlockCheck(location -> false);
+        for (Location location : List.of(broken, replaced, covered)) location.getBlock().setType(Material.STONE);
+        assertNull(service.identifyBlock(broken));
+        assertNull(service.identifyBlock(replaced));
+        assertEquals("beacon", service.identifyBlock(covered));
+        listener.tick();
+        assertEquals(1, count("beacon:block.tick"));
     }
 
     @Test
@@ -271,6 +294,12 @@ class CustomContentListenerTickTest {
             }
         }
         return count;
+    }
+
+    private void place(Location location, CustomContentDefinition definition) {
+        load(location);
+        location.getBlock().setType(Material.STONE);
+        service.markPlacedBlock(location, definition);
     }
 
     private void load(Location location) {

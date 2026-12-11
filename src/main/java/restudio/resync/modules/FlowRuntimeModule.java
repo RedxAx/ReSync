@@ -496,7 +496,9 @@ public class FlowRuntimeModule implements Module {
         FlowRegistry flowRegistry = new FlowRegistry();
         flowRegistry.setHandlerRegistry(handlerRegistry);
         propertyRegistry = new PropertyRegistry();
-        registerNodeHandlers(handlerRegistry);
+        AbilityEffectHandler abilityEffects = new AbilityEffectHandler(automationTasks, () -> moduleContext.getRequiredService(WorldExternalPersistenceCapability.class));
+        abilityEffects.registerTo(handlerRegistry);
+        registerNodeHandlers(handlerRegistry, abilityEffects);
         context.getRequiredService(ReSyncPersistenceCoordinator.class).register(regionPersistenceParticipant);
         context.registerService(RegionPersistenceParticipant.class, regionPersistenceParticipant);
         TypeRegistry typeRegistry = new TypeRegistry();
@@ -579,6 +581,7 @@ public class FlowRuntimeModule implements Module {
         executor.setExecutionAuthority(storage::isExecutionAuthorized);
         storage.setGraphChangeListener(this::handleCoreGraphChange);
         customContentService = new CustomContentService(customContentStorage, storage, executor, itemAttributeSchemaService, serverId);
+        customContentService.setTemporaryBlockCheck(abilityEffects::hasTemporaryBlock);
         customBlocksPersistenceParticipant = new CustomBlocksPersistenceParticipant(dataRoot, customContentService.getVanillaProvider());
         context.getRequiredService(ReSyncPersistenceCoordinator.class).register(customBlocksPersistenceParticipant);
         context.registerService(CustomBlocksPersistenceParticipant.class, customBlocksPersistenceParticipant);
@@ -2532,8 +2535,7 @@ public class FlowRuntimeModule implements Module {
         return availability != null && availability.getPlugin() != null && Bukkit.getPluginManager().getPlugin(availability.getPlugin()) == null;
     }
 
-    private void registerNodeHandlers(HandlerRegistry handlerRegistry) {
-        new AbilityEffectHandler(automationTasks, () -> moduleContext.getRequiredService(WorldExternalPersistenceCapability.class)).registerTo(handlerRegistry);
+    private void registerNodeHandlers(HandlerRegistry handlerRegistry, AbilityEffectHandler abilityEffects) {
         new GenericMathHandler().registerTo(handlerRegistry);
         new GenericStringHandler().registerTo(handlerRegistry);
         new GenericListHandler().registerTo(handlerRegistry);
@@ -2599,7 +2601,7 @@ public class FlowRuntimeModule implements Module {
         new EntityActionHandler().registerTo(handlerRegistry);
         new WorldActionHandler().registerTo(handlerRegistry);
         new WorldGenFlowHandler(worldGenOperations).registerTo(handlerRegistry);
-        new BlockActionHandler().registerTo(handlerRegistry);
+        new BlockActionHandler(abilityEffects::detachTemporaryBlock).registerTo(handlerRegistry);
         new InventoryActionHandler(customContentService, jsonResourceStorage, serverId).registerTo(handlerRegistry);
         new ReSyncRuntimeResourceHandler(resourceRegistry, serverId).registerTo(handlerRegistry);
         new HologramHandler(() -> moduleContext.getService(Hologram.class), () -> npcService, serverId).registerTo(handlerRegistry, propertyRegistry);

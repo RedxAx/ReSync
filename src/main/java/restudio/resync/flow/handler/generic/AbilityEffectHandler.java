@@ -78,6 +78,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 public class AbilityEffectHandler implements NodeHandler, Listener {
@@ -538,8 +539,9 @@ public class AbilityEffectHandler implements NodeHandler, Listener {
             String materialName = string(ctx, node, "material", "any");
             List<Block> blocks = new ArrayList<>();
             Material material = parseMaterial(materialName, null);
-            forEachBlock(center, radius, "cube", block -> {
+            visitBlocks(center, radius, "cube", block -> {
                 if (material == null || block.getType() == material) blocks.add(block);
+                return true;
             });
             ctx.setOutput(node, "blocks", blocks);
             ctx.setOutput(node, "count", blocks.size());
@@ -551,15 +553,14 @@ public class AbilityEffectHandler implements NodeHandler, Listener {
             String materialName = string(ctx, node, "material", "any");
             boolean drops = bool(ctx, node, "drops", true);
             int maxBlocks = requireMaxBlocks(integer(ctx, node, "max_blocks", 128));
-            int[] count = {0};
             Material material = parseMaterial(materialName, null);
-            forEachBlock(center, radius, "sphere", block -> {
-                if (count[0] >= maxBlocks || material != null && block.getType() != material || block.getType().isAir()) return;
-                if (drops) block.breakNaturally();
-                else block.setType(Material.AIR, false);
-                count[0]++;
+            int count = editBlocks(center, radius, "sphere", maxBlocks, (edits, block) -> {
+                Material type = block.getType();
+                if (type.isAir() || material != null && type != material) return;
+                if (drops) edits.breakNaturally(block);
+                else edits.setType(block, Material.AIR);
             });
-            ctx.setOutput(node, "count", count[0]);
+            ctx.setOutput(node, "count", count);
             ctx.triggerOutput("flow");
         });
         operations.put("replace_blocks", (ctx, node) -> {
@@ -568,14 +569,11 @@ public class AbilityEffectHandler implements NodeHandler, Listener {
             Material from = parseMaterial(string(ctx, node, "from", "any"), null);
             Material to = parseMaterial(string(ctx, node, "to", "STONE"), Material.STONE);
             int maxBlocks = requireMaxBlocks(integer(ctx, node, "max_blocks", 128));
-            int[] count = {0};
             if (to == null) throw new IllegalArgumentException("Replacement material cannot be a wildcard");
-            forEachBlock(center, radius, "sphere", block -> {
-                if (count[0] >= maxBlocks || from != null && block.getType() != from) return;
-                block.setType(to, false);
-                count[0]++;
+            int count = editBlocks(center, radius, "sphere", maxBlocks, (edits, block) -> {
+                if (from == null || block.getType() == from) edits.setType(block, to);
             });
-            ctx.setOutput(node, "count", count[0]);
+            ctx.setOutput(node, "count", count);
             ctx.triggerOutput("flow");
         });
         operations.put("place_shape", (ctx, node) -> {
@@ -585,28 +583,17 @@ public class AbilityEffectHandler implements NodeHandler, Listener {
             Material material = parseMaterial(string(ctx, node, "material", "STONE"), Material.STONE);
             int maxBlocks = requireMaxBlocks(integer(ctx, node, "max_blocks", 128));
             boolean replaceAirOnly = bool(ctx, node, "air_only", true);
-            int[] count = {0};
             if (material == null) throw new IllegalArgumentException("Shape material cannot be a wildcard");
-            validateBlockShape(shape);
-            forEachBlock(center, radius, shape, block -> {
-                if (count[0] >= maxBlocks || replaceAirOnly && !block.getType().isAir()) return;
-                block.setType(material, false);
-                count[0]++;
+            int count = editBlocks(center, radius, shape, maxBlocks, (edits, block) -> {
+                if (!replaceAirOnly || block.getType().isAir()) edits.setType(block, material);
             });
-            ctx.setOutput(node, "count", count[0]);
+            ctx.setOutput(node, "count", count);
             ctx.triggerOutput("flow");
         });
         operations.put("extinguish_area", (ctx, node) -> {
             Location center = requireLocation(ctx, node);
             int radius = requireBlockRadius(integer(ctx, node, "radius", 5));
-            int[] count = {0};
-            forEachBlock(center, radius, "sphere", block -> {
-                if (block.getType() == Material.FIRE || block.getType() == Material.SOUL_FIRE) {
-                    block.setType(Material.AIR, false);
-                    count[0]++;
-                }
-            });
-            ctx.setOutput(node, "count", count[0]);
+            ctx.setOutput(node, "count", extinguishArea(center, radius));
             ctx.triggerOutput("flow");
         });
         operations.put("grow_block", (ctx, node) -> {
@@ -951,6 +938,20 @@ public class AbilityEffectHandler implements NodeHandler, Listener {
         ReSync plugin = ReSync.getInstance();
         if (plugin == null || plugin.getReSyncServer() == null) throw new IllegalStateException("World persistence ownership is unavailable");
         return plugin.getReSyncServer().getModuleContext().getRequiredService(WorldExternalPersistenceCapability.class);
+    }
+
+    public boolean hasTemporaryBlock(Location location) {
+        if (temporaryBlocks.isEmpty()) return false;
+        BlockPosition position = new BlockPosition(location.getWorld().getUID(), location.getBlockX(), location.getBlockY(), location.getBlockZ());
+        TemporaryBlock placement = temporaryBlocks.get(position);
+        return placement != null && placement.matches(location.getBlock());
+    }
+
+    public Runnable detachTemporaryBlock(Block block) {
+        if (temporaryBlocks.isEmpty()) return null;
+        BlockPosition position = new BlockPosition(block.getWorld().getUID(), block.getX(), block.getY(), block.getZ());
+        TemporaryBlock placement = temporaryBlocks.remove(position);
+        return placement == null ? null : () -> finishTemporaryBlock(placement, false);
     }
 
     private void temporaryBlock(FlowContext context, FlowNode node) {
@@ -1531,11 +1532,7 @@ public class AbilityEffectHandler implements NodeHandler, Listener {
         }
         if ("extinguish".equals(normalized)) {
             int radius = requireBlockRadius(integer(ctx, node, "radius", 5));
-            forEachBlock(center, radius, "sphere", block -> {
-                if (block.getType() == Material.FIRE || block.getType() == Material.SOUL_FIRE) {
-                    block.setType(Material.AIR, false);
-                }
-            });
+            extinguishArea(center, radius);
             return;
         }
         throw new IllegalArgumentException("Unknown area world effect mode: " + mode);
@@ -2133,7 +2130,24 @@ public class AbilityEffectHandler implements NodeHandler, Listener {
         return material == null || block.getType() == material;
     }
 
-    private void forEachBlock(Location center, int radius, String shape, Consumer<Block> consumer) {
+    private int extinguishArea(Location center, int radius) {
+        return editBlocks(center, radius, "sphere", Integer.MAX_VALUE, (edits, block) -> {
+            Material type = block.getType();
+            if (type == Material.FIRE || type == Material.SOUL_FIRE) edits.setType(block, Material.AIR);
+        });
+    }
+
+    private int editBlocks(Location center, int radius, String shape, int limit, BiConsumer<BlockEdits, Block> edit) {
+        try (BlockEdits edits = new BlockEdits(this::detachTemporaryBlock)) {
+            visitBlocks(center, radius, shape, block -> {
+                edit.accept(edits, block);
+                return edits.count() < limit;
+            });
+            return edits.count();
+        }
+    }
+
+    private void visitBlocks(Location center, int radius, String shape, Predicate<Block> visitor) {
         World world = center.getWorld();
         if (world == null) throw new IllegalArgumentException("Block operation center must have a world");
         validateBlockShape(shape);
@@ -2145,7 +2159,7 @@ public class AbilityEffectHandler implements NodeHandler, Listener {
                     if (("sphere".equals(normalized) || "cylinder".equals(normalized)) && x * x + z * z + ("sphere".equals(normalized) ? y * y : 0) > safeRadius * safeRadius) {
                         continue;
                     }
-                    consumer.accept(world.getBlockAt(center.getBlockX() + x, center.getBlockY() + y, center.getBlockZ() + z));
+                    if (!visitor.test(world.getBlockAt(center.getBlockX() + x, center.getBlockY() + y, center.getBlockZ() + z))) return;
                 }
             }
         }

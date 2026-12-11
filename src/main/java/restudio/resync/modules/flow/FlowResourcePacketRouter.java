@@ -24,6 +24,7 @@ import restudio.resync.customcontent.CustomContentValidator;
 import restudio.resync.customcontent.ItemAttributeSchemaService;
 import restudio.resync.customcontent.ItemAttributeValidationException;
 import restudio.resync.flow.FlowStorage;
+import restudio.resync.flow.CompiledGraphMetadataProvider;
 import restudio.resync.flow.CoreGraphStorageBoundary;
 import restudio.resync.flow.CoreGraphTransfer;
 import restudio.resync.flow.FlowContext;
@@ -48,6 +49,7 @@ import restudio.resync.resources.ReSyncResourceCatalog;
 import restudio.resync.runtime.JsonRuntimeResourceValidator;
 import restudio.resync.server.AggregateResourceCreateStorage;
 import restudio.resync.server.AuthorityEpoch;
+import restudio.resync.server.GraphAuthoringDiagnostics;
 import restudio.resync.server.TemporaryLifecycleDiagnostics;
 import restudio.resync.storage.ProjectMetadataLineage;
 import restudio.resync.structure.StructureLibrary;
@@ -1380,9 +1382,16 @@ public class FlowResourcePacketRouter {
             }
 
             @Override
-            public void validateAuthoring(CustomContentDefinition value) {
+            public AuthoringValidation inspectAuthoring(CustomContentDefinition value) {
                 validate(value);
-                storage.validateGraph(value);
+                try {
+                    var warnings = GraphAuthoringDiagnostics.warnings(storage.validateGraph(value));
+                    return new AuthoringValidation(true, "", warnings.isEmpty() ? Map.of() : Map.of("diagnostics", warnings));
+                } catch (IllegalArgumentException failure) {
+                    if (!(failure.getCause() instanceof CompiledGraphMetadataProvider.UnsupportedGraphException rejected)) throw failure;
+                    return new AuthoringValidation(false, failure.getMessage(),
+                        Map.of("diagnostics", GraphAuthoringDiagnostics.project(rejected.diagnostics())));
+                }
             }
 
             @Override

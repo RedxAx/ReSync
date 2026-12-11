@@ -869,6 +869,8 @@ public final class CompiledGraphMetadataProvider {
             + "\u0000" + reason;
         Map<String, Object> details = new LinkedHashMap<>(evidence);
         details.put("reason", reason);
+        if (nodeId != null) details.put("nodeInstanceId", nodeId.canonicalText());
+        if (pinId != null) details.put("pinId", pinId.canonicalText());
         var builder = Diagnostic.builder(code, DiagnosticSeverity.ERROR, phase(code), stage(code))
             .messageKey(ContractRef.of(OwnerId.of("resync"), CapabilityId.of(messageKey(code))))
             .evidence(details)

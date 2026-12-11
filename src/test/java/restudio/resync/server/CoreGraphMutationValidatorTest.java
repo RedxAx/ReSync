@@ -18,6 +18,7 @@ import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.graph.GraphEndpoint;
 import restudio.resync.flow.graph.GraphNode;
 import restudio.resync.flow.graph.OpaqueData;
+import restudio.resync.flow.graph.PinValue;
 import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.ConnectionId;
 import restudio.resync.flow.identity.ContentHash;
@@ -34,7 +35,9 @@ import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.runtime.RuntimeRegistrySnapshot;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
+import restudio.resync.flow.type.TypedValue;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -65,6 +68,32 @@ class CoreGraphMutationValidatorTest {
 
         assertTrue(result.valid(), result.diagnostics().toString());
         assertEquals(fixture.binding(), fixture.validator().activeBinding());
+    }
+
+    @Test
+    void warnsOnlyForUnwiredBlankMessageTextWhenLaunchUsesItsDefaultDirection() {
+        OwnerId owner = OwnerId.of("restudio.resync");
+        GraphNode block = node("block", ContractRef.of(owner, NodeId.of("custom_content.block")));
+        GraphNode launch = node("launch", ContractRef.of(owner, NodeId.of("ability_launch_target")));
+        PinId text = PinId.of("text");
+        PinValue blank = new PinValue(text, TypedValue.value(TypeExpr.named(TypeReference.of("builtin", "string")), "  "));
+        GraphNode message = new GraphNode(NodeInstanceId.deterministic("message"),
+            ContractRef.of(owner, NodeId.of("player.player_send_message")), 2, Map.of(text, blank));
+        List<GraphConnection> wires = new ArrayList<>();
+        wires.add(new GraphConnection(ConnectionId.deterministic("step"), new GraphEndpoint(block.instanceId(), PinId.of("step_on")),
+            new GraphEndpoint(launch.instanceId(), PinId.of("flow"))));
+        wires.add(new GraphConnection(ConnectionId.deterministic("target"), new GraphEndpoint(block.instanceId(), PinId.of("player")),
+            new GraphEndpoint(launch.instanceId(), PinId.of("target"))));
+        GraphDocument graph = new GraphDocument(resource("custom_content", "pad"), 1L, fixture().binding(), List.of(block, launch, message), wires);
+        var warnings = GraphAuthoringDiagnostics.warnings(graph);
+        assertEquals(1, warnings.size());
+        assertEquals("WARNING", warnings.getFirst().get("severity"));
+        assertEquals(message.instanceId().canonicalText(), warnings.getFirst().get("nodeId"));
+        assertEquals("text", warnings.getFirst().get("pinId"));
+
+        wires.add(new GraphConnection(ConnectionId.deterministic("text"), new GraphEndpoint(block.instanceId(), PinId.of("trigger")),
+            new GraphEndpoint(message.instanceId(), text)));
+        assertTrue(GraphAuthoringDiagnostics.warnings(new GraphDocument(graph.resource(), 1L, graph.catalogBinding(), graph.nodes(), wires)).isEmpty());
     }
 
     @Test

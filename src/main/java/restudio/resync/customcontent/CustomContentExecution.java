@@ -189,10 +189,10 @@ public final class CustomContentExecution implements CoreGraphResourceAuthority,
         }
     }
 
-    public void admit(CustomContentDefinition content, FlowResourceMutationStamp intended) {
+    public GraphDocument admit(CustomContentDefinition content, FlowResourceMutationStamp intended) {
         requireOpen();
         if (content == null || content.getGraph() == null) {
-            return;
+            return null;
         }
         String id = content.getId();
         FlowResourceMutationStamp before = storage.readMutationStamp(id);
@@ -210,7 +210,7 @@ public final class CustomContentExecution implements CoreGraphResourceAuthority,
             graph.setResourceRevision(1L);
         }
         try {
-            metadata.projectCustomContent(graph);
+            return metadata.projectCustomContent(graph);
         } catch (CompiledGraphMetadataProvider.UnsupportedGraphException failure) {
             throw new IllegalArgumentException(admissionMessage(failure), failure);
         } catch (RuntimeException failure) {

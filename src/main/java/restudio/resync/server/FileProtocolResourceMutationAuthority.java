@@ -20,7 +20,6 @@ import restudio.resync.core.Session;
 import restudio.resync.flow.CoreGraphStorageBoundary;
 import restudio.resync.flow.CoreGraphTransfer;
 import restudio.resync.flow.canonical.CanonicalJson;
-import restudio.resync.flow.diagnostic.Diagnostic;
 import restudio.resync.flow.function.FunctionLocator;
 import restudio.resync.flow.function.FunctionParameterContract;
 import restudio.resync.flow.function.FunctionRevision;
@@ -131,6 +130,8 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+
+import static restudio.resync.server.GraphAuthoringDiagnostics.boundedAuthoringText;
 
 public final class FileProtocolResourceMutationAuthority implements ProtocolResourceMutationAuthority, AutoCloseable {
     static final String SCHEMA = "resource-mutation-authority-v2";
@@ -865,7 +866,9 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     throw new IllegalArgumentException("Resource adapter does not expose an authoritative durable " + proposed.operationName() + " boundary");
                 }
                 if (isCoreResource(query.resource())) {
-                    decodeCorePayload(proposed, revision);
+                    CoreGraphStorageBoundary.Decoded decoded = decodeCorePayload(proposed, revision);
+                    GraphDocument graph = decoded.graphDocument() != null ? decoded.graphDocument() : decoded.functionSourceDocument().graph();
+                    diagnostics.addAll(GraphAuthoringDiagnostics.warnings(graph));
                 } else {
                     FlowResourceAdapter<Object> adapter = adapter(query.resource());
                     if (adapter == null) throw new IllegalArgumentException("The resource type has no registered adapter");
@@ -894,7 +897,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                             for (Object entry : entries.stream().limit(50).toList()) {
                                 if (entry instanceof Map<?, ?> diagnostic) {
                                     Map<String, Object> item = new LinkedHashMap<>();
-                                    for (String field : List.of("stage", "severity", "code", "message", "nodeId", "pinId")) {
+                                    for (String field : List.of("stage", "severity", "code", "message", "remediation", "nodeId", "pinId", "elementId")) {
                                         if (diagnostic.get(field) instanceof String text) item.put(field, boundedAuthoringText(text));
                                     }
                                     if (!item.isEmpty()) diagnostics.add(Map.copyOf(item));
@@ -908,7 +911,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 }
             } catch (CoreGraphMutationValidationException failure) {
                 invalid = true;
-                failure.diagnostics().stream().limit(50).map(this::authoringDiagnostic).forEach(diagnostics::add);
+                diagnostics.addAll(GraphAuthoringDiagnostics.project(failure.diagnostics()));
             } catch (IllegalArgumentException failure) {
                 invalid = true;
                 diagnostics.add(Map.of("code", "RESOURCE.INVALID_PAYLOAD", "message", boundedAuthoringText(failure.getMessage())));
@@ -917,22 +920,6 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         result.put("status", conflict ? "conflict" : invalid ? "invalid" : "valid");
         result.put("valid", !invalid);
         result.put("diagnostics", List.copyOf(diagnostics));
-        return Map.copyOf(result);
-    }
-
-    private Map<String, Object> authoringDiagnostic(Diagnostic diagnostic) {
-        Map<String, Object> result = new LinkedHashMap<>();
-        result.put("code", diagnostic.code());
-        result.put("severity", diagnostic.severity().name());
-        result.put("message", boundedAuthoringText(diagnostic.message()));
-        result.put("remediation", boundedAuthoringText(diagnostic.remediation()));
-        if (diagnostic.evidence().get("nodeInstanceId") instanceof String nodeId) result.put("nodeId", nodeId);
-        for (String field : List.of("nodeId", "pinId", "sourceId", "value", "reason", "branchId", "elementId")) {
-            Object value = diagnostic.evidence().get(field);
-            if (value instanceof String text) result.put(field, boundedAuthoringText(text));
-        }
-        if (!result.containsKey("nodeId") && diagnostic.context().nodeId() != null) result.put("nodeId", diagnostic.context().nodeId().canonicalText());
-        if (!result.containsKey("pinId") && diagnostic.context().pinId() != null) result.put("pinId", diagnostic.context().pinId().canonicalText());
         return Map.copyOf(result);
     }
 
@@ -1008,13 +995,6 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             && proof.resource().equals(original.resource()) && proof.mutationId().equals(original.mutationId())
             && proof.expectedRevision() == original.revision() && row.fingerprint().equals(resolution.fingerprint().canonicalText())
             && resolution.equals(ResourceAuthoringQuery.Resolution.from(original, actor, resolution.catalogKey().canonicalText()));
-    }
-
-    private static String boundedAuthoringText(String value) {
-        if (value == null) {
-            return "The resource payload is invalid";
-        }
-        return value.substring(0, Math.min(512, value.length()));
     }
 
     @Override

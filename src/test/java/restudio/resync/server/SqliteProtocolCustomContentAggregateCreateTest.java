@@ -92,7 +92,10 @@ class SqliteProtocolCustomContentAggregateCreateTest {
                 attributes, LegacyRuntimeActivationGate.runtime(temporary), gate, coordinator);
             try {
                 AtomicReference<FlowResourceMutationStamp> admittedIdentity = new AtomicReference<>();
-                contentStorage.setGraphAdmission((definition, intended) -> admittedIdentity.set(intended));
+                contentStorage.setGraphAdmission((definition, intended) -> {
+                    admittedIdentity.set(intended);
+                    return null;
+                });
                 FlowResourceRegistry registry = new FlowResourceRegistry();
                 registry.setCommitListener(new FlowResourceCommitListener() {
                     @Override
@@ -197,8 +200,7 @@ class SqliteProtocolCustomContentAggregateCreateTest {
                     assertEquals(rejectedResult, mutate(authority, rejectedRequest));
                     assertEquals(contentSequence, coordinator.read(snapshot -> snapshot.rootSequence()).longValue());
                     assertFalse(Files.exists(temporary.resolve("assets/Content/Items/rejected-item.json")));
-                    contentStorage.setGraphAdmission((value, intended) -> {
-                    });
+                    contentStorage.setGraphAdmission((value, intended) -> null);
 
                     assertTypedCreate(authority, registry, coordinator, flowStorage, ReSyncResourceCatalog.GUI, "menu",
                         new GuiDefinition("menu", "Main Menu", 3), "Main Menu", "Interfaces/Gui/menu.json", 3,

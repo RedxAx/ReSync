@@ -21,6 +21,7 @@ import restudio.flow.data.FlowNode;
 import restudio.flow.data.FlowSerializer;
 import restudio.resync.Log;
 import restudio.resync.flow.ResourceRevisionConflictException;
+import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
 import restudio.resync.flow.protocol.ProtocolRejectionCode;
@@ -82,7 +83,7 @@ public class CustomContentStorage implements AutoCloseable {
 
     @FunctionalInterface
     public interface GraphAdmission {
-        void admit(CustomContentDefinition definition, FlowResourceMutationStamp intended);
+        GraphDocument admit(CustomContentDefinition definition, FlowResourceMutationStamp intended);
     }
 
     public enum ProjectionUse {
@@ -477,16 +478,16 @@ public class CustomContentStorage implements AutoCloseable {
         }
     }
 
-    public void validateGraph(CustomContentDefinition definition) {
-        admitGraph(definition, null);
+    public GraphDocument validateGraph(CustomContentDefinition definition) {
+        return admitGraph(definition, null);
     }
 
-    private void admitGraph(CustomContentDefinition definition, FlowResourceMutationStamp intended) {
+    private GraphDocument admitGraph(CustomContentDefinition definition, FlowResourceMutationStamp intended) {
         GraphAdmission admission = graphAdmission;
         if (admission == null || definition == null || definition.getGraph() == null) {
-            return;
+            return null;
         }
-        admission.admit(definition, intended);
+        return admission.admit(definition, intended);
     }
 
     public void delete(String id) {

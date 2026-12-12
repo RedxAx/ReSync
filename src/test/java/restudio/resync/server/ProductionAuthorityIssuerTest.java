@@ -9,6 +9,7 @@ import restudio.resync.flow.catalog.CatalogVersion;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.SnapshotId;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -18,6 +19,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -77,107 +79,63 @@ class ProductionAuthorityIssuerTest {
     }
 
     @Test
-    void issuerUsesTheReboundIdentityStoreForExportsAndGrants(@TempDir Path temporary) throws Exception {
-        Path activeRoot = Files.createDirectories(temporary.resolve("active"));
-        ServerIdentityStore identity = ServerIdentityStore.open(activeRoot.resolve(ServerIdentityStore.FILE_NAME));
-        ProductionAuthorityIssuer issuer = new ProductionAuthorityIssuer(identity, Clock.fixed(NOW, ZoneOffset.UTC));
-        ProductionAuthorityKeyStore activeStore = issuer.authorityStore();
-        ProductionAuthorityTrustAnchor activeAnchor = issuer.exportTrustAnchor();
-        Path candidateRoot = Files.createDirectories(temporary.resolve("candidate"));
-        Files.copy(identity.path(), candidateRoot.resolve(ServerIdentityStore.FILE_NAME));
-        Files.copy(identity.installSignalPath(), candidateRoot.resolve(ServerIdentityStore.INSTALL_SIGNAL_FILE));
-        Path candidateAnchorPath = candidateRoot.resolve(ProductionAuthorityKeyStore.TRUST_ANCHOR_RELATIVE_PATH);
-        Files.createDirectories(candidateAnchorPath.getParent());
-        Files.copy(issuer.trustAnchorPath(), candidateAnchorPath);
+    void sameRootRebindPreservesTheIssuerAndItsGrants(@TempDir Path temporary) throws Exception {
+        Fixture fixture = fixture(temporary.resolve("active"));
+        ProductionAuthorityKeyStore activeStore = fixture.issuer.authorityStore();
 
-        identity.quiesce();
-        identity.rebind(candidateRoot);
-        identity.resume();
+        fixture.identity.quiesce();
+        fixture.identity.rebind(fixture.root);
+        fixture.identity.resume();
 
-        ProductionAuthorityKeyStore reboundStore = issuer.authorityStore();
-        assertNotSame(activeStore, reboundStore);
-        assertSame(reboundStore, identity.productionAuthorityKeyStore());
-        assertEquals(candidateAnchorPath, issuer.trustAnchorPath());
-        ProductionAuthorityTrustAnchor reboundAnchor = issuer.exportTrustAnchor();
-        assertEquals(activeAnchor.serverId(), reboundAnchor.serverId());
-        assertEquals(activeAnchor.installationId(), reboundAnchor.installationId());
-        assertEquals(activeAnchor.installAuthorityHash(), reboundAnchor.installAuthorityHash());
-        assertEquals(activeAnchor.authorityKeyId(), reboundAnchor.authorityKeyId());
-        assertEquals(activeAnchor.publicKeyFingerprint(), reboundAnchor.publicKeyFingerprint());
-        assertEquals(activeAnchor.publicKey(), reboundAnchor.publicKey());
-        assertEquals(activeAnchor.canonical(), reboundAnchor.canonical());
-
-        ProductionAuthorityBundle bundle = ProductionAuthorityBundle.create(identity.productionAuthoritySigner(),
-            reboundAnchor, SnapshotId.deterministic("issuer-rebind-snapshot"), NOW, ContentHash.of("a".repeat(64)), 1,
-            new CatalogVersion(1, 0), ContentHash.of("b".repeat(64)), 1, "c".repeat(64), 1);
-        bundle.write(ProductionAuthorityBundle.path(candidateRoot));
-        String planHash = AuthorityUseGrant.planPreimageHash("format=1\nplan\n".getBytes(StandardCharsets.UTF_8));
-        AuthorityUseGrant grant = issuer.issueUseGrant(candidateRoot, "migration-rebind", "d".repeat(64),
-            planHash, "grant-rebind");
-
-        assertTrue(grant.verify(reboundAnchor, bundle, candidateRoot, "migration-rebind", "d".repeat(64),
-            planHash, NOW));
-        assertTrue(Files.isRegularFile(issuer.grantPath("grant-rebind", candidateRoot), LinkOption.NOFOLLOW_LINKS));
-        assertFalse(Files.exists(issuer.grantPath("grant-rebind", activeRoot), LinkOption.NOFOLLOW_LINKS));
+        assertSame(activeStore, fixture.issuer.authorityStore());
+        assertSame(activeStore, fixture.identity.productionAuthorityKeyStore());
+        assertEquals(activeStore.trustAnchorPath(), fixture.issuer.trustAnchorPath());
+        assertEquals(fixture.anchor.canonical(), fixture.issuer.exportTrustAnchor().canonical());
+        AuthorityUseGrant grant = fixture.issuer.issueUseGrant(fixture.root, "migration-rebind", "d".repeat(64),
+            fixture.planHash, "grant-rebind");
+        assertTrue(grant.verify(fixture.anchor, fixture.bundle, fixture.root, "migration-rebind", "d".repeat(64),
+            fixture.planHash, NOW));
+        assertTrue(Files.isRegularFile(fixture.issuer.grantPath("grant-rebind", fixture.root), LinkOption.NOFOLLOW_LINKS));
     }
 
     @Test
-    void rebindWaitsForAnIssuerOperationAndTheNextOperationUsesTheNewRoot(@TempDir Path temporary) throws Exception {
-        Path activeRoot = Files.createDirectories(temporary.resolve("leased-active"));
-        ServerIdentityStore identity = ServerIdentityStore.open(activeRoot.resolve(ServerIdentityStore.FILE_NAME));
+    void rejectedRootChangeCannotRedirectInFlightOrSubsequentGrants(@TempDir Path temporary) throws Exception {
         BlockingClock clock = new BlockingClock(NOW);
-        ProductionAuthorityIssuer issuer = new ProductionAuthorityIssuer(identity, clock);
-        ProductionAuthorityTrustAnchor activeAnchor = issuer.exportTrustAnchor();
-        ProductionAuthorityBundle activeBundle = ProductionAuthorityBundle.create(identity.productionAuthoritySigner(),
-            activeAnchor, SnapshotId.deterministic("issuer-lease-active"), NOW, ContentHash.of("a".repeat(64)), 1,
-            new CatalogVersion(1, 0), ContentHash.of("b".repeat(64)), 1, "c".repeat(64), 1);
-        activeBundle.write(ProductionAuthorityBundle.path(activeRoot));
-        Path candidateRoot = Files.createDirectories(temporary.resolve("leased-candidate"));
-        Files.copy(identity.path(), candidateRoot.resolve(ServerIdentityStore.FILE_NAME));
-        Files.copy(identity.installSignalPath(), candidateRoot.resolve(ServerIdentityStore.INSTALL_SIGNAL_FILE));
-        Path candidateAnchorPath = candidateRoot.resolve(ProductionAuthorityKeyStore.TRUST_ANCHOR_RELATIVE_PATH);
-        Files.createDirectories(candidateAnchorPath.getParent());
-        Files.copy(issuer.trustAnchorPath(), candidateAnchorPath);
-        String planHash = AuthorityUseGrant.planPreimageHash("format=1\nplan\n".getBytes(StandardCharsets.UTF_8));
-        CountDownLatch rebindStarted = new CountDownLatch(1);
-        CountDownLatch rebindFinished = new CountDownLatch(1);
+        Fixture fixture = fixture(temporary.resolve("active"), clock);
+        Path candidate = Files.createDirectories(temporary.resolve("candidate"));
+        Files.copy(fixture.identity.path(), candidate.resolve(ServerIdentityStore.FILE_NAME));
+        Files.copy(fixture.identity.installSignalPath(), candidate.resolve(ServerIdentityStore.INSTALL_SIGNAL_FILE));
+        Path anchor = candidate.resolve(ProductionAuthorityKeyStore.TRUST_ANCHOR_RELATIVE_PATH);
+        Files.createDirectories(anchor.getParent());
+        Files.copy(fixture.issuer.trustAnchorPath(), anchor);
+        Files.copy(fixture.root.resolve(ServerIdentityStore.AUTHORITY_FILE), candidate.resolve(ServerIdentityStore.AUTHORITY_FILE));
+
         var executor = Executors.newFixedThreadPool(2);
         try {
-            var grantFuture = executor.submit(() -> issuer.issueUseGrant(activeRoot, "migration-active",
-                "d".repeat(64), planHash, "grant-active"));
+            var pending = executor.submit(() -> fixture.issuer.issueUseGrant(fixture.root, "migration-active",
+                "d".repeat(64), fixture.planHash, "grant-active"));
             assertTrue(clock.awaitBlocked());
-            var rebindFuture = executor.submit(() -> {
+            var rebind = executor.submit(() -> {
+                fixture.identity.quiesce();
                 try {
-                    identity.quiesce();
-                    rebindStarted.countDown();
-                    identity.rebind(candidateRoot);
-                    identity.resume();
+                    IOException rejection = assertThrows(IOException.class, () -> fixture.identity.rebind(candidate));
+                    assertEquals("ReSync Install Identity Uses A Fixed Data Root", rejection.getMessage());
                 } finally {
-                    rebindFinished.countDown();
+                    fixture.identity.resume();
                 }
                 return null;
             });
-            assertTrue(rebindStarted.await(10, TimeUnit.SECONDS));
-            assertFalse(rebindFinished.await(200, TimeUnit.MILLISECONDS));
+            rebind.get(10, TimeUnit.SECONDS);
             clock.release();
-            AuthorityUseGrant activeGrant = grantFuture.get(10, TimeUnit.SECONDS);
-            rebindFuture.get(10, TimeUnit.SECONDS);
-
-            assertTrue(activeGrant.verify(activeAnchor, activeBundle, activeRoot, "migration-active", "d".repeat(64),
-                planHash, NOW));
-            assertTrue(Files.isRegularFile(issuer.grantPath("grant-active", activeRoot), LinkOption.NOFOLLOW_LINKS));
-            assertFalse(Files.exists(issuer.grantPath("grant-active", candidateRoot), LinkOption.NOFOLLOW_LINKS));
-
-            ProductionAuthorityTrustAnchor reboundAnchor = issuer.exportTrustAnchor();
-            ProductionAuthorityBundle reboundBundle = ProductionAuthorityBundle.create(identity.productionAuthoritySigner(),
-                reboundAnchor, SnapshotId.deterministic("issuer-lease-rebound"), NOW, ContentHash.of("e".repeat(64)), 1,
-                new CatalogVersion(1, 0), ContentHash.of("f".repeat(64)), 1, "0".repeat(64), 1);
-            reboundBundle.write(ProductionAuthorityBundle.path(candidateRoot));
-            AuthorityUseGrant reboundGrant = issuer.issueUseGrant(candidateRoot, "migration-rebound",
-                "1".repeat(64), planHash, "grant-rebound");
-            assertTrue(reboundGrant.verify(reboundAnchor, reboundBundle, candidateRoot, "migration-rebound",
-                "1".repeat(64), planHash, NOW));
-            assertTrue(Files.isRegularFile(issuer.grantPath("grant-rebound", candidateRoot), LinkOption.NOFOLLOW_LINKS));
+            AuthorityUseGrant active = pending.get(10, TimeUnit.SECONDS);
+            AuthorityUseGrant next = fixture.issuer.issueUseGrant(fixture.root, "migration-next", "e".repeat(64),
+                fixture.planHash, "grant-next");
+            assertTrue(active.verify(fixture.anchor, fixture.bundle, fixture.root, "migration-active", "d".repeat(64), fixture.planHash, NOW));
+            assertTrue(next.verify(fixture.anchor, fixture.bundle, fixture.root, "migration-next", "e".repeat(64), fixture.planHash, NOW));
+            for (AuthorityUseGrant grant : List.of(active, next)) {
+                assertTrue(Files.isRegularFile(fixture.issuer.grantPath(grant.grantId(), fixture.root), LinkOption.NOFOLLOW_LINKS));
+                assertFalse(Files.exists(fixture.issuer.grantPath(grant.grantId(), candidate), LinkOption.NOFOLLOW_LINKS));
+            }
         } finally {
             clock.release();
             executor.shutdownNow();
@@ -230,21 +188,24 @@ class ProductionAuthorityIssuerTest {
     }
 
     private static Fixture fixture(Path root) throws Exception {
+        return fixture(root, Clock.fixed(NOW, ZoneOffset.UTC));
+    }
+
+    private static Fixture fixture(Path root, Clock clock) throws Exception {
         Files.createDirectories(root);
         ServerIdentityStore identity = ServerIdentityStore.open(root.resolve(ServerIdentityStore.FILE_NAME));
-        ProductionAuthorityIssuer issuer = new ProductionAuthorityIssuer(identity,
-            Clock.fixed(NOW, ZoneOffset.UTC));
+        ProductionAuthorityIssuer issuer = new ProductionAuthorityIssuer(identity, clock);
         ProductionAuthorityTrustAnchor anchor = issuer.exportTrustAnchor();
         ProductionAuthorityBundle bundle = ProductionAuthorityBundle.create(identity.productionAuthoritySigner(), anchor,
             SnapshotId.deterministic("issuer-test-snapshot"), NOW, ContentHash.of("a".repeat(64)), 1,
             new CatalogVersion(1, 0), ContentHash.of("b".repeat(64)), 1, "c".repeat(64), 1);
         bundle.write(ProductionAuthorityBundle.path(root));
-        String planHash = restudio.resync.migration.AuthorityUseGrant.planPreimageHash(
+        String planHash = AuthorityUseGrant.planPreimageHash(
             "format=1\nplan\n".getBytes(StandardCharsets.UTF_8));
-        return new Fixture(root, issuer, anchor, bundle, planHash);
+        return new Fixture(root, identity, issuer, anchor, bundle, planHash);
     }
 
-    private record Fixture(Path root, ProductionAuthorityIssuer issuer, ProductionAuthorityTrustAnchor anchor,
+    private record Fixture(Path root, ServerIdentityStore identity, ProductionAuthorityIssuer issuer, ProductionAuthorityTrustAnchor anchor,
                            ProductionAuthorityBundle bundle, String planHash) {
     }
 

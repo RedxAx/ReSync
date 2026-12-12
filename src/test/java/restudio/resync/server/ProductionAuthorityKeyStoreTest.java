@@ -2,8 +2,11 @@ package restudio.resync.server;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import restudio.resync.contract.canonical.CanonicalHash;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -25,7 +28,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -87,7 +89,9 @@ class ProductionAuthorityKeyStoreTest {
             assertFalse(leaderFailure.toString().contains(leader.secretRoot().toString()));
             assertFalse(leaderFailure.toString().contains("private-key="));
             assertTrue(observer.leaderFinished.await(10, TimeUnit.SECONDS));
-            assertFalse(Files.exists(leader.secretRoot(), LinkOption.NOFOLLOW_LINKS));
+            assertTrue(Files.isRegularFile(dataRoot.resolve(ServerIdentityStore.AUTHORITY_FILE), LinkOption.NOFOLLOW_LINKS));
+            assertFalse(Files.exists(leader.privateKeyPath(), LinkOption.NOFOLLOW_LINKS));
+            assertFalse(Files.exists(leader.trustAnchorPath(), LinkOption.NOFOLLOW_LINKS));
 
             String corrected = leader.signingPublicKey();
             assertTrue(corrected.length() > 20);
@@ -171,7 +175,8 @@ class ProductionAuthorityKeyStoreTest {
         String privateContent = Files.readString(keyPath);
         String anchorContent = Files.readString(anchorPath);
         assertTrue(privateContent.contains("private-key="));
-        assertFalse(privateContent.contains("public-key="));
+        assertTrue(privateContent.startsWith("format=3\nserver-id=" + identity.serverId().canonicalText()
+            + "\ninstall-hash=" + identity.installAuthorityHash() + "\npublic-key=" + publicKey + "\n"));
         assertFalse(anchorContent.contains("private-key="));
         assertFalse(anchorContent.contains("privateKey"));
         assertTrue(publicKey.length() > 20);
@@ -215,33 +220,33 @@ class ProductionAuthorityKeyStoreTest {
         ServerIdentityStore identity = ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME));
         ProductionAuthorityKeyStore store = supportedStore(identity);
         String expectedPublicKey = store.signingPublicKey();
-        byte[] privateKey = Files.readAllBytes(store.privateKeyPath());
-        Files.delete(store.privateKeyPath());
         Path temporaryKey = store.secretRoot().resolve(store.privateKeyPath().getFileName() + "."
             + "00000000-0000-0000-0000-000000000001" + ".tmp");
-        Files.write(temporaryKey, privateKey);
+        Files.move(store.privateKeyPath(), temporaryKey);
 
         String recoveredPublicKey = supportedStore(identity).signingPublicKey();
 
         assertEquals(expectedPublicKey, recoveredPublicKey);
         assertTrue(Files.isRegularFile(store.privateKeyPath(), LinkOption.NOFOLLOW_LINKS));
-        assertFalse(Files.exists(temporaryKey, LinkOption.NOFOLLOW_LINKS));
+        assertEquals(-1L, Files.mismatch(temporaryKey, store.privateKeyPath()));
     }
 
     @Test
-    void canonicalTemporaryKeyWithoutTrustAnchorFailsClosed(@TempDir Path temporary) throws Exception {
+    void legacyTemporaryKeyWithoutTrustAnchorFailsClosed(@TempDir Path temporary) throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("data"));
         ServerIdentityStore identity = ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME));
         ProductionAuthorityKeyStore store = supportedStore(identity);
         store.signingPublicKey();
-        byte[] privateKey = Files.readAllBytes(store.privateKeyPath());
-        Files.delete(store.privateKeyPath());
+        String key = Files.readAllLines(store.privateKeyPath()).stream().filter(line -> line.startsWith("private-key=")).findFirst().orElseThrow();
+        String unsigned = "format=2\n" + key + "\n";
+        Files.writeString(store.privateKeyPath(), unsigned + "key-hash=" + CanonicalHash.rawSha256(unsigned.getBytes(StandardCharsets.UTF_8)) + "\n");
         Files.delete(store.trustAnchorPath());
         Path temporaryKey = store.secretRoot().resolve(store.privateKeyPath().getFileName() + "."
             + "00000000-0000-0000-0000-000000000002" + ".tmp");
-        Files.write(temporaryKey, privateKey);
+        Files.move(store.privateKeyPath(), temporaryKey);
 
-        assertThrows(IOException.class, () -> supportedStore(identity).signingPublicKey());
+        IOException failure = assertThrows(IOException.class, () -> supportedStore(identity).signingPublicKey());
+        assertEquals("Production Authority Key And Trust Anchor Are Incomplete", failure.getMessage());
 
         assertTrue(Files.exists(temporaryKey, LinkOption.NOFOLLOW_LINKS));
         assertFalse(Files.exists(store.privateKeyPath(), LinkOption.NOFOLLOW_LINKS));
@@ -254,31 +259,31 @@ class ProductionAuthorityKeyStoreTest {
         ServerIdentityStore identity = ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME));
         ProductionAuthorityKeyStore store = supportedStore(identity);
         String expectedPublicKey = store.signingPublicKey();
-        byte[] anchorBytes = Files.readAllBytes(store.trustAnchorPath());
-        Files.delete(store.trustAnchorPath());
         Path temporaryAnchor = store.trustAnchorPath().getParent().resolve(
             ProductionAuthorityKeyStore.TRUST_ANCHOR_FILE + "."
                 + "00000000-0000-0000-0000-000000000004"
                 + ".tmp");
-        Files.write(temporaryAnchor, anchorBytes);
+        Files.move(store.trustAnchorPath(), temporaryAnchor);
 
         String recoveredPublicKey = supportedStore(identity).signingPublicKey();
 
         assertEquals(expectedPublicKey, recoveredPublicKey);
         assertTrue(Files.isRegularFile(store.trustAnchorPath(), LinkOption.NOFOLLOW_LINKS));
-        assertFalse(Files.exists(temporaryAnchor, LinkOption.NOFOLLOW_LINKS));
+        assertEquals(-1L, Files.mismatch(temporaryAnchor, store.trustAnchorPath()));
     }
 
     @Test
-    void unknownSecretArtifactFailsClosed(@TempDir Path temporary) throws Exception {
+    void unknownSigningKeyCandidateFailsClosed(@TempDir Path temporary) throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("data"));
         ServerIdentityStore identity = ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME));
-        ProductionAuthorityKeyStore store = new ProductionAuthorityKeyStore(identity);
-        Files.createDirectories(store.secretRoot());
-        Files.writeString(store.secretRoot().resolve("authority-key-unknown.tmp"), "unknown");
+        ProductionAuthorityKeyStore store = supportedStore(identity);
+        store.signingPublicKey();
+        Path unexpected = store.secretRoot().resolve(ProductionAuthorityKeyStore.PRIVATE_KEY_FILE + ".unknown.tmp");
+        Files.move(store.privateKeyPath(), unexpected);
 
-        assertThrows(IOException.class, () -> store.signingPublicKey());
-        assertTrue(Files.exists(store.secretRoot().resolve("authority-key-unknown.tmp"), LinkOption.NOFOLLOW_LINKS));
+        assertThrows(IOException.class, () -> supportedStore(identity).signingPublicKey());
+        assertTrue(Files.isRegularFile(unexpected, LinkOption.NOFOLLOW_LINKS));
+        assertFalse(Files.exists(store.privateKeyPath(), LinkOption.NOFOLLOW_LINKS));
     }
 
     @Test
@@ -307,19 +312,11 @@ class ProductionAuthorityKeyStoreTest {
                     .endsWith(".tmp"))
                 .toList();
         }
-        List<Path> anchorTemporaryFiles;
-        try (var entries = Files.list(store.trustAnchorPath().getParent())) {
-            anchorTemporaryFiles = entries.filter(path -> path.getFileName().toString()
-                    .startsWith(ProductionAuthorityKeyStore.TRUST_ANCHOR_FILE + ".")
-                    && path.getFileName().toString().endsWith(".tmp"))
-                .toList();
-        }
-
         assertEquals(1, temporaryFiles.size());
-        assertEquals(1, anchorTemporaryFiles.size());
+        assertTrue(Files.isSameFile(temporaryFiles.getFirst(), store.privateKeyPath()));
+        assertTrue(Files.isRegularFile(store.trustAnchorPath(), LinkOption.NOFOLLOW_LINKS));
         assertEquals(expectedPublicKey, new ProductionAuthorityKeyStore(identity, unsupported).signingPublicKey());
         assertTrue(Files.exists(temporaryFiles.getFirst(), LinkOption.NOFOLLOW_LINKS));
-        assertTrue(Files.exists(anchorTemporaryFiles.getFirst(), LinkOption.NOFOLLOW_LINKS));
     }
 
     @Test
@@ -340,10 +337,11 @@ class ProductionAuthorityKeyStoreTest {
             assertEquals(1, entries.filter(path -> path.getFileName().toString()
                     .endsWith(".tmp")).count());
         }
+        assertRecoversPublishedKey(identity, store);
     }
 
     @Test
-    void postPublicationDirectoryForceFailureRestoresRecoveryEvidence(@TempDir Path temporary) throws Exception {
+    void postPublicationDirectoryForceFailureRecoversFromDurableKey(@TempDir Path temporary) throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("data"));
         ServerIdentityStore identity = ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME));
         AtomicInteger forceCount = new AtomicInteger();
@@ -360,40 +358,32 @@ class ProductionAuthorityKeyStoreTest {
         assertEquals("post-publication directory force failure", exception.getMessage());
         assertTrue(Files.exists(store.privateKeyPath(), LinkOption.NOFOLLOW_LINKS));
         assertFalse(Files.exists(store.trustAnchorPath(), LinkOption.NOFOLLOW_LINKS));
-        try (var entries = Files.list(store.secretRoot())) {
-            assertEquals(1, entries.filter(path -> path.getFileName().toString()
-                    .endsWith(".tmp")).count());
-        }
+        assertRecoversPublishedKey(identity, store);
     }
 
     @Test
-    void trustAnchorDirectoryForceFailureRestoresRecoveryEvidence(@TempDir Path temporary) throws Exception {
+    void trustAnchorPublicationConflictPreservesBothFilesAndAllowsRetry(@TempDir Path temporary) throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("data"));
         ServerIdentityStore identity = ServerIdentityStore.open(dataRoot.resolve(ServerIdentityStore.FILE_NAME));
-        AtomicInteger anchorForceCount = new AtomicInteger();
-        ProductionAuthorityKeyStore.DirectoryForce failure = path -> {
-            if (ProductionAuthorityKeyStore.TRUST_ANCHOR_DIRECTORY.equals(path.getFileName().toString())
-                && anchorForceCount.getAndIncrement() > 0) {
-                throw new IOException("trust anchor directory force failure");
-            }
+        ProductionAuthorityKeyStore.DirectoryForce collision = path -> {
+            Files.writeString(path.resolve(ProductionAuthorityKeyStore.TRUST_ANCHOR_FILE), "competing publication");
             return ProductionAuthorityKeyStore.DirectoryForceOutcome.SUPPORTED;
         };
-        ProductionAuthorityKeyStore store = new ProductionAuthorityKeyStore(identity, failure);
+        ProductionAuthorityKeyStore store = new ProductionAuthorityKeyStore(identity, collision);
 
-        IOException exception = assertThrows(IOException.class, store::signingPublicKey);
+        assertThrows(FileAlreadyExistsException.class, store::signingPublicKey);
 
-        assertEquals("trust anchor directory force failure", exception.getMessage());
         assertTrue(Files.exists(store.privateKeyPath(), LinkOption.NOFOLLOW_LINKS));
-        assertTrue(Files.exists(store.trustAnchorPath(), LinkOption.NOFOLLOW_LINKS));
-        try (var entries = Files.list(store.trustAnchorPath().getParent())) {
-            assertEquals(1, entries.filter(path -> path.getFileName().toString()
-                    .startsWith(ProductionAuthorityKeyStore.TRUST_ANCHOR_FILE + ".")
-                    && path.getFileName().toString().endsWith(".tmp"))
-                .count());
-        }
+        assertEquals("competing publication", Files.readString(store.trustAnchorPath()));
+        Files.delete(store.trustAnchorPath());
+        assertRecoversPublishedKey(identity, store);
+    }
 
-        String recovered = supportedStore(identity).signingPublicKey();
-        assertEquals(recovered, supportedStore(identity).signingPublicKey());
+    private static void assertRecoversPublishedKey(ServerIdentityStore identity, ProductionAuthorityKeyStore store) throws IOException {
+        String publicKey = Files.readAllLines(store.privateKeyPath()).stream().filter(line -> line.startsWith("public-key="))
+            .findFirst().orElseThrow().substring("public-key=".length());
+        assertEquals(publicKey, supportedStore(identity).signingPublicKey());
+        assertEquals(publicKey, supportedStore(identity).trustAnchor().publicKey());
     }
 
     private static ProductionAuthorityKeyStore supportedStore(ServerIdentityStore identity) {

@@ -315,7 +315,7 @@ final class ProductionAuthorityKeyStore implements ProductionAuthoritySigner {
             while (entries.hasNext()) {
                 Path entry = entries.next();
                 String name = entry.getFileName().toString();
-                if (name.startsWith(TRUST_ANCHOR_FILE + ".") && name.endsWith(".tmp")) {
+                if (publicationCandidate(name, TRUST_ANCHOR_FILE)) {
                     if (temporary.size() == MAXIMUM_CANDIDATES) {
                         throw new MigrationException("Production Authority Trust Anchor Candidates Are Too Numerous");
                     }
@@ -384,7 +384,7 @@ final class ProductionAuthorityKeyStore implements ProductionAuthoritySigner {
             while (entries.hasNext()) {
                 Path path = entries.next();
                 String name = path.getFileName().toString();
-                if (name.startsWith(PRIVATE_KEY_FILE + ".") && name.endsWith(".tmp")) {
+                if (publicationCandidate(name, PRIVATE_KEY_FILE)) {
                     if (paths.size() == MAXIMUM_CANDIDATES) {
                         throw new MigrationException("Production Authority Signing Key Candidates Are Too Numerous");
                     }
@@ -393,6 +393,14 @@ final class ProductionAuthorityKeyStore implements ProductionAuthoritySigner {
             }
         }
         return paths;
+    }
+
+    private static boolean publicationCandidate(String name, String target) throws IOException {
+        if (!name.startsWith(target + ".") || !name.endsWith(".tmp")) return false;
+        if (!name.substring(target.length() + 1).matches("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\\.tmp")) {
+            throw new MigrationException("Production Authority Recovery File Name Is Invalid");
+        }
+        return true;
     }
 
     private Candidate readKey(Path path, ProductionAuthorityTrustAnchor anchor, boolean legacy) throws IOException {

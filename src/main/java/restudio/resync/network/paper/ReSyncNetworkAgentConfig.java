@@ -2,6 +2,8 @@ package restudio.resync.network.paper;
 
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -12,6 +14,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.IntStream;
 import restudio.resync.migration.MigrationPaths;
 
@@ -194,11 +197,19 @@ public record ReSyncNetworkAgentConfig(boolean enabled, ChatPolicy chat, Resourc
         }
     }
 
-    public record PathPolicy(String id, String name, boolean enabled, Set<String> entries, ResourceConflictPolicy conflictPolicy, List<String> commands) {
+    public record PathPolicy(String id, String name, boolean enabled, Set<String> entries, Set<String> excluded, ResourceConflictPolicy conflictPolicy, List<String> commands) {
+        public PathPolicy(String id, String name, boolean enabled, Set<String> entries, ResourceConflictPolicy conflictPolicy, List<String> commands) {
+            this(id, name, enabled, entries, Set.of(), conflictPolicy, commands);
+        }
+
         public PathPolicy {
             id = normalize(id).toLowerCase(Locale.ROOT);
             name = normalize(name);
             entries = normalizedPaths(entries);
+            excluded = normalizedPaths(excluded);
+            if (!Collections.disjoint(entries, excluded)) {
+                throw new IllegalArgumentException("A ReSync Path Cannot Be Both Included And Ignored");
+            }
             conflictPolicy = conflictPolicy == null ? ResourceConflictPolicy.NETWORK_WINS : conflictPolicy;
             commands = normalizedCommands(commands);
             if (!id.matches("[a-z0-9][a-z0-9_-]{0,47}")) {
@@ -209,6 +220,16 @@ public record ReSyncNetworkAgentConfig(boolean enabled, ChatPolicy chat, Resourc
             }
             if (enabled && entries.isEmpty()) {
                 throw new IllegalArgumentException("ReSync Path Sync Requires At Least One File Or Folder");
+            }
+        }
+
+        boolean includes(String relative) {
+            while (true) {
+                if (excluded.contains(relative)) return false;
+                if (entries.contains(relative)) return true;
+                if (".".equals(relative)) return false;
+                int slash = relative.lastIndexOf('/');
+                relative = slash < 0 ? "." : relative.substring(0, slash);
             }
         }
     }
@@ -266,7 +287,24 @@ public record ReSyncNetworkAgentConfig(boolean enabled, ChatPolicy chat, Resourc
                 throw new IllegalArgumentException("ReSync Path Sync Commands Must Be Between 0 And 32");
             }
             List<String> commands = IntStream.range(0, commandCount).mapToObj(index -> properties.getProperty(prefix + "command." + index, "")).toList();
-            return new PathPolicy(id, properties.getProperty(prefix + "name", id), Boolean.parseBoolean(properties.getProperty(prefix + "enabled", "false")), pathValues(properties, prefix + "paths"), enumValue(properties, prefix + "conflict-policy", ResourceConflictPolicy.class, ResourceConflictPolicy.NETWORK_WINS), commands);
+            String mode = properties.getProperty(prefix + "enabled", "false");
+            boolean filtered = mode.equals("filtered") || mode.equals("paused");
+            Set<String> entries = new LinkedHashSet<>();
+            Set<String> excluded = new LinkedHashSet<>();
+            if (filtered) {
+                for (String rule : properties.getProperty(prefix + "paths", "").split(",", -1)) {
+                    if (rule.length() < 2 || !(rule.startsWith("+") || rule.startsWith("-"))) {
+                        throw new IllegalArgumentException("Invalid ReSync Path Selection");
+                    }
+                    String path = URLDecoder.decode(rule.substring(1), StandardCharsets.UTF_8);
+                    if (path.isBlank()) throw new IllegalArgumentException("An Included Or Ignored Path Is Missing");
+                    (rule.startsWith("+") ? entries : excluded).add(path);
+                }
+            } else {
+                entries = pathValues(properties, prefix + "paths");
+            }
+            return new PathPolicy(id, properties.getProperty(prefix + "name", id), mode.equals("filtered") || Boolean.parseBoolean(mode), entries, excluded,
+                    enumValue(properties, prefix + "conflict-policy", ResourceConflictPolicy.class, ResourceConflictPolicy.NETWORK_WINS), commands);
         }).toList();
     }
 
@@ -288,7 +326,7 @@ public record ReSyncNetworkAgentConfig(boolean enabled, ChatPolicy chat, Resourc
         if (values == null || values.isEmpty()) {
             return Set.of();
         }
-        Set<String> normalized = new LinkedHashSet<>();
+        Set<String> normalized = Path.of("A").equals(Path.of("a")) ? new TreeSet<>(String.CASE_INSENSITIVE_ORDER) : new LinkedHashSet<>();
         for (String value : values) {
             String candidate = normalize(value).replace('\\', '/');
             while (candidate.endsWith("/")) {
@@ -331,19 +369,12 @@ public record ReSyncNetworkAgentConfig(boolean enabled, ChatPolicy chat, Resourc
             }
             for (int second = first + 1; second < normalized.size(); second++) {
                 PathPolicy right = normalized.get(second);
-                if (right.enabled() && overlaps(left.entries(), right.entries())) {
+                if (right.enabled() && (left.entries().stream().anyMatch(right::includes) || right.entries().stream().anyMatch(left::includes))) {
                     throw new IllegalArgumentException("Enabled ReSync Path Sync Entries Cannot Overlap");
                 }
             }
         }
         return normalized;
-    }
-
-    private static boolean overlaps(Set<String> first, Set<String> second) {
-        if (first.contains(".") || second.contains(".")) {
-            return true;
-        }
-        return first.stream().map(Path::of).anyMatch(left -> second.stream().map(Path::of).anyMatch(right -> left.equals(right) || left.startsWith(right) || right.startsWith(left)));
     }
 
     private static List<String> normalizedCommands(List<String> commands) {

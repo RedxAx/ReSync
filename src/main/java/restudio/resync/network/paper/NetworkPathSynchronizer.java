@@ -18,6 +18,9 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.FileVisitResult;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -365,8 +368,10 @@ public final class NetworkPathSynchronizer implements ReSyncNetworkAgent.Listene
             if (!Files.exists(root.path(), LinkOption.NOFOLLOW_LINKS)) {
                 continue;
             }
-            if (Files.isSymbolicLink(root.path())) {
-                Log.warn("Skipped Path Sync entry because it is a symbolic link: " + root.id());
+            try {
+                safeTarget(root.id());
+            } catch (IllegalArgumentException exception) {
+                Log.warn("Skipped Path Sync entry " + root.id() + ": " + rootMessage(exception));
                 continue;
             }
             if (Files.isRegularFile(root.path(), LinkOption.NOFOLLOW_LINKS)) {
@@ -377,8 +382,20 @@ public final class NetworkPathSynchronizer implements ReSyncNetworkAgent.Listene
                 Log.warn("Skipped Path Sync entry because it is not a regular file or folder: " + root.id());
                 continue;
             }
-            try (Stream<Path> paths = Files.walk(root.path())) {
-                paths.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(path)).forEach(path -> readLocalFile(path, files));
+            try {
+                Files.walkFileTree(root.path(), new SimpleFileVisitor<>() {
+                    @Override
+                    public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes) {
+                        if (protectedPath(directory) || policy.excluded().contains(resourceId(directory))) return FileVisitResult.SKIP_SUBTREE;
+                        return FileVisitResult.CONTINUE;
+                    }
+
+                    @Override
+                    public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
+                        if (attributes.isRegularFile()) readLocalFile(file, files);
+                        return FileVisitResult.CONTINUE;
+                    }
+                });
             } catch (IOException exception) {
                 Log.warn("Scan Path Sync entry failed for " + root.id() + ": " + rootMessage(exception));
             }
@@ -391,7 +408,7 @@ public final class NetworkPathSynchronizer implements ReSyncNetworkAgent.Listene
             return;
         }
         String resourceId = resourceId(path);
-        if (resourceId.getBytes(StandardCharsets.UTF_8).length > 2_048 || remoteChanges.contains(key(resourceId))) {
+        if (policy.excluded().contains(resourceId) || resourceId.getBytes(StandardCharsets.UTF_8).length > 2_048 || remoteChanges.contains(key(resourceId))) {
             return;
         }
         try {
@@ -702,17 +719,19 @@ public final class NetworkPathSynchronizer implements ReSyncNetworkAgent.Listene
         } catch (RuntimeException exception) {
             return Optional.empty();
         }
-        if (!candidate.startsWith(serverDirectory) || protectedPath(candidate)) {
+        if (!candidate.startsWith(serverDirectory) || protectedPath(candidate) || !policy.includes(candidate.equals(serverDirectory) ? "." : resourceId(candidate))) {
             return Optional.empty();
         }
         return roots.stream().filter(root -> candidate.startsWith(root.path())).findFirst();
     }
 
     private List<PathRoot> roots(Set<String> configured) {
-        List<PathRoot> selected = configured.stream().map(id -> new PathRoot(id, serverDirectory.resolve(id.replace('/', File.separatorChar)).normalize())).filter(root -> root.path().startsWith(serverDirectory)).sorted(Comparator.comparingInt(root -> root.path().getNameCount())).toList();
+        List<PathRoot> selected = configured.stream().map(id -> new PathRoot(id, serverDirectory.resolve(id.replace('/', File.separatorChar)).normalize())).filter(root -> root.path().startsWith(serverDirectory)).sorted(Comparator.comparingInt((PathRoot root) -> root.path().getNameCount()).reversed()).toList();
         List<PathRoot> result = new ArrayList<>();
         for (PathRoot root : selected) {
-            if (result.stream().noneMatch(existing -> root.path().startsWith(existing.path()))) {
+            int slash = root.id().lastIndexOf('/');
+            String parent = slash < 0 ? "." : root.id().substring(0, slash);
+            if (".".equals(root.id()) || !policy.includes(parent)) {
                 result.add(root);
             }
         }

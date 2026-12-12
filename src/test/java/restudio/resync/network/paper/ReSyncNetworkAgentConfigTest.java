@@ -39,9 +39,9 @@ class ReSyncNetworkAgentConfigTest {
             network.resources.types=world, CUSTOM_CONTENT
             network.resources.conflict-policy=LOCAL_WINS
             network.path-sync.ids=luckperms,server-settings
-            network.path-sync.luckperms.enabled=true
+            network.path-sync.luckperms.enabled=filtered
             network.path-sync.luckperms.name=LuckPerms
-            network.path-sync.luckperms.paths=plugins/LuckPerms
+            network.path-sync.luckperms.paths=+plugins%2FLuckPerms,-plugins%2FLuckPerms%2Fcache,+plugins%2FLuckPerms%2Fcache%2Fshared%2Cdata
             network.path-sync.luckperms.conflict-policy=LOCAL_WINS
             network.path-sync.luckperms.command-count=1
             network.path-sync.luckperms.command.0=lp reload
@@ -81,7 +81,12 @@ class ReSyncNetworkAgentConfigTest {
         assertTrue(config.resources().includes("chat"));
         assertTrue(config.pathsEnabled());
         assertEquals(2, config.pathSyncs().size());
-        assertEquals(Set.of("plugins/LuckPerms"), config.pathSyncs().getFirst().entries());
+        var selection = config.pathSyncs().getFirst();
+        assertTrue(selection.includes("plugins/LuckPerms/config.yml"));
+        assertTrue(selection.includes("plugins/LuckPerms/cache-old/index"));
+        assertFalse(selection.includes("plugins/LuckPerms/cache/private"));
+        assertTrue(selection.includes("plugins/LuckPerms/cache/shared,data"));
+        assertFalse(selection.includes("plugins/Other/config.yml"));
         assertEquals(ReSyncNetworkAgentConfig.ResourceConflictPolicy.LOCAL_WINS, config.pathSyncs().getFirst().conflictPolicy());
         assertEquals("lp reload", config.pathSyncs().getFirst().commands().getFirst());
         assertFalse(config.pathSyncs().get(1).enabled());

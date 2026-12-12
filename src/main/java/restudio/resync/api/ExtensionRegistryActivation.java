@@ -14,6 +14,7 @@ import restudio.resync.flow.validation.FlowGraphValidationRegistry;
 import restudio.resync.modules.flow.FlowResourceRegistry;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -110,6 +111,9 @@ public final class ExtensionRegistryActivation {
         Objects.requireNonNull(expected, "Expected registry state is required");
         Objects.requireNonNull(definitions, "Projected node definitions are required");
         State candidate = expected.withDefinitionProjection(definitions);
+        if (expected.fingerprint.equals(candidate.fingerprint) && expected.definitions.sameFields(candidate.definitions)) {
+            candidate = expected;
+        }
         boolean changed = !expected.semanticallyEquals(candidate);
         if (!compareAndSet(expected, candidate)) {
             throw new StaleProjectionException("Registry definition projection became stale before publication");
@@ -274,20 +278,8 @@ public final class ExtensionRegistryActivation {
                          FlowEventRegistry events,
                          FlowRegistry flowRegistry,
                          Map<String, ? extends ExtensionLifecycle> extensionLifecycles) {
-        return new State(generation,
-            copy(nodeDefinitions),
-            copy(handlers),
-            copy(properties),
-            copy(optionCatalogs),
-            copy(runtimeData),
-            copy(valueCodecs),
-            copy(typeAdapters),
-            copy(validators),
-            copy(resources),
-            copy(extensionData),
-            copy(events, typeAdapters),
-            copy(flowRegistry, handlers),
-            extensionLifecycles);
+        return new State(generation, Definitions.capture(nodeDefinitions), handlers, properties, optionCatalogs, runtimeData,
+            valueCodecs, typeAdapters, validators, resources, extensionData, events, flowRegistry, extensionLifecycles);
     }
 
     private static NodeDefinitionRegistry copy(NodeDefinitionRegistry value) {
@@ -356,9 +348,49 @@ public final class ExtensionRegistryActivation {
         return Map.copyOf(result);
     }
 
+    private static final class Definitions {
+        private final NodeDefinitionRegistry registry;
+        private List<String> fingerprint;
+
+        private Definitions(NodeDefinitionRegistry source) {
+            registry = copy(source);
+        }
+
+        private static Definitions capture(NodeDefinitionRegistry source) {
+            ExtensionRegistryActivation activation = source == null ? null : source.activation();
+            return activation == null ? new Definitions(source) : activation.snapshot().definitions;
+        }
+
+        private boolean sameFields(Definitions other) {
+            if (registry == null || other.registry == null) {
+                return registry == other.registry;
+            }
+            Map<String, NodeDefinition> left = registry.getAllDefinitions();
+            Map<String, NodeDefinition> right = other.registry.getAllDefinitions();
+            if (left.size() != right.size()) {
+                return false;
+            }
+            for (Map.Entry<String, NodeDefinition> entry : left.entrySet()) {
+                NodeDefinition candidate = right.get(entry.getKey());
+                if (candidate == null || !State.nodeFields(entry.getValue()).equals(State.nodeFields(candidate))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private synchronized List<String> fingerprint() {
+            if (fingerprint == null) {
+                fingerprint = registry == null ? List.of() : State.sorted(registry.getAllDefinitions().values().stream()
+                    .map(State::nodeFields).map(State::canonical).toList());
+            }
+            return fingerprint;
+        }
+    }
+
     public static final class State {
         private final long generation;
-        private final NodeDefinitionRegistry nodeDefinitions;
+        private final Definitions definitions;
         private final HandlerRegistry handlers;
         private final PropertyRegistry properties;
         private final OptionCatalogRegistry optionCatalogs;
@@ -374,7 +406,7 @@ public final class ExtensionRegistryActivation {
         private final Map<String, Object> fingerprint;
 
         private State(long generation,
-                      NodeDefinitionRegistry nodeDefinitions,
+                      Definitions definitions,
                       HandlerRegistry handlers,
                       PropertyRegistry properties,
                       OptionCatalogRegistry optionCatalogs,
@@ -393,7 +425,7 @@ public final class ExtensionRegistryActivation {
             this.generation = generation;
             HandlerRegistry detachedHandlers = copy(handlers);
             TypeAdapterRegistry detachedAdapters = copy(typeAdapters);
-            this.nodeDefinitions = copy(nodeDefinitions);
+            this.definitions = definitions;
             this.handlers = detachedHandlers;
             this.properties = copy(properties);
             this.optionCatalogs = copy(optionCatalogs);
@@ -414,7 +446,7 @@ public final class ExtensionRegistryActivation {
                       FlowRegistry flowRegistry,
                       Map<String, Object> fingerprint) {
             generation = previous.generation + 1;
-            nodeDefinitions = previous.nodeDefinitions;
+            definitions = previous.definitions;
             this.handlers = handlers;
             properties = previous.properties;
             optionCatalogs = previous.optionCatalogs;
@@ -443,20 +475,58 @@ public final class ExtensionRegistryActivation {
         }
 
         public NodeDefinitionRegistry nodeDefinitions() {
-            return copy(nodeDefinitions);
+            return copy(definitions.registry);
+        }
+
+        public List<NodeDefinition> nodeDefinitionsForPlugin(String pluginId) {
+            return definitions.registry == null ? List.of()
+                : definitions.registry.getDefinitionsForPlugin(pluginId).stream().map(NodeDefinition::copy).toList();
+        }
+
+        public List<String> nodePluginIds() {
+            return definitions.registry == null ? List.of() : definitions.registry.getPluginIds();
+        }
+
+        public String defaultNodePluginId() {
+            return definitions.registry == null ? null : definitions.registry.defaultPluginId();
+        }
+
+        public String nodePlugin(String nodeId) {
+            return definitions.registry == null ? null : definitions.registry.getPluginForNode(nodeId);
+        }
+
+        public String nodePlugin(NodeDefinition definition) {
+            return definitions.registry == null ? null : definitions.registry.getPluginForNode(definition);
+        }
+
+        public Map<String, NodeDefinition> allNodeDefinitions() {
+            if (definitions.registry == null) return Map.of();
+            Map<String, NodeDefinition> nodes = definitions.registry.getAllDefinitions();
+            Map<String, NodeDefinition> result = LinkedHashMap.newLinkedHashMap(nodes.size());
+            nodes.forEach((key, definition) -> result.put(key, definition.copy()));
+            return Collections.unmodifiableMap(result);
+        }
+
+        public Map<String, List<NodeDefinition>> nodeDefinitionsByPlugin() {
+            if (definitions.registry == null) return Map.of();
+            Map<String, List<NodeDefinition>> result = new LinkedHashMap<>();
+            for (String id : definitions.registry.getPluginIds()) {
+                result.put(id, nodeDefinitionsForPlugin(id));
+            }
+            return Collections.unmodifiableMap(result);
         }
 
         public NodeDefinition nodeDefinition(String id) {
-            NodeDefinition definition = nodeDefinitions == null ? null : nodeDefinitions.get(id);
+            NodeDefinition definition = definitions.registry == null ? null : definitions.registry.get(id);
             return definition == null ? null : definition.copy();
         }
 
         public NodeDefinition.PinDefinition nodePin(String id, String pinName, NodeDefinition.PinDirection direction) {
-            return nodeDefinitions == null ? null : nodeDefinitions.resolvePin(id, pinName, direction);
+            return definitions.registry == null ? null : definitions.registry.resolvePin(id, pinName, direction);
         }
 
         public NodeDefinition nodeDefinition(String owner, String id) {
-            NodeDefinition definition = nodeDefinitions == null ? null : nodeDefinitions.get(owner, id);
+            NodeDefinition definition = definitions.registry == null ? null : definitions.registry.get(owner, id);
             return definition == null ? null : definition.copy();
         }
 
@@ -540,7 +610,7 @@ public final class ExtensionRegistryActivation {
         private <T> State withRegistry(Class<T> type, T value) {
             Objects.requireNonNull(type, "Registry type is required");
             Objects.requireNonNull(value, "Registry value is required");
-            NodeDefinitionRegistry nextNodeDefinitions = nodeDefinitions;
+            Definitions nextNodeDefinitions = definitions;
             HandlerRegistry nextHandlers = handlers;
             PropertyRegistry nextProperties = properties;
             OptionCatalogRegistry nextOptionCatalogs = optionCatalogs;
@@ -552,7 +622,7 @@ public final class ExtensionRegistryActivation {
             ReSyncExtensionData nextExtensionData = extensionData;
             FlowEventRegistry nextEvents = events;
             FlowRegistry nextFlowRegistry = flowRegistry;
-            if (type == NodeDefinitionRegistry.class) nextNodeDefinitions = (NodeDefinitionRegistry) value;
+            if (type == NodeDefinitionRegistry.class) nextNodeDefinitions = Definitions.capture((NodeDefinitionRegistry) value);
             else if (type == HandlerRegistry.class) {
                 nextHandlers = (HandlerRegistry) value;
                 if (nextFlowRegistry != null) nextFlowRegistry = nextFlowRegistry.copy(nextHandlers);
@@ -597,7 +667,7 @@ public final class ExtensionRegistryActivation {
             if (nextEvents != null) {
                 nextEvents.replaceDefinitions(new ArrayList<>(nextDefinitions.getAllDefinitions().values()));
             }
-            return new State(generation + 1, nextDefinitions, handlers, nextProperties, optionCatalogs,
+            return new State(generation + 1, Definitions.capture(nextDefinitions), handlers, nextProperties, optionCatalogs,
                 runtimeData, valueCodecs, typeAdapters, validators, resources, extensionData, nextEvents, flowRegistry,
                 extensionLifecycles);
         }
@@ -611,16 +681,16 @@ public final class ExtensionRegistryActivation {
         }
 
         public Map<String, Object> fingerprint() {
-            return fingerprint;
+            Map<String, Object> result = new LinkedHashMap<>(fingerprint);
+            result.put("nodes", definitions.fingerprint());
+            return Map.copyOf(result);
         }
 
         private Map<String, Object> createFingerprint() {
             Map<String, Object> result = new LinkedHashMap<>();
             result.put("extensionLifecycles", sorted(extensionLifecycles.entrySet().stream()
                 .map(entry -> entry.getKey() + ":" + incarnationFingerprint(entry.getValue())).toList()));
-            result.put("defaultPluginId", nodeDefinitions != null ? nodeDefinitions.defaultPluginId() : "");
-            result.put("nodes", nodeDefinitions != null ? sorted(nodeDefinitions.getAllDefinitions().values().stream()
-                .map(State::nodeFingerprint).toList()) : List.of());
+            result.put("defaultPluginId", definitions.registry == null ? "" : definitions.registry.defaultPluginId());
             result.put("handlers", handlers != null ? sorted(handlers.snapshot().entrySet().stream()
                 .map(entry -> entry.getKey() + ":" + handlerFingerprint(entry.getValue(), handlers.getSupportedOperations(entry.getKey()))).toList()) : List.of());
             result.put("properties", properties != null ? sorted(properties.getFamilies().stream()
@@ -661,21 +731,21 @@ public final class ExtensionRegistryActivation {
             return Map.copyOf(result);
         }
 
-        private static String nodeFingerprint(NodeDefinition definition) {
-            Map<String, Object> fields = new LinkedHashMap<>();
+        private static Map<String, Object> nodeFields(NodeDefinition definition) {
+            Map<String, Object> fields = LinkedHashMap.newLinkedHashMap(36);
             fields.put("id", definition.getId());
             fields.put("owner", definition.getOwner());
             fields.put("displayName", definition.getDisplayName());
             fields.put("category", definition.getCategory() != null ? definition.getCategory().getId() : "");
-            fields.put("inputs", definition.getInputs().stream().map(State::pinFingerprint).toList());
-            fields.put("outputs", definition.getOutputs().stream().map(State::pinFingerprint).toList());
+            fields.put("inputs", definition.getInputs().stream().map(State::pinFields).toList());
+            fields.put("outputs", definition.getOutputs().stream().map(State::pinFields).toList());
             fields.put("color", definition.getColor());
             fields.put("priority", definition.getPriority());
             fields.put("hidden", definition.isHidden());
             fields.put("hiddenReason", definition.getHiddenReason());
             fields.put("description", definition.getDescription());
             fields.put("handler", definition.getHandler());
-            fields.put("handlerConfig", definition.getHandlerConfig());
+            fields.put("handlerConfig", canonical(definition.getHandlerConfig()));
             fields.put("trigger", definition.isTrigger());
             fields.put("eventType", definition.getEventType());
             fields.put("aliases", definition.getAliases());
@@ -699,7 +769,7 @@ public final class ExtensionRegistryActivation {
             fields.put("clockDomain", definition.getClockDomain());
             fields.put("authoredMetadata", definition.getAuthoredMetadata() != null ? definition.getAuthoredMetadata().toMetadata() : "");
             fields.put("migrationMapping", migrationFingerprint(definition.getMigrationMapping()));
-            return canonical(fields);
+            return fields;
         }
 
         private static String migrationFingerprint(NodeDefinition.MigrationMapping mapping) {
@@ -735,10 +805,10 @@ public final class ExtensionRegistryActivation {
             return canonical(fields);
         }
 
-        private static String pinFingerprint(NodeDefinition.PinDefinition pin) {
+        private static Map<String, Object> pinFields(NodeDefinition.PinDefinition pin) {
             NodeDefinition.PinConstraints constraints = pin.getConstraints();
             NodeDefinition.RepeatablePin repeatable = pin.getRepeatable();
-            Map<String, Object> fields = new LinkedHashMap<>();
+            Map<String, Object> fields = LinkedHashMap.newLinkedHashMap(16);
             fields.put("name", pin.getName());
             fields.put("displayName", pin.getDisplayName());
             fields.put("runtimeName", pin.getRuntimeName());
@@ -755,7 +825,7 @@ public final class ExtensionRegistryActivation {
             fields.put("visibleWhen", pin.getVisibleWhen());
             fields.put("description", pin.getDescription());
             fields.put("optional", pin.isOptional());
-            return canonical(fields);
+            return fields;
         }
 
         private static String repeatableFingerprint(NodeDefinition.RepeatablePin repeatable) {
@@ -850,7 +920,8 @@ public final class ExtensionRegistryActivation {
         }
 
         public boolean semanticallyEquals(State other) {
-            return other != null && fingerprint.equals(other.fingerprint);
+            return other != null && fingerprint.equals(other.fingerprint)
+                && (definitions == other.definitions || definitions.fingerprint().equals(other.definitions.fingerprint()));
         }
     }
 }

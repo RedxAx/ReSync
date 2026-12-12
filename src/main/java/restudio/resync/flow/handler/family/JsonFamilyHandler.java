@@ -40,6 +40,7 @@ import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -52,6 +53,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public class JsonFamilyHandler implements NodeHandler {
     private static final Map<Material, String> BLOCK_DISPLAY_NAMES = new ConcurrentHashMap<>();
     private static final Set<String> OPERATIONS = Set.of("get", "set", "has", "do", "execute");
+    private static final Map<String, NativeMethods> NATIVE_METHODS = new ConcurrentHashMap<>();
     private final String familyId;
     private final PropertyRegistry propertyRegistry;
 
@@ -92,35 +94,20 @@ public class JsonFamilyHandler implements NodeHandler {
     }
 
     public static List<String> nativeActions(String family, String property) {
-        List<Class<?>> types = switch (family) {
-            case "player" -> List.of(Player.class);
-            case "entity" -> List.of(Entity.class, LivingEntity.class, Ageable.class, Mob.class);
-            case "world" -> List.of(World.class);
-            case "block" -> List.of(Block.class);
-            case "inventory" -> List.of(Inventory.class, PlayerInventory.class);
-            case "itemstack" -> List.of(ItemStack.class);
-            default -> List.of();
-        };
-        if (types.isEmpty()) {
-            return List.of();
-        }
+        NativeMethods methods = NATIVE_METHODS.computeIfAbsent(family, JsonFamilyHandler::inspectMethods);
+        if (methods == null) return List.of();
         String suffix = toMethodSuffix(property);
-        boolean readable = explicitReader(family, property) || types.stream().flatMap(type -> Arrays.stream(type.getMethods()))
-            .anyMatch(method -> (method.getName().equals("get" + suffix) || method.getName().equals("is" + suffix))
-                && method.getParameterCount() == 0 && method.getReturnType() != Void.TYPE);
+        boolean readable = explicitReader(family, property) || methods.readers.contains("get" + suffix)
+            || methods.readers.contains("is" + suffix);
         boolean writable = switch (family) {
             case "itemstack" -> Set.of("type", "amount", "display_name", "lore", "durability", "max_durability", "enchantments",
                 "custom_model_data", "unbreakable", "repair_cost", "item_flags", "localized_name").contains(property);
             case "player", "entity" -> "location".equals(property) || "entity".equals(family) && "baby".equals(property)
-                || hasWriter(types, suffix);
-            default -> hasWriter(types, suffix);
+                || methods.writers.contains("set" + suffix);
+            default -> methods.writers.contains("set" + suffix);
         };
-        String methodName = toMethodName(property);
         boolean invokable = Set.of("player", "entity").contains(family) && "kill".equals(property)
-            || types.stream().flatMap(type -> Arrays.stream(type.getMethods()))
-                .anyMatch(method -> (method.getName().equals(methodName) || method.getName().equals("set" + suffix))
-                    && method.getParameterCount() == 0
-                    && (method.getReturnType() == void.class || !readable && method.getReturnType() == boolean.class));
+            || methods.invokable(toMethodName(property), readable) || methods.invokable("set" + suffix, readable);
         List<String> actions = new ArrayList<>();
         if (readable) {
             actions.add("get");
@@ -136,9 +123,40 @@ public class JsonFamilyHandler implements NodeHandler {
         return List.copyOf(actions);
     }
 
-    private static boolean hasWriter(List<Class<?>> types, String suffix) {
-        return types.stream().flatMap(type -> Arrays.stream(type.getMethods()))
-            .anyMatch(method -> method.getName().equals("set" + suffix) && method.getParameterCount() == 1);
+    private static NativeMethods inspectMethods(String family) {
+        List<Class<?>> types = switch (family) {
+            case "player" -> List.of(Player.class);
+            case "entity" -> List.of(Entity.class, LivingEntity.class, Ageable.class, Mob.class);
+            case "world" -> List.of(World.class);
+            case "block" -> List.of(Block.class);
+            case "inventory" -> List.of(Inventory.class, PlayerInventory.class);
+            case "itemstack" -> List.of(ItemStack.class);
+            default -> List.of();
+        };
+        if (types.isEmpty()) return null;
+        Set<String> readers = new HashSet<>();
+        Set<String> writers = new HashSet<>();
+        Set<String> actions = new HashSet<>();
+        Set<String> predicates = new HashSet<>();
+        for (Class<?> type : types) {
+            for (Method method : type.getMethods()) {
+                String name = method.getName();
+                if (method.getParameterCount() == 1 && name.startsWith("set")) {
+                    writers.add(name);
+                } else if (method.getParameterCount() == 0) {
+                    if (method.getReturnType() == void.class) actions.add(name);
+                    else readers.add(name);
+                    if (method.getReturnType() == boolean.class) predicates.add(name);
+                }
+            }
+        }
+        return new NativeMethods(readers, writers, actions, predicates);
+    }
+
+    private record NativeMethods(Set<String> readers, Set<String> writers, Set<String> actions, Set<String> predicates) {
+        private boolean invokable(String name, boolean readable) {
+            return actions.contains(name) || !readable && predicates.contains(name);
+        }
     }
 
     private static boolean explicitReader(String family, String property) {

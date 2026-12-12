@@ -9,10 +9,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 public record AuthoredNodeMetadata(String id, String domain, String family, String lifecycle, String description,
                                    String handlerCapability, String selectorIntent, String inspectorIntent,
                                    AuthoredSourceProvenance sourceProvenance) {
+    private static final Pattern PLACEHOLDER = Pattern.compile("^(todo|tbd|placeholder|lorem ipsum|n/?a|none|unknown|fill in|coming soon)([ .,:;-].*)?$");
     private static final Set<String> LIFECYCLES = Set.of("active", "deprecated", "retiring", "migration-only");
 
     public AuthoredNodeMetadata(String id, String domain, String family, String lifecycle, String description,
@@ -72,7 +74,7 @@ public record AuthoredNodeMetadata(String id, String domain, String family, Stri
             throw new IllegalArgumentException("Authored node description cannot be represented by the Core descriptor contract");
         }
         String lower = normalized.toLowerCase(Locale.ROOT);
-        if (lower.matches("^(todo|tbd|placeholder|lorem ipsum|n/?a|none|unknown|fill in|coming soon)([ .,:;-].*)?$")) {
+        if (PLACEHOLDER.matcher(lower).matches()) {
             throw new IllegalArgumentException("Authored node description must contain product text");
         }
         return required;

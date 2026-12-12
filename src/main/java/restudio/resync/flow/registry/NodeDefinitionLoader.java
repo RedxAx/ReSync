@@ -40,12 +40,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 
 public class NodeDefinitionLoader {
 
+    private static final Pattern DESTRUCTIVE = Pattern.compile(
+        ".*(?:^|[\\s._:\\-])(?:delete|remove|clear|reset|shutdown|restart|reload|unload|revoke|grant|command|ban|kick|despawn|dissolve)(?:$|[\\s._:\\-]).*");
     private static final Set<String> REPLACEMENT_LIFECYCLE_VALUES = Set.of("active", "deprecated", "retiring", "migration-only");
 
     public enum CatalogSource {
@@ -302,13 +305,8 @@ public class NodeDefinitionLoader {
             return results;
         }
         CatalogSource selectedSource = source != null ? source : CatalogSource.COMPATIBILITY;
-        List<SourceFile> present = new ArrayList<>();
         for (SourceFile sourceFile : sources) {
-            if (sourceFile != null) {
-                present.add(sourceFile);
-            }
-        }
-        for (SourceFile sourceFile : present) {
+            if (sourceFile == null) continue;
             try {
                 results.addAll(parse(sourceFile.rawBytes(), sourceFile.sourceUri(), selectedSource));
             } catch (RuntimeException exception) {
@@ -444,11 +442,7 @@ public class NodeDefinitionLoader {
             return;
         }
         try {
-            NodeDefinition definition = parseSingle(element, sourceKind);
-            if (sourceKind == CatalogSource.REPLACEMENT && definition.getAuthoredMetadata() != null) {
-                AuthoredSourceProvenance provenance = new AuthoredSourceProvenance(source, index, definition.getOwner(), sourceHash.canonicalText());
-                definition = definition.withAuthoredMetadata(definition.getAuthoredMetadata().withSourceProvenance(provenance));
-            }
+            NodeDefinition definition = parseSingle(element, sourceKind, source, index, sourceHash);
             results.add(definition);
             origins.put(definition, new DefinitionOrigin(source, index));
         } catch (RuntimeException exception) {
@@ -853,7 +847,7 @@ public class NodeDefinitionLoader {
         return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString() ? value.getAsString() : null;
     }
 
-    private NodeDefinition parseSingle(JsonElement element, CatalogSource sourceKind) {
+    private NodeDefinition parseSingle(JsonElement element, CatalogSource sourceKind, String source, int index, ContentHash sourceHash) {
         if (sourceKind != CatalogSource.REPLACEMENT) {
             element = applyCompatibilityTransforms(element);
         }
@@ -903,8 +897,10 @@ public class NodeDefinitionLoader {
             builder.description(defaultDescription(dto, displayName));
         }
         if (sourceKind == CatalogSource.REPLACEMENT) {
+            String owner = dto.owner != null && !dto.owner.isBlank() ? dto.owner : "builtin";
+            AuthoredSourceProvenance provenance = new AuthoredSourceProvenance(source, index, owner, sourceHash.canonicalText());
             builder.authoredMetadata(new AuthoredNodeMetadata(dto.id, dto.domain, dto.family, dto.lifecycle, dto.description,
-                dto.handlerCapability, dto.selectorIntent, dto.inspectorIntent));
+                dto.handlerCapability, dto.selectorIntent, dto.inspectorIntent, provenance));
         }
         if (dto.handler != null && !dto.handler.isBlank()) {
             builder.handler(dto.handler);
@@ -1206,8 +1202,7 @@ public class NodeDefinitionLoader {
         String operation = dto.handlerConfig != null && dto.handlerConfig.get("operation") != null
             ? String.valueOf(dto.handlerConfig.get("operation")) : "";
         String identity = (dto.id + " " + operation).trim().toLowerCase(Locale.ROOT);
-        return List.of("delete", "remove", "clear", "reset", "shutdown", "restart", "reload", "unload", "revoke", "grant", "command", "ban", "kick", "despawn", "dissolve")
-            .stream().anyMatch(token -> identity.matches(".*(?:^|[\\s._:\\-])" + token + "(?:$|[\\s._:\\-]).*"));
+        return DESTRUCTIVE.matcher(identity).matches();
     }
 
     private boolean isSensitive(NodeJson dto) {

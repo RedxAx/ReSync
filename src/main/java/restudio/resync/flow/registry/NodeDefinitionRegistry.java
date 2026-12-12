@@ -53,8 +53,8 @@ public class NodeDefinitionRegistry {
     }
 
     public String defaultPluginId() {
-        NodeDefinitionRegistry activeRegistry = activeRegistry();
-        return activeRegistry != this ? activeRegistry.defaultPluginId() : defaultPluginId;
+        ExtensionRegistryActivation current = activation;
+        return current != null ? current.snapshot().defaultNodePluginId() : defaultPluginId;
     }
 
     public synchronized void register(NodeDefinition definition) {
@@ -143,9 +143,9 @@ public class NodeDefinitionRegistry {
     }
 
     public List<NodeDefinition> getDefinitionsForPlugin(String pluginId) {
-        NodeDefinitionRegistry activeRegistry = activeRegistry();
-        if (activeRegistry != this) {
-            return activeRegistry.getDefinitionsForPlugin(pluginId);
+        ExtensionRegistryActivation currentActivation = activation;
+        if (currentActivation != null) {
+            return currentActivation.snapshot().nodeDefinitionsForPlugin(pluginId);
         }
         RegistryState current = state;
         List<NodeDefinition> definitions = current.pluginDefinitions.get(pluginId);
@@ -153,31 +153,26 @@ public class NodeDefinitionRegistry {
     }
 
     public Map<String, NodeDefinition> getAllDefinitions() {
-        NodeDefinitionRegistry activeRegistry = activeRegistry();
-        if (activeRegistry != this) {
-            return activeRegistry.getAllDefinitions();
+        ExtensionRegistryActivation currentActivation = activation;
+        if (currentActivation != null) {
+            return currentActivation.snapshot().allNodeDefinitions();
         }
-        RegistryState current = state;
-        Map<String, NodeDefinition> result = new LinkedHashMap<>();
-        current.definitions.entrySet().stream()
-            .sorted(Map.Entry.comparingByKey())
-            .forEach(entry -> result.put(entry.getKey(), entry.getValue()));
-        return Collections.unmodifiableMap(result);
+        return state.sortedDefinitions();
     }
 
     public List<String> getPluginIds() {
-        NodeDefinitionRegistry activeRegistry = activeRegistry();
-        if (activeRegistry != this) {
-            return activeRegistry.getPluginIds();
+        ExtensionRegistryActivation currentActivation = activation;
+        if (currentActivation != null) {
+            return currentActivation.snapshot().nodePluginIds();
         }
         RegistryState current = state;
         return List.copyOf(current.pluginDefinitions.keySet());
     }
 
     public String getPluginForNode(String nodeId) {
-        NodeDefinitionRegistry activeRegistry = activeRegistry();
-        if (activeRegistry != this) {
-            return activeRegistry.getPluginForNode(nodeId);
+        ExtensionRegistryActivation currentActivation = activation;
+        if (currentActivation != null) {
+            return currentActivation.snapshot().nodePlugin(nodeId);
         }
         RegistryState current = state;
         List<String> identities = current.identitiesByNodeId.get(nodeId);
@@ -185,9 +180,9 @@ public class NodeDefinitionRegistry {
     }
 
     public String getPluginForNode(NodeDefinition definition) {
-        NodeDefinitionRegistry activeRegistry = activeRegistry();
-        if (activeRegistry != this) {
-            return activeRegistry.getPluginForNode(definition);
+        ExtensionRegistryActivation currentActivation = activation;
+        if (currentActivation != null) {
+            return currentActivation.snapshot().nodePlugin(definition);
         }
         RegistryState current = state;
         if (definition == null) {
@@ -299,28 +294,25 @@ public class NodeDefinitionRegistry {
 
     private synchronized NodeDefinitionRegistry copyLocal() {
         NodeDefinitionRegistry copy = new NodeDefinitionRegistry(false);
-        Map<String, NodeDefinition> definitions = new LinkedHashMap<>();
-        state.definitions.forEach((identity, definition) -> definitions.put(identity, definition.copy()));
+        Map<String, NodeDefinition> definitions = LinkedHashMap.newLinkedHashMap(state.definitions.size());
         Map<String, List<NodeDefinition>> pluginDefinitions = new LinkedHashMap<>();
-        state.pluginDefinitions.forEach((plugin, values) -> pluginDefinitions.put(plugin,
-            values.stream().map(NodeDefinition::copy).toList()));
+        state.definitions.forEach((identity, definition) -> {
+            NodeDefinition isolated = definition.copy();
+            definitions.put(identity, isolated);
+            pluginDefinitions.computeIfAbsent(state.nodeToPlugin.get(identity), ignored -> new ArrayList<>()).add(isolated);
+        });
         copy.state = new RegistryState(definitions, pluginDefinitions, state.nodeToPlugin, state.identitiesByNodeId);
         copy.defaultPluginId = defaultPluginId;
         return copy;
     }
 
     public Map<String, List<NodeDefinition>> snapshotByPlugin() {
-        NodeDefinitionRegistry activeRegistry = activeRegistry();
-        if (activeRegistry != this) {
-            return activeRegistry.snapshotByPlugin();
+        ExtensionRegistryActivation currentActivation = activation;
+        if (currentActivation != null) {
+            return currentActivation.snapshot().nodeDefinitionsByPlugin();
         }
         RegistryState current = state;
         return current.pluginDefinitions;
-    }
-
-    private NodeDefinitionRegistry activeRegistry() {
-        ExtensionRegistryActivation current = activation;
-        return current != null ? current.snapshot().nodeDefinitions() : this;
     }
 
     private static final class RegistryState {
@@ -328,6 +320,18 @@ public class NodeDefinitionRegistry {
         private final Map<String, List<NodeDefinition>> pluginDefinitions;
         private final Map<String, String> nodeToPlugin;
         private final Map<String, List<String>> identitiesByNodeId;
+        private volatile Map<String, NodeDefinition> sorted;
+
+        private Map<String, NodeDefinition> sortedDefinitions() {
+            Map<String, NodeDefinition> result = sorted;
+            if (result == null) {
+                Map<String, NodeDefinition> ordered = LinkedHashMap.newLinkedHashMap(definitions.size());
+                definitions.entrySet().stream().sorted(Map.Entry.comparingByKey())
+                    .forEach(entry -> ordered.put(entry.getKey(), entry.getValue()));
+                sorted = result = Collections.unmodifiableMap(ordered);
+            }
+            return result;
+        }
 
         private RegistryState(Map<String, NodeDefinition> definitions,
                               Map<String, List<NodeDefinition>> pluginDefinitions,

@@ -45,7 +45,12 @@ public final class FlowValueCodecRegistry {
     private volatile ExtensionRegistryActivation activation;
 
     public FlowValueCodecRegistry() {
-        this(null);
+        this((LegacyRuntimeActivationGate) null);
+    }
+
+    private FlowValueCodecRegistry(FlowValueCodecRegistry source) {
+        codecs.putAll(source.codecs);
+        aliases.putAll(source.aliases);
     }
 
     public FlowValueCodecRegistry(LegacyRuntimeActivationGate legacyRuntimeGate) {
@@ -251,12 +256,7 @@ public final class FlowValueCodecRegistry {
         if (current != null) {
             return current.snapshot().valueCodecs();
         }
-        FlowValueCodecRegistry copy = new FlowValueCodecRegistry();
-        copy.codecs.clear();
-        copy.codecs.putAll(codecs);
-        copy.aliases.clear();
-        copy.aliases.putAll(aliases);
-        return copy;
+        return new FlowValueCodecRegistry(this);
     }
 
     public synchronized void replaceFrom(FlowValueCodecRegistry staged) {

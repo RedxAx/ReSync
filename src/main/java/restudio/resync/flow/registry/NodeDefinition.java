@@ -443,10 +443,8 @@ public class NodeDefinition {
 
     public NodeDefinition copy() {
         Builder builder = new Builder(this);
-        builder.inputs.clear();
-        builder.inputs.addAll(inputs.stream().map(NodeDefinition::copyPin).toList());
-        builder.outputs.clear();
-        builder.outputs.addAll(outputs.stream().map(NodeDefinition::copyPin).toList());
+        builder.inputs.replaceAll(NodeDefinition::copyPin);
+        builder.outputs.replaceAll(NodeDefinition::copyPin);
         builder.handlerConfig = copyMap(handlerConfig);
         builder.aliases = List.copyOf(aliases);
         builder.outputMappings = List.copyOf(outputMappings);
@@ -479,13 +477,7 @@ public class NodeDefinition {
     }
 
     private static PinDefinition copyPin(PinDefinition pin) {
-        RepeatablePin repeatable = pin.repeatable == null ? null
-            : new RepeatablePin(pin.repeatable.groupId, pin.repeatable.minItems, pin.repeatable.maxItems, pin.repeatable.itemLabel);
-        PinConstraints constraints = pin.constraints == null ? null
-            : new PinConstraints(pin.constraints.min, pin.constraints.max, pin.constraints.step);
-        return new PinDefinition(pin.id, pin.displayName, pin.type, pin.direction, pin.dataType, pin.widgetType,
-            List.copyOf(pin.options), pin.optionsSource, pin.defaultValue, constraints, Map.copyOf(pin.visibleWhen),
-            pin.description, pin.optional, pin.typeRef, repeatable, pin.runtimeName);
+        return pin.isolated ? pin : new PinDefinition(pin);
     }
 
     private static Map<String, Object> copyMap(Map<String, Object> source) {
@@ -733,6 +725,7 @@ public class NodeDefinition {
     }
 
     public static class PinDefinition {
+        private final transient boolean isolated;
         private final PinId id;
         private final String displayName;
         private final String runtimeName;
@@ -749,6 +742,27 @@ public class NodeDefinition {
         private final Map<String, String> visibleWhen;
         private final String description;
         private final boolean optional;
+
+        private PinDefinition(PinDefinition pin) {
+            isolated = true;
+            id = pin.id;
+            displayName = pin.displayName;
+            runtimeName = pin.runtimeName;
+            type = pin.type;
+            direction = pin.direction;
+            dataType = pin.dataType;
+            typeRef = pin.typeRef;
+            repeatable = pin.repeatable == null ? null
+                : new RepeatablePin(pin.repeatable.groupId, pin.repeatable.minItems, pin.repeatable.maxItems, pin.repeatable.itemLabel);
+            widgetType = pin.widgetType;
+            options = List.copyOf(pin.options);
+            optionsSource = pin.optionsSource;
+            defaultValue = pin.defaultValue;
+            constraints = pin.constraints == null ? null : new PinConstraints(pin.constraints.min, pin.constraints.max, pin.constraints.step);
+            visibleWhen = Map.copyOf(pin.visibleWhen);
+            description = pin.description;
+            optional = pin.optional;
+        }
 
         public PinDefinition(String name, PinType type, PinDirection direction, FlowDataType dataType) {
             this(PinId.of(name), name, type, direction, dataType, null, null, null, null, null, null, null, false);
@@ -847,6 +861,7 @@ public class NodeDefinition {
                              WidgetType widgetType, List<String> options, String optionsSource, String defaultValue,
                              PinConstraints constraints, Map<String, String> visibleWhen, String description, boolean optional,
                              FlowTypeRef typeRef, RepeatablePin repeatable, String runtimeName) {
+            this.isolated = false;
             this.id = Objects.requireNonNull(id, "Pin ID is required");
             this.displayName = displayName != null && !displayName.isBlank() ? displayName : id.value();
             this.runtimeName = requireRuntimeName(id, runtimeName);

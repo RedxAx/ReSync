@@ -2540,10 +2540,12 @@ public class ReSyncExtensionManager implements ExtensionPersistenceParticipant.C
         ExtensionRegistryActivation.State observed = captureRegistryState(current);
         if (!current.semanticallyEquals(observed)) {
             Set<String> keys = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-            keys.addAll(current.fingerprint().keySet());
-            keys.addAll(observed.fingerprint().keySet());
+            Map<String, Object> expected = current.fingerprint();
+            Map<String, Object> actual = observed.fingerprint();
+            keys.addAll(expected.keySet());
+            keys.addAll(actual.keySet());
             List<String> differences = keys.stream()
-                .filter(key -> !Objects.equals(current.fingerprint().get(key), observed.fingerprint().get(key)))
+                .filter(key -> !Objects.equals(expected.get(key), actual.get(key)))
                 .toList();
             throw new IllegalStateException("ReSync Extension Registry Activation Was Published With A Different Flow Registry State: "
                 + differences);

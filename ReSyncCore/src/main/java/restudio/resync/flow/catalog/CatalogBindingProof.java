@@ -45,6 +45,11 @@ public interface CatalogBindingProof {
             }
 
             @Override
+            public boolean proves(RuntimeOperationDescriptor requirement) {
+                return directProof().proves(requirement);
+            }
+
+            @Override
             public Optional<ContentHash> activeBindingManifestHash() {
                 return directProof().activeBindingManifestHash();
             }
@@ -75,15 +80,24 @@ public interface CatalogBindingProof {
     private static CatalogBindingProof fromSnapshot(RuntimeRegistrySnapshot snapshot) {
         Objects.requireNonNull(snapshot, "Runtime Registry Snapshot Is Required");
         return new CatalogBindingProof() {
-            @Override
-            public Optional<ContentHash> activeFingerprint(RuntimeBindingKey binding) {
+            private Optional<RuntimeBindingDescriptor> active(RuntimeBindingKey binding) {
                 return snapshot.binding(binding)
                     .filter(RuntimeBinding::available)
                     .filter(value -> snapshot.provider(value.provider())
                         .filter(provider -> provider.state() == RuntimeProviderState.ACTIVE)
                         .isPresent())
-                    .map(RuntimeBinding::descriptor)
-                    .map(RuntimeBindingDescriptor::definitionFingerprint);
+                    .map(RuntimeBinding::descriptor);
+            }
+
+            @Override
+            public Optional<ContentHash> activeFingerprint(RuntimeBindingKey binding) {
+                return active(binding).map(RuntimeBindingDescriptor::definitionFingerprint);
+            }
+
+            @Override
+            public boolean proves(RuntimeOperationDescriptor requirement) {
+                RuntimeBindingDescriptor descriptor = active(requirement.key()).orElse(null);
+                return descriptor != null && descriptor.proves(requirement);
             }
 
             @Override

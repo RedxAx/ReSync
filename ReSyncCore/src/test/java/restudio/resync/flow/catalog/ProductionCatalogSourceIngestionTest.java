@@ -55,12 +55,12 @@ class ProductionCatalogSourceIngestionTest {
     private static final CatalogVersion CONTRACT = new CatalogVersion(1, 3);
     private static final CatalogContractRange CONTRACT_RANGE = new CatalogContractRange(CONTRACT, CONTRACT);
     private static final String BUILD_ID = "production-catalog-source-ingestion-test";
-    private static final int EXPECTED_FILES = 80;
-    private static final int EXPECTED_DEFINITIONS = 1264;
-    private static final int EXPECTED_PINS = 6983;
-    private static final int EXPECTED_MIGRATED_DEFINITIONS = 972;
-    private static final int EXPECTED_MIGRATIONS = 973;
-    private static final int EXPECTED_TRIGGERS = 104;
+    private static final int EXPECTED_FILES = 81;
+    private static final int EXPECTED_DEFINITIONS = 1294;
+    private static final int EXPECTED_PINS = 7543;
+    private static final int EXPECTED_MIGRATED_DEFINITIONS = 973;
+    private static final int EXPECTED_MIGRATIONS = 974;
+    private static final int EXPECTED_TRIGGERS = 105;
     private static final int EXPECTED_REPEATABLE_PINS = 10;
     private static final int EXPECTED_REPEATABLE_GROUPS = 9;
     private static final Map<String, String> OPTION_SOURCE_TYPES = Map.ofEntries(
@@ -105,9 +105,11 @@ class ProductionCatalogSourceIngestionTest {
         Map.entry("server-resync-flow", "flow_id"),
         Map.entry("server-resync-function", "function"),
         Map.entry("server-resync-gui", "gui_id"),
+        Map.entry("server-resync-history-type-definition", "string"),
         Map.entry("server-resync-loot-table", "loot_table_id"),
         Map.entry("server-resync-message-rule", "message_rule_id"),
         Map.entry("server-resync-motd-profile", "motd_profile_id"),
+        Map.entry("server-resync-nametag-definition", "nametag_definition"),
         Map.entry("server-resync-network-node", "network_node"),
         Map.entry("server-resync-network-node-status", "string"),
         Map.entry("server-resync-network-scope", "network_scope"),
@@ -424,6 +426,7 @@ class ProductionCatalogSourceIngestionTest {
         TypeExpr type = BUILTIN_OPTION_TYPES.contains(resource)
             ? TypeExpr.named(new TypeReference("builtin", resource))
             : TypeExpr.resource(new TypeReference(OWNER.value(), resource));
+        if ("nametag_definition".equals(resource)) type = TypeExpr.optional(type);
         return Optional.of(new InspectorOptionSource(id, "Production Catalog Options",
             "Provides deterministic options for the production catalog source.", type, OptionQuerySchemaV1.empty(),
             ContractRef.of(OWNER, CapabilityId.of("catalog-options")), 100));

@@ -57,8 +57,11 @@ public record CatalogProvenance(SourceKind sourceKind, String sourceUri, Content
         if (matches.size() > 1) {
             throw new IllegalStateException("CATALOG.PROVENANCE_AMBIGUOUS: " + definitionId);
         }
-        SourceEntry entry = matches.getFirst();
-        return new CatalogProvenance(sourceKind, entry.sourceUri(), entry.sourceHash(), sourceVersion, buildId, loadedAt, matches);
+        return forEntry(matches.getFirst());
+    }
+
+    CatalogProvenance forEntry(SourceEntry entry) {
+        return new CatalogProvenance(sourceKind, entry.sourceUri(), entry.sourceHash(), sourceVersion, buildId, loadedAt, List.of(entry));
     }
 
     public record SourceEntry(String sourceUri, int rowIndex, OwnerId owner, String definitionId, ContentHash sourceHash) {

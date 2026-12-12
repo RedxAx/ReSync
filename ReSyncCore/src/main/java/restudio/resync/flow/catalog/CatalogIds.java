@@ -8,8 +8,11 @@ import restudio.resync.flow.type.TypeReference;
 
 import java.util.Locale;
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 final class CatalogIds {
+    private static final Pattern PLACEHOLDER = Pattern.compile("^(todo|tbd|placeholder|lorem ipsum|n/?a|none|unknown|fill in|coming soon)([ .,:;-].*)?$");
+
     private CatalogIds() {
     }
 
@@ -40,7 +43,7 @@ final class CatalogIds {
             throw new IllegalArgumentException(field + " must contain at least " + minimum + " characters");
         }
         String lower = normalized.toLowerCase(Locale.ROOT);
-        if (lower.matches("^(todo|tbd|placeholder|lorem ipsum|n/?a|none|unknown|fill in|coming soon)([ .,:;-].*)?$")) {
+        if (PLACEHOLDER.matcher(lower).matches()) {
             throw new IllegalArgumentException(field + " must contain authored product text");
         }
         return normalized;

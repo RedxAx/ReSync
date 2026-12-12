@@ -44,6 +44,7 @@ final class RuntimeCanonicalSupport {
     }
 
     static Map<String, Object> merge(Map<String, Object> unknown, Map<String, Object> known) {
+        if (unknown == null || unknown.isEmpty()) return Collections.unmodifiableMap(known);
         LinkedHashMap<String, Object> result = new LinkedHashMap<>();
         if (unknown != null) {
             unknown.forEach((key, value) -> result.put(key, canonical(value)));
@@ -90,7 +91,11 @@ final class RuntimeCanonicalSupport {
         return mapExecution(merge(unknown, known));
     }
 
-    private static Map<String, Object> mapExecution(Map<String, Object> values) {
+    static boolean presentationField(String field) {
+        return PRESENTATION_FIELDS.contains(field);
+    }
+
+    static Map<String, Object> mapExecution(Map<String, Object> values) {
         LinkedHashMap<String, Object> result = new LinkedHashMap<>();
         values.forEach((key, value) -> {
             if (!PRESENTATION_FIELDS.contains(key)) {

@@ -46,6 +46,7 @@ import java.util.AbstractList;
 import java.util.AbstractMap;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -57,12 +58,15 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
 public final class CatalogCanonicalizer {
     public static final String CATALOG_DOMAIN = CanonicalJson.CATALOG_HASH_DOMAIN;
     public static final String BINDING_DOMAIN = "catalog.binding";
     private static final CanonicalLimits CATALOG_LIMITS = CanonicalLimits.catalog();
+
+    private static final Map<TypeExpr, CanonicalJson.CanonicalFragment> SIMPLE_TYPES = new ConcurrentHashMap<>();
 
     private CatalogCanonicalizer() {
     }
@@ -99,11 +103,10 @@ public final class CatalogCanonicalizer {
         List<Object> capabilities = fragments(contribution.capabilities(), CatalogCanonicalizer::canonicalCapabilityObject);
         Map<String, Object> projection = canonicalContributionObject(contribution, false, definitions, types, conversions,
             categories, optionSources, validators, editors, previews, capabilities);
-        CanonicalJson.CanonicalFragment content = prepared(projection);
         List<Object> runtimeRequirements = contribution.runtimeRequirements().parallelStream()
             .map(value -> prepared(owned(contribution.ownerId(), canonicalRuntimeObject(value)))).map(value -> (Object) value).toList();
         Map<String, Object> contracts = new LinkedHashMap<>();
-        contracts.put("contribution", content);
+        contracts.put("contribution", projection);
         contracts.put("runtimeRequirements", ordered(runtimeRequirements));
         contracts.put("inspectors", ordered(contribution.inspectors().stream()
             .map(value -> object("owner", value.owner().canonicalText(), "layout", canonicalInspectorLayout(value)))
@@ -113,15 +116,14 @@ public final class CatalogCanonicalizer {
                 ? null : value.inspector().canonicalText())).map(value -> (Object) value).toList()));
         contracts.put("provenanceErrors", contribution.provenanceErrors());
         String identity = CanonicalJson.sha256("catalog-startup-contracts.v2", contracts, CATALOG_LIMITS);
-        return new StartupContracts(identity, projection, content, runtimeRequirements);
+        return new StartupContracts(identity, projection, runtimeRequirements);
     }
 
     private static <T> List<Object> fragments(List<T> values, Function<T, Object> projection) {
         return values.stream().map(value -> prepared(projection.apply(value))).map(value -> (Object) value).toList();
     }
 
-    record StartupContracts(String identity, Map<String, Object> projection, CanonicalJson.CanonicalFragment content,
-                            List<Object> runtimeRequirements) {
+    record StartupContracts(String identity, Map<String, Object> projection, List<Object> runtimeRequirements) {
     }
 
     public static String canonicalSnapshotContent(Collection<CatalogContribution> contributions, Set<? extends ContractRef<?>> minimumClientCapabilities) {
@@ -247,63 +249,88 @@ public final class CatalogCanonicalizer {
         if (content.regionMatches(valueStart, replacement, 0, replacement.length()) && valueEnd - valueStart == replacement.length()) {
             return content;
         }
-        return content.substring(0, valueStart) + replacement + content.substring(valueEnd);
+        return new StringBuilder(content.length() + replacement.length() - (valueEnd - valueStart))
+            .append(content, 0, valueStart).append(replacement).append(content, valueEnd, content.length()).toString();
     }
 
-    static boolean provesSnapshotText(String canonicalContent, long generation, ContentHash contentChecksum,
-                                      ContentHash bindingManifestHash) {
-        String content = CatalogIds.required(canonicalContent, "canonicalContent");
-        int manifest = topLevelField(content, "bindingManifestHash");
-        int checksum = topLevelField(content, "contentChecksum");
-        if (!content.startsWith(bindingManifestHash.canonicalText(), manifest + "bindingManifestHash".length() + 4)
-            || !content.startsWith(contentChecksum.canonicalText(), checksum + "contentChecksum".length() + 4)) {
-            return false;
+    static DerivedSnapshot verifiedSnapshot(byte[] body, long generation, long requestedGeneration, ContentHash contentChecksum,
+                                            ContentHash bindingManifestHash) {
+        byte[] manifest = ("{\"bindingManifestHash\":\"" + bindingManifestHash.canonicalText() + "\",").getBytes(StandardCharsets.US_ASCII);
+        byte[] checksum = ("\"contentChecksum\":\"" + contentChecksum.canonicalText() + "\",").getBytes(StandardCharsets.US_ASCII);
+        byte[] contract = "\"contractVersion\":{\"generation\":".getBytes(StandardCharsets.US_ASCII);
+        byte[] revision = ("\"generation\":" + generation + ",").getBytes(StandardCharsets.US_ASCII);
+        if (!matches(body, 0, manifest)) {
+            return null;
         }
-        int contract = topLevelField(content, "contractVersion");
-        int field = topLevelField(content, "generation");
-        if (manifest >= checksum || checksum >= contract || contract >= field) {
-            throw new IllegalArgumentException("Catalog snapshot fields are not in canonical order");
+        int checksumStart = topLevelField(body, manifest.length, checksum);
+        if (checksumStart < 0 || !matches(body, checksumStart + checksum.length, contract)) {
+            return null;
         }
-        int valueStart = field + "generation".length() + 3;
-        int valueEnd = integerEnd(content, valueStart);
-        if (!content.substring(valueStart, valueEnd).equals(Long.toString(generation))) {
-            throw new IllegalArgumentException("Catalog snapshot generation differs from its record");
+        int contractStart = checksumStart + checksum.length + contract.length;
+        int contractEnd = contractStart;
+        while (contractEnd < body.length && body[contractEnd] >= '0' && body[contractEnd] <= '9') {
+            contractEnd++;
         }
-        String contractPrefix = "{\"generation\":";
-        int contractValue = contract + "contractVersion".length() + 3 + contractPrefix.length();
-        if (!content.startsWith(contractPrefix, contractValue - contractPrefix.length())) {
-            throw new IllegalArgumentException("Catalog snapshot contract version is invalid");
+        int field = topLevelField(body, checksumStart + checksum.length, revision);
+        if (contractStart == contractEnd || field < 0) {
+            return null;
         }
-        String contractGeneration = content.substring(contractValue, integerEnd(content, contractValue));
-        String base = new StringBuilder(content.length())
-            .append(content, 0, manifest)
-            .append(content, stringFieldEnd(content, manifest, "bindingManifestHash"), checksum)
-            .append(content, stringFieldEnd(content, checksum, "contentChecksum"), valueStart)
-            .append(contractGeneration)
-            .append(content, valueEnd, content.length())
-            .toString();
-        return contentChecksum.equals(ContentHash.of(CanonicalJson.sha256Canonical(CATALOG_DOMAIN,
-            base.getBytes(StandardCharsets.UTF_8), CATALOG_LIMITS)));
+        int valueStart = field + "\"generation\":".length();
+        int valueEnd = field + revision.length - 1;
+        int size = body.length - manifest.length + 1 - checksum.length + contractEnd - contractStart - (valueEnd - valueStart);
+        byte[] base = new byte[size];
+        base[0] = '{';
+        int offset = 1;
+        System.arraycopy(body, manifest.length, base, offset, checksumStart - manifest.length);
+        offset += checksumStart - manifest.length;
+        int afterChecksum = checksumStart + checksum.length;
+        System.arraycopy(body, afterChecksum, base, offset, valueStart - afterChecksum);
+        offset += valueStart - afterChecksum;
+        System.arraycopy(body, contractStart, base, offset, contractEnd - contractStart);
+        offset += contractEnd - contractStart;
+        System.arraycopy(body, valueEnd, base, offset, body.length - valueEnd);
+        if (!contentChecksum.equals(ContentHash.of(CanonicalJson.sha256Canonical(CATALOG_DOMAIN, base, CATALOG_LIMITS)))) {
+            return null;
+        }
+        if (generation == requestedGeneration) {
+            return new DerivedSnapshot(contentChecksum, bindingManifestHash, body);
+        }
+        byte[] replacement = Long.toString(requestedGeneration).getBytes(StandardCharsets.US_ASCII);
+        int delta = replacement.length - (valueEnd - valueStart);
+        if (body.length + delta > CATALOG_LIMITS.canonicalBytes()) {
+            return null;
+        }
+        byte[] rebased = delta == 0 ? body : new byte[body.length + delta];
+        if (rebased != body) {
+            System.arraycopy(body, 0, rebased, 0, valueStart);
+            System.arraycopy(body, valueEnd, rebased, valueEnd + delta, body.length - valueEnd);
+        }
+        System.arraycopy(replacement, 0, rebased, valueStart, replacement.length);
+        return new DerivedSnapshot(contentChecksum, bindingManifestHash, rebased);
     }
 
-    private static int integerEnd(String content, int start) {
-        int end = start;
-        while (end < content.length() && content.charAt(end) >= '0' && content.charAt(end) <= '9') {
-            end++;
+    private static int topLevelField(byte[] body, int start, byte[] field) {
+        int depth = 1;
+        for (int i = start; i < body.length; i++) {
+            byte value = body[i];
+            if (value == '"') {
+                if (depth == 1 && body[i - 1] == ',' && matches(body, i, field)) {
+                    return i;
+                }
+                while (++i < body.length && body[i] != '"') {
+                    if (body[i] == '\\') i++;
+                }
+            } else if (value == '[' || value == '{') {
+                depth++;
+            } else if (value == ']' || value == '}') {
+                depth--;
+            }
         }
-        if (end == start) {
-            throw new IllegalArgumentException("Catalog snapshot integer is not canonical");
-        }
-        return end;
+        return -1;
     }
 
-    private static int stringFieldEnd(String content, int field, String name) {
-        int valueStart = field + name.length() + 3;
-        int close = content.indexOf('"', valueStart + 1);
-        if (content.charAt(valueStart) != '"' || close < 0 || close + 1 >= content.length() || content.charAt(close + 1) != ',') {
-            throw new IllegalArgumentException("Catalog snapshot field is not a canonical string: " + name);
-        }
-        return close + 2;
+    private static boolean matches(byte[] body, int offset, byte[] field) {
+        return offset <= body.length - field.length && Arrays.equals(body, offset, offset + field.length, field, 0, field.length);
     }
 
     static String compactSnapshotContent(String canonicalContent) {
@@ -579,7 +606,7 @@ public final class CatalogCanonicalizer {
             addOwnedProjection(capabilities, owner, resident.projection(), "capabilities");
             runtimeRequirements.addAll(resident.runtimeRequirements());
             provenance.add(resident.projection().get("provenance"));
-            contributionObjects.add(resident.content());
+            contributionObjects.add(resident.projection());
         }
         List<Object> diagnosticObjects = diagnostics == null ? List.of() : diagnostics.stream().filter(Objects::nonNull).map(value -> (Object) canonicalValue(value.toMap())).toList();
         return object(
@@ -781,7 +808,7 @@ public final class CatalogCanonicalizer {
             "success", sorted(semantics.successBranches()),
             "failure", sorted(semantics.failureBranches()),
             "cancelled", sorted(semantics.cancellationBranches()),
-            "failureContract", json(semantics.failureContract().canonical()),
+            "failureContract", jsonTree(semantics.failureContract().canonicalValue()),
             "resourceReads", sorted(semantics.resourceReads()),
             "resourceWrites", sorted(semantics.resourceWrites()));
     }
@@ -1029,7 +1056,7 @@ public final class CatalogCanonicalizer {
             return new CanonicalObject(result);
         }
         if (value instanceof Collection<?> collection) {
-            return new CanonicalList(collection.stream().map(CatalogCanonicalizer::canonicalValue).toList());
+            return ordered(collection);
         }
         if (value instanceof Enum<?> enumValue) {
             return enumValue.name();
@@ -1038,15 +1065,21 @@ public final class CatalogCanonicalizer {
     }
 
     private static Object json(TypeExpr type) {
-        return jsonTree(Objects.requireNonNull(type, "type").canonicalValue());
+        if (type.unknown().isEmpty() && (type instanceof TypeExpr.Named named && named.arguments().isEmpty() && named.reference().unknown().isEmpty()
+            || type instanceof TypeExpr.ResourceType resource && resource.resourceType().unknown().isEmpty())) {
+            CanonicalJson.CanonicalFragment known = SIMPLE_TYPES.get(type);
+            if (known != null) return known;
+            synchronized (SIMPLE_TYPES) {
+                if (SIMPLE_TYPES.size() < 256) {
+                    return SIMPLE_TYPES.computeIfAbsent(type, value -> CanonicalJson.prepare(value.canonicalValue(), CATALOG_LIMITS));
+                }
+            }
+        }
+        return jsonTree(type.canonicalValue());
     }
 
     private static Object json(TypedValue value) {
         return jsonTree(Objects.requireNonNull(value, "value").canonicalValue());
-    }
-
-    private static Object json(String canonicalJson) {
-        return jsonTree(CanonicalJson.parse(Objects.requireNonNull(canonicalJson, "canonicalJson"), CATALOG_LIMITS));
     }
 
     private static Object jsonTree(Object canonicalTree) {
@@ -1179,6 +1212,8 @@ public final class CatalogCanonicalizer {
     }
 
     private static List<Object> sorted(Collection<?> values) {
+        if (values.isEmpty()) return List.of();
+        if (values.size() == 1) return List.of(prepared(values.iterator().next()));
         List<CanonicalJson.CanonicalFragment> canonicalValues = new ArrayList<>(values.size());
         for (Object value : values) {
             canonicalValues.add(prepared(value));
@@ -1203,8 +1238,11 @@ public final class CatalogCanonicalizer {
     }
 
     private static List<Object> ordered(Collection<?> values) {
+        if (values.isEmpty()) return List.of();
         List<Object> result = new ArrayList<>(values.size());
-        result.addAll(values.stream().map(CatalogCanonicalizer::canonicalValue).toList());
+        for (Object value : values) {
+            result.add(canonicalValue(value));
+        }
         return new CanonicalList(result);
     }
 
@@ -1257,7 +1295,14 @@ public final class CatalogCanonicalizer {
     static final class DerivedSnapshot {
         private final ContentHash contentChecksum;
         private final ContentHash bindingManifestHash;
-        private final String canonicalContent;
+        private volatile String canonicalContent;
+        private volatile byte[] encoded;
+
+        private DerivedSnapshot(ContentHash contentChecksum, ContentHash bindingManifestHash, byte[] encoded) {
+            this.contentChecksum = contentChecksum;
+            this.bindingManifestHash = bindingManifestHash;
+            this.encoded = encoded;
+        }
 
         private DerivedSnapshot(ContentHash contentChecksum, ContentHash bindingManifestHash, String canonicalContent) {
             this.contentChecksum = Objects.requireNonNull(contentChecksum, "contentChecksum");
@@ -1274,7 +1319,28 @@ public final class CatalogCanonicalizer {
         }
 
         String canonicalContent() {
-            return canonicalContent;
+            String content = canonicalContent;
+            if (content != null) return content;
+            synchronized (this) {
+                if (canonicalContent == null) canonicalContent = new String(encoded, StandardCharsets.UTF_8);
+                return canonicalContent;
+            }
+        }
+
+        byte[] canonicalBytes() {
+            byte[] content = encoded;
+            if (content == null) {
+                synchronized (this) {
+                    if (encoded == null) encoded = canonicalContent.getBytes(StandardCharsets.UTF_8);
+                    content = encoded;
+                }
+            }
+            return content.clone();
+        }
+
+        long residentBytes() {
+            byte[] bytes = encoded;
+            return 4L * (bytes != null ? bytes.length : canonicalContent.length());
         }
     }
 }

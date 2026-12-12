@@ -81,7 +81,9 @@ public final class CanonicalJson {
     }
 
     public static String sha256(String semanticDomain, Object value, CanonicalLimits limits) {
-        return sha256Canonical(semanticDomain, canonicalBytes(value, limits), limits);
+        Writer writer = new Writer(Objects.requireNonNull(limits, "Limits are required"), true);
+        writer.writeValue(value);
+        return hash(semanticDomainBytes(semanticDomain), writer.byteOutput.parts());
     }
 
     public static String sha256Canonical(String semanticDomain, byte[] canonicalBytes) {
@@ -120,12 +122,23 @@ public final class CanonicalJson {
         if (canonicalBytes.length > limits.canonicalBytes()) {
             throw new IllegalArgumentException("Canonical JSON exceeds " + limits.canonicalBytes() + " bytes");
         }
+        return hash(semanticDomainBytes, List.of(canonicalBytes));
+    }
+
+    private static String hash(byte[] semanticDomainBytes, List<byte[]> blocks) {
+        int prefix = semanticDomainBytes == null ? 2 : 4;
+        byte[][] parts = new byte[prefix + blocks.size()][];
+        parts[0] = HASH_NAMESPACE_BYTES;
+        parts[1] = new byte[]{0};
+        if (semanticDomainBytes != null) {
+            parts[2] = semanticDomainBytes;
+            parts[3] = new byte[]{0};
+        }
+        for (int i = 0; i < blocks.size(); i++) {
+            parts[prefix + i] = blocks.get(i);
+        }
         try {
-            if (semanticDomainBytes == null) {
-                return CanonicalDigests.hex(CanonicalDigests.sha256(HASH_NAMESPACE_BYTES, new byte[]{0}, canonicalBytes));
-            }
-            return CanonicalDigests.hex(CanonicalDigests.sha256(
-                HASH_NAMESPACE_BYTES, new byte[]{0}, semanticDomainBytes, new byte[]{0}, canonicalBytes));
+            return CanonicalDigests.hex(CanonicalDigests.sha256(parts));
         } catch (RuntimeException exception) {
             throw new IllegalStateException("SHA-256 is unavailable", exception);
         }
@@ -627,12 +640,11 @@ public final class CanonicalJson {
                     boolean first = true;
                     for (Map.Entry<?, ?> entry : map.entrySet()) {
                         String key = (String) entry.getKey();
-                        validateUnicode(key, limits.stringCodePoints(), "Object key");
                         if (!first) {
                             appendAscii(",");
                         }
                         first = false;
-                        writeString(key);
+                        writeString(key, "Object key");
                         appendAscii(":");
                         writeValue(entry.getValue());
                     }
@@ -750,8 +762,23 @@ public final class CanonicalJson {
         }
 
         private void writeString(String value) {
+            writeString(value, "String");
+        }
+
+        private void writeString(String value, String label) {
             countToken();
-            validateUnicode(value, limits.stringCodePoints(), "String");
+            if (value.length() <= limits.stringCodePoints() && plainAscii(value)) {
+                reserve(Math.addExact(value.length(), 2));
+                if (byteOutput == null) {
+                    output.append('"').append(value).append('"');
+                } else {
+                    byteOutput.append('"');
+                    byteOutput.appendAscii(value);
+                    byteOutput.append('"');
+                }
+                return;
+            }
+            validateUnicode(value, limits.stringCodePoints(), label);
             appendAscii("\"");
             for (int index = 0; index < value.length(); index++) {
                 char current = value.charAt(index);
@@ -775,6 +802,14 @@ public final class CanonicalJson {
                 }
             }
             appendAscii("\"");
+        }
+
+        private static boolean plainAscii(String value) {
+            for (int index = 0; index < value.length(); index++) {
+                char c = value.charAt(index);
+                if (c < 0x20 || c > 0x7f || c == '"' || c == '\\') return false;
+            }
+            return true;
         }
 
         private void appendNumber(String value) {
@@ -819,7 +854,13 @@ public final class CanonicalJson {
             }
             maximumDepth = Math.max(maximumDepth, Math.addExact(depth, fragment.maximumDepth));
             reserve(fragment.bytes);
-            appendText(fragment.content);
+            if (byteOutput != null && fragment.bytes >= 512) {
+                byteOutput.appendBlock(fragment.content.getBytes(StandardCharsets.UTF_8));
+            } else if (byteOutput != null && fragment.bytes == fragment.content.length()) {
+                byteOutput.appendAscii(fragment.content);
+            } else {
+                appendText(fragment.content);
+            }
         }
 
         private void reserve(int bytes) {
@@ -919,8 +960,17 @@ public final class CanonicalJson {
         }
 
         private void appendAscii(String value) {
-            for (int index = 0; index < value.length(); index++) {
-                append(value.charAt(index));
+            int index = 0;
+            while (index < value.length()) {
+                if (block == null || position == block.length) {
+                    append(value.charAt(index++));
+                }
+                int count = Math.min(value.length() - index, block.length - position);
+                for (int offset = 0; offset < count; offset++) {
+                    block[position + offset] = (byte) value.charAt(index + offset);
+                }
+                position += count;
+                index += count;
             }
         }
 
@@ -940,6 +990,24 @@ public final class CanonicalJson {
                 append(0x80 | value >> 6 & 0x3f);
                 append(0x80 | value & 0x3f);
             }
+        }
+
+        private void appendBlock(byte[] bytes) {
+            finishBlock();
+            blocks.add(bytes);
+        }
+
+        private void finishBlock() {
+            if (block != null && position != block.length) {
+                blocks.set(blocks.size() - 1, Arrays.copyOf(block, position));
+            }
+            block = null;
+            position = 0;
+        }
+
+        private List<byte[]> parts() {
+            finishBlock();
+            return blocks;
         }
 
         private byte[] toArray(int length) {

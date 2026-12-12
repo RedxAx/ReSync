@@ -15,7 +15,6 @@ import restudio.resync.flow.runtime.RuntimeBindingKey;
 import restudio.resync.flow.type.ConversionGraph;
 import restudio.resync.flow.type.TypeDescriptor;
 
-import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -50,8 +49,7 @@ public final class CatalogSnapshot {
     private final List<CatalogOwned<CatalogMigrationEdge>> migrations;
     private final List<CatalogProvenance> provenance;
     private final List<Diagnostic> diagnostics;
-    private final String canonicalContent;
-    private volatile byte[] encodedContent;
+    private final CatalogCanonicalizer.DerivedSnapshot content;
     private volatile JsonValue.JsonObject authoringSections;
     private final Map<ContractRef<?>, CatalogOwned<CatalogNodeDescriptor>> definitionsByKey;
     private final Map<ContractRef<?>, CatalogOwned<InspectorDescriptor>> inspectorsByKey;
@@ -94,14 +92,14 @@ public final class CatalogSnapshot {
         this.previews = owned(this.contributions, CatalogContribution::previews, value -> value.descriptor().id());
         this.migrations = owned(this.contributions, CatalogContribution::migrations, value -> ContractRef.of(value.owner(), value.descriptor().id()));
         this.provenance = this.contributions.stream().map(CatalogContribution::provenance).sorted(Comparator.comparing(CatalogProvenance::sourceUri)).toList();
-        this.canonicalContent = CatalogCanonicalizer.canonicalSnapshotContent(generation, this.contractVersion, this.contributions, this.minimumClientCapabilities, this.diagnostics,
-            Objects.requireNonNull(bindingManifestHashOverride, "bindingManifestHashOverride"));
-        this.contentChecksum = CatalogCanonicalizer.contentChecksum(generation, this.contractVersion, this.contributions, this.minimumClientCapabilities, this.diagnostics);
-        this.bindingManifestHash = bindingManifestHashOverride;
+        this.content = CatalogCanonicalizer.deriveSnapshot(generation, this.contractVersion, this.contributions,
+            this.minimumClientCapabilities, this.diagnostics, Objects.requireNonNull(bindingManifestHashOverride, "bindingManifestHashOverride"));
+        this.contentChecksum = content.contentChecksum();
+        this.bindingManifestHash = content.bindingManifestHash();
         requireEqual(Objects.requireNonNull(contentChecksum, "contentChecksum"), this.contentChecksum, "Catalog content checksum does not match derived content");
         requireEqual(Objects.requireNonNull(bindingManifestHash, "bindingManifestHash"), this.bindingManifestHash, "Catalog binding manifest hash does not match derived bindings");
         requireEqual(minimumClientCapabilities == null ? Set.of() : Set.copyOf(minimumClientCapabilities), this.minimumClientCapabilities, "Catalog minimum capabilities do not match derived capabilities");
-        requireEqual(CatalogIds.required(canonicalContent, "canonicalContent"), this.canonicalContent, "Catalog canonical content does not match derived state");
+        requireEqual(CatalogIds.required(canonicalContent, "canonicalContent"), content.canonicalContent(), "Catalog canonical content does not match derived state");
         this.definitionsByKey = index(this.definitions);
         this.inspectorsByKey = index(this.inspectors);
         this.capabilitiesByKey = index(this.capabilities);
@@ -140,7 +138,7 @@ public final class CatalogSnapshot {
         this.previews = owned(this.contributions, CatalogContribution::previews, value -> value.descriptor().id());
         this.migrations = owned(this.contributions, CatalogContribution::migrations, value -> ContractRef.of(value.owner(), value.descriptor().id()));
         this.provenance = this.contributions.stream().map(CatalogContribution::provenance).sorted(Comparator.comparing(CatalogProvenance::sourceUri)).toList();
-        this.canonicalContent = result.canonicalContent();
+        this.content = result;
         this.contentChecksum = result.contentChecksum();
         this.bindingManifestHash = result.bindingManifestHash();
         this.definitionsByKey = index(this.definitions);
@@ -180,7 +178,7 @@ public final class CatalogSnapshot {
     public List<CatalogOwned<CatalogMigrationEdge>> migrations() { return migrations; }
     public List<CatalogProvenance> provenance() { return provenance; }
     public List<Diagnostic> diagnostics() { return diagnostics; }
-    public String canonicalContent() { return canonicalContent; }
+    public String canonicalContent() { return content.canonicalContent(); }
 
     public JsonValue.JsonObject authoringSections() {
         JsonValue.JsonObject retained = authoringSections;
@@ -194,18 +192,9 @@ public final class CatalogSnapshot {
             return authoringSections;
         }
     }
+
     public byte[] canonicalBytes() {
-        byte[] current = encodedContent;
-        if (current == null) {
-            synchronized (this) {
-                current = encodedContent;
-                if (current == null) {
-                    current = canonicalContent.getBytes(StandardCharsets.UTF_8);
-                    encodedContent = current;
-                }
-            }
-        }
-        return current.clone();
+        return content.canonicalBytes();
     }
 
     public CatalogSnapshot withGeneration(long generation) {
@@ -257,7 +246,8 @@ public final class CatalogSnapshot {
         this.migrations = source.migrations;
         this.provenance = source.provenance;
         this.diagnostics = source.diagnostics;
-        this.canonicalContent = CatalogCanonicalizer.rebaseSnapshotGeneration(source.canonicalContent, generation);
+        this.content = CatalogCanonicalizer.derivedSnapshot(contentChecksum, bindingManifestHash,
+            CatalogCanonicalizer.rebaseSnapshotGeneration(source.canonicalContent(), generation));
         this.authoringSections = source.authoringSections;
         this.definitionsByKey = source.definitionsByKey;
         this.inspectorsByKey = source.inspectorsByKey;

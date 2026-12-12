@@ -45,13 +45,10 @@ public final class CatalogStartupIndex {
         Path root = MigrationPaths.requireDirectory(directory, "Committed catalog directory");
         Path file = root.resolve(FILE_NAME);
         MigrationPaths.requireNoSymlinkTraversal(root, file);
-        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > MAX_RECORD_BYTES) {
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Committed catalog snapshot is missing or exceeds its recovery bound");
         }
-        byte[] bytes;
-        try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-            bytes = input.readNBytes(MAX_RECORD_BYTES + 1);
-        }
+        byte[] bytes = readBytes(file);
         int first = -1;
         int second = -1;
         for (int index = 0; index < Math.min(bytes.length, 1_024); index++) {
@@ -73,12 +70,12 @@ public final class CatalogStartupIndex {
         } catch (RuntimeException exception) {
             throw new IOException("Committed catalog snapshot fingerprint is invalid", exception);
         }
-        Record record = read(new Key(root, fingerprint), null, null, bytes);
-        if (record == null || !binding.catalogChecksum().equals(record.contentChecksum())
-            || !binding.bindingManifestHash().equals(record.bindingManifestHash())) {
+        Record record = read(new Key(root, fingerprint), null, null, bytes, binding.generation());
+        if (record == null || !binding.catalogChecksum().equals(record.snapshot().contentChecksum())
+            || !binding.bindingManifestHash().equals(record.snapshot().bindingManifestHash())) {
             throw new IOException("Committed catalog snapshot differs from its activation record");
         }
-        String canonical = CatalogCanonicalizer.rebaseSnapshotGeneration(record.canonicalContent(), binding.generation());
+        String canonical = CatalogCanonicalizer.rebaseSnapshotGeneration(record.snapshot().canonicalContent(), binding.generation());
         return new CommittedSnapshot(binding, canonical);
     }
 
@@ -159,7 +156,7 @@ public final class CatalogStartupIndex {
             expectedEpoch = epoch;
         }
         if (resident == null) {
-            Record record = read(key, expected, committed);
+            Record record = read(key, expected, committed, generation);
             if (record == null) {
                 return Optional.empty();
             }
@@ -195,8 +192,7 @@ public final class CatalogStartupIndex {
         }
         Key key = new Key(directory.toAbsolutePath().normalize(), Objects.requireNonNull(fingerprint, "fingerprint"));
         CatalogCanonicalizer.DerivedSnapshot snapshot = Objects.requireNonNull(derived, "derived");
-        Record record = new Record(fingerprint, generation, snapshot.contentChecksum(), snapshot.bindingManifestHash(),
-            snapshot.canonicalContent(), true);
+        Record record = new Record(fingerprint, generation, snapshot, true);
         long expectedEpoch;
         synchronized (MEMORY) {
             expectedEpoch = epoch;
@@ -248,28 +244,36 @@ public final class CatalogStartupIndex {
         }
     }
 
-    private static Record read(Key key, Supplier<CatalogCanonicalizer.DerivedSnapshot> expected, CatalogBinding committed) {
+    private static byte[] readBytes(Path file) throws IOException {
+        long size = Files.size(file);
+        if (size > MAX_RECORD_BYTES) {
+            throw new IOException("Catalog snapshot exceeds its recovery bound");
+        }
+        byte[] bytes = new byte[(int) size];
+        try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+            if (input.readNBytes(bytes, 0, bytes.length) != bytes.length || input.read() != -1) {
+                throw new IOException("Catalog snapshot changed while reading");
+            }
+        }
+        return bytes;
+    }
+
+    private static Record read(Key key, Supplier<CatalogCanonicalizer.DerivedSnapshot> expected, CatalogBinding committed,
+                               long requestedGeneration) {
         try {
             Path directory = MigrationPaths.requireDirectory(key.directory(), "Catalog startup index directory");
             Path file = directory.resolve(FILE_NAME);
-            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > MAX_RECORD_BYTES) {
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
                 return null;
             }
-            byte[] bytes;
-            try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-                bytes = input.readNBytes(MAX_RECORD_BYTES + 1);
-            }
-            if (bytes.length > MAX_RECORD_BYTES) {
-                return null;
-            }
-            return read(key, expected, committed, bytes);
+            return read(key, expected, committed, readBytes(file), requestedGeneration);
         } catch (IOException | RuntimeException exception) {
             return null;
         }
     }
 
     private static Record read(Key key, Supplier<CatalogCanonicalizer.DerivedSnapshot> expected, CatalogBinding committed,
-                               byte[] bytes) {
+                               byte[] bytes, long requestedGeneration) {
         try {
             int bodyStart = 0;
             int lines = 0;
@@ -297,9 +301,14 @@ public final class CatalogStartupIndex {
             if (expected != null) {
                 if (current && committed != null && contentChecksum.equals(committed.catalogChecksum())
                     && bindingManifestHash.equals(committed.bindingManifestHash())) {
-                    Record proven = proven(key, generation, contentChecksum, bindingManifestHash, bytes, bodyStart);
-                    if (proven != null) {
-                        return proven;
+                    byte[] body = Arrays.copyOfRange(bytes, bodyStart, bytes.length);
+                    if (!fields[5].equals(CanonicalJson.genericCanonicalContentHash(body, CanonicalLimits.catalog()))) {
+                        return null;
+                    }
+                    CatalogCanonicalizer.DerivedSnapshot verified = CatalogCanonicalizer.verifiedSnapshot(body, generation,
+                        requestedGeneration, contentChecksum, bindingManifestHash);
+                    if (verified != null) {
+                        return new Record(key.fingerprint(), requestedGeneration, verified, true);
                     }
                 }
                 CatalogCanonicalizer.DerivedSnapshot authoritative = Objects.requireNonNull(expected.get(),
@@ -349,18 +358,11 @@ public final class CatalogStartupIndex {
         }
     }
 
-    private static Record proven(Key key, long generation, ContentHash contentChecksum, ContentHash bindingManifestHash,
-                                 byte[] bytes, int bodyStart) {
-        String canonical = new String(bytes, bodyStart, bytes.length - bodyStart, StandardCharsets.UTF_8);
-        return CatalogCanonicalizer.provesSnapshotText(canonical, generation, contentChecksum, bindingManifestHash)
-            ? new Record(key.fingerprint(), generation, contentChecksum, bindingManifestHash, canonical, true) : null;
-    }
-
     private static void write(Path directory, Record record) {
         try {
-            byte[] canonicalBytes = record.canonicalContent().getBytes(StandardCharsets.UTF_8);
+            byte[] canonicalBytes = record.snapshot().canonicalContent().getBytes(StandardCharsets.UTF_8);
             String header = FORMAT + "\n" + record.fingerprint() + "\n" + record.generation() + "\n"
-                + record.contentChecksum().canonicalText() + "\n" + record.bindingManifestHash().canonicalText() + "\n"
+                + record.snapshot().contentChecksum().canonicalText() + "\n" + record.snapshot().bindingManifestHash().canonicalText() + "\n"
                 + CanonicalJson.genericCanonicalContentHash(canonicalBytes) + "\n";
             byte[] headerBytes = header.getBytes(StandardCharsets.UTF_8);
             if (canonicalBytes.length > CanonicalLimits.catalog().canonicalBytes()) {
@@ -378,8 +380,11 @@ public final class CatalogStartupIndex {
     private record Key(Path directory, String fingerprint) {
     }
 
-    private record Record(String fingerprint, long generation, ContentHash contentChecksum, ContentHash bindingManifestHash,
-                          String canonicalContent, boolean current) {
+    private record Record(String fingerprint, long generation, CatalogCanonicalizer.DerivedSnapshot snapshot, boolean current) {
+        private Record(String fingerprint, long generation, ContentHash contentChecksum, ContentHash bindingManifestHash,
+                       String canonicalContent, boolean current) {
+            this(fingerprint, generation, CatalogCanonicalizer.derivedSnapshot(contentChecksum, bindingManifestHash, canonicalContent), current);
+        }
     }
 
     private static final class Resident {
@@ -391,10 +396,9 @@ public final class CatalogStartupIndex {
 
         private Resident(Record record, boolean verified) {
             this.record = record;
-            this.bytes = 4L * record.canonicalContent().length();
+            this.bytes = record.snapshot().residentBytes();
             this.generation = record.generation();
-            this.derived = CatalogCanonicalizer.derivedSnapshot(record.contentChecksum(), record.bindingManifestHash(),
-                record.canonicalContent());
+            this.derived = record.snapshot();
             this.verified = verified;
         }
 
@@ -408,17 +412,17 @@ public final class CatalogStartupIndex {
             }
             CatalogCanonicalizer.DerivedSnapshot authoritative = Objects.requireNonNull(expected.get(),
                 "Expected Catalog Snapshot Is Required");
-            verified = authoritative.contentChecksum().equals(record.contentChecksum())
-                && authoritative.bindingManifestHash().equals(record.bindingManifestHash())
+            verified = authoritative.contentChecksum().equals(record.snapshot().contentChecksum())
+                && authoritative.bindingManifestHash().equals(record.snapshot().bindingManifestHash())
                 && CatalogCanonicalizer.rebaseSnapshotGeneration(authoritative.canonicalContent(), record.generation())
-                    .equals(record.canonicalContent());
+                    .equals(record.snapshot().canonicalContent());
             return verified;
         }
 
         private synchronized CatalogCanonicalizer.DerivedSnapshot snapshot(long requestedGeneration) {
             if (generation != requestedGeneration) {
-                String canonical = CatalogCanonicalizer.rebaseSnapshotGeneration(record.canonicalContent(), requestedGeneration);
-                derived = CatalogCanonicalizer.derivedSnapshot(record.contentChecksum(), record.bindingManifestHash(), canonical);
+                String canonical = CatalogCanonicalizer.rebaseSnapshotGeneration(record.snapshot().canonicalContent(), requestedGeneration);
+                derived = CatalogCanonicalizer.derivedSnapshot(record.snapshot().contentChecksum(), record.snapshot().bindingManifestHash(), canonical);
                 generation = requestedGeneration;
             }
             return derived;

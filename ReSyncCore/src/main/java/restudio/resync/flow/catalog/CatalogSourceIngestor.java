@@ -253,9 +253,7 @@ public final class CatalogSourceIngestor {
                 }
             }
         }
-        List<T> result = new ArrayList<>(merged.values());
-        result.sort(Comparator.comparing(identity));
-        return List.copyOf(result);
+        return merged.entrySet().stream().sorted(Map.Entry.comparingByKey()).map(Map.Entry::getValue).toList();
     }
 
     private static List<CatalogProvenance.SourceEntry> combinedProvenanceEntries(OwnerId owner,
@@ -333,7 +331,7 @@ public final class CatalogSourceIngestor {
         Object parsed = indexed.parsed();
         List<Map<String, Object>> rows = new ArrayList<>();
         if (parsed instanceof Map<?, ?> object) {
-            rows.add(immutableObject(object));
+            rows.add(indexedObject(object));
         } else if (parsed instanceof List<?> array) {
             if (array.isEmpty()) {
                 throw new IllegalArgumentException("Catalog source array must not be empty");
@@ -342,7 +340,7 @@ public final class CatalogSourceIngestor {
                 if (!(value instanceof Map<?, ?> object)) {
                     throw new IllegalArgumentException("Catalog source array entries must be objects");
                 }
-                rows.add(immutableObject(object));
+                rows.add(indexedObject(object));
             }
         } else {
             throw new IllegalArgumentException("Catalog source root must be an object or nonempty array of objects");
@@ -455,7 +453,7 @@ public final class CatalogSourceIngestor {
             if (!(value instanceof Map<?, ?> map)) {
                 throw new IllegalArgumentException("Catalog node " + field + " entry " + index + " must be an object");
             }
-            Map<String, Object> pin = immutableObject(map);
+            Map<String, Object> pin = indexedObject(map);
             PinId id = readPinId(pin, field, index);
             if (!identities.add(id)) {
                 throw new IllegalArgumentException("Duplicate catalog pin ID: " + id.value());
@@ -507,7 +505,7 @@ public final class CatalogSourceIngestor {
         if (!(raw instanceof Map<?, ?> map)) {
             throw new IllegalArgumentException("Catalog node " + field + " entry " + index + " repeatable must be an object");
         }
-        Map<String, Object> repeatable = immutableObject(map);
+        Map<String, Object> repeatable = indexedObject(map);
         requireExactKeys(repeatable, Set.of("groupId", "minItems", "maxItems", "itemLabel"), Set.of("ordered"),
             field + " repeatable", Integer.toString(index));
         RepeatableGroupId groupId = RepeatableGroupId.of(readString(repeatable, "groupId"));
@@ -1334,7 +1332,7 @@ public final class CatalogSourceIngestor {
         if (!(rawMigration instanceof Map<?, ?> migrationObject)) {
             throw new IllegalArgumentException("Catalog node migrationMapping must be an object: " + node.id().value());
         }
-        Map<String, Object> migration = immutableObject(migrationObject);
+        Map<String, Object> migration = indexedObject(migrationObject);
         requireExactKeys(migration, Set.of("sourceSchemaVersion", "targetSchemaVersion", "complete", "pins"), Set.of("id"),
             "migrationMapping", node.id().value());
         if (historical && !migration.containsKey("id")) {
@@ -1364,7 +1362,7 @@ public final class CatalogSourceIngestor {
             if (!(rawPin instanceof Map<?, ?> pinObject)) {
                 throw new IllegalArgumentException("Catalog node migrationMapping pin must be an object: " + node.id().value() + "#" + index);
             }
-            Map<String, Object> pin = immutableObject(pinObject);
+            Map<String, Object> pin = indexedObject(pinObject);
             requireExactKeys(pin, Set.of("source", "target", "direction"), Set.of("identityMeaningful"),
                 "migrationMapping pin", node.id().value() + "#" + index);
             String source = readString(pin, "source");
@@ -1447,7 +1445,7 @@ public final class CatalogSourceIngestor {
             if (!(value instanceof Map<?, ?> map)) {
                 throw new IllegalArgumentException("Catalog node outputs entry " + index + " must be an object");
             }
-            if (readPinType(immutableObject(map), "outputs", index) == PinType.FLOW) {
+            if (readPinType(indexedObject(map), "outputs", index) == PinType.FLOW) {
                 return;
             }
         }
@@ -1482,6 +1480,11 @@ public final class CatalogSourceIngestor {
             return;
         }
         throw new IllegalArgumentException("Catalog node migration material is not supported yet: " + field);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> indexedObject(Map<?, ?> object) {
+        return (Map<String, Object>) object;
     }
 
     private static Map<String, Object> immutableObject(Map<?, ?> object) {
@@ -1650,8 +1653,8 @@ public final class CatalogSourceIngestor {
             }
             eventType = trigger ? CatalogIds.text(eventType, "eventType", 512) : null;
             handler = handler == null ? null : CatalogIds.text(handler, "handler", 256);
-            handlerConfig = immutableObject(Objects.requireNonNull(handlerConfig, "Parsed node handler config is required"));
-            source = immutableObject(Objects.requireNonNull(source, "Parsed node source is required"));
+            handlerConfig = Objects.requireNonNull(handlerConfig, "Parsed node handler config is required");
+            source = Objects.requireNonNull(source, "Parsed node source is required");
             provenance = Objects.requireNonNull(provenance, "Parsed node provenance is required");
         }
     }
@@ -1697,7 +1700,7 @@ public final class CatalogSourceIngestor {
             this.sourceVersion = CatalogIds.text(sourceVersion, "sourceVersion", 128);
             this.buildId = CatalogIds.text(buildId, "buildId", 128);
             this.prepared = Objects.requireNonNull(prepared, "Prepared catalog source is required");
-            this.bytes = prepared.bytes();
+            this.bytes = prepared.bytes;
         }
 
         public static CatalogSource prepared(OwnerId owner, CatalogProvenance.SourceKind sourceKind, String sourceUri,

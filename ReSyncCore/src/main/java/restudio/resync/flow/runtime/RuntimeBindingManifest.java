@@ -8,6 +8,7 @@ import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.ProviderId;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -95,8 +96,8 @@ public final class RuntimeBindingManifest {
                 throw new IllegalArgumentException("Execution Fingerprint Does Not Match Binding: " + binding.key().canonical());
             }
         });
-        this.bindingManifestHash = ContentHash.of(CanonicalJson.sha256("runtime-manifest", canonicalContentValue()));
-        this.canonicalForm = buildCanonicalForm();
+        this.canonicalForm = CanonicalJson.canonicalize(canonicalContentValue(true));
+        this.bindingManifestHash = ContentHash.of(CanonicalJson.sha256Canonical("runtime-manifest", canonicalForm.getBytes(StandardCharsets.UTF_8)));
     }
 
     public static RuntimeBindingManifest create(
@@ -186,6 +187,11 @@ public final class RuntimeBindingManifest {
         List<RuntimeBindingDescriptor> bindings
     ) {
         Objects.requireNonNull(values, "Execution Invalidation Inputs Are Required");
+        if (values.isEmpty()) {
+            LinkedHashMap<RuntimeBindingKey, Map<String, Object>> empty = new LinkedHashMap<>();
+            bindings.forEach(binding -> empty.put(binding.key(), Map.of()));
+            return Collections.unmodifiableMap(empty);
+        }
         Set<RuntimeBindingKey> bindingKeys = bindings.stream().map(RuntimeBindingDescriptor::key).collect(Collectors.toSet());
         LinkedHashMap<RuntimeBindingKey, Map<String, Object>> sorted = new LinkedHashMap<>();
         values.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
@@ -231,11 +237,7 @@ public final class RuntimeBindingManifest {
             entries.stream().map(DiagnosticEntry::canonicalValue).toList());
     }
 
-    private String buildCanonicalForm() {
-        return CanonicalJson.canonicalize(canonicalContentValue());
-    }
-
-    private Map<String, Object> canonicalContentValue() {
+    private Map<String, Object> canonicalContentValue(boolean prepared) {
         Map<String, Object> fingerprints = new LinkedHashMap<>();
         executionFingerprints.forEach((key, value) -> fingerprints.put(key.canonical(), value.canonicalText()));
         Map<String, Object> values = new LinkedHashMap<>();
@@ -243,6 +245,7 @@ public final class RuntimeBindingManifest {
         values.put("version", VERSION);
         values.put("providers", providers.stream().map(RuntimeProviderDescriptor::canonicalValue).toList());
         values.put("bindings", bindings.stream().map(binding -> {
+            if (prepared) return binding.manifestValue(executionFingerprints.get(binding.key()));
             Map<String, Object> bindingValue = new LinkedHashMap<>(binding.canonicalValueWithoutFingerprint());
             bindingValue.put("fingerprint", executionFingerprints.get(binding.key()).canonicalText());
             return bindingValue;
@@ -256,13 +259,15 @@ public final class RuntimeBindingManifest {
     }
 
     public Map<String, Object> canonicalValue() {
-        Map<String, Object> values = new LinkedHashMap<>(canonicalContentValue());
+        Map<String, Object> values = new LinkedHashMap<>(canonicalContentValue(false));
         values.put("bindingManifestHash", bindingManifestHash.canonicalText());
         return Collections.unmodifiableMap(values);
     }
 
     public String wireCanonicalForm() {
-        return CanonicalJson.canonicalize(canonicalValue());
+        Map<String, Object> values = new LinkedHashMap<>(canonicalContentValue(true));
+        values.put("bindingManifestHash", bindingManifestHash.canonicalText());
+        return CanonicalJson.canonicalize(values);
     }
 
     public static RuntimeBindingManifest fromCanonical(String value) {

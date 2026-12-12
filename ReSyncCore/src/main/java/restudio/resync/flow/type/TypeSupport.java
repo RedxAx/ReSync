@@ -31,6 +31,7 @@ final class TypeSupport {
     }
 
     static Map<String, Object> merge(Map<String, Object> unknown, Map<String, Object> known) {
+        if (unknown == null || unknown.isEmpty()) return Collections.unmodifiableMap(known);
         LinkedHashMap<String, Object> result = new LinkedHashMap<>();
         if (unknown != null) {
             for (Map.Entry<String, Object> entry : unknown.entrySet()) {

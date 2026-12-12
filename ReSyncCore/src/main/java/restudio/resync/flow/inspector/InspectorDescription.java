@@ -2,8 +2,11 @@ package restudio.resync.flow.inspector;
 
 import java.util.Locale;
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 public final class InspectorDescription {
+    private static final Pattern PLACEHOLDER = Pattern.compile("^(todo|tbd|placeholder|lorem ipsum|n/?a|none|unknown|fill in|coming soon)([ .,:;-].*)?$");
+
     private InspectorDescription() {
     }
 
@@ -24,7 +27,7 @@ public final class InspectorDescription {
             throw new IllegalArgumentException(subject + " description cannot copy its title");
         }
         String lower = normalized.toLowerCase(Locale.ROOT);
-        if (lower.matches("^(todo|tbd|placeholder|lorem ipsum|n/?a|none|unknown|fill in|coming soon)([ .,:;-].*)?$")) {
+        if (PLACEHOLDER.matcher(lower).matches()) {
             throw new IllegalArgumentException(subject + " description is not authored");
         }
         return normalized;

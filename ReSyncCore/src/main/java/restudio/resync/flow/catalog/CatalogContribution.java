@@ -120,7 +120,7 @@ public final class CatalogContribution {
     public CatalogProvenance provenanceFor(CatalogNodeDescriptor definition) {
         Objects.requireNonNull(definition, "definition");
         CatalogProvenance.SourceEntry entry = definitionProvenance.get(definition.id().value());
-        return entry == null ? provenance : provenance.forDefinition(definition.id().value());
+        return entry == null ? provenance : provenance.forEntry(entry);
     }
 
     public static Builder builder(OwnerId ownerId, String version, CatalogContractRange contractRange, CatalogProvenance provenance) {

@@ -1,6 +1,7 @@
 package restudio.resync.flow.runtime;
 
 import restudio.resync.flow.canonical.CanonicalJson;
+import restudio.resync.flow.canonical.CanonicalLimits;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.ContentHash;
@@ -28,7 +29,10 @@ public final class RuntimeBindingDescriptor {
     private final boolean available;
     private final Map<String, Object> unknown;
     private final List<RuntimeOperationDescriptor.Pin> pins;
+    private final RuntimeOperationDescriptor definition;
+    private final RuntimeBindingKey key;
     private final ContentHash fingerprint;
+    private final CanonicalJson.CanonicalFragment manifestEntry;
     private volatile ContentHash definitionFingerprint;
 
     public RuntimeBindingDescriptor(
@@ -43,22 +47,40 @@ public final class RuntimeBindingDescriptor {
         Map<String, Object> unknown,
         List<RuntimeOperationDescriptor.Pin> pins
     ) {
+        this(capability, operation, provider, providerVersion, inputs, outputs, semantics, available, unknown, pins, null);
+    }
+
+    private RuntimeBindingDescriptor(
+        ContractRef<CapabilityId> capability,
+        ContractRef<OperationId> operation,
+        ContractRef<ProviderId> provider,
+        String providerVersion,
+        List<TypeExpr> inputs,
+        List<TypeExpr> outputs,
+        RuntimeSemantics semantics,
+        boolean available,
+        Map<String, Object> unknown,
+        List<RuntimeOperationDescriptor.Pin> pins,
+        RuntimeOperationDescriptor definition
+    ) {
         capability = Objects.requireNonNull(capability, "Capability Is Required");
         operation = Objects.requireNonNull(operation, "Operation Is Required");
         provider = Objects.requireNonNull(provider, "Provider Is Required");
         providerVersion = Objects.requireNonNull(providerVersion, "Provider Version Is Required");
-        inputs = List.copyOf(Objects.requireNonNull(inputs, "Inputs Are Required").stream()
-            .map(value -> Objects.requireNonNull(value, "Inputs Cannot Contain Null")).toList());
-        outputs = List.copyOf(Objects.requireNonNull(outputs, "Outputs Are Required").stream()
-            .map(value -> Objects.requireNonNull(value, "Outputs Cannot Contain Null")).toList());
+        if (definition == null) {
+            inputs = List.copyOf(Objects.requireNonNull(inputs, "Inputs Are Required"));
+            outputs = List.copyOf(Objects.requireNonNull(outputs, "Outputs Are Required"));
+            pins = immutablePins(pins, inputs, outputs);
+            unknown = RuntimeCanonicalSupport.unknown(unknown, "Binding Unknown Data");
+        }
         semantics = Objects.requireNonNull(semantics, "Runtime Semantics Are Required");
-        unknown = RuntimeCanonicalSupport.unknown(unknown, "Binding Unknown Data");
         RuntimeCanonicalSupport.rejectCollisions(unknown, "Binding Unknown Data", Set.of(
             "capability", "operation", "provider", "providerVersion", "inputs", "outputs", "pins", "semantics", "available", "fingerprint"));
         if (providerVersion.isEmpty() || !providerVersion.equals(providerVersion.trim())) {
             throw new IllegalArgumentException("Provider Version Is Required");
         }
-        pins = immutablePins(pins, inputs, outputs);
+        this.definition = definition != null && exactPinTypes(definition) ? definition : null;
+        this.key = new RuntimeBindingKey(capability, operation);
         this.capability = capability;
         this.operation = operation;
         this.provider = provider;
@@ -69,8 +91,20 @@ public final class RuntimeBindingDescriptor {
         this.available = available;
         this.unknown = unknown;
         this.pins = pins;
-        Map<String, Object> execution = executionCanonicalValue();
-        this.fingerprint = stable(execution) ? ContentHash.of(CanonicalJson.sha256("runtime-binding", execution)) : null;
+        Map<String, Object> canonical = canonicalValueWithoutFingerprint();
+        if (definition != null && stable(canonical)) {
+            Map<String, Object> fields = new LinkedHashMap<>(canonical);
+            for (String field : List.of("inputs", "outputs", "pins", "semantics")) {
+                fields.put(field, CanonicalJson.prepare(fields.get(field), CanonicalLimits.standard()));
+            }
+            fingerprint = ContentHash.of(CanonicalJson.sha256("runtime-binding", fields));
+            fields.put("fingerprint", fingerprint.canonicalText());
+            manifestEntry = CanonicalJson.prepare(fields, CanonicalLimits.standard());
+        } else {
+            Map<String, Object> execution = RuntimeCanonicalSupport.mapExecution(canonical);
+            fingerprint = stable(execution) ? ContentHash.of(CanonicalJson.sha256("runtime-binding", execution)) : null;
+            manifestEntry = null;
+        }
     }
 
     public RuntimeBindingDescriptor(
@@ -100,7 +134,8 @@ public final class RuntimeBindingDescriptor {
     }
 
     public RuntimeBindingDescriptor(RuntimeOperationDescriptor operation, ContractRef<ProviderId> provider, String providerVersion, boolean available) {
-        this(operation.capability(), operation.operation(), provider, providerVersion, operation.inputs(), operation.outputs(), operation.semantics(), available, operation.unknown(), operation.pins());
+        this(operation.capability(), operation.operation(), provider, providerVersion, operation.inputs(), operation.outputs(),
+            operation.semantics(), available, operation.unknown(), operation.pins(), operation);
     }
 
     public RuntimeBindingDescriptor(
@@ -186,7 +221,7 @@ public final class RuntimeBindingDescriptor {
     }
 
     public RuntimeBindingKey key() {
-        return new RuntimeBindingKey(capability, operation);
+        return key;
     }
 
     public String canonicalWithoutFingerprint() {
@@ -201,10 +236,18 @@ public final class RuntimeBindingDescriptor {
         return fingerprint();
     }
 
+    public boolean proves(RuntimeOperationDescriptor requirement) {
+        Objects.requireNonNull(requirement, "Runtime Operation Is Required");
+        return fingerprint != null && requirement == definition
+            || definitionFingerprint().equals(requirement.executionFingerprint());
+    }
+
     public ContentHash definitionFingerprint() {
         ContentHash retained = definitionFingerprint;
         if (retained == null) {
-            retained = new RuntimeOperationDescriptor(capability, operation, pins, semantics, unknown).executionFingerprint();
+            retained = definition == null
+                ? new RuntimeOperationDescriptor(capability, operation, pins, semantics, unknown).executionFingerprint()
+                : definition.executionFingerprint();
             if (fingerprint != null) {
                 definitionFingerprint = retained;
             }
@@ -213,16 +256,22 @@ public final class RuntimeBindingDescriptor {
     }
 
     public ContentHash executionFingerprint(Map<String, ?> invalidationInputs) {
+        if (invalidationInputs == null || invalidationInputs.isEmpty()) return fingerprint();
         Map<String, Object> normalizedInputs = RuntimeCanonicalSupport.canonicalMap(invalidationInputs, "Execution Invalidation Inputs");
-        if (normalizedInputs.isEmpty()) {
-            return fingerprint();
-        }
         Map<String, Object> values = new LinkedHashMap<>(executionCanonicalValue());
         values.put("invalidationInputs", normalizedInputs);
         return ContentHash.of(CanonicalJson.sha256("runtime-execution", values));
     }
 
+    Object manifestValue(ContentHash executionFingerprint) {
+        if (manifestEntry != null && fingerprint.equals(executionFingerprint)) return manifestEntry;
+        Map<String, Object> fields = new LinkedHashMap<>(canonicalValueWithoutFingerprint());
+        fields.put("fingerprint", executionFingerprint.canonicalText());
+        return fields;
+    }
+
     public String canonical() {
+        if (manifestEntry != null) return manifestEntry.content();
         Map<String, Object> values = new LinkedHashMap<>(canonicalValueWithoutFingerprint());
         values.put("fingerprint", executionFingerprint().canonicalText());
         return CanonicalJson.canonicalize(values);
@@ -250,16 +299,7 @@ public final class RuntimeBindingDescriptor {
     }
 
     public Map<String, Object> executionCanonicalValue() {
-        return RuntimeCanonicalSupport.execution(unknown, Map.of(
-            "capability", capability.canonicalValue(),
-            "operation", operation.canonicalValue(),
-            "provider", provider.canonicalValue(),
-            "providerVersion", providerVersion,
-            "inputs", inputs.stream().map(TypeExpr::canonicalValue).toList(),
-            "outputs", outputs.stream().map(TypeExpr::canonicalValue).toList(),
-            "pins", pins.stream().map(RuntimeOperationDescriptor.Pin::canonicalValue).toList(),
-            "semantics", semantics.canonicalValue(),
-            "available", available));
+        return RuntimeCanonicalSupport.mapExecution(canonicalValueWithoutFingerprint());
     }
 
     public Map<String, Object> canonicalValue() {
@@ -272,9 +312,29 @@ public final class RuntimeBindingDescriptor {
         if (value == null || value instanceof String || value instanceof Boolean || value instanceof Byte
             || value instanceof Short || value instanceof Integer || value instanceof Long
             || value instanceof Float || value instanceof Double) return true;
-        if (value instanceof Map<?, ?> map) return map.values().stream().allMatch(RuntimeBindingDescriptor::stable);
-        if (value instanceof List<?> list) return list.stream().allMatch(RuntimeBindingDescriptor::stable);
+        if (value instanceof Map<?, ?> map) {
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                if (!(entry.getKey() instanceof String key) || RuntimeCanonicalSupport.presentationField(key)
+                    || !stable(entry.getValue())) return false;
+            }
+            return true;
+        }
+        if (value instanceof List<?> list) {
+            for (Object item : list) if (!stable(item)) return false;
+            return true;
+        }
         return false;
+    }
+
+    private static boolean exactPinTypes(RuntimeOperationDescriptor descriptor) {
+        int input = 0;
+        int output = 0;
+        for (RuntimeOperationDescriptor.Pin pin : descriptor.pins()) {
+            TypeExpr type = pin.direction() == RuntimeOperationDescriptor.Direction.INPUT
+                ? descriptor.inputs().get(input++) : descriptor.outputs().get(output++);
+            if (pin.type() != type) return false;
+        }
+        return true;
     }
 
     private static List<RuntimeOperationDescriptor.Pin> immutablePins(

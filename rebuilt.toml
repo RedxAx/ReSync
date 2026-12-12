@@ -1,0 +1,41 @@
+[modules."ReSync:ReSyncCore"]
+root = "ReSyncCore"
+sources = ["ReSyncCore/src/main/java"]
+resources = ["ReSyncCore/src/main/resources"]
+jar = "build/libs/ReSyncCore-{version}.jar"
+projects = ["ReScreen:core"]
+dependencies = []
+
+[modules."ReSync:ReSyncVelocity"]
+root = "ReSyncVelocity"
+sources = ["ReSyncVelocity/src/main/java"]
+resources = ["ReSyncVelocity/src/main/resources"]
+jar = "build/libs/ReSyncVelocity-{version}-component.jar"
+incremental = false
+projects = ["ReSync:ReSyncCore"]
+dependencies = []
+
+[modules."ReSync"]
+root = "."
+sources = ["src/main/java"]
+resources = ["src/main/resources"]
+jar = "build/libs/ReSync-{version}.jar"
+incremental = false
+projects = ["ReSync:ReSyncCore", "ReSync:ReSyncVelocity"]
+dependencies = []
+
+[profiles."rs.test"]
+root = "ReSync"
+version = "1.3.0"
+modules = ["ReScreen:core", "ReSync:ReSyncCore", "ReSync:ReSyncVelocity", "ReSync"]
+runtime = ["ReSync:ReSyncVelocity", "ReSync:ReSyncCore", "ReScreen:core"]
+requires = []
+
+
+[tests.protocol]
+profile = "rs.test"
+module = "ReSync:ReSyncCore"
+selectors = [
+    "restudio.resync.protocol.ReSyncFrameCodecTest",
+    "restudio.resync.protocol.ReSyncProtocolContractTest",
+]

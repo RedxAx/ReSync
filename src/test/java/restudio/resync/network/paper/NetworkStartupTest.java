@@ -312,10 +312,14 @@ class NetworkStartupTest {
     }
 
     private TestReSync plugin() throws IOException {
+        mockServer(temporary);
+        return MockBukkit.loadSimple(TestReSync.class);
+    }
+
+    static void mockServer(Path temporary) throws IOException {
         MockBukkit.mock(new Server(temporary));
         Path world = Files.createDirectories(temporary.resolve("world/playerdata")).getParent();
         MockBukkit.getMock().addWorld(new World(world));
-        return MockBukkit.loadSimple(TestReSync.class);
     }
 
     private static final class World extends WorldMock {
@@ -341,6 +345,16 @@ class NetworkStartupTest {
         @Override
         public File getWorldContainer() {
             return worlds;
+        }
+
+        @Override
+        public double[] getTPS() {
+            return new double[]{20, 20, 20};
+        }
+
+        @Override
+        public double getAverageTickTime() {
+            return 10;
         }
     }
 

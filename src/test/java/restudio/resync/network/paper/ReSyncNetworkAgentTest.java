@@ -58,7 +58,7 @@ class ReSyncNetworkAgentTest {
 
     @Test
     void activeAuthenticatedCloseNotifiesOnceWhilePreAuthenticationStaleAndDuplicateClosesStaySilent() throws Exception {
-        MockBukkit.mock();
+        NetworkStartupTest.mockServer(temporary);
         ReSyncNetworkAgent agent = new ReSyncNetworkAgent(null, config(temporary.resolve("disconnect-callback")),
             new MigrationFence());
         AtomicInteger disconnects = new AtomicInteger();
@@ -73,17 +73,17 @@ class ReSyncNetworkAgentTest {
         Object activeClient = client(agent);
         Object staleClient = client(agent);
         setClient(agent, activeClient);
-        closeClient(activeClient);
+        closeClient(agent, activeClient);
         assertEquals(0, disconnects.get());
 
         authorized(agent).set(true);
-        closeClient(staleClient);
+        closeClient(agent, staleClient);
         assertEquals(0, disconnects.get());
         assertTrue(authorized(agent).get());
 
         presence(agent).put("node", new Object());
-        closeClient(activeClient);
-        closeClient(activeClient);
+        closeClient(agent, activeClient);
+        closeClient(agent, activeClient);
         assertEquals(1, disconnects.get());
         assertFalse(authorized(agent).get());
         assertTrue(presence(agent).isEmpty());
@@ -203,7 +203,6 @@ class ReSyncNetworkAgentTest {
 
     @Test
     void injectedPlayerDataAdmissionDrainsAsynchronouslyWithinABoundedWait() throws Exception {
-        PaperPlayerDataMutationAdmission.clearSharedInstallation(PaperPlayerDataMutationAdmission.sharedInstallation());
         Path world = Files.createDirectories(temporary.resolve("injected-drain-world"));
         Files.createDirectories(world.resolve("playerdata"));
         PaperPlayerDataMutationAdmission admission = new PaperPlayerDataMutationAdmission(List.of(world), temporary);
@@ -267,11 +266,12 @@ class ReSyncNetworkAgentTest {
             ReSyncNetworkAgentConfig.Tls.disabled(), dataRoot.resolve("network/node.credential"));
         ReSyncNetworkAgent agent = new ReSyncNetworkAgent(null, config, new MigrationFence());
 
-        ReSyncNetworkAgent.ShutdownResult result = agent.shutdownAfterPreparation(() -> java.util.concurrent.CompletableFuture.completedFuture(null))
+        ReSyncNetworkAgent.ShutdownResult result = agent.shutdownAfterPreparation(() -> CompletableFuture.completedFuture(null))
             .toCompletableFuture().get(2, TimeUnit.SECONDS);
 
         assertFalse(result.completed());
         assertEquals(NetworkPersistenceDrainController.State.OPEN, result.state());
+        assertTrue(agent.shutdown().toCompletableFuture().get(2, TimeUnit.SECONDS).completed());
     }
 
     @Test
@@ -414,12 +414,18 @@ class ReSyncNetworkAgentTest {
         } finally {
             executor.shutdownNow();
         }
-        agent.shutdown().toCompletableFuture().get(2, TimeUnit.SECONDS);
+        agent.setTransferHandler(new NoopTransferHandler() {
+            @Override
+            public CompletionStage<Void> abortForShutdown(PlayerTransfer transfer, PlayerStateSnapshot snapshot) {
+                return CompletableFuture.completedFuture(null);
+            }
+        });
+        assertTrue(agent.shutdown().toCompletableFuture().get(2, TimeUnit.SECONDS).completed());
     }
 
     @Test
     void transferReplacementCommitIsBoundedAndReplaysAStableFifoBacklogWhileLeaseRemainsHeld() throws Exception {
-        MockBukkit.mock();
+        NetworkStartupTest.mockServer(temporary);
         assertTrue(Bukkit.isPrimaryThread());
         Path dataRoot = Files.createDirectories(temporary.resolve("bounded-transfer-fence"));
         ReSyncNetworkAgent agent = new ReSyncNetworkAgent(null, config(dataRoot), new MigrationFence());
@@ -537,6 +543,10 @@ class ReSyncNetworkAgentTest {
         assertTrue(agent.transferAdmissionHealth().blocked());
 
         agent.persistenceDrain().closePersistence();
+        PaperPlayerDataMutationAdmission.Installation installation = PaperPlayerDataMutationAdmission.sharedInstallation();
+        assertEquals(agent.playerDataAdmission(), installation.admission());
+        installation.admission().close();
+        assertTrue(PaperPlayerDataMutationAdmission.clearSharedInstallation(installation));
         ReSyncNetworkAgent recovered = new ReSyncNetworkAgent(null, config(dataRoot), new MigrationFence());
         List<String> recoveredCallbacks = new CopyOnWriteArrayList<>();
         recovered.setTransferHandler(new NoopTransferHandler() {
@@ -570,7 +580,7 @@ class ReSyncNetworkAgentTest {
 
     @Test
     void asynchronousFinalizerRunsAfterMainThreadPreparation() throws Exception {
-        MockBukkit.mock();
+        NetworkStartupTest.mockServer(temporary);
         Path dataRoot = Files.createDirectories(temporary.resolve("async-finalizer"));
         ReSyncNetworkAgentConfig config = new ReSyncNetworkAgentConfig(
             false,
@@ -593,16 +603,16 @@ class ReSyncNetworkAgentTest {
 
     @Test
     void primaryPreparationRestoresAnActiveSourceTransferBeforeTheSchedulerCanRetire() throws Exception {
-        MockBukkit.mock();
+        NetworkStartupTest.mockServer(temporary);
         Path dataRoot = Files.createDirectories(temporary.resolve("active-source-transfer"));
         ReSyncNetworkAgent agent = new ReSyncNetworkAgent(null, config(dataRoot), new MigrationFence());
         PlayerTransfer transfer = transfer(agent.nodeId(), NetworkTransferStatus.SOURCE_LEASED);
         AtomicBoolean restoredOnPrimary = new AtomicBoolean();
         agent.setTransferHandler(new NoopTransferHandler() {
             @Override
-            public java.util.concurrent.CompletionStage<Void> abortForShutdown(PlayerTransfer ignored, PlayerStateSnapshot snapshot) {
+            public CompletionStage<Void> abortForShutdown(PlayerTransfer ignored, PlayerStateSnapshot snapshot) {
                 restoredOnPrimary.set(Bukkit.isPrimaryThread());
-                return java.util.concurrent.CompletableFuture.completedFuture(null);
+                return CompletableFuture.completedFuture(null);
             }
         });
         active(agent).put(transfer.transferId(), transfer);
@@ -613,18 +623,20 @@ class ReSyncNetworkAgentTest {
         assertTrue(restoredOnPrimary.get());
         assertTrue(recovery(agent).snapshot().isEmpty());
         assertTrue(active(agent).isEmpty());
+        assertTrue(agent.shutdownAfterPreparation(() -> CompletableFuture.completedFuture(null))
+            .toCompletableFuture().get(2, TimeUnit.SECONDS).completed());
     }
 
     @Test
     void primaryPreparationRestoresARealSourcePlayerWithoutSchedulingAfterDisable() throws Exception {
-        MockBukkit.mock();
+        NetworkStartupTest.mockServer(temporary);
         TestReSync plugin = MockBukkit.loadSimple(TestReSync.class);
         Path dataRoot = plugin.getDataFolder().toPath();
         Files.createDirectories(dataRoot.resolve("network"));
         ReSyncNetworkAgent agent = new ReSyncNetworkAgent(plugin, config(dataRoot), new MigrationFence());
         NetworkPlayerStateConfig stateConfig = new NetworkPlayerStateConfig(NetworkPlayerStateProfile.CUSTOM,
             "realm", "source-1", false, false, false, false, true, false, false, false, false, false, false,
-            NetworkPlayerLocationPolicy.NEVER, java.util.Set.of());
+            NetworkPlayerLocationPolicy.NEVER, Set.of());
         NetworkPlayerStateCoordinator coordinator = new NetworkPlayerStateCoordinator(plugin, stateConfig, agent.persistenceDrain());
         Player player = MockBukkit.getMock().addPlayer();
         PlayerTransfer transfer = new PlayerTransfer("real-source-transfer", "network-1", player.getUniqueId(), "source-1", "target-1",
@@ -638,7 +650,7 @@ class ReSyncNetworkAgentTest {
         recovery(agent).remember(transfer);
 
         agent.prepareForShutdown();
-        ReSyncNetworkAgent.ShutdownResult result = agent.shutdownAfterPreparation(() -> java.util.concurrent.CompletableFuture.completedFuture(null))
+        ReSyncNetworkAgent.ShutdownResult result = agent.shutdownAfterPreparation(() -> CompletableFuture.completedFuture(null))
             .toCompletableFuture().get(2, TimeUnit.SECONDS);
 
         assertTrue(result.completed());
@@ -749,10 +761,13 @@ class ReSyncNetworkAgentTest {
         return (Map<Object, Object>) field.get(agent);
     }
 
-    private static void closeClient(Object client) throws Exception {
+    private static void closeClient(ReSyncNetworkAgent agent, Object client) throws Exception {
         var method = client.getClass().getDeclaredMethod("onClose", int.class, String.class, boolean.class);
         method.setAccessible(true);
         method.invoke(client, 1000, "test", true);
+        Field field = ReSyncNetworkAgent.class.getDeclaredField("connections");
+        field.setAccessible(true);
+        ((ExecutorService) field.get(agent)).submit(() -> {}).get(2, TimeUnit.SECONDS);
     }
 
     private static PlayerTransfer transfer(String sourceNodeId, NetworkTransferStatus status) {
@@ -806,6 +821,10 @@ class ReSyncNetworkAgentTest {
     }
 
     public static class TestReSync extends ReSync {
+        @Override
+        public void onLoad() {
+        }
+
         @Override
         public void onEnable() {
         }

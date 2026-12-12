@@ -88,7 +88,7 @@ public abstract class ReSyncWebSocketListener {
         private boolean ready;
 
         private Socket(int port) {
-            super(new InetSocketAddress(config.getBindHost(), port));
+            super(new InetSocketAddress(config.getBindHost(), port), decoderCount(config));
             setReuseAddr(true);
             setTcpNoDelay(true);
             if (tls != null) {
@@ -154,5 +154,11 @@ public abstract class ReSyncWebSocketListener {
         public void onMessage(WebSocket connection, ByteBuffer message) {
             ReSyncWebSocketListener.this.onMessage(connection, message);
         }
+    }
+
+    private static int decoderCount(ReSyncConfig config) {
+        int processors = Runtime.getRuntime().availableProcessors();
+        int connections = config.getMaxConnections();
+        return connections > 0 ? Math.min(processors, connections) : processors;
     }
 }

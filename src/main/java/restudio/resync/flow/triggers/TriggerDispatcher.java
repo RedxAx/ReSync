@@ -164,14 +164,11 @@ public class TriggerDispatcher implements Listener {
         }
 
         Set<EventTarget> targets = ConcurrentHashMap.newKeySet();
-        Method getPlayer = findMethod(eventClass, "getPlayer");
-        Method getEntity = findMethod(eventClass, "getEntity");
-        Method getWhoClicked = findMethod(eventClass, "getWhoClicked");
         Method getDefinitionId = findMethod(eventClass, "getDefinitionId");
         Method getEventType = findMethod(eventClass, "getEventType");
         TriggerEntry entry = new TriggerEntry(eventType, nodeType, eventClass, priority,
                 ignoreCancelled, variableExtractor, playerExtractor, targets,
-                getPlayer, getEntity, getWhoClicked, getDefinitionId, getEventType, aliases);
+                getDefinitionId, getEventType, aliases);
         entries.add(entry);
         indexEntryLookups(entry, eventType, nodeType, aliases);
 
@@ -900,9 +897,6 @@ public class TriggerDispatcher implements Listener {
         final Function<Event, Map<String, Object>> variableExtractor;
         final Function<Event, Player> playerExtractor;
         final Set<EventTarget> targets;
-        final Method cachedGetPlayer;
-        final Method cachedGetEntity;
-        final Method cachedGetWhoClicked;
         final Method cachedDefinitionId;
         final Method cachedEventType;
         final String[] aliases;
@@ -912,7 +906,6 @@ public class TriggerDispatcher implements Listener {
                      Function<Event, Map<String, Object>> variableExtractor,
                      Function<Event, Player> playerExtractor,
                      Set<EventTarget> targets,
-                     Method cachedGetPlayer, Method cachedGetEntity, Method cachedGetWhoClicked,
                      Method cachedDefinitionId, Method cachedEventType,
                      String[] aliases) {
             this.eventType = eventType;
@@ -923,9 +916,6 @@ public class TriggerDispatcher implements Listener {
             this.variableExtractor = variableExtractor;
             this.playerExtractor = playerExtractor;
             this.targets = targets;
-            this.cachedGetPlayer = cachedGetPlayer;
-            this.cachedGetEntity = cachedGetEntity;
-            this.cachedGetWhoClicked = cachedGetWhoClicked;
             this.cachedDefinitionId = cachedDefinitionId;
             this.cachedEventType = cachedEventType;
             this.aliases = aliases == null ? new String[0] : aliases.clone();

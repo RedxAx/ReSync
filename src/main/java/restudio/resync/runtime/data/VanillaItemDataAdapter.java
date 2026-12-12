@@ -156,13 +156,13 @@ public final class VanillaItemDataAdapter implements RuntimeDataAdapter<ItemStac
         classify(values, name, "music_discs", "MUSIC_DISC_");
         classify(values, name, "potions", "POTION");
         classify(values, name, "books", "BOOK");
-        if (values.stream().anyMatch(Set.of("swords", "axes")::contains)) {
+        if (values.contains("swords") || values.contains("axes")) {
             values.add("weapons");
         }
-        if (values.stream().anyMatch(Set.of("axes", "pickaxes", "shovels", "hoes")::contains)) {
+        if (values.contains("axes") || values.contains("pickaxes") || values.contains("shovels") || values.contains("hoes")) {
             values.add("tools");
         }
-        if (values.stream().anyMatch(Set.of("helmets", "chestplates", "leggings", "boots")::contains)) {
+        if (values.contains("helmets") || values.contains("chestplates") || values.contains("leggings") || values.contains("boots")) {
             values.add("armor");
         }
         values.addAll(materialTags.getOrDefault(material, Set.of()));
@@ -175,7 +175,6 @@ public final class VanillaItemDataAdapter implements RuntimeDataAdapter<ItemStac
         }
     }
 
-    @SuppressWarnings("unchecked")
     private static Map<Material, Set<String>> discoverMaterialTags() {
         Map<Material, Set<String>> values = new LinkedHashMap<>();
         for (Field field : Tag.class.getFields()) {
@@ -183,10 +182,10 @@ public final class VanillaItemDataAdapter implements RuntimeDataAdapter<ItemStac
                 continue;
             }
             try {
-                Tag<Material> tag = (Tag<Material>) field.get(null);
+                Tag<?> tag = (Tag<?>) field.get(null);
                 String id = field.getName().toLowerCase(Locale.ROOT);
-                for (Material material : Material.values()) {
-                    if (material.isItem() && !material.isAir() && tag.isTagged(material)) {
+                for (Object value : tag.getValues()) {
+                    if (value instanceof Material material && material.isItem() && !material.isAir()) {
                         values.computeIfAbsent(material, ignored -> new LinkedHashSet<>()).add(id);
                     }
                 }

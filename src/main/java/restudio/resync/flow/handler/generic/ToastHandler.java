@@ -13,14 +13,23 @@ import restudio.resync.text.ReTextService;
 
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.Supplier;
 
 public final class ToastHandler implements NodeHandler {
     private static final Set<String> SUPPORTED_OPERATIONS = Set.of("toast_send");
-    private final ToastRuntime runtime;
+    private final Supplier<ToastRuntime> runtime;
     private final ReTextService text;
     private final ItemStack defaultIcon = new ItemStack(Material.PAPER);
 
     public ToastHandler(ToastRuntime runtime, ReTextService text) {
+        this(() -> runtime, text);
+    }
+
+    public static ToastHandler deferred(Supplier<ToastRuntime> runtime, ReTextService text) {
+        return new ToastHandler(runtime, text);
+    }
+
+    private ToastHandler(Supplier<ToastRuntime> runtime, ReTextService text) {
         this.runtime = runtime;
         this.text = text;
     }
@@ -52,7 +61,7 @@ public final class ToastHandler implements NodeHandler {
             throw new IllegalArgumentException("Toast frame must be Task, Goal, or Challenge", exception);
         }
         String rendered = text.renderPlain(message, player, player, System.currentTimeMillis());
-        runtime.send(player, rendered, icon, type);
+        runtime.get().send(player, rendered, icon, type);
         ctx.triggerOutput("flow");
     }
 }

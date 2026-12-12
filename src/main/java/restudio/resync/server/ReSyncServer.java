@@ -874,7 +874,7 @@ public class ReSyncServer {
             stageStarted = TemporaryLifecycleDiagnostics.start();
             FreshProjectMetadataBootstrap.Admission projectMetadataAdmission =
                 FreshProjectMetadataBootstrap.preflight(dataRoot, serverIdentity.freshInstall());
-            assetTransactions = AssetTransactionCoordinator.open(dataRoot.resolve("assets"), GSON);
+            assetTransactions = AssetTransactionCoordinator.open(dataRoot.resolve("assets"), GSON, plugin.takeAssetStartup());
             TemporaryLifecycleDiagnostics.event("core_service_stage", stageStarted,
                 Map.of("stageName", "assetCoordinator", "outcome", "complete"));
             stageStarted = TemporaryLifecycleDiagnostics.start();

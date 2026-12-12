@@ -34,11 +34,67 @@ public final class ReplacementCatalogSource {
 
     public static Snapshot load(NodeDefinitionLoader loader, Path localRoot) {
         Objects.requireNonNull(loader, "Replacement catalog loader is required");
-        ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
-        if (classLoader == null) {
-            classLoader = ReplacementCatalogSource.class.getClassLoader();
+        return load(loader, contextLoader(), localRoot, true);
+    }
+
+    private static ClassLoader contextLoader() {
+        ClassLoader loader = Thread.currentThread().getContextClassLoader();
+        return loader == null ? ReplacementCatalogSource.class.getClassLoader() : loader;
+    }
+
+    public static Bundled prepareBundled() throws IOException {
+        ClasspathRoot root = codeSourceRoot();
+        if (root == null || !root.jar()) return null;
+        BasicFileAttributes stamp = Files.readAttributes(root.path(), BasicFileAttributes.class);
+        List<NodeDefinitionLoader.SourceFile> files = scanJar(root);
+        NodeDefinitionLoader loader = new NodeDefinitionLoader();
+        List<NodeDefinition> definitions = new ArrayList<>();
+        for (NodeDefinitionLoader.SourceFile file : files) {
+            if (Thread.currentThread().isInterrupted()) return null;
+            definitions.addAll(loader.loadReplacementFromSources(List.of(file)));
         }
-        return load(loader, classLoader, localRoot, true);
+        return new Bundled(root, stamp, files, loader, definitions);
+    }
+
+    public static Loaded loadStartup(Bundled bundled, Path localRoot) {
+        ClasspathRoot root = codeSourceRoot();
+        if (bundled == null || !bundled.current(root)) {
+            NodeDefinitionLoader loader = new NodeDefinitionLoader();
+            return new Loaded(loader, load(loader, localRoot));
+        }
+        SourceInventory inventory = buildInventory(contextLoader(), localRoot, true, root, bundled.files);
+        return new Loaded(bundled.loader, loadLocal(bundled.loader, inventory, bundled.definitions));
+    }
+
+    public record Loaded(NodeDefinitionLoader loader, Snapshot snapshot) {
+    }
+
+    public static final class Bundled {
+        private final ClasspathRoot root;
+        private final BasicFileAttributes stamp;
+        private final List<NodeDefinitionLoader.SourceFile> files;
+        private final NodeDefinitionLoader loader;
+        private final List<NodeDefinition> definitions;
+
+        private Bundled(ClasspathRoot root, BasicFileAttributes stamp, List<NodeDefinitionLoader.SourceFile> files,
+                        NodeDefinitionLoader loader, List<NodeDefinition> definitions) {
+            this.root = root;
+            this.stamp = stamp;
+            this.files = files;
+            this.loader = loader;
+            this.definitions = definitions;
+        }
+
+        private boolean current(ClasspathRoot current) {
+            if (!root.equals(current)) return false;
+            try {
+                BasicFileAttributes now = Files.readAttributes(root.path(), BasicFileAttributes.class);
+                return now.isRegularFile() && Objects.equals(stamp.fileKey(), now.fileKey())
+                    && stamp.size() == now.size() && stamp.lastModifiedTime().equals(now.lastModifiedTime());
+            } catch (IOException failure) {
+                return false;
+            }
+        }
     }
 
     public static Snapshot load(NodeDefinitionLoader loader, ClassLoader classLoader, Path localRoot) {
@@ -56,6 +112,11 @@ public final class ReplacementCatalogSource {
         SourceInventory sourceInventory = buildInventory(classLoader, localRoot, preferCodeSource);
         List<NodeDefinition> classpathDefinitions = loader.loadReplacementFromSources(
             sourceInventory.replacementClasspathFiles());
+        return loadLocal(loader, sourceInventory, classpathDefinitions);
+    }
+
+    private static Snapshot loadLocal(NodeDefinitionLoader loader, SourceInventory sourceInventory,
+                                      List<NodeDefinition> classpathDefinitions) {
         LocalRootValidation validation = sourceInventory.localRoot();
         if (!validation.valid()) {
             loader.recordFailure("CATALOG.LOCAL_ROOT_UNAVAILABLE", validation.root().toString(), validation.reason());
@@ -70,14 +131,17 @@ public final class ReplacementCatalogSource {
     }
 
     private static SourceInventory buildInventory(ClassLoader classLoader, Path localRoot, boolean preferCodeSource) {
-        ClasspathInventory classpath = inspectClasspath(classLoader, preferCodeSource);
+        return buildInventory(classLoader, localRoot, preferCodeSource, codeSourceRoot(), null);
+    }
+
+    private static SourceInventory buildInventory(ClassLoader classLoader, Path localRoot, boolean preferCodeSource,
+                                                   ClasspathRoot codeSource, List<NodeDefinitionLoader.SourceFile> bundled) {
+        ClasspathInventory classpath = inspectClasspath(classLoader, preferCodeSource, codeSource, bundled);
         LocalInventory local = inspectLocalRoot(localRoot, true);
         return new SourceInventory(classpath.files(), classpath.replacementFiles(), local.files(), local.validation());
     }
 
-    private static ClasspathInventory inspectClasspath(ClassLoader classLoader, boolean preferCodeSource) {
-        Map<String, ClasspathRoot> roots = new LinkedHashMap<>();
-        String codeSourceKey = null;
+    private static ClasspathRoot codeSourceRoot() {
         try {
             var protectionDomain = NodeDefinitionLoader.class.getProtectionDomain();
             var codeSource = protectionDomain != null ? protectionDomain.getCodeSource() : null;
@@ -87,18 +151,24 @@ public final class ReplacementCatalogSource {
                 if (Files.isDirectory(locationPath)) {
                     Path root = locationPath.resolve(RESOURCE_PATH).normalize();
                     if (Files.isDirectory(root)) {
-                        codeSourceKey = fileRootKey(root);
-                        roots.put(codeSourceKey, new ClasspathRoot(codeSourceKey, root, null, false, true));
+                        return new ClasspathRoot(fileRootKey(root), root, null, false, true);
                     }
                 } else if (Files.isRegularFile(locationPath) && locationPath.toString().toLowerCase(Locale.ROOT).endsWith(".jar")) {
-                    codeSourceKey = jarRootKey(locationPath, RESOURCE_PATH);
-                    roots.put(codeSourceKey, new ClasspathRoot(codeSourceKey, locationPath, RESOURCE_PATH + "/", true, true));
+                    return new ClasspathRoot(jarRootKey(locationPath, RESOURCE_PATH), locationPath, RESOURCE_PATH + "/", true, true);
                 }
             }
         } catch (URISyntaxException | RuntimeException exception) {
             throw new IllegalStateException("Replacement catalog code source could not be inspected", exception);
         }
 
+        return null;
+    }
+
+    private static ClasspathInventory inspectClasspath(ClassLoader classLoader, boolean preferCodeSource,
+                                                        ClasspathRoot codeSource, List<NodeDefinitionLoader.SourceFile> bundled) {
+        Map<String, ClasspathRoot> roots = new LinkedHashMap<>();
+        String codeSourceKey = codeSource == null ? null : codeSource.key();
+        if (codeSource != null) roots.put(codeSourceKey, codeSource);
         if (classLoader != null) {
             try {
                 Enumeration<URL> resources = classLoader.getResources(RESOURCE_PATH);
@@ -117,7 +187,7 @@ public final class ReplacementCatalogSource {
         List<NodeDefinitionLoader.SourceFile> files = new ArrayList<>();
         List<NodeDefinitionLoader.SourceFile> replacementFiles = new ArrayList<>();
         for (ClasspathRoot root : orderedRoots) {
-            List<NodeDefinitionLoader.SourceFile> rootFiles = scanClasspathRoot(root);
+            List<NodeDefinitionLoader.SourceFile> rootFiles = bundled != null && root.codeSource() ? bundled : scanClasspathRoot(root);
             files.addAll(rootFiles);
             if (!preferCodeSource || codeSourceKey == null || root.codeSource()) {
                 replacementFiles.addAll(rootFiles);

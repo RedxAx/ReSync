@@ -6,6 +6,7 @@ import org.bukkit.scheduler.BukkitTask;
 import org.java_websocket.WebSocket;
 import org.java_websocket.handshake.ClientHandshake;
 import restudio.resync.commands.ReSyncCommand;
+import restudio.resync.flow.registry.ReplacementCatalogSource;
 import restudio.resync.modules.PlayerNpcPacketModule;
 import restudio.resync.bridge.ReSyncPluginMessageBridge;
 import restudio.resync.network.paper.NetworkPathSynchronizer;
@@ -15,6 +16,7 @@ import restudio.resync.network.paper.ReSyncNetworkAgent;
 import restudio.resync.network.paper.state.NetworkPlayerStateConfig;
 import restudio.resync.network.paper.state.NetworkPlayerStateCoordinator;
 import restudio.resync.migration.MigrationPaths;
+import restudio.resync.storage.AssetTransactionCoordinator;
 import restudio.resync.storage.ReSyncLayout;
 import restudio.resync.migration.ReSyncDataFixer;
 import restudio.resync.migration.HologramDataFix;
@@ -86,14 +88,25 @@ public class ReSync extends JavaPlugin {
 
     @Override
     public void onLoad() {
-        startupWarmup.start(getClassLoader());
+        JvmCanonicalDigests.install();
+        startupWarmup.start(getClassLoader(), getDataFolder().toPath());
         PlayerNpcPacketModule.warmup(this);
+    }
+
+    public ReplacementCatalogSource.Bundled takeBundledNodes() {
+        return startupWarmup.takeBundledNodes();
+    }
+
+    public AssetTransactionCoordinator.Startup takeAssetStartup() {
+        return startupWarmup.takeAssetStartup();
     }
 
     @Override
     public void onEnable() {
         try (MigrationPaths.ResidentScope ignored = MigrationPaths.residentScope()) {
             enable();
+        } finally {
+            startupWarmup.cancel();
         }
     }
 
@@ -110,7 +123,6 @@ public class ReSync extends JavaPlugin {
         webSocketApiReady = false;
         tlsIdentity = null;
         Log.init(getLogger());
-        JvmCanonicalDigests.install();
         DiagnosticCodeCatalogFiles.installConfiguredDefault();
 
         Path dataRoot = getDataFolder().toPath().toAbsolutePath().normalize();

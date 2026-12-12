@@ -204,7 +204,7 @@ class FlowRuntimeModuleTest {
         int check = source.indexOf("CatalogActivationAuthority.evaluate(");
         int binding = source.indexOf("publishedRuntimeProviders = ensureRuntimeBindings(contributions);");
         int runtimeBarrier = runtimeSource.indexOf("replacementStartupDecision(!stagedRegistry.getAllDefinitions().isEmpty())");
-        int runtimeRegistration = runtimeSource.indexOf("nodeDefinitionRegistry.registerAll(\"json-classpath\", stagedRegistry.getDefinitionsForPlugin(\"json-classpath\"));");
+        int runtimeRegistration = runtimeSource.indexOf("context.registerService(NodeDefinitionRegistry.class, nodeDefinitionRegistry);");
 
         assertTrue(source.contains("CatalogActivationAuthority.forbidden()"));
         assertTrue(check >= 0);
@@ -297,9 +297,9 @@ class FlowRuntimeModuleTest {
         String prepareSource = prepareStart >= 0 && prepareEnd > prepareStart ? source.substring(prepareStart, prepareEnd) : "";
 
         assertTrue(indexSource.contains("definitionsRegistry.getAllDefinitions().values()"));
-        assertTrue(indexSource.contains("index.putIfAbsent(runtimeOperationDescriptor(definition, handlers), definition);"));
+        assertTrue(indexSource.contains("index.putIfAbsent(runtimeOperationDescriptor(definition, handlers, properties), definition);"));
         assertTrue(indexSource.contains("catch (RuntimeException ignored)"));
-        assertEquals(1, count(indexSource, "runtimeOperationDescriptor(definition, handlers)"));
+        assertEquals(1, count(indexSource, "runtimeOperationDescriptor(definition, handlers, properties)"));
         assertTrue(prepareSource.contains("runtimeHandler(requirement, definitionsRegistry, handlers, runtimeDefinitionIndex)"));
         assertTrue(source.contains("runtimeDefinitionIndex.get(requirement)"));
         assertTrue(source.contains("Flow runtime binding has no source node definition:"));
@@ -395,9 +395,9 @@ class FlowRuntimeModuleTest {
         context.registerService(ReSyncPersistenceCoordinator.class, coordinator);
 
         try {
-            IllegalStateException failure = assertThrows(IllegalStateException.class,
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                 () -> new FlowRuntimeModule().initialize(context));
-            assertEquals("Persistence Participant Is Not The Registered Authority: "
+            assertEquals("Persistence Participant Is Not Registered: "
                 + CatalogPublicationReceiptStore.OWNER, failure.getMessage());
         } finally {
             coordinator.close();

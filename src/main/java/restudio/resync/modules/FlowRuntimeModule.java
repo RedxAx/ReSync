@@ -1,6 +1,5 @@
 package restudio.resync.modules;
 
-import com.github.retrooper.packetevents.PacketEvents;
 import com.google.gson.JsonObject;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
@@ -503,8 +502,6 @@ public class FlowRuntimeModule implements Module {
         context.registerService(RegionPersistenceParticipant.class, regionPersistenceParticipant);
         TypeRegistry typeRegistry = new TypeRegistry();
         FlowDataObjectAdapter.setTypeRegistry(typeRegistry);
-        NodeDefinitionLoader jsonLoader = new NodeDefinitionLoader();
-        jsonLoader.setValidator(new NodeDefinitionValidator(handlerRegistry, optionCatalogRegistry, true));
         diagnosticReporter = context.getService(FlowDiagnostics.class);
         if (diagnosticReporter == null) {
             diagnosticReporter = new FlowDiagnostics();
@@ -513,7 +510,10 @@ public class FlowRuntimeModule implements Module {
         long catalogPreparationStarted = TemporaryLifecycleDiagnostics.start();
         long catalogPreparationCpuStarted = currentThreadCpuNanos();
         Path nodesDir = persistenceDataRoot.resolve("nodes");
-        ReplacementCatalogSource.Snapshot replacementSource = ReplacementCatalogSource.load(jsonLoader, nodesDir);
+        ReplacementCatalogSource.Loaded loaded = ReplacementCatalogSource.loadStartup(context.getPlugin().takeBundledNodes(), nodesDir);
+        NodeDefinitionLoader jsonLoader = loaded.loader();
+        jsonLoader.setValidator(new NodeDefinitionValidator(handlerRegistry, optionCatalogRegistry, true));
+        ReplacementCatalogSource.Snapshot replacementSource = loaded.snapshot();
         List<CatalogSourceIngestor.CatalogSource> authoredCatalogSources =
             loadAuthoredCatalogSources(replacementSource.sourceInventory(), replacementSource.definitions());
         List<NodeDefinition> classpathDefs = new ArrayList<>(replacementSource.classpathDefinitions());
@@ -532,10 +532,7 @@ public class FlowRuntimeModule implements Module {
         if (!startupAuthority.allowed()) {
             throw new IllegalStateException(startupAuthority.code() + ": " + startupAuthority.detail());
         }
-        NodeDefinitionRegistry nodeDefinitionRegistry = new NodeDefinitionRegistry(false);
-        nodeDefinitionRegistry.registerAll("worldgen", stagedRegistry.getDefinitionsForPlugin("worldgen"));
-        nodeDefinitionRegistry.registerAll("json-classpath", stagedRegistry.getDefinitionsForPlugin("json-classpath"));
-        nodeDefinitionRegistry.registerAll("json", stagedRegistry.getDefinitionsForPlugin("json"));
+        NodeDefinitionRegistry nodeDefinitionRegistry = stagedRegistry;
         nodeDefinitionDiagnostics = jsonLoader.getDiagnostics();
         startupStaticCatalog = StaticCatalogReuse.capture(nodeDefinitionRegistry, replacementSource.sourceInventory(),
             authoredCatalogSources, nodeDefinitionDiagnostics, handlerRegistry, optionCatalogRegistry, worldGenCatalog);
@@ -746,8 +743,9 @@ public class FlowRuntimeModule implements Module {
         context.registerService(DialogService.class, dialogService);
         RuntimeActionDispatcher runtimeActions = new RuntimeActionDispatcher(runtimeFlowDispatcher, storage, guiManager, tradeProfileService, dialogService);
         context.registerService(RuntimeActionDispatcher.class, runtimeActions);
+        var packets = context.getRequiredService(PlayerNpcPacketModule.class).completeInitialization(context);
         hologramService = new HologramService(context.getPlugin(), jsonResourceStorage, context.getRequiredService(ReTextService.class),
-            context.getScheduler(), customContentService, runtimeActions, PacketEvents.getAPI());
+            context.getScheduler(), customContentService, runtimeActions, packets);
         delegate.setTextPreview(hologramService::preview, action -> Bukkit.getScheduler().runTask(context.getPlugin(), action));
         context.registerService(Hologram.class, hologramService);
         context.registerService(HologramService.class, hologramService);
@@ -1457,7 +1455,6 @@ public class FlowRuntimeModule implements Module {
             nodeDefinitionReloadPending = false;
             return false;
         }
-        NodeDefinitionRegistry previousDefinitions = nodeDefinitionRegistry.copy();
         NodeDefinitionRegistry completeStagedRegistry = new NodeDefinitionRegistry(false);
         for (String pluginId : stagedRegistry.getPluginIds()) {
             completeStagedRegistry.registerAll(pluginId, stagedRegistry.getDefinitionsForPlugin(pluginId));
@@ -1490,6 +1487,7 @@ public class FlowRuntimeModule implements Module {
         ExtensionRegistryActivation projectionActivation = moduleContext.getService(ExtensionRegistryActivation.class);
         ExtensionRegistryActivation.State previousProjection = projectionActivation != null
             ? projectionActivation.snapshot() : null;
+        NodeDefinitionRegistry previousDefinitions = projectionActivation == null ? nodeDefinitionRegistry.copy() : null;
         FlowModule.CatalogRuntimeTransaction preparedCore = null;
         FlowModule.CoreFirstActivationTransaction activationTransaction = null;
         try {
@@ -1718,22 +1716,6 @@ public class FlowRuntimeModule implements Module {
         return true;
     }
 
-    private static ReplacementCatalogSource.SourceInventory copyCatalogSourceInventory(
-        ReplacementCatalogSource.SourceInventory source) {
-        return new ReplacementCatalogSource.SourceInventory(
-            copyCatalogSourceFiles(source.classpathFiles()),
-            copyCatalogSourceFiles(source.replacementClasspathFiles()),
-            copyCatalogSourceFiles(source.localFiles()),
-            source.localRoot());
-    }
-
-    private static List<NodeDefinitionLoader.SourceFile> copyCatalogSourceFiles(
-        List<NodeDefinitionLoader.SourceFile> sources) {
-        return sources.stream().map(source -> new NodeDefinitionLoader.SourceFile(
-            source.sourceName(), source.sourceUri(), source.relativePath(), source.origin(),
-            Arrays.copyOf(source.bytes(), source.bytes().length))).toList();
-    }
-
     private List<CatalogSourceIngestor.CatalogSource> loadAuthoredCatalogSources(
         ReplacementCatalogSource.SourceInventory sourceInventory,
         List<NodeDefinition> definitions) {
@@ -1789,8 +1771,7 @@ public class FlowRuntimeModule implements Module {
                                       WorldGenCatalogIdentity worldGenIdentity) {
         private StaticCatalogReuse {
             registry = Objects.requireNonNull(registry, "Static catalog registry is required").copy();
-            sourceInventory = copyCatalogSourceInventory(Objects.requireNonNull(sourceInventory,
-                "Static catalog source inventory is required"));
+            sourceInventory = Objects.requireNonNull(sourceInventory, "Static catalog source inventory is required");
             authoredCatalogSources = List.copyOf(Objects.requireNonNull(authoredCatalogSources,
                 "Static authored catalog sources are required"));
             diagnostics = List.copyOf(Objects.requireNonNull(diagnostics, "Static catalog diagnostics are required"));
@@ -2587,7 +2568,7 @@ public class FlowRuntimeModule implements Module {
         scheduleHandler.registerTo(handlerRegistry);
         new TimerHandler(automationDefinitions, automationTasks).registerTo(handlerRegistry);
         new TitleHandler().registerTo(handlerRegistry);
-        new ToastHandler(moduleContext.getRequiredService(ToastRuntime.class), moduleContext.getRequiredService(ReTextService.class)).registerTo(handlerRegistry);
+        ToastHandler.deferred(() -> moduleContext.getRequiredService(ToastRuntime.class), moduleContext.getRequiredService(ReTextService.class)).registerTo(handlerRegistry);
         new TimeHandler().registerTo(handlerRegistry);
         new UuidHandler().registerTo(handlerRegistry);
         new ColorHandler().registerTo(handlerRegistry);

@@ -91,7 +91,8 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
     private final Set<CompletableFuture<?>> skinRequests = ConcurrentHashMap.newKeySet();
     private final BoundedDiagnosticDeduplicator reportedPacketFailures = new BoundedDiagnosticDeduplicator(512);
     private final AtomicInteger nextEntityId = new AtomicInteger(2_000_000);
-    private final HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private HttpClient skinClient;
+    private boolean skinsStopped;
     private final PacketListenerCommon packetListener;
     private final int followTaskId;
     private Hologram nametags;
@@ -328,6 +329,7 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
             request.cancel(true);
         }
         skinRequests.clear();
+        stopSkinClient();
         skinCache.clear();
         for (BukkitTask task : List.copyOf(infoRemovalTasks.values())) {
             task.cancel();
@@ -861,6 +863,22 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
         return CompletableFuture.completedFuture(null);
     }
 
+    private synchronized HttpClient skinClient() {
+        if (skinsStopped) throw new CancellationException("NPC skin requests have stopped");
+        if (skinClient == null) {
+            skinClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+        }
+        return skinClient;
+    }
+
+    private synchronized void stopSkinClient() {
+        skinsStopped = true;
+        if (skinClient != null) {
+            skinClient.shutdownNow();
+            skinClient = null;
+        }
+    }
+
     private CompletableFuture<SkinTextures> skinByUsername(String username) {
         String key = "name:" + username.toLowerCase(Locale.ROOT);
         SkinTextures cached = skinCache.get(key);
@@ -868,7 +886,7 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
             return CompletableFuture.completedFuture(cached);
         }
         HttpRequest request = HttpRequest.newBuilder(URI.create("https://api.mojang.com/users/profiles/minecraft/" + username)).timeout(Duration.ofSeconds(8)).GET().build();
-        return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+        return skinClient().sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
             .thenCompose(response -> {
                 if (response.statusCode() < 200 || response.statusCode() >= 300) {
                     return CompletableFuture.completedFuture(null);
@@ -894,7 +912,7 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
         }
         HttpRequest request = HttpRequest.newBuilder(URI.create("https://sessionserver.mojang.com/session/minecraft/profile/" + clean + "?unsigned=false"))
             .timeout(Duration.ofSeconds(8)).GET().build();
-        return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+        return skinClient().sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
             .thenApply(response -> {
                 if (response.statusCode() < 200 || response.statusCode() >= 300) {
                     return null;

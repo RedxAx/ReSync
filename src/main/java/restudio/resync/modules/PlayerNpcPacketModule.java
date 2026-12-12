@@ -7,6 +7,7 @@ import com.github.retrooper.packetevents.settings.PacketEventsSettings;
 import com.github.retrooper.packetevents.util.adventure.AdventureConversionInjector;
 import io.github.retrooper.packetevents.bukkit.InternalGlobalBukkitListener;
 import io.github.retrooper.packetevents.factory.spigot.SpigotPacketEventsBuilder;
+import io.github.retrooper.packetevents.injector.SpigotChannelInjector;
 import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -32,6 +33,7 @@ public class PlayerNpcPacketModule implements Module {
     private static final Object LIFECYCLE = new Object();
     private static final Map<Plugin, Preload> WARMUPS = new IdentityHashMap<>();
     private static final long LOAD_TIMEOUT_SECONDS = 30;
+    private static final long CANCEL_TIMEOUT_SECONDS = 3;
     private static Preload owner;
     private PacketEventsAPI<Plugin> packetEvents;
     private PlayerNpcPacketRuntime runtime;
@@ -52,9 +54,22 @@ public class PlayerNpcPacketModule implements Module {
         Preload pending;
         synchronized (LIFECYCLE) {
             pending = WARMUPS.get(plugin);
+            if (pending == null && owner != null && owner.plugin == plugin && owner.cancelled) {
+                pending = owner;
+            }
         }
-        if (pending != null) {
-            abandon(pending);
+        if (pending == null) return;
+        abandon(pending);
+        if (plugin.isEnabled()) return;
+        synchronized (LIFECYCLE) {
+            if (owner != pending || pending.initializing || pending.released.isDone()) return;
+        }
+        try {
+            pending.released.get(CANCEL_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException | TimeoutException exception) {
+            plugin.getLogger().warning("Failed to finish PacketEvents preload cleanup: " + exception);
         }
     }
 
@@ -205,7 +220,10 @@ public class PlayerNpcPacketModule implements Module {
                             api.terminate();
                         } else {
                             try {
-                                api.getInjector().uninject();
+                                var injector = api.getInjector();
+                                if (!(injector instanceof SpigotChannelInjector spigot) || !spigot.injectedConnectionChannels.isEmpty()) {
+                                    injector.uninject();
+                                }
                             } finally {
                                 try {
                                     api.getEventManager().unregisterAllListeners();
@@ -273,33 +291,39 @@ public class PlayerNpcPacketModule implements Module {
 
     @Override
     public void initialize(ModuleContext context) {
-        if (runtime != null) {
+        if (preload != null || toasts != null) {
             return;
         }
-        RuntimeNotificationService notifications = null;
-        Preload attempt = null;
+        context.registerService(PlayerNpcPacketModule.class, this);
         try {
-            notifications = context.getService(RuntimeNotificationService.class);
-            if (notifications == null) {
-                notifications = new RuntimeNotificationService(context);
-                context.registerService(RuntimeNotificationService.class, notifications);
+            if (context.getService(RuntimeNotificationService.class) == null) {
+                context.registerService(RuntimeNotificationService.class, new RuntimeNotificationService(context));
             }
             String minecraftVersion = MinecraftRuntimeVersion.id();
             if (!supportsRuntime(minecraftVersion)) {
                 throw new IllegalStateException("PacketEvents does not support Minecraft " + minecraftVersion);
             }
-            preload = prepare(context.getPlugin());
-            attempt = preload;
+            Preload pending = prepare(context.getPlugin());
             synchronized (LIFECYCLE) {
-                if (preload.claimant != null && preload.claimant != this) {
-                    preload = null;
-                    attempt = null;
+                if (pending.claimant != null && pending.claimant != this) {
                     throw new IllegalStateException("PacketEvents preload was already claimed");
                 }
-                preload.claimant = this;
+                pending.claimant = this;
+                preload = pending;
             }
+        } catch (Throwable error) {
+            disable(context, error);
+        }
+    }
+
+    PacketEventsAPI<Plugin> completeInitialization(ModuleContext context) {
+        Preload attempt = preload;
+        if (attempt == null || runtime != null) {
+            return packetEvents;
+        }
+        try {
             try {
-                packetEvents = preload.ready.get(LOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                packetEvents = attempt.ready.get(LOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             } catch (InterruptedException exception) {
                 Thread.currentThread().interrupt();
                 throw exception;
@@ -307,12 +331,12 @@ public class PlayerNpcPacketModule implements Module {
                 throw new IllegalStateException("PacketEvents preload exceeded " + LOAD_TIMEOUT_SECONDS + " seconds", exception);
             }
             synchronized (LIFECYCLE) {
-                if (preload.cancelled || WARMUPS.get(context.getPlugin()) != preload || PacketEvents.getAPI() != packetEvents) {
+                if (attempt.cancelled || WARMUPS.get(context.getPlugin()) != attempt || PacketEvents.getAPI() != packetEvents) {
                     throw new IllegalStateException("PacketEvents preload ownership changed");
                 }
-                preload.initializing = true;
+                attempt.initializing = true;
             }
-            if (preload.owned) {
+            if (attempt.owned) {
                 assertSupported(packetEvents);
                 assertCompatibility();
                 packetEvents.init();
@@ -338,35 +362,40 @@ public class PlayerNpcPacketModule implements Module {
             });
             context.registerService(PlayerNpcRuntime.class, runtime);
             synchronized (LIFECYCLE) {
-                if (preload.cancelled || !context.getPlugin().isEnabled() || PacketEvents.getAPI() != packetEvents) {
+                if (attempt.cancelled || !context.getPlugin().isEnabled() || PacketEvents.getAPI() != packetEvents) {
                     throw new IllegalStateException("PacketEvents initialization was cancelled");
                 }
-                WARMUPS.remove(context.getPlugin(), preload);
+                WARMUPS.remove(context.getPlugin(), attempt);
             }
             Log.info("Player NPC packet runtime enabled");
         } catch (Throwable error) {
-            String message = "ReSync Player NPCs do not support this server version: " + clean(error);
-            cleanup();
-            toasts = new ToastRuntime(null, "Toasts do not support this server version: " + clean(error));
-            context.registerService(ToastRuntime.class, toasts);
-            context.registerService(PlayerNpcRuntime.class, PlayerNpcRuntime.disabled(message, notifications));
-            if (notifications != null) {
-                notifications.broadcastError(message);
-            } else {
-                Log.warn(message, error);
-            }
+            disable(context, error);
         } finally {
-            if (attempt != null) {
-                synchronized (LIFECYCLE) {
-                    attempt.initializing = false;
-                }
-                cleanAbandoned(attempt);
+            synchronized (LIFECYCLE) {
+                attempt.initializing = false;
             }
+            cleanAbandoned(attempt);
+        }
+        return packetEvents;
+    }
+
+    private void disable(ModuleContext context, Throwable error) {
+        String message = "ReSync Player NPCs do not support this server version: " + clean(error);
+        cleanup();
+        RuntimeNotificationService notifications = context.getService(RuntimeNotificationService.class);
+        toasts = new ToastRuntime(null, "Toasts do not support this server version: " + clean(error));
+        context.registerService(ToastRuntime.class, toasts);
+        context.registerService(PlayerNpcRuntime.class, PlayerNpcRuntime.disabled(message, notifications));
+        if (notifications != null) {
+            notifications.broadcastError(message);
+        } else {
+            Log.warn(message, error);
         }
     }
 
     @Override
     public void start(ModuleContext context) {
+        completeInitialization(context);
         if (runtime != null) {
             Bukkit.getPluginManager().registerEvents(runtime, context.getPlugin());
         }

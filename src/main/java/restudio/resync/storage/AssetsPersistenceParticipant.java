@@ -34,7 +34,7 @@ public final class AssetsPersistenceParticipant
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile AssetTransactionCoordinator coordinator;
     private volatile IOException lifecycleFailure;
-    private boolean healthCheckedWhileQuiesced;
+    private volatile long validatedSequence = -1L;
 
     public AssetsPersistenceParticipant(Path scopeRoot, AssetPersistenceGate gate, AssetTransactionCoordinator coordinator,
                                         Gson gson,
@@ -105,7 +105,7 @@ public final class AssetsPersistenceParticipant
     public synchronized void flush() throws IOException {
         long started = TemporaryLifecycleDiagnostics.start();
         requireOpen();
-        healthCheckedWhileQuiesced = false;
+        validatedSequence = -1L;
         Path assetsRoot = MigrationPaths.requireDirectory(root(), "Shared assets root");
         AssetTransactionCoordinator active = coordinator;
         if (!assetsRoot.equals(active.canonicalRoot())) {
@@ -126,7 +126,7 @@ public final class AssetsPersistenceParticipant
     public void quiesce() throws IOException {
         long started = TemporaryLifecycleDiagnostics.start();
         requireOpen();
-        healthCheckedWhileQuiesced = false;
+        validatedSequence = -1L;
         gate.quiesce();
         boolean flowQuiesced = false;
         boolean jsonQuiesced = false;
@@ -169,17 +169,14 @@ public final class AssetsPersistenceParticipant
         if (gate.isOpen()) {
             gate.quiesce();
         }
-        boolean healthVerified = healthCheckedWhileQuiesced;
-        healthCheckedWhileQuiesced = false;
-        IOException failure = null;
-        failure = resume(healthVerified ? flowStorage::resumePersistenceAfterHealthCheck
-            : flowStorage::resumePersistenceWhileQuiesced, failure);
-        failure = resume(healthVerified ? jsonStorage::resumePersistenceAfterHealthCheck
-            : jsonStorage::resumePersistenceWhileQuiesced, failure);
-        failure = resume(healthVerified ? customContentStorage::resumePersistenceAfterHealthCheck
-            : customContentStorage::resumePersistenceWhileQuiesced, failure);
-        failure = resume(healthVerified ? worldGenStorage::resumePersistenceAfterHealthCheck
-            : worldGenStorage::resumePersistenceWhileQuiesced, failure);
+        IOException failure = resume(this::healthCheck, null);
+        validatedSequence = -1L;
+        if (failure == null) {
+            failure = resume(flowStorage::resumePersistenceAfterHealthCheck, null);
+            failure = resume(jsonStorage::resumePersistenceAfterHealthCheck, failure);
+            failure = resume(customContentStorage::resumePersistenceAfterHealthCheck, failure);
+            failure = resume(worldGenStorage::resumePersistenceAfterHealthCheck, failure);
+        }
         if (failure != null) {
             failure = quiesceAfterResumeFailure(worldGenStorage::quiescePersistence, failure);
             failure = quiesceAfterResumeFailure(customContentStorage::quiescePersistence, failure);
@@ -198,7 +195,7 @@ public final class AssetsPersistenceParticipant
     public synchronized void rebind(Path activeRoot) throws IOException {
         long started = TemporaryLifecycleDiagnostics.start();
         requireOpen();
-        healthCheckedWhileQuiesced = false;
+        validatedSequence = -1L;
         if (gate.isOpen()) {
             throw new IOException("Shared assets persistence must be quiesced before rebind");
         }
@@ -279,40 +276,41 @@ public final class AssetsPersistenceParticipant
         if (lifecycleFailure != null) {
             throw new IOException("Previous Shared Asset Coordinator Could Not Be Released", lifecycleFailure);
         }
-        if (healthCheckedWhileQuiesced && !gate.isOpen()) {
-            readinessCheck();
-            TemporaryLifecycleDiagnostics.event("assets_persistence_health", started,
-                TemporaryLifecycleDiagnostics.with(Map.of("typedKey", OWNER, "operation", "health",
-                    "participantCount", 4, "outcome", "reused_quiesced_proof")));
-            return;
-        }
         AssetTransactionCoordinator active = coordinator;
         active.healthCheck();
+        long previous = validatedSequence;
         synchronized (flowStorage) {
             synchronized (jsonStorage) {
                 synchronized (customContentStorage) {
                     synchronized (worldGenStorage) {
-                        Path assetsRoot = MigrationPaths.requireDirectory(root(), "Shared assets root");
-                        if (!assetsRoot.equals(active.canonicalRoot())) {
-                            throw new IOException("Shared assets coordinator root does not match the active asset root");
-                        }
-                        flowStorage.validateActiveCoordinator(active);
-                        jsonStorage.validateActiveCoordinator(active);
-                        customContentStorage.validateActiveCoordinator(active);
-                        worldGenStorage.validateActiveCoordinator(active);
-                        flowStorage.healthCheckPersistenceLocal();
-                        JsonAssetInventory inventory = assetInventoryFactory.scan(assetsRoot);
-                        jsonStorage.healthCheckPersistenceLocal(inventory);
-                        customContentStorage.healthCheckPersistenceLocal(inventory);
-                        worldGenStorage.healthCheckPersistenceLocal(inventory);
-                        healthCheckedWhileQuiesced = !gate.isOpen();
+                        active.validateSnapshot(snapshot -> validateLocal(active, snapshot.rootSequence()));
                     }
                 }
             }
         }
+        boolean reused = previous >= 0L && previous == validatedSequence;
         TemporaryLifecycleDiagnostics.event("assets_persistence_health", started,
             TemporaryLifecycleDiagnostics.with(Map.of("typedKey", OWNER, "operation", "health",
-                "participantCount", 4, "outcome", "complete")));
+                "participantCount", 4, "outcome", reused ? "reused_quiesced_proof" : "complete")));
+    }
+
+    private void validateLocal(AssetTransactionCoordinator active, long sequence) throws IOException {
+        Path assetsRoot = MigrationPaths.requireDirectory(root(), "Shared assets root");
+        if (!assetsRoot.equals(active.canonicalRoot())) {
+            throw new IOException("Shared assets coordinator root does not match the active asset root");
+        }
+        flowStorage.validateActiveCoordinator(active);
+        jsonStorage.validateActiveCoordinator(active);
+        customContentStorage.validateActiveCoordinator(active);
+        worldGenStorage.validateActiveCoordinator(active);
+        if (!gate.isOpen() && validatedSequence == sequence) return;
+        validatedSequence = -1L;
+        flowStorage.healthCheckPersistenceLocal();
+        JsonAssetInventory inventory = assetInventoryFactory.scan(assetsRoot);
+        jsonStorage.healthCheckPersistenceLocal(inventory);
+        customContentStorage.healthCheckPersistenceLocal(inventory);
+        worldGenStorage.healthCheckPersistenceLocal(inventory);
+        if (!gate.isOpen()) validatedSequence = sequence;
     }
 
     @Override

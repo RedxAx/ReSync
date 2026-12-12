@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class AssetTransactionCoordinatorMutationHistoryTest {
@@ -38,6 +39,11 @@ class AssetTransactionCoordinatorMutationHistoryTest {
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(root, new Gson())) {
             assertEquals("First", coordinator.mutation(first).orElseThrow().projectAfter().document().get("title").getAsString());
         }
+        AssetTransactionCoordinator.Startup prepared = AssetTransactionCoordinator.prepare(root);
+        assertNotNull(prepared);
+        Path receipts = root.resolve(".store/mutations.jsonl");
+        Files.writeString(receipts, Files.readString(receipts).replace("\"title\":\"First\"", "\"title\":\"Third\""));
+        assertThrows(IOException.class, () -> AssetTransactionCoordinator.open(root, new Gson(), prepared));
     }
 
     @Test

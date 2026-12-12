@@ -22,22 +22,14 @@ public final class AssetProjectMetadata {
     private volatile String hash;
     private volatile String canonicalHash;
 
-    private AssetProjectMetadata(JsonObject document) {
-        this(document, null);
-    }
-
-    private AssetProjectMetadata(JsonObject document, String serializedJson) {
-        this(document, serializedJson, false);
-    }
-
-    private AssetProjectMetadata(JsonObject document, String serializedJson, boolean canonical) {
-        this.document = canonical ? document : canonicalize(document).getAsJsonObject();
+    private AssetProjectMetadata(JsonObject canonical, String serializedJson) {
+        this.document = canonical;
         this.canonicalJson = this.document.toString();
         this.serializedJson = serializedJson != null ? serializedJson : canonicalJson;
     }
 
     public static AssetProjectMetadata empty() {
-        return new AssetProjectMetadata(new JsonObject());
+        return new AssetProjectMetadata(new JsonObject(), null);
     }
 
     public static AssetProjectMetadata parse(String json) {
@@ -46,7 +38,7 @@ public final class AssetProjectMetadata {
             if (!parsed.isJsonObject()) {
                 throw new IllegalArgumentException("Asset project metadata must be a JSON object");
             }
-            return new AssetProjectMetadata(parsed.getAsJsonObject(), json == null || json.isBlank() ? "{}" : json);
+            return new AssetProjectMetadata(canonicalize(parsed, true).getAsJsonObject(), json == null || json.isBlank() ? "{}" : json);
         } catch (RuntimeException failure) {
             if (failure instanceof IllegalArgumentException argumentFailure) {
                 throw argumentFailure;
@@ -56,12 +48,16 @@ public final class AssetProjectMetadata {
     }
 
     public static AssetProjectMetadata of(JsonObject document) {
-        return new AssetProjectMetadata(Objects.requireNonNull(document, "document"));
+        return new AssetProjectMetadata(canonicalize(Objects.requireNonNull(document, "document"), false).getAsJsonObject(), null);
+    }
+
+    static AssetProjectMetadata take(JsonObject owned) {
+        return new AssetProjectMetadata(canonicalize(Objects.requireNonNull(owned, "document"), true).getAsJsonObject(), null);
     }
 
     AssetProjectMetadata with(String field, JsonElement value) {
         Objects.requireNonNull(field, "Field is required");
-        JsonElement canonical = canonicalize(value);
+        JsonElement canonical = canonicalize(value, false);
         if (canonical.equals(document.get(field))) {
             return this;
         }
@@ -69,7 +65,7 @@ public final class AssetProjectMetadata {
         fields.add(field);
         JsonObject updated = new JsonObject();
         fields.forEach(key -> updated.add(key, key.equals(field) ? canonical : document.get(key)));
-        return new AssetProjectMetadata(updated, null, true);
+        return new AssetProjectMetadata(updated, null);
     }
 
     String serialize(Gson gson) {
@@ -122,7 +118,7 @@ public final class AssetProjectMetadata {
             }
             apply(updated, delta);
         }
-        AssetProjectMetadata result = new AssetProjectMetadata(updated);
+        AssetProjectMetadata result = take(updated);
         return result.canonicalJson.equals(canonicalJson) ? this : result;
     }
 
@@ -153,22 +149,35 @@ public final class AssetProjectMetadata {
         }
     }
 
-    private static JsonElement canonicalize(JsonElement value) {
+    private static JsonElement canonicalize(JsonElement value, boolean owned) {
         if (value == null || value.isJsonNull()) {
             return JsonNull.INSTANCE;
         }
         if (value.isJsonObject()) {
-            JsonObject canonical = new JsonObject();
             JsonObject source = value.getAsJsonObject();
+            if (owned && sorted(source)) {
+                for (var entry : source.entrySet()) {
+                    entry.setValue(canonicalize(entry.getValue(), true));
+                }
+                return source;
+            }
+            JsonObject canonical = new JsonObject();
             for (String key : new TreeSet<>(source.keySet())) {
-                canonical.add(key, canonicalize(source.get(key)));
+                canonical.add(key, canonicalize(source.get(key), owned));
             }
             return canonical;
         }
         if (value.isJsonArray()) {
-            JsonArray canonical = new JsonArray();
-            for (JsonElement element : value.getAsJsonArray()) {
-                canonical.add(canonicalize(element));
+            JsonArray source = value.getAsJsonArray();
+            if (owned) {
+                for (int index = 0; index < source.size(); index++) {
+                    source.set(index, canonicalize(source.get(index), true));
+                }
+                return source;
+            }
+            JsonArray canonical = new JsonArray(source.size());
+            for (JsonElement element : source) {
+                canonical.add(canonicalize(element, false));
             }
             return canonical;
         }
@@ -177,10 +186,16 @@ public final class AssetProjectMetadata {
             BigDecimal number = new BigDecimal(primitive.getAsString()).stripTrailingZeros();
             return new JsonPrimitive(number.signum() == 0 ? BigDecimal.ZERO : number);
         }
-        if (primitive.isBoolean()) {
-            return new JsonPrimitive(primitive.getAsBoolean());
+        return primitive;
+    }
+
+    private static boolean sorted(JsonObject source) {
+        String previous = null;
+        for (String key : source.keySet()) {
+            if (previous != null && previous.compareTo(key) > 0) return false;
+            previous = key;
         }
-        return new JsonPrimitive(primitive.getAsString());
+        return true;
     }
 
     public record Delta(List<String> path, JsonElement value, boolean remove) {

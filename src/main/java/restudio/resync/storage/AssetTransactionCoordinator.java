@@ -29,12 +29,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -77,7 +79,46 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
     }
 
     public AssetTransactionCoordinator(Path canonicalRoot, Gson gson, Clock clock) throws IOException {
-        this.context = acquireRoot(canonicalRoot, gson, clock);
+        this(canonicalRoot, gson, clock, null);
+    }
+
+    private AssetTransactionCoordinator(Path canonicalRoot, Gson gson, Clock clock, Startup startup) throws IOException {
+        this.context = acquireRoot(canonicalRoot, gson, clock, startup);
+    }
+
+    public static final class Startup {
+        private final Path file;
+        private final byte[] bytes;
+        private final List<MutationRecord> receipts;
+
+        private Startup(Path file, byte[] bytes, List<MutationRecord> receipts) {
+            this.file = file;
+            this.bytes = bytes;
+            this.receipts = List.copyOf(receipts);
+        }
+    }
+
+    public static Startup prepare(Path assetsRoot) {
+        try {
+            Path store = MigrationPaths.requireDirectory(assetsRoot.resolve(STORE_DIRECTORY), "assetStore");
+            Path file = store.resolve("mutations.jsonl");
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > MAX_ASSET_BYTES) return null;
+            byte[] bytes = RootContext.readBytes(file, MAX_ASSET_BYTES);
+            List<MutationRecord> receipts = new ArrayList<>();
+            RootContext.decodeMutations(bytes, receipt -> {
+                if (Thread.currentThread().isInterrupted() || receipts.size() >= MAX_ENTRIES) {
+                    throw new IOException("Asset receipt preparation stopped");
+                }
+                receipts.add(receipt);
+            });
+            return new Startup(file, bytes, receipts);
+        } catch (IOException | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    public static AssetTransactionCoordinator open(Path canonicalRoot, Gson gson, Startup startup) throws IOException {
+        return new AssetTransactionCoordinator(canonicalRoot, gson, Clock.systemUTC(), startup);
     }
 
     public static AssetTransactionCoordinator open(Path canonicalRoot, Gson gson) throws IOException {
@@ -127,6 +168,30 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         }
     }
 
+    @FunctionalInterface
+    interface SnapshotCheck {
+        void validate(Snapshot snapshot) throws IOException;
+    }
+
+    void validateSnapshot(SnapshotCheck check) throws IOException {
+        IOException failure = read(snapshot -> {
+            try {
+                if (context.hasJournal()) throw new IOException("Asset recovery is pending during validation");
+                check.validate(snapshot);
+                return null;
+            } catch (IOException exception) {
+                return exception;
+            }
+        });
+        if (failure != null) throw failure;
+    }
+
+    private void requireOutsideRead() {
+        if (context.lock.getReadHoldCount() != 0) {
+            throw new IllegalStateException("Cannot change asset coordination during a snapshot read");
+        }
+    }
+
     public TransactionResult transact(TransactionRequest request) throws IOException {
         return transact(request, null);
     }
@@ -140,6 +205,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
 
     private TransactionResult transact(TransactionRequest request, Long expectedSequence) throws IOException {
         Objects.requireNonNull(request, "request");
+        requireOutsideRead();
         context.notificationLock.lock();
         try {
             recoverAndNotify();
@@ -206,6 +272,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
     }
 
     public void healthCheck() throws IOException {
+        requireOutsideRead();
         boolean recoveryPending;
         lifecycle.readLock().lock();
         try {
@@ -384,7 +451,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 if (entry == null || !(entry.state() instanceof Live live)) {
                     throw new IOException("Asset is not live: " + key.canonical());
                 }
-                byte[] bytes = context.readBytes(context.requireAssetPath(Path.of(entry.path())), MAX_ASSET_BYTES);
+                byte[] bytes = RootContext.readBytes(context.requireAssetPath(Path.of(entry.path())), MAX_ASSET_BYTES);
                 if (!live.hash().equals(StorageSafety.sha256(bytes))) {
                     throw new IOException("Asset differs from committed state: " + key.canonical());
                 }
@@ -412,6 +479,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
+        requireOutsideRead();
         context.notificationLock.lock();
         try {
             if (!closed.compareAndSet(false, true)) {
@@ -436,7 +504,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         }
     }
 
-    private static RootContext acquireRoot(Path requestedRoot, Gson gson, Clock clock) throws IOException {
+    private static RootContext acquireRoot(Path requestedRoot, Gson gson, Clock clock, Startup startup) throws IOException {
         Path root = Objects.requireNonNull(requestedRoot, "canonicalRoot").toAbsolutePath().normalize();
         synchronized (ROOTS) {
             RootContext existing = ROOTS.get(root);
@@ -444,7 +512,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 existing.references++;
                 return existing;
             }
-            RootContext context = RootContext.open(root, gson, clock);
+            RootContext context = RootContext.open(root, gson, clock, startup);
             ROOTS.put(root, context);
             return context;
         }
@@ -468,10 +536,21 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
     }
 
     private record MutationRecord(String intentHash, JsonObject intent, TransactionResult result,
-                                  AssetProjectMetadata projectAfter) {
+                                  AssetProjectMetadata projectAfter, byte[] encoded) {
     }
 
-    private record MutationRecords(Map<UUID, MutationRecord> values, byte[] content) {
+    private record MutationRecords(Map<UUID, MutationRecord> values, int size) {
+        private byte[] content() {
+            byte[] bytes = new byte[size];
+            int offset = 0;
+            for (MutationRecord mutation : values.values()) {
+                byte[] line = mutation.encoded();
+                System.arraycopy(line, 0, bytes, offset, line.length);
+                offset += line.length;
+                bytes[offset++] = '\n';
+            }
+            return bytes;
+        }
     }
 
     private record NormalizedAssetDelta(AssetKey key, Path path, Path previousPath, ExpectedState expected,
@@ -522,7 +601,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             this.processLock = processLock;
         }
 
-        private static RootContext open(Path root, Gson gson, Clock clock) throws IOException {
+        private static RootContext open(Path root, Gson gson, Clock clock, Startup startup) throws IOException {
             Files.createDirectories(root);
             MigrationPaths.requireDirectory(root, "assetRoot");
             Path store = root.resolve(STORE_DIRECTORY);
@@ -548,7 +627,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             }
             RootContext context = new RootContext(root, gson, clock, channel, processLock);
             try {
-                context.load();
+                context.load(startup);
                 return context;
             } catch (IOException | RuntimeException failure) {
                 context.release();
@@ -556,9 +635,9 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             }
         }
 
-        private void load() throws IOException {
+        private void load(Startup startup) throws IOException {
             metadata = Files.isRegularFile(projectFile, LinkOption.NOFOLLOW_LINKS)
-                ? AssetProjectMetadata.of(parseObject(readBytes(projectFile, MAX_ASSET_BYTES), "Asset project metadata"))
+                ? AssetProjectMetadata.take(parseObject(readBytes(projectFile, MAX_ASSET_BYTES), "Asset project metadata"))
                 : AssetProjectMetadata.empty();
             Path legacyState = root.resolve(LEGACY_COORDINATOR).resolve("state.json");
             boolean legacy = !Files.exists(stateFile) && Files.isRegularFile(legacyState, LinkOption.NOFOLLOW_LINKS);
@@ -569,7 +648,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             } else {
                 project = new ExpectedProject(0L, metadata.hash());
             }
-            readMutations();
+            readMutations(startup);
             recover();
             requireSettledLegacy();
             reconcile();
@@ -691,35 +770,59 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 gson.toJson(stateJson(sequence, project, projectLineage, resources)).getBytes(StandardCharsets.UTF_8));
         }
 
-        private void readMutations() throws IOException {
-            if (!Files.exists(mutationsFile, LinkOption.NOFOLLOW_LINKS)) {
-                return;
-            }
-            String retained = new String(readBytes(mutationsFile, MAX_DOCUMENT_BYTES), StandardCharsets.UTF_8);
-            for (String line : retained.split("\n")) {
-                if (!line.isBlank()) {
-                    MutationRecord mutation = readMutation(parseObject(line.getBytes(StandardCharsets.UTF_8), "Asset mutation"));
-                    if (mutation.result().rootSequence() > sequence) {
-                        throw new IOException("Asset mutation is newer than committed state");
-                    }
-                    remember(mutation);
-                }
+        @FunctionalInterface
+        private interface MutationSink {
+            void accept(MutationRecord mutation) throws IOException;
+        }
+
+        private static void decodeMutations(byte[] bytes, MutationSink sink) throws IOException {
+            for (int start = 0; start < bytes.length;) {
+                int end = start;
+                while (end < bytes.length && bytes[end] != '\n') end++;
+                String line = new String(bytes, start, end - start, StandardCharsets.UTF_8);
+                start = end + 1;
+                if (line.isBlank()) continue;
+                sink.accept(decodeMutation(line, "Asset mutation"));
             }
         }
 
-        private MutationRecord readMutation(JsonObject item) throws IOException {
-            try {
-                TransactionResult result = transactionResult(item.getAsJsonObject("result"));
-                JsonObject intent = item.getAsJsonObject("intent");
-                String hash = requiredHash(item, "intentHash");
-                AssetProjectMetadata after = AssetProjectMetadata.of(item.getAsJsonObject("projectAfter"));
-                if (!INTENT_FORMAT.equals(requiredString(intent, "format"))
-                    || !result.mutationId().toString().equals(requiredString(intent, "mutationId"))
-                    || !hash.equals(result.intentHash())
-                    || !hash.equals(StorageSafety.sha256(AssetProjectMetadata.of(intent).canonicalJson()))
-                    || !after.hash().equals(result.project().hash())) {
-                    throw new IOException("Asset mutation record identity is invalid");
+        private void readMutations(Startup startup) throws IOException {
+            if (!Files.exists(mutationsFile, LinkOption.NOFOLLOW_LINKS)) return;
+            Set<UUID> current = currentMutations(resources, projectLineage);
+            LinkedHashSet<UUID> completed = new LinkedHashSet<>();
+            byte[] bytes = readBytes(mutationsFile, MAX_DOCUMENT_BYTES);
+            MutationSink admit = mutation -> {
+                validateMutationPaths(mutation.intent());
+                if (mutation.result().rootSequence() > sequence) {
+                    throw new IOException("Asset mutation is newer than committed state");
                 }
+                UUID id = mutation.result().mutationId();
+                if (mutations.put(id, mutation) != null) {
+                    completed.clear();
+                    mutations.forEach((key, receipt) -> {
+                        if (!isCurrent(current, resources, receipt)) completed.add(key);
+                    });
+                } else if (!isCurrent(current, resources, mutation)) {
+                    completed.add(id);
+                }
+                int limit = completed.contains(id) ? MUTATION_RETENTION + 1 : MUTATION_RETENTION;
+                while (completed.size() > limit) {
+                    var oldest = completed.iterator();
+                    UUID expired = oldest.next();
+                    if (expired.equals(id)) expired = oldest.next();
+                    oldest.remove();
+                    mutations.remove(expired);
+                }
+            };
+            if (startup != null && mutationsFile.equals(startup.file) && Arrays.equals(bytes, startup.bytes)) {
+                for (MutationRecord mutation : startup.receipts) admit.accept(mutation);
+            } else {
+                decodeMutations(bytes, admit);
+            }
+        }
+
+        private void validateMutationPaths(JsonObject intent) throws IOException {
+            try {
                 for (JsonElement element : intent.getAsJsonArray("assets")) {
                     JsonObject asset = element.getAsJsonObject();
                     relativePath(requiredString(asset, "path"));
@@ -727,7 +830,26 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                         relativePath(requiredString(asset, "previousPath"));
                     }
                 }
-                return new MutationRecord(hash, intent, result, after);
+            } catch (RuntimeException invalid) {
+                throw new IOException("Invalid asset mutation record", invalid);
+            }
+        }
+
+        private static MutationRecord decodeMutation(String line, String field) throws IOException {
+            JsonObject item = parseObject(line, field);
+            try {
+                TransactionResult result = transactionResult(item.getAsJsonObject("result"));
+                JsonObject intent = item.getAsJsonObject("intent");
+                String hash = requiredHash(item, "intentHash");
+                AssetProjectMetadata after = AssetProjectMetadata.take(item.getAsJsonObject("projectAfter"));
+                if (!INTENT_FORMAT.equals(requiredString(intent, "format"))
+                    || !result.mutationId().toString().equals(requiredString(intent, "mutationId"))
+                    || !hash.equals(result.intentHash())
+                    || !hash.equals(StorageSafety.sha256(AssetProjectMetadata.of(intent).canonicalJson()))
+                    || !after.hash().equals(result.project().hash())) {
+                    throw new IOException("Asset mutation record identity is invalid");
+                }
+                return new MutationRecord(hash, intent, result, after, line.getBytes(StandardCharsets.UTF_8));
             } catch (RuntimeException invalid) {
                 throw new IOException("Invalid asset mutation record", invalid);
             }
@@ -735,85 +857,65 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
 
         private MutationRecords prepareMutations(MutationRecord mutation, Map<AssetKey, ResourceEntry> nextResources,
                                                  AssetMutationId nextLineage) throws IOException {
-            Map<UUID, MutationRecord> retained = new LinkedHashMap<>(mutations);
+            LinkedHashMap<UUID, MutationRecord> retained = new LinkedHashMap<>(mutations);
             retained.put(mutation.result().mutationId(), mutation);
-            Set<UUID> current = currentMutations(nextResources, nextLineage, retained);
+            Set<UUID> current = currentMutations(nextResources, nextLineage);
             current.add(mutation.result().mutationId());
             int completed = 0;
-            List<UUID> order = new ArrayList<>(retained.keySet());
-            for (int index = order.size() - 1; index >= 0; index--) {
-                UUID id = order.get(index);
-                if (!current.contains(id) && ++completed > MUTATION_RETENTION) retained.remove(id);
-            }
-            Map<UUID, byte[]> lines = new LinkedHashMap<>();
             long size = 0L;
-            for (Map.Entry<UUID, MutationRecord> entry : retained.entrySet()) {
-                byte[] line = (mutationLine(entry.getValue()) + '\n').getBytes(StandardCharsets.UTF_8);
-                lines.put(entry.getKey(), line);
-                size += line.length;
-            }
-            for (UUID id : order) {
-                if (size <= MAX_DOCUMENT_BYTES) break;
-                byte[] line = lines.get(id);
-                if (line != null && !current.contains(id)) {
-                    size -= line.length;
-                    lines.remove(id);
-                    retained.remove(id);
+            var newest = retained.reversed().entrySet().iterator();
+            while (newest.hasNext()) {
+                Map.Entry<UUID, MutationRecord> entry = newest.next();
+                if (isCurrent(current, nextResources, entry.getValue())) {
+                    current.add(entry.getKey());
+                } else if (++completed > MUTATION_RETENTION) {
+                    newest.remove();
+                    continue;
                 }
+                size += entry.getValue().encoded().length + 1L;
+            }
+            var oldest = retained.entrySet().iterator();
+            while (size > MAX_DOCUMENT_BYTES && oldest.hasNext()) {
+                Map.Entry<UUID, MutationRecord> entry = oldest.next();
+                if (current.contains(entry.getKey())) continue;
+                size -= entry.getValue().encoded().length + 1L;
+                oldest.remove();
             }
             if (size > MAX_DOCUMENT_BYTES) throw new IOException("Current asset mutation receipts exceed the storage limit");
-            byte[] bytes = new byte[Math.toIntExact(size)];
-            int offset = 0;
-            for (byte[] line : lines.values()) {
-                System.arraycopy(line, 0, bytes, offset, line.length);
-                offset += line.length;
-            }
-            return new MutationRecords(retained, bytes);
+            return new MutationRecords(retained, Math.toIntExact(size));
         }
 
-        private void remember(MutationRecord mutation) {
-            mutations.put(mutation.result().mutationId(), mutation);
-            Set<UUID> current = currentMutations(resources, projectLineage, mutations);
-            current.add(mutation.result().mutationId());
-            int completed = 0;
-            List<UUID> order = new ArrayList<>(mutations.keySet());
-            for (int index = order.size() - 1; index >= 0; index--) {
-                UUID id = order.get(index);
-                if (!current.contains(id) && ++completed > MUTATION_RETENTION) {
-                    mutations.remove(id);
-                }
-            }
-        }
-
-        private Set<UUID> currentMutations(Map<AssetKey, ResourceEntry> values, AssetMutationId lineage,
-                                            Map<UUID, MutationRecord> receipts) {
+        private Set<UUID> currentMutations(Map<AssetKey, ResourceEntry> values, AssetMutationId lineage) {
             Set<UUID> current = new LinkedHashSet<>();
             values.values().forEach(entry -> entry.mutationId().uuid().ifPresent(current::add));
             if (lineage != null) lineage.uuid().ifPresent(current::add);
-            for (Map.Entry<UUID, MutationRecord> receipt : receipts.entrySet()) {
-                JsonArray adoptions = adoptionProof(receipt.getValue().intent()).getAsJsonArray("adoptions");
-                if (adoptions == null) continue;
+            return current;
+        }
+
+        private boolean isCurrent(Set<UUID> current, Map<AssetKey, ResourceEntry> values, MutationRecord receipt) {
+            JsonArray adoptions = adoptionProof(receipt.intent()).getAsJsonArray("adoptions");
+            if (adoptions != null) {
                 for (JsonElement value : adoptions) {
                     JsonObject change = value.getAsJsonObject();
                     AssetKey key = new AssetKey(requiredString(change, "type"), requiredString(change, "id"));
                     ResourceEntry entry = values.get(key);
                     AdoptionStamp after = adoptionStamp(change.getAsJsonObject("after"));
                     if (entry != null && entry.state().equals(after.state()) && entry.mutationId().equals(after.mutationId())) {
-                        current.add(receipt.getKey());
-                        break;
+                        return true;
                     }
                 }
             }
-            return current;
+            return current.contains(receipt.result().mutationId());
         }
 
-        private String mutationLine(MutationRecord mutation) {
+        private MutationRecord mutationRecord(String hash, JsonObject intent, TransactionResult result, AssetProjectMetadata after) {
             JsonObject item = new JsonObject();
-            item.addProperty("intentHash", mutation.intentHash());
-            item.add("intent", mutation.intent());
-            item.add("result", transactionResultJson(mutation.result()));
-            item.add("projectAfter", mutation.projectAfter().document());
-            return gson.toJson(item).replace("\n", "");
+            item.addProperty("intentHash", hash);
+            item.add("intent", intent);
+            item.add("result", transactionResultJson(result));
+            item.add("projectAfter", after.document());
+            byte[] line = gson.toJson(item).replace("\n", "").getBytes(StandardCharsets.UTF_8);
+            return new MutationRecord(hash, intent, result, after, line);
         }
 
         private record StartupFile(Path path, String hash, JsonObject payload) {
@@ -1071,7 +1173,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             String intentHash = StorageSafety.sha256(AssetProjectMetadata.of(intent).canonicalJson());
             long nextSequence = Math.addExact(sequence, 1L);
             TransactionResult result = new TransactionResult(nextSequence, mutationId, intentHash, Map.of(), nextProject, false);
-            MutationRecord mutation = new MutationRecord(intentHash, intent, result, nextMetadata);
+            MutationRecord mutation = mutationRecord(intentHash, intent, result, nextMetadata);
             prepareMutations(mutation, next, projectChanged || lineageChanged ? lineage : projectLineage);
             JsonObject journal = journal(writes, deletes, nextMetadata, projectChanged,
                 stateJson(nextSequence, nextProject, projectChanged || lineageChanged ? lineage : projectLineage, next), mutation);
@@ -1519,7 +1621,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             }
             TransactionResult result = new TransactionResult(nextSequence, request.mutationId(), normalized.intentHash(),
                 resultStates, nextProject, false);
-            MutationRecord mutation = new MutationRecord(normalized.intentHash(), normalized.intent(), result, nextMetadata);
+            MutationRecord mutation = mutationRecord(normalized.intentHash(), normalized.intent(), result, nextMetadata);
             prepareMutations(mutation, nextResources, nextLineage);
             JsonObject journal = journal(writes, deletes, nextMetadata, projectChanged,
                 stateJson(nextSequence, nextProject, nextLineage, nextResources), mutation);
@@ -1579,7 +1681,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 journal.addProperty("project", nextMetadata.canonicalJson());
             }
             journal.add("state", nextState);
-            journal.addProperty("mutation", mutationLine(mutation));
+            journal.addProperty("mutation", new String(mutation.encoded(), StandardCharsets.UTF_8));
             return journal;
         }
 
@@ -1602,8 +1704,12 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             }
             long base = requiredLong(journal, "baseSequence");
             SavedState next = validateState(journal.getAsJsonObject("state"));
-            MutationRecord mutation = readMutation(parseObject(requiredString(journal, "mutation").getBytes(StandardCharsets.UTF_8),
-                "Asset journal mutation"));
+            String line = requiredString(journal, "mutation");
+            MutationRecord mutation = decodeMutation(line, "Asset journal mutation");
+            validateMutationPaths(mutation.intent());
+            if (line.indexOf('\n') >= 0) {
+                mutation = mutationRecord(mutation.intentHash(), mutation.intent(), mutation.result(), mutation.projectAfter());
+            }
             if (base < 0L || next.sequence() != Math.addExact(base, 1L)
                 || mutation.result().rootSequence() != next.sequence()
                 || !mutation.result().project().equals(next.project())) {
@@ -1672,7 +1778,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             byte[] projectBytes = null;
             if (journal.has("project")) {
                 projectBytes = requiredString(journal, "project").getBytes(StandardCharsets.UTF_8);
-                if (projectBytes.length > MAX_ASSET_BYTES || !AssetProjectMetadata.of(parseObject(projectBytes,
+                if (projectBytes.length > MAX_ASSET_BYTES || !AssetProjectMetadata.take(parseObject(projectBytes,
                     "Asset journal project")).hash().equals(next.project().hash())) {
                     throw new IOException("Asset journal project differs from committed state");
                 }
@@ -2028,16 +2134,22 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             Path ancestor = root;
             for (Path component : root.relativize(path)) {
                 ancestor = ancestor.resolve(component);
-                if (Files.isSymbolicLink(ancestor)) {
+                BasicFileAttributes attributes;
+                try {
+                    attributes = Files.readAttributes(ancestor, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                } catch (NoSuchFileException missing) {
+                    continue;
+                }
+                if (attributes.isSymbolicLink()) {
                     throw new IOException("Asset transaction path has a symbolic link: " + requested);
                 }
-                if (!ancestor.equals(path) && Files.exists(ancestor, LinkOption.NOFOLLOW_LINKS)
-                    && !Files.isDirectory(ancestor, LinkOption.NOFOLLOW_LINKS)) {
+                if (ancestor.equals(path)) {
+                    if (!attributes.isRegularFile()) {
+                        throw new IOException("Asset transaction target is not a regular file: " + requested);
+                    }
+                } else if (!attributes.isDirectory()) {
                     throw new IOException("Asset transaction path has a non-directory ancestor: " + requested);
                 }
-            }
-            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
-                throw new IOException("Asset transaction target is not a regular file: " + requested);
             }
             return path;
         }
@@ -2051,7 +2163,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             return checked;
         }
 
-        private byte[] readBytes(Path path, int maximum) throws IOException {
+        private static byte[] readBytes(Path path, int maximum) throws IOException {
             if (Files.isSymbolicLink(path) || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || Files.size(path) > maximum) {
                 throw new IOException("Asset store file is unsafe or exceeds its size limit: " + path);
             }
@@ -2203,8 +2315,12 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
     }
 
     static JsonObject parseObject(byte[] content, String field) throws IOException {
+        return parseObject(new String(content, StandardCharsets.UTF_8), field);
+    }
+
+    private static JsonObject parseObject(String content, String field) throws IOException {
         try {
-            JsonElement parsed = JsonParser.parseString(new String(content, StandardCharsets.UTF_8));
+            JsonElement parsed = JsonParser.parseString(content);
             if (!parsed.isJsonObject()) {
                 throw new IOException(field + " is not an object");
             }

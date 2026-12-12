@@ -1,5 +1,6 @@
 package restudio.resync.network.paper;
 
+import com.google.gson.JsonParseException;
 import org.bukkit.Bukkit;
 import restudio.flow.data.FlowOperationResult;
 import restudio.resync.Log;
@@ -320,18 +321,18 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
         }
         ready = false;
         fetchRemote(NetworkResourceQuery.firstPage(), new ArrayList<>()).thenCompose(remote -> snapshotLocal().thenCompose(local -> reconcile(remote, local))).whenComplete((unused, throwable) -> {
-            synchronizing.set(false);
-            if (lease != null) {
-                lease.close();
+            try (lease) {
+                if (throwable != null) {
+                    Log.warn("ReSync network resource synchronization failed: " + rootMessage(throwable));
+                    scheduleRetry();
+                    return;
+                }
+                synchronizationFailures.set(0);
+                ready = true;
+                flushPending();
+            } finally {
+                synchronizing.set(false);
             }
-            if (throwable != null) {
-                Log.warn("ReSync network resource synchronization failed: " + rootMessage(throwable));
-                scheduleRetry();
-                return;
-            }
-            synchronizationFailures.set(0);
-            ready = true;
-            flushPending();
         });
     }
 
@@ -473,8 +474,9 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
         }
         try {
             Map<String, LocalResource> resources = materialize(captured);
+            Map<String, PendingMutation> staged = Map.copyOf(pending);
             requireCurrent(plan);
-            result.complete(new LocalSnapshot(resources, plan.coordinator(), plan.identities(), plan.adapters()));
+            result.complete(new LocalSnapshot(resources, plan.coordinator(), plan.identities(), plan.adapters(), staged));
         } catch (StaleSnapshotException exception) {
             retrySnapshot(result, retries);
         } catch (RuntimeException exception) {
@@ -575,7 +577,9 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
             NetworkResourceManifestStore.Entry previous = known.get(key);
             chain = chain.thenCompose(unused -> {
                 snapshot.requireCurrent(key, coordinator, registry);
-                return reconcile(key, authoritative, local, previous, snapshot);
+                PendingMutation staged = snapshot.pending().get(key);
+                CompletableFuture<Void> reconciled = reconcile(key, authoritative, local, previous, snapshot);
+                return staged == null ? reconciled : reconciled.thenRun(() -> pending.remove(key, staged));
             });
         }
         return chain;
@@ -601,7 +605,6 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
                 if (known.deleted() && (identity == null || !(identity.state() instanceof Deleted))) {
                     return CompletableFuture.completedFuture(null);
                 }
-                requireDeletionProof(key, identity, snapshot);
                 return publish(new PendingMutation(known.type(), known.resourceId(), new byte[0], true), 0, snapshot);
             }
             return CompletableFuture.completedFuture(null);
@@ -615,18 +618,12 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
         boolean localChanged = !matches(local, known);
         boolean remoteChanged = !matches(remote, known);
         if (localChanged && remoteChanged) {
-            if (local == null && policy.conflictPolicy() == ResourceConflictPolicy.LOCAL_WINS) {
-                requireDeletionProof(key, identity, snapshot);
-            }
             return policy.conflictPolicy() == ResourceConflictPolicy.NETWORK_WINS ? pull(remote, snapshot) : publish(mutation(local, remote), remote.revision(), snapshot);
         }
         if (remoteChanged) {
             return pull(remote, snapshot);
         }
         if (localChanged) {
-            if (local == null) {
-                requireDeletionProof(key, identity, snapshot);
-            }
             return publish(mutation(local, remote), remote.revision(), snapshot);
         }
         manifest.put(remote);
@@ -652,12 +649,6 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
         return publish(mutation, expectedRevision, null);
     }
 
-    private void requireDeletionProof(String key, CommittedAsset identity, LocalSnapshot snapshot) {
-        if (snapshot.coordinator() == null || identity == null || !(identity.state() instanceof Deleted)) {
-            throw new IllegalStateException("Shared resource deletion requires a committed local deletion: " + key.replace('\u0000', '/'));
-        }
-    }
-
     private void preserveLocalProjection(String type, String id, NetworkResourceMetadata remote, CommittedAsset identity) {
         String reason = "Committed local data is preserved because its runtime value is unavailable. Restore its supported runtime before synchronization";
         if (manifest.block(peer(), type, id, remote, identity, reason)) {
@@ -672,7 +663,8 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
 
     private CompletableFuture<Void> publish(PendingMutation mutation, long expectedRevision, int conflictAttempts,
                                             LocalSnapshot snapshot) {
-        if (!syncable(registry.get(mutation.type()))) {
+        FlowResourceAdapter<?> adapter = registry.get(mutation.type());
+        if (!syncable(adapter)) {
             pending.remove(mutation.key(), mutation);
             return CompletableFuture.completedFuture(null);
         }
@@ -682,12 +674,23 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
         if (snapshot != null) {
             try {
                 snapshot.requireCurrent(mutation.key(), coordinator, registry);
-            } catch (StaleSnapshotException exception) {
+                if (mutation.deleted()) {
+                    CommittedAsset identity = snapshot.identities().get(mutation.key());
+                    boolean deleted = identity == null ? adapter.hasCommittedDeletion(mutation.resourceId()) : identity.state() instanceof Deleted;
+                    if (!deleted) {
+                        throw new IllegalStateException("Shared resource deletion requires a committed local deletion: "
+                            + mutation.type() + '/' + mutation.resourceId());
+                    }
+                }
+            } catch (RuntimeException exception) {
                 return CompletableFuture.failedFuture(exception);
             }
         }
         if (!agent.connected()) {
-            pending.put(mutation.key(), mutation);
+            pending.putIfAbsent(mutation.key(), mutation);
+            if (snapshot != null) {
+                return CompletableFuture.failedFuture(new IllegalStateException("Disconnected During Shared Resource Synchronization"));
+            }
             return CompletableFuture.completedFuture(null);
         }
         NetworkResourceMutation request = new NetworkResourceMutation(mutation.type(), mutation.resourceId(), expectedRevision, mutation.payload(), mutation.deleted());
@@ -711,7 +714,7 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
             }
             if (authoritative.isEmpty()) {
                 pending.putIfAbsent(mutation.key(), mutation);
-                return CompletableFuture.completedFuture(null);
+                return CompletableFuture.failedFuture(throwable);
             }
             pending.remove(mutation.key(), mutation);
             NetworkResource current = authoritative.get();
@@ -791,10 +794,7 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
                                 }
                             }
                         } else {
-                            Object value = adapter.deserializeNetwork(new String(resource.payload(), StandardCharsets.UTF_8));
-                            if (value == null || !resource.resourceId().equals(id(adapter, value))) {
-                                throw new IllegalArgumentException("Shared Resource ID Does Not Match Its Payload");
-                            }
+                            Object value = decode(adapter, resource);
                             FlowOperationResult<?> saved = registry.saveNetwork(resource.type(), value);
                             if (!saved.success()) {
                                 throw new IllegalStateException(saved.message());
@@ -1013,6 +1013,21 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
         return ((FlowResourceAdapter<Object>) adapter).id(value);
     }
 
+    private Object decode(FlowResourceAdapter<?> adapter, NetworkResource resource) {
+        Object value;
+        try {
+            value = adapter.deserializeNetwork(new String(resource.payload(), StandardCharsets.UTF_8));
+        } catch (FlowResourceAdapter.BlockedNetworkResource blocked) {
+            throw blocked;
+        } catch (IllegalArgumentException | JsonParseException invalid) {
+            throw new FlowResourceAdapter.BlockedNetworkResource(resource.type(), resource.resourceId(), rootMessage(invalid));
+        }
+        if (value == null || !resource.resourceId().equals(id(adapter, value))) {
+            throw new FlowResourceAdapter.BlockedNetworkResource(resource.type(), resource.resourceId(), "Shared Resource ID Does Not Match Its Payload");
+        }
+        return value;
+    }
+
     private String rootMessage(Throwable throwable) {
         Throwable current = throwable;
         while (current.getCause() != null && current.getCause() != current) {
@@ -1055,7 +1070,7 @@ public final class NetworkResourceSynchronizer implements ReSyncNetworkAgent.Lis
 
     private record LocalSnapshot(Map<String, LocalResource> resources, AssetTransactionCoordinator coordinator,
                                  Map<String, CommittedAsset> identities,
-                                 Map<String, FlowResourceAdapter<?>> adapters) {
+                                 Map<String, FlowResourceAdapter<?>> adapters, Map<String, PendingMutation> pending) {
         private void requireCurrent(String key, Supplier<AssetTransactionCoordinator> currentCoordinator,
                                     FlowResourceRegistry registry) {
             int separator = key.indexOf('\u0000');

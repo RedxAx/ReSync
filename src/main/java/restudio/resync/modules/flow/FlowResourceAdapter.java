@@ -88,6 +88,9 @@ public interface FlowResourceAdapter<T> {
         return false;
     }
 
+    default boolean hasCommittedDeletion(String id) {
+        return false;
+    }
 
     T deserialize(String json);
 
@@ -111,6 +114,9 @@ public interface FlowResourceAdapter<T> {
 
     default void saveNetwork(T value) {
         save(value);
+    }
+
+    default void prepareNetworkMutation(T value, long revision) {
     }
 
     void save(T value);

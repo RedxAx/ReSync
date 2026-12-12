@@ -46,7 +46,7 @@ public final class CustomContentTransfer {
         return FlowSerializer.serializeCustomContent(copy);
     }
 
-    static void bind(CustomContentDefinition definition, ServerId server, long revision) {
+    public static void bind(CustomContentDefinition definition, ServerId server, long revision) {
         FlowGraph graph = definition.getGraph();
         if (graph == null || !graph.getOpaqueProperties().containsKey(GRAPH)) {
             return;

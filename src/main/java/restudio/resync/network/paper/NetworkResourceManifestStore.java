@@ -7,6 +7,7 @@ import restudio.resync.Log;
 import restudio.resync.migration.MigrationPaths;
 import restudio.resync.network.NetworkResourceMetadata;
 import restudio.resync.storage.StorageSafety;
+import restudio.resync.storage.AssetTransactionCoordinator.AssetKey;
 import restudio.resync.storage.AssetTransactionCoordinator.CommittedAsset;
 
 import java.io.IOException;
@@ -17,7 +18,8 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 
-final class NetworkResourceManifestStore {
+public final class NetworkResourceManifestStore {
+    private static final String DEFAULT_FILE = "resource-manifest.json";
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().setPrettyPrinting().create();
     private static final int VERSION = 1;
     private final String fileName;
@@ -29,7 +31,7 @@ final class NetworkResourceManifestStore {
     private boolean quiesced;
 
     NetworkResourceManifestStore(Path dataDirectory) {
-        this(dataDirectory, "resource-manifest.json");
+        this(dataDirectory, DEFAULT_FILE);
     }
 
     NetworkResourceManifestStore(Path dataDirectory, String fileName) {
@@ -124,12 +126,17 @@ final class NetworkResourceManifestStore {
     synchronized void put(NetworkResourceMetadata metadata) {
         requireWritable();
         Entry value = new Entry(metadata.type(), metadata.resourceId(), metadata.revision(), metadata.payloadHash(), metadata.deleted(), metadata.updatedAt());
+        String key = metadata.key();
+        if (value.equals(entries.get(key))) {
+            blocked.remove(key);
+            return;
+        }
         Map<String, Entry> next = new LinkedHashMap<>(entries);
-        next.put(metadata.key(), value);
+        next.put(key, value);
         save(next);
         entries.clear();
         entries.putAll(next);
-        blocked.remove(metadata.key());
+        blocked.remove(key);
     }
 
     synchronized Path root() {
@@ -261,7 +268,20 @@ final class NetworkResourceManifestStore {
         }
     }
 
-    private Map<String, Entry> read(Path candidate) throws IOException {
+    public static Map<AssetKey, String> sharedPayloads(Path dataDirectory) throws IOException {
+        Path file = dataDirectory.resolve("network").resolve(DEFAULT_FILE);
+        if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) return Map.of();
+        MigrationPaths.requireNoSymlinkTraversal(dataDirectory, file);
+        Map<AssetKey, String> hashes = new LinkedHashMap<>();
+        for (Entry entry : read(file).values()) {
+            if (!entry.deleted() || entry.payloadHash().equals(StorageSafety.sha256(""))) {
+                hashes.put(new AssetKey(entry.type(), entry.resourceId()), entry.deleted() ? "" : entry.payloadHash());
+            }
+        }
+        return Map.copyOf(hashes);
+    }
+
+    private static Map<String, Entry> read(Path candidate) throws IOException {
         if (!Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) {
             return Map.of();
         }

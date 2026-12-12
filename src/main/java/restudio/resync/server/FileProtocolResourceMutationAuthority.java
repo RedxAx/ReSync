@@ -74,6 +74,7 @@ import restudio.resync.modules.flow.FlowResourceMutationContext;
 import restudio.resync.modules.flow.FlowResourceMutationLease;
 import restudio.resync.modules.flow.FlowResourceMutationStamp;
 import restudio.resync.modules.flow.FlowResourceRegistry;
+import restudio.resync.network.paper.NetworkResourceManifestStore;
 import restudio.resync.protocol.ReSyncProtocolContract;
 import restudio.resync.resources.AssetFileFormat;
 import restudio.resync.resources.JsonAssetStore;
@@ -87,6 +88,7 @@ import restudio.resync.storage.AssetTransactionCoordinator.AssetKey;
 import restudio.resync.storage.AssetTransactionCoordinator.AssetMutationId;
 import restudio.resync.storage.AssetTransactionCoordinator.Deleted;
 import restudio.resync.storage.AssetTransactionCoordinator.ExpectedState;
+import restudio.resync.storage.AssetTransactionCoordinator.Live;
 import restudio.resync.storage.AssetTransactionCoordinator.MutationView;
 import restudio.resync.storage.AssetTransactionCoordinator.StartupAdoption;
 import restudio.resync.storage.StorageSafety;
@@ -368,14 +370,47 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             public void delete(ServerResourceLocator resource) {
                 deleteNetworkCore(resource, epoch, boundStorage, generation);
             }
+
+            @Override
+            public void apply(ContractRef<ResourceTypeId> type, String id, Object value, boolean deleted) {
+                applyNetworkResource(new ServerResourceLocator(serverId, type, id), value, deleted, epoch, boundStorage, generation);
+            }
         };
         networkCoreCache = new NetworkCoreCache(epoch, boundStorage, generation, mutations);
         return mutations;
     }
 
+    private synchronized void applyNetworkResource(ServerResourceLocator resource, Object value, boolean deleted,
+                                                   long epoch, AuthorityFile boundStorage, long generation) {
+        requireNetworkAuthority(resource, epoch, boundStorage, generation, false);
+        FlowResourceAdapter<Object> adapter = adapter(resource);
+        if (adapter == null || !adapter.supportsNetworkSync() || !adapter.supportsAuthoritativeMutationIdentity()
+            || isProjectMetadata(resource) || !ownsType(resource.type())) {
+            throw new IllegalStateException("Shared resource authority is unavailable");
+        }
+        State current = synchronize(resource);
+        long revision = current == null ? 0L : current.revision();
+        UUID mutationId = UUID.randomUUID();
+        if (deleted) {
+            if (current != null && !current.deleted()) {
+                mutateNetwork(resource, new ResourceDeleteRequest(resource, revision, mutationId), revision, mutationId, null, epoch);
+            }
+            return;
+        }
+        adapter.prepareNetworkMutation(value, resultRevision(revision));
+        CanonicalPayload<Map<String, Object>> payload = canonical(adapter.serialize(value));
+        if (current != null && !current.deleted() && payload.checksum().canonicalText().equals(current.payloadHash())) {
+            return;
+        }
+        ResourceOperation operation = current == null || current.deleted()
+            ? new ResourceCreateRequest<>(resource, payload, mutationId)
+            : new ResourceSaveRequest<>(resource, revision, payload, mutationId);
+        mutateNetwork(resource, operation, revision, mutationId, payload.checksum(), epoch);
+    }
+
     private synchronized void saveNetworkCore(ServerResourceLocator resource, CoreGraphStorageBoundary.Decoded source,
                                                long epoch, AuthorityFile boundStorage, long generation) {
-        requireNetworkCore(resource, epoch, boundStorage, generation);
+        requireNetworkAuthority(resource, epoch, boundStorage, generation, true);
         Objects.requireNonNull(source, "Shared Core graph is required");
         CoreState current = synchronizeCore(resource);
         if (current != null && !current.deleted()
@@ -391,27 +426,27 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         ResourceOperation operation = current == null || current.deleted()
             ? new ResourceCreateRequest<>(resource, payload, mutationId)
             : new ResourceSaveRequest<>(resource, revision, payload, mutationId);
-        mutateNetworkCore(resource, operation, revision, mutationId, payload.checksum(), epoch);
+        mutateNetwork(resource, operation, revision, mutationId, payload.checksum(), epoch);
     }
 
     private synchronized void deleteNetworkCore(ServerResourceLocator resource, long epoch, AuthorityFile boundStorage, long generation) {
-        requireNetworkCore(resource, epoch, boundStorage, generation);
+        requireNetworkAuthority(resource, epoch, boundStorage, generation, true);
         CoreState current = synchronizeCore(resource);
         if (current == null || current.deleted()) {
             return;
         }
         UUID mutationId = UUID.randomUUID();
         ResourceOperation operation = new ResourceDeleteRequest(resource, current.revision(), mutationId);
-        mutateNetworkCore(resource, operation, current.revision(), mutationId, null, epoch);
+        mutateNetwork(resource, operation, current.revision(), mutationId, null, epoch);
     }
 
-    private void requireNetworkCore(ServerResourceLocator resource, long epoch, AuthorityFile boundStorage, long generation) {
+    private void requireNetworkAuthority(ServerResourceLocator resource, long epoch, AuthorityFile boundStorage, long generation, boolean core) {
         requireReadable();
         requireCoreReadable();
         if (mutationAdmissionClosed || !authorityEpoch.acceptsTyped(epoch)
             || storage != boundStorage || networkGeneration != generation
-            || resource == null || !serverId.equals(resource.serverId()) || !isCoreResource(resource)) {
-            throw new IllegalStateException("Shared Core resource authority is unavailable or changed");
+            || resource == null || !serverId.equals(resource.serverId()) || isCoreResource(resource) != core) {
+            throw new IllegalStateException("Shared resource authority is unavailable or changed");
         }
     }
 
@@ -420,7 +455,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         networkGeneration++;
     }
 
-    private void mutateNetworkCore(ServerResourceLocator resource, ResourceOperation operation, long revision,
+    private void mutateNetwork(ServerResourceLocator resource, ResourceOperation operation, long revision,
                                    UUID mutationId, ContentHash payloadHash, long epoch) {
         long expectedRevision = operation instanceof ResourceCreateRequest<?> ? 0L : revision;
         ProtocolEnvelope<Map<String, Object>> envelope = new ProtocolEnvelope<>(ProtocolEnvelope.Kind.REQUEST,
@@ -432,7 +467,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             ProtocolEnvelope.Status.ACCEPTED, List.of(), Map.of(), new ProtocolBody.ResourceRequest(operation));
         ProtocolEnvelopeDispatchResult result = mutateAdmitted(NETWORK_ACTOR, null, envelope, operation,
             TemporaryLifecycleDiagnostics.start());
-        if (!result.handled()) {
+        if (!result.handled() || result.response() == null || result.response().status() != ProtocolEnvelope.Status.OK) {
             throw new IllegalStateException(result.message());
         }
     }
@@ -1544,6 +1579,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     .add(new AdoptionStep(proof.rootSequence(), entry.getValue()));
             }
         }
+        collectSharedAdoptions(chains);
         Map<ServerResourceLocator, StartupPlan> plans = new LinkedHashMap<>();
         Map<UUID, MutationRow> applied = new LinkedHashMap<>();
         for (Map.Entry<ServerResourceLocator, List<AdoptionStep>> entry : chains.entrySet()) {
@@ -1715,10 +1751,79 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         return settlement;
     }
 
+    private void collectSharedAdoptions(Map<ServerResourceLocator, List<AdoptionStep>> chains) throws IOException {
+        Map<AssetKey, String> shared;
+        try {
+            shared = NetworkResourceManifestStore.sharedPayloads(activeScopeRoot);
+        } catch (IOException | RuntimeException failure) {
+            Log.warn("ReSync shared resource recovery evidence is unavailable: " + failure.getMessage());
+            return;
+        }
+        if (shared.isEmpty()) return;
+        State metadata = state(projectMetadataResource());
+        FlowResourceAdapter<Object> metadataAdapter = adapter(projectMetadataResource());
+        boolean metadataChanged = metadata != null && metadataAdapter != null && !hasPendingMutation(metadata.resource())
+            && !matchesStamp(metadata, readStamp(metadata.resource(), metadataAdapter));
+        for (var entry : shared.entrySet()) {
+            AssetKey key = entry.getKey();
+            if (ReSyncResourceCatalog.byType(key.type()) == null || CORE_RESOURCE_TYPES.contains(key.type())
+                || PROJECT_METADATA_TYPE.equals(key.type()) || !registry.hasAuthoritativeAdapter(PROTOCOL_OWNER.canonicalText(), key.type())) continue;
+            var asset = coordinator.committedAsset(key).orElse(null);
+            if (asset == null || (asset.state() instanceof Deleted) != entry.getValue().isEmpty()) continue;
+            UUID id = asset.mutationId().uuid().orElse(null);
+            if (id == null || mutation(id) != null) continue;
+            ServerResourceLocator resource;
+            try {
+                resource = new ServerResourceLocator(serverId, ContractRef.of(PROTOCOL_OWNER, ResourceTypeId.of(key.type())), key.id());
+            } catch (IllegalArgumentException unsupported) {
+                continue;
+            }
+            FlowResourceAdapter<Object> adapter = adapter(resource);
+            if (adapter == null || !adapter.supportsNetworkSync() || !adapter.supportsAuthoritativeMutationIdentity()
+                || hasPendingMutation(resource)) continue;
+            State before = state(resource);
+            boolean coupled = metadataChanged && !metadata.mutationId().equals(id);
+            if (!coupled && (before == null || before.revision() >= asset.state().revision())) continue;
+            MutationView receipt = coordinator.mutation(id).orElse(null);
+            if (receipt == null || !asset.state().equals(receipt.result().states().get(key))) continue;
+            JsonObject scope = receipt.intent().getAsJsonObject("scope");
+            if (scope == null || !scope.has("resourceSemantics") || !scope.getAsJsonObject("resourceSemantics").has(key.canonical())) continue;
+            JsonObject semantic = JsonAssetStore.semanticIntent(receipt, key);
+            boolean deleted = asset.state() instanceof Deleted;
+            if (!key.type().equals(string(semantic, "type")) || !(deleted ? "delete" : "save").equals(string(semantic, "operation"))
+                || !deleted && (!key.id().equals(string(semantic, "id")) || !entry.getValue().equals(string(semantic, "payloadHash")))) continue;
+            State current = startupCurrent(resource, before);
+            if (current == null || !current.mutationId().equals(id) || current.revision() != asset.state().revision()
+                || current.deleted() != deleted || !deleted && !entry.getValue().equals(StorageSafety.sha256(current.payload()))) continue;
+            if (before != null && !sameResourceState(before, current)) {
+                if (verifiedSuccessor(before, asset.state(), asset.mutationId()) == 0L) continue;
+                addSharedAdoption(chains, before, current, asset.state(), receipt.result().rootSequence());
+            }
+            if (coupled && receipt.result().states().containsKey(new AssetKey(PROJECT_METADATA_LINEAGE_TYPE, PROJECT_METADATA_LINEAGE_ID))) {
+                State after = historicalCoupledProjectMetadataState(resource, id, current.revision());
+                if (after != null) addSharedAdoption(chains, metadata, after, new Live(after.revision(), after.payloadHash()), receipt.result().rootSequence());
+            }
+        }
+    }
+
+    private void addSharedAdoption(Map<ServerResourceLocator, List<AdoptionStep>> chains, State before, State after,
+                                   ExpectedState head, long sequence) {
+        ExpectedState previous = before.deleted() ? new Deleted(before.revision(), before.payloadHash()) : new Live(before.revision(), before.payloadHash());
+        AdoptionStamp old = new AdoptionStamp(previous, AssetMutationId.of(before.mutationId()), before.payloadHash());
+        AdoptionStamp next = new AdoptionStamp(head, AssetMutationId.of(after.mutationId()), after.payloadHash());
+        List<AdoptionStep> chain = chains.computeIfAbsent(after.resource(), ignored -> new ArrayList<>());
+        chain.add(new AdoptionStep(sequence, new AdoptionChange(old, next)));
+        chain.sort(Comparator.comparingLong(AdoptionStep::rootSequence));
+    }
+
     private long worldGenSuccessor(State before, ExpectedState expectedHead, AssetMutationId headMutation) throws IOException {
         if (coordinator == null || !ReSyncResourceCatalog.WORLDGEN.equals(before.resource().resourceType().value())
             || expectedHead == null || expectedHead.revision() <= before.revision() || headMutation == null) return 0L;
-        AssetKey key = new AssetKey(ReSyncResourceCatalog.WORLDGEN, before.resource().id());
+        return verifiedSuccessor(before, expectedHead, headMutation);
+    }
+
+    private long verifiedSuccessor(State before, ExpectedState expectedHead, AssetMutationId headMutation) throws IOException {
+        AssetKey key = new AssetKey(before.resource().resourceType().value(), before.resource().id());
         MutationView base = coordinator.mutation(before.mutationId()).orElse(null);
         ExpectedState previous = base == null ? null : base.result().states().get(key);
         long baseSequence = base == null ? 0L : base.result().rootSequence();
@@ -5496,15 +5601,18 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     }
 
     private State historicalCoupledProjectMetadataState(MutationRow pending) {
+        return historicalCoupledProjectMetadataState(locator(pending.responseResource()), pending.mutationId(), pending.resultRevision());
+    }
+
+    private State historicalCoupledProjectMetadataState(ServerResourceLocator primary, UUID mutationId, long resultRevision) {
         State baseline = state(projectMetadataResource());
-        ServerResourceLocator primary = locator(pending.responseResource());
         Path assetsRoot = activeScopeRoot.resolve("assets").toAbsolutePath().normalize();
         if (baseline == null || baseline.deleted() || baseline.payload() == null || isProjectMetadata(primary)
             || !Files.isDirectory(assetsRoot.resolve(".store"), LinkOption.NOFOLLOW_LINKS)) {
             return null;
         }
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(assetsRoot, gson)) {
-            AssetTransactionCoordinator.MutationView committed = coordinator.mutation(pending.mutationId()).orElse(null);
+            AssetTransactionCoordinator.MutationView committed = coordinator.mutation(mutationId).orElse(null);
             if (committed == null) {
                 return null;
             }
@@ -5515,9 +5623,9 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             AssetTransactionCoordinator.Snapshot snapshot = coordinator.read(Function.identity());
             AssetTransactionCoordinator.ExpectedState primaryState = committed.result().states().get(primaryKey);
             AssetTransactionCoordinator.ExpectedState lineageState = committed.result().states().get(lineageKey);
-            if (primaryState == null || primaryState.revision() != pending.resultRevision()
+            if (primaryState == null || primaryState.revision() != resultRevision
                 || !primaryState.equals(snapshot.states().get(primaryKey))
-                || !snapshot.mutationValue(primaryKey).filter(pending.mutationId().toString()::equals).isPresent()
+                || !snapshot.mutationValue(primaryKey).filter(mutationId.toString()::equals).isPresent()
                 || !(lineageState instanceof AssetTransactionCoordinator.Live lineage)) {
                 return null;
             }
@@ -5537,7 +5645,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             long revision = Math.addExact(baseline.revision(), 1L);
             CanonicalPayload<Map<String, Object>> payload = canonical(gson.toJson(committed.projectAfter().document()));
             String hash = payload.checksum().canonicalText();
-            if (!matchesProjectMetadataLineageHash(lineage.hash(), revision, pending.mutationId(), hash)) {
+            if (!matchesProjectMetadataLineageHash(lineage.hash(), revision, mutationId, hash)) {
                 return null;
             }
             JsonArray assets = intent.getAsJsonArray("assets");
@@ -5560,7 +5668,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     || !exactLineageAsset(asset, new AssetTransactionCoordinator.Live(expectedRevision, expectedHash), lineage, lineage.hash())) {
                     return null;
                 }
-                return new State(baseline.resource(), revision, pending.mutationId(), hash, false,
+                return new State(baseline.resource(), revision, mutationId, hash, false,
                     canonicalInput(payload), ResourceActivationState.ACTIVE);
             }
             return null;

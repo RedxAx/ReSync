@@ -232,7 +232,8 @@ public final class JsonRuntimeResourceValidator implements ReSyncJsonResourceSto
         }
         for (String field : Set.of("spawnMode", "location", "skinUsername", "skinUuid", "skinTexture", "skinSignature")) {
             if (definition.has(field)) {
-                throw rejection.apply("Legacy NPC field is not accepted by the replacement runtime: " + field);
+                String action = field.startsWith("skin") ? "Use The Skin Object" : "Spawn The NPC With A Flow Or /resync npc spawn <name>";
+                throw rejection.apply("Legacy NPC Field " + field + " Is Unsupported. " + action);
             }
         }
         if (!definition.has("hooks") || !definition.get("hooks").isJsonObject()) {
@@ -255,7 +256,7 @@ public final class JsonRuntimeResourceValidator implements ReSyncJsonResourceSto
             if (hooksElement != null && hooksElement.isJsonObject()) {
                 for (Map.Entry<String, JsonElement> entry : hooksElement.getAsJsonObject().entrySet()) {
                     if (!isCanonicalAction(entry.getValue())) {
-                        String reason = "Legacy hook value is not accepted by the replacement runtime: " + entry.getKey();
+                        String reason = "Legacy Hook " + entry.getKey() + " Is Unsupported. Omit Unused Hooks Or Recreate Them As Function Actions";
                         throw isLegacyHookText(entry.getValue()) ? rejection.apply(reason) : new IllegalArgumentException(reason);
                     }
                 }

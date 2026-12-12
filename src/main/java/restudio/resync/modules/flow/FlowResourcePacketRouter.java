@@ -558,7 +558,7 @@ public class FlowResourcePacketRouter {
                 if (!payload.has("version") || !payload.get("version").isJsonPrimitive()
                     || !payload.getAsJsonPrimitive("version").isNumber()
                     || payload.get("version").getAsBigDecimal().intValueExact() != WorldGenProject.CURRENT_VERSION) {
-                    throw new IllegalArgumentException("Unsupported WorldGen network resource version");
+                    throw new IllegalArgumentException("Unsupported WorldGen Version. Upgrade The Project To Version " + WorldGenProject.CURRENT_VERSION + " And Share It Again");
                 }
                 WorldGenCompileDiagnostics diagnostics = PipelineCompiler.diagnoseProject(project, true);
                 if (!diagnostics.isSuccess()) {
@@ -567,7 +567,7 @@ public class FlowResourcePacketRouter {
                     throw new IllegalArgumentException(message);
                 }
                 throw new FlowResourceAdapter.BlockedNetworkResource(ReSyncResourceCatalog.WORLDGEN, project.getId(),
-                    "Legacy WorldGen node identities require an explicit upgrade");
+                    "Legacy WorldGen Node Types Require An Upgrade. Qualify Each Type Like worldgen:simplex");
             }
 
             @Override
@@ -1412,6 +1412,12 @@ public class FlowResourcePacketRouter {
             @Override
             public void saveNetwork(CustomContentDefinition value) {
                 storage.saveNetwork(value, ServerId.parseCanonicalText(flowStorage.projectMetadataResourceId()));
+            }
+
+            @Override
+            public void prepareNetworkMutation(CustomContentDefinition value, long revision) {
+                value.setComponents(attributeSchemaService.customComponentsForMaterial(value.getMaterial(), value.getComponents()));
+                CustomContentTransfer.bind(value, ServerId.parseCanonicalText(flowStorage.projectMetadataResourceId()), revision);
             }
 
             @Override

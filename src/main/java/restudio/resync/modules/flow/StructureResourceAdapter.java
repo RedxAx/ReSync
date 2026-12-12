@@ -57,6 +57,16 @@ public final class StructureResourceAdapter implements FlowResourceAdapter<ReSyn
     }
 
     @Override
+    public void saveNetwork(ReSyncStructure value) {
+        library().saveNetwork(value);
+    }
+
+    @Override
+    public boolean hasCommittedDeletion(String id) {
+        return library().hasCommittedDeletion(id);
+    }
+
+    @Override
     public void delete(String id) {
         library().delete(id);
     }

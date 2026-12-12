@@ -193,7 +193,22 @@ public class StructureLibrary implements AutoCloseable {
         }
     }
 
-    public synchronized void save(ReSyncStructure structure) {
+    public synchronized boolean hasCommittedDeletion(String id) {
+        requireOpen();
+        AssetKey key = key(id);
+        return key.id().equals(id) && coordinator.read(snapshot -> snapshot.states().get(key) instanceof Deleted
+            && resident(snapshot, key) == null);
+    }
+
+    public void save(ReSyncStructure structure) {
+        save(structure, false);
+    }
+
+    public void saveNetwork(ReSyncStructure structure) {
+        save(structure, true);
+    }
+
+    private synchronized void save(ReSyncStructure structure, boolean network) {
         requireWritable();
         if (structure == null) {
             throw new IllegalArgumentException("Structure is required");
@@ -209,7 +224,9 @@ public class StructureLibrary implements AutoCloseable {
         if (value.getCreatedAt() <= 0L) {
             value.setCreatedAt(now);
         }
-        value.setUpdatedAt(now);
+        if (!network || value.getUpdatedAt() <= 0L) {
+            value.setUpdatedAt(now);
+        }
         try {
             AssetKey key = key(id);
             Snapshot snapshot = read(current -> {

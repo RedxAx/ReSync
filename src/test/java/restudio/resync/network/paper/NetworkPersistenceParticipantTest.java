@@ -2,7 +2,6 @@ package restudio.resync.network.paper;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.migration.MigrationException;
 import restudio.resync.migration.PersistenceParticipantRegistry;
 import restudio.resync.migration.PersistenceRebindStatus;
 
@@ -62,7 +61,7 @@ class NetworkPersistenceParticipantTest {
     }
 
     @Test
-    void registryRebindRollsBackNetworkParticipantWhenTheCandidateFailsHealth() throws Exception {
+    void failedRegistryRebindLeavesTheNetworkParticipantOnItsOriginalRoot() throws Exception {
         Path source = Files.createDirectories(temporary.resolve("source").resolve("network"));
         FakeController controller = new FakeController(source);
         NetworkPersistenceParticipant participant = new NetworkPersistenceParticipant(source.getParent(), controller);
@@ -72,12 +71,14 @@ class NetworkPersistenceParticipantTest {
 
         participant.quiesce();
         controller.failNextRebind = true;
-        assertThrows(MigrationException.class, () -> registry.rebindAll(replacement));
+        IOException failure = assertThrows(IOException.class, () -> registry.rebindAll(replacement));
 
+        assertEquals("Network candidate failed health validation", failure.getMessage());
         assertEquals(source, participant.root());
-        assertEquals(PersistenceRebindStatus.State.ROLLED_BACK, registry.rebindStatus().state());
-        assertTrue(controller.calls().contains("rebind:" + source));
-        participant.resume();
+        assertEquals(PersistenceRebindStatus.notAttempted(), registry.rebindStatus());
+        registry.resumeAll();
+        controller.write("recovered");
+        assertEquals(List.of("recovered"), controller.values());
     }
 
     @Test

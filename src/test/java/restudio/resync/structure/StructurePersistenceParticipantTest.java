@@ -102,18 +102,18 @@ class StructurePersistenceParticipantTest {
             assertThrows(IOException.class, library::healthCheckPersistence);
 
             Path legacy = Files.createDirectory(temporary.resolve("legacy"));
-            Path legacyFolder = Files.createDirectories(legacy.resolve("structures/old-folder"));
+            Path legacyFolder = Files.createDirectories(legacy.resolve("structures"));
             Path legacyFile = legacyFolder.resolve("kept.resync-structure");
             Files.writeString(legacyFile, "preserved");
             IllegalStateException failure = assertThrows(IllegalStateException.class, () -> new StructureLibrary(legacy));
-            assertTrue(failure.getCause().getMessage().contains("uncoordinated data"));
+            assertEquals("Uncoordinated structure file: kept.resync-structure", failure.getCause().getCause().getMessage());
             assertEquals("preserved", Files.readString(legacyFile));
             assertFalse(Files.exists(legacy.resolve("structures/.asset-coordinator")));
         }
     }
 
     @Test
-    void failedPhysicalCloseRemainsFailedAndCannotReopenTheRoot() throws Exception {
+    void failedPhysicalCloseKeepsTheLibraryClosedAndReleasesTheRoot() throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("failed-close"));
         StructureLibrary library = new StructureLibrary(dataRoot);
         Field coordinatorField = StructureLibrary.class.getDeclaredField("coordinator");
@@ -128,12 +128,14 @@ class StructurePersistenceParticipantTest {
 
         IOException failure = assertThrows(IOException.class, library::close);
         assertSame(failure, assertThrows(IOException.class, library::close));
-        assertSame(failure, assertThrows(IOException.class, coordinator::close));
+        coordinator.close();
+        assertThrows(IllegalStateException.class, coordinator::requireOpen);
         assertThrows(IllegalStateException.class, () -> library.save(structure("blocked")));
         assertThrows(IllegalStateException.class, library::resumePersistence);
-        AssetTransactionCoordinator.RootBusyException reopen = assertThrows(AssetTransactionCoordinator.RootBusyException.class,
-            () -> AssetTransactionCoordinator.open(dataRoot.resolve("structures"), new Gson()));
-        assertSame(failure, reopen.getCause());
+        try (StructureLibrary reopened = new StructureLibrary(dataRoot)) {
+            reopened.save(structure("recovered"));
+            assertTrue(reopened.exists("recovered"));
+        }
     }
 
     @Test

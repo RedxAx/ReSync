@@ -196,6 +196,8 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
         void save(ServerResourceLocator resource, CoreGraphStorageBoundary.Decoded source);
 
         void delete(ServerResourceLocator resource);
+
+        void apply(ContractRef<ResourceTypeId> type, String id, Object value, boolean deleted);
     }
 
     public void bindNetworkCoreMutations(Supplier<NetworkCoreMutations> mutations) {
@@ -1815,21 +1817,26 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
     }
 
     public FlowOperationResult<FlowResourceReference> saveNetwork(String typeId, Object value) {
-        if (isCoreGraphType(typeId)) {
-            return mutateNetworkCore(typeId, resourceId(typeId, value), value, false);
+        if (usesNetworkAuthority(typeId)) {
+            return mutateNetwork(typeId, resourceId(typeId, value), value, false);
         }
         return authorizedMutation(typeId, resourceId(typeId, value), "save", FlowResourceMutationContext.system(),
             context -> persist(typeId, value, "save", ExistencePolicy.ANY, context, true));
     }
 
     public FlowOperationResult<FlowResourceReference> deleteNetwork(String typeId, String id) {
-        return isCoreGraphType(typeId) ? mutateNetworkCore(typeId, id, null, true) : delete(typeId, id);
+        return usesNetworkAuthority(typeId) ? mutateNetwork(typeId, id, null, true) : delete(typeId, id);
     }
 
-    private FlowOperationResult<FlowResourceReference> mutateNetworkCore(String typeId, String id, Object value, boolean deleted) {
+    private boolean usesNetworkAuthority(String typeId) {
+        FlowResourceAdapter<?> adapter = get(typeId);
+        return isCoreGraphType(typeId) || networkCoreMutations.get() != null && adapter != null && adapter.supportsAuthoritativeMutationIdentity();
+    }
+
+    private FlowOperationResult<FlowResourceReference> mutateNetwork(String typeId, String id, Object value, boolean deleted) {
         FlowResourceRegistry activeRegistry = activeRegistry();
         if (activeRegistry != this) {
-            return activeRegistry.mutateNetworkCore(typeId, id, value, deleted);
+            return activeRegistry.mutateNetwork(typeId, id, value, deleted);
         }
         ResourceRegistration registration = registration(typeId);
         FlowResourceAdapter<Object> adapter = registration == null ? null : adapter(registration.adapter());
@@ -1848,7 +1855,10 @@ public final class FlowResourceRegistry implements AggregateResourceCreateStorag
                 Map.of("operation", operation, "resourceType", typeId, "resourceId", id));
         }
         try {
-            if (deleted) {
+            if (!isCoreGraphType(typeId)) {
+                var type = ContractRef.of(OwnerId.of(protocolOwner(registration)), ResourceTypeId.of(typeId));
+                requireNetworkCoreMutations().apply(type, id, value, deleted);
+            } else if (deleted) {
                 adapter.deleteNetwork(id);
             } else {
                 adapter.saveNetwork(value);

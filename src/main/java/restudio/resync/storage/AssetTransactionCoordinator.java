@@ -1196,7 +1196,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 return metadata;
             }
             document.add("resources", resources);
-            document.add("folders", folders);
+            if (!folders.isEmpty() || document.has("folders")) document.add("folders", folders);
             return AssetProjectMetadata.of(document);
         }
 

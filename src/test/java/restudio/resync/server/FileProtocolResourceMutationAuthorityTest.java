@@ -122,7 +122,6 @@ class FileProtocolResourceMutationAuthorityTest {
         ServerResourceLocator resource = resource("aggregate");
         UUID mutationId = UUID.randomUUID();
         ResourcePresentationIntent presentation = new ResourcePresentationIntent("Aggregate", "Content/GUI/aggregate.json", 3);
-        ResourcePresentationIntent canonicalPresentation = new ResourcePresentationIntent("Aggregate", "GUIs/aggregate.json", 3);
         Map<String, Object> payload = Map.of("id", resource.id(), "name", "Aggregate");
         CanonicalPayload<Map<String, Object>> canonical = ResourcePayloadCodecs.json().canonicalize(payload);
         ResourceCreateRequest<Map<String, Object>> operation = new ResourceCreateRequest<>(resource, canonical, mutationId, presentation);
@@ -161,7 +160,7 @@ class FileProtocolResourceMutationAuthorityTest {
             assertEquals(mutationId, result.resource().mutationId());
             assertEquals(mutationId, result.projectMetadata().mutationId());
             assertEquals(1L, result.projectMetadata().revision());
-            assertEquals(canonicalPresentation, result.presentation());
+            assertEquals(presentation, result.presentation());
             assertEquals(1, storage.creates);
             ResourcePresentationIntent changedPresentation = new ResourcePresentationIntent("Changed",
                 "Content/GUI/changed.json", 4);
@@ -239,8 +238,6 @@ class FileProtocolResourceMutationAuthorityTest {
             Map.of("id", resource.id(), "name", "Crash Window"));
         ResourcePresentationIntent presentation = new ResourcePresentationIntent("Crash Window",
             "Content/GUI/crash-window.json", 5);
-        ResourcePresentationIntent canonicalPresentation = new ResourcePresentationIntent("Crash Window",
-            "GUIs/crash-window.json", 5);
         ProtocolEnvelope<Map<String, Object>> request = envelope(resource,
             new ResourceCreateRequest<>(resource, canonical, mutationId, presentation),
             ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION);
@@ -271,7 +268,7 @@ class FileProtocolResourceMutationAuthorityTest {
             assertEquals(storage.firstResult.primary().canonicalPayload(), body.result().resource().payload());
             assertEquals(ResourcePayloadCodecs.json().canonicalInput(storage.firstResult.projectMetadata().canonicalPayload()),
                 ResourcePayloadCodecs.json().canonicalInput(jsonPayload(body.result().projectMetadata().payload())));
-            assertEquals(canonicalPresentation, body.result().presentation());
+            assertEquals(presentation, body.result().presentation());
             assertEquals(2, storage.creates);
             assertEquals(1, storage.publications);
             assertEquals(storage.firstResult, storage.lastResult);
@@ -496,18 +493,17 @@ class FileProtocolResourceMutationAuthorityTest {
     }
 
     @Test
-    void customContentAggregateCreateCanonicalizesFolderAndRecoversPendingRequest(@TempDir Path directory) throws Exception {
+    void customContentAggregateCreatePreservesFilePathAndRecoversPendingRequest(@TempDir Path directory) throws Exception {
         CountingAdapter adapter = new CountingAdapter(new ConcurrentHashMap<>(), ReSyncResourceCatalog.CUSTOM_CONTENT);
         FlowResourceRegistry registry = registry(adapter);
         ServerResourceLocator resource = new ServerResourceLocator(SERVER, CUSTOM_TYPE, "legacy-item");
         UUID mutationId = UUID.randomUUID();
         CanonicalPayload<Map<String, Object>> canonical = ResourcePayloadCodecs.json().canonicalize(
             Map.of("id", resource.id(), "name", "Legacy Item"));
-        ResourcePresentationIntent legacyPresentation = new ResourcePresentationIntent("Legacy Item", "Content/Items", 4);
         ResourcePresentationIntent canonicalPresentation = new ResourcePresentationIntent("Legacy Item",
             "Content/Items/legacy-item.json", 4);
         ProtocolEnvelope<Map<String, Object>> request = envelope(resource,
-            new ResourceCreateRequest<>(resource, canonical, mutationId, legacyPresentation),
+            new ResourceCreateRequest<>(resource, canonical, mutationId, canonicalPresentation),
             ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION);
         AggregateStorage storage = new AggregateStorage();
         storage.failuresBeforeCreate = 1;
@@ -545,12 +541,12 @@ class FileProtocolResourceMutationAuthorityTest {
     }
 
     @Test
-    void aggregateCreateCanonicalizesFunctionPresentationToItsTypedRoot() {
-        ServerResourceLocator misplaced = new ServerResourceLocator(SERVER, FUNCTION_TYPE, "dasha");
+    void aggregateCreatePreservesTheChosenFunctionFolder() {
+        ServerResourceLocator selected = new ServerResourceLocator(SERVER, FUNCTION_TYPE, "dasha");
         ResourcePresentationIntent canonical = FileProtocolResourceMutationAuthority.canonicalCreatePresentation(
-            misplaced, new ResourcePresentationIntent("Dasha", "Blueprints/Flows/dasha.json", 2));
+            selected, new ResourcePresentationIntent("Dasha", "Blueprints/Flows/dasha.json", 2));
 
-        assertEquals("Blueprints/Functions/dasha.json", canonical.path());
+        assertEquals("Blueprints/Flows/dasha.json", canonical.path());
 
         ServerResourceLocator nested = new ServerResourceLocator(SERVER, FUNCTION_TYPE, "nested");
         ResourcePresentationIntent nestedCanonical = FileProtocolResourceMutationAuthority.canonicalCreatePresentation(

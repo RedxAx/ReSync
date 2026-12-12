@@ -55,8 +55,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class SqliteNestedCatalogRebindTest {
-    private static final ServerId SERVER = ServerId.deterministic("sqlite-nested-catalog-rebind-test");
+class FileNestedCatalogRebindTest {
+    private static final ServerId SERVER = ServerId.deterministic("file-nested-catalog-rebind-test");
     private static final CatalogBinding SOURCE = binding(14L, "a");
     private static final CatalogBinding TARGET = binding(15L, "b");
     private static final ServerResourceLocator PARENT = resource("a-parent");

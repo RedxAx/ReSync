@@ -79,7 +79,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class SqliteProtocolCoreGraphAuthorityTest {
+class FileProtocolCoreGraphAuthorityTest {
     private static final ServerId SERVER = new ServerId(UUID.fromString("11111111-1111-4111-8111-111111111111"));
     private static final OwnerId OWNER = OwnerId.of("restudio.resync");
     private static final CatalogBinding BINDING = new CatalogBinding(1, new ContentHash("a".repeat(64)),
@@ -510,7 +510,7 @@ class SqliteProtocolCoreGraphAuthorityTest {
         try {
             coordinator = new AssetTransactionCoordinator(directory.resolve("assets"), new Gson());
         } catch (IOException exception) {
-            throw new IllegalStateException("Failed to open SQLite Core graph authority test persistence", exception);
+            throw new IllegalStateException("Failed to open Core graph authority test file", exception);
         }
         return new FlowStorage(directory.toFile(), LegacyRuntimeActivationGate.runtime(directory), assetsGate, SERVER, coordinator);
     }

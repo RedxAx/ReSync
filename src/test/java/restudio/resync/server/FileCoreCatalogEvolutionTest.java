@@ -83,7 +83,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-class SqliteCoreCatalogEvolutionTest {
+class FileCoreCatalogEvolutionTest {
 
 
     private static Map<String, List<Object>> receiptRows(Path database) throws Exception {

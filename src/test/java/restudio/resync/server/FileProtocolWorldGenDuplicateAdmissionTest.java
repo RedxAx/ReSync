@@ -66,7 +66,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class SqliteProtocolWorldGenDuplicateAdmissionTest {
+class FileProtocolWorldGenDuplicateAdmissionTest {
     private static final Gson GSON = new Gson();
     private static final ServerId SERVER = ServerId.deterministic("worldgen-duplicate-admission");
 

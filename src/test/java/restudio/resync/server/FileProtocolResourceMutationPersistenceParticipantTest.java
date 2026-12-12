@@ -91,7 +91,7 @@ class FileProtocolResourceMutationPersistenceParticipantTest {
     }
 
     @Test
-    void closesMutationAdmissionBeforeTheDatabaseIsQuiesced() throws Exception {
+    void closesMutationAdmissionBeforeTheStoreIsQuiesced() throws Exception {
         Path runtime = Files.createDirectories(temporary.resolve("source").resolve("runtime"));
         FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(
             new FlowResourceRegistry(), SERVER, runtime.resolve("resource-mutations.json"), CoreGraphResourceAuthority.unavailable(),
@@ -138,7 +138,7 @@ class FileProtocolResourceMutationPersistenceParticipantTest {
     }
 
     @Test
-    void rejectsAnAuthorityOutsideTheRuntimeDatabase(@TempDir Path temporary) throws Exception {
+    void rejectsAnAuthorityOutsideTheRuntimeDirectory(@TempDir Path temporary) throws Exception {
         Path scope = Files.createDirectories(temporary.resolve("scope"));
         Path database = Files.createDirectories(scope.resolve("other")).resolve("resource-mutations.json");
         FileProtocolResourceMutationAuthority authority = new FileProtocolResourceMutationAuthority(new FlowResourceRegistry(), SERVER,

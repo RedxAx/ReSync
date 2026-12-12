@@ -82,7 +82,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class SqliteProtocolProjectMetadataMutationTest {
+class FileProtocolProjectMetadataMutationTest {
     private static final ServerId SERVER = new ServerId(UUID.fromString("e65887a4-ea27-4c55-bae2-e1c8d92da433"));
     private static final CatalogBinding GRAPH_BINDING = new CatalogBinding(1, new ContentHash("a".repeat(64)),
         new ContentHash("b".repeat(64)));
@@ -95,16 +95,16 @@ class SqliteProtocolProjectMetadataMutationTest {
             FlowStorage storage = storage(directory, coordinator);
             FlowResourceRegistry registry = registry(storage);
             Path metadataFile = directory.resolve("assets/project.json");
-            boolean metadataExists = Files.exists(metadataFile);
-            byte[] metadataBefore = metadataExists ? Files.readAllBytes(metadataFile) : null;
+            byte[] metadataBefore = Files.readAllBytes(metadataFile);
+            String baseline = storage.getProjectMetadata(SERVER.canonicalText());
             try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
                 ProtocolEnvelopeDispatchResult save = mutate(authority, save(resource("other"),
-                    "{\"serverId\":\"project\",\"resources\":[]}",
+                    "{\"serverId\":\"project\",\"folderLayout\":\"FRESH\",\"resources\":[]}",
                     UUID.fromString("55555555-5555-4555-8555-555555555555"), 0L));
                 ProtocolEnvelopeDispatchResult delete = mutate(authority, delete(resource("other"),
                     UUID.fromString("66666666-6666-4666-8666-666666666666"), 0L));
                 ProtocolEnvelopeDispatchResult create = mutate(authority, create(resource("other"),
-                    "{\"serverId\":\"project\",\"resources\":[]}",
+                    "{\"serverId\":\"project\",\"folderLayout\":\"FRESH\",\"resources\":[]}",
                     UUID.fromString("77777777-7777-4777-8777-777777777777")));
 
                 assertEquals("PROTO.RESOURCE_OPERATION_FAILED", save.code());
@@ -115,13 +115,10 @@ class SqliteProtocolProjectMetadataMutationTest {
                 assertFalse(create.handled());
                 assertEquals(List.of(), registry.mutationAdmission().activeKeys());
                 assertEquals(0L, mutationReceiptCount(directory.resolve("resource.json")));
-                assertNull(storage.getProjectMetadata(SERVER.canonicalText()));
-                assertEquals(List.of(), storage.listProjectMetadataIds());
+                assertEquals(baseline, storage.getProjectMetadata(SERVER.canonicalText()));
+                assertEquals(List.of(SERVER.canonicalText()), storage.listProjectMetadataIds());
             }
-            assertEquals(metadataExists, Files.exists(metadataFile));
-            if (metadataExists) {
-                assertArrayEquals(metadataBefore, Files.readAllBytes(metadataFile));
-            }
+            assertArrayEquals(metadataBefore, Files.readAllBytes(metadataFile));
             assertEquals(0L, mutationReceiptCount(directory.resolve("resource.json")));
         }
     }
@@ -217,9 +214,7 @@ class SqliteProtocolProjectMetadataMutationTest {
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(directory.resolve("assets"), new Gson())) {
             FlowStorage storage = storage(directory, coordinator);
             FlowResourceRegistry registry = registry(storage);
-            storage.saveProjectMetadata("{\"serverId\":\"project\",\"resources\":[]}",
-                UUID.fromString("00000000-0000-4000-8000-000000000000"), 0L);
-            String alias = "{\"serverId\":\"project\",\"resources\":[]}";
+            String alias = "{\"serverId\":\"project\",\"folderLayout\":\"FRESH\",\"resources\":[]}";
             String canonical = storage.normalizeProjectMetadataPayload(alias);
             ContentHash expectedHash = hash(canonical);
             ServerResourceLocator resource = resource();
@@ -227,11 +222,11 @@ class SqliteProtocolProjectMetadataMutationTest {
                 UUID.fromString("11111111-1111-4111-8111-111111111111"), 1L);
 
             try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
-            ProtocolEnvelopeDispatchResult result = mutate(authority, request);
-            assertTrue(result.handled(), result.code() + ": " + result.message());
-            assertEquals(ProtocolEnvelope.Kind.ACK, result.response().kind());
-            assertNotEquals(request.payloadHash(), expectedHash);
-            assertEquals(expectedHash, result.response().payloadHash());
+                ProtocolEnvelopeDispatchResult result = mutate(authority, request);
+                assertTrue(result.handled(), result.code() + ": " + result.message());
+                assertEquals(ProtocolEnvelope.Kind.ACK, result.response().kind());
+                assertNotEquals(request.payloadHash(), expectedHash);
+                assertEquals(expectedHash, result.response().payloadHash());
                 ProtocolBody.ResourceDocumentResponse body = assertInstanceOf(ProtocolBody.ResourceDocumentResponse.class,
                     result.response().body());
                 assertEquals(SERVER, body.document().resource().serverId());
@@ -251,8 +246,6 @@ class SqliteProtocolProjectMetadataMutationTest {
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(directory.resolve("assets"), new Gson())) {
             FlowStorage storage = storage(directory, coordinator);
             FlowResourceRegistry registry = registry(storage);
-            storage.saveProjectMetadata("{\"serverId\":\"project\",\"resources\":[]}",
-                UUID.fromString("88888888-8888-4888-8888-888888888888"), 0L);
             ProtocolEnvelope<Map<String, Object>> request = activate(resource(), ResourceActivationState.INACTIVE,
                 UUID.fromString("99999999-9999-4999-8999-999999999999"), 1L);
 
@@ -273,8 +266,7 @@ class SqliteProtocolProjectMetadataMutationTest {
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(directory.resolve("assets"), new Gson())) {
             FlowStorage storage = storage(directory, coordinator);
             FlowResourceRegistry registry = registry(storage);
-            UUID mutationId = UUID.fromString("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
-            storage.saveProjectMetadata("{\"serverId\":\"project\",\"resources\":[]}", mutationId, 0L);
+            FlowStorage.ResourceIdentity baseline = storage.readProjectMetadataIdentity(SERVER.canonicalText());
 
             try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
                 List<ResourceDocument<Map<String, Object>>> documents = authority.list(SERVER, TYPE, "");
@@ -284,9 +276,9 @@ class SqliteProtocolProjectMetadataMutationTest {
                 assertEquals(SERVER, document.resource().serverId());
                 assertEquals(SERVER.canonicalText(), document.resource().id());
                 assertEquals(1L, document.revision());
-                assertEquals(mutationId, document.mutationId());
-                assertEquals(hash(storage.normalizeProjectMetadataPayload(
-                    "{\"serverId\":\"project\",\"resources\":[]}")), document.payloadHash());
+                assertEquals(baseline.mutationId(), document.mutationId().toString());
+                assertEquals(hash(storage.getProjectMetadata(SERVER.canonicalText())), document.payloadHash());
+                assertEquals("FRESH", document.payload().get("folderLayout"));
                 assertEquals(SERVER.canonicalText(), document.payload().get("serverId"));
             }
         }
@@ -297,14 +289,12 @@ class SqliteProtocolProjectMetadataMutationTest {
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(directory.resolve("assets"), new Gson())) {
             FlowStorage storage = storage(directory, coordinator);
             FlowResourceRegistry registry = registry(storage);
-            UUID baselineMutation = UUID.fromString("abababab-abab-4bab-8bab-abababababab");
-            storage.saveProjectMetadata("{\"serverId\":\"project\"}", baselineMutation, 0L);
 
             try (FileProtocolResourceMutationAuthority ignored = authority(registry, directory)) {
             }
 
             UUID normalizationMutation = UUID.fromString("cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd");
-            storage.saveProjectMetadata("{\"serverId\":\"project\",\"folders\":[],\"resources\":[]}",
+            storage.saveProjectMetadata("{\"serverId\":\"project\",\"folderLayout\":\"FRESH\",\"folders\":[],\"resources\":[]}",
                 normalizationMutation, 1L);
 
             try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
@@ -323,7 +313,6 @@ class SqliteProtocolProjectMetadataMutationTest {
     void warmMetadataReadRejectsProjectChangeWithoutLineage(@TempDir Path directory) throws Exception {
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(directory.resolve("assets"), new Gson())) {
             FlowStorage storage = storage(directory, coordinator);
-            storage.saveProjectMetadata("{\"serverId\":\"project\",\"resources\":[]}", UUID.randomUUID(), 0L);
             try (FileProtocolResourceMutationAuthority authority = authority(registry(storage), directory)) {
                 assertEquals(1L, authority.list(SERVER, TYPE, "").getFirst().revision());
                 assertEquals(1L, authority.list(SERVER, TYPE, "").getFirst().revision());
@@ -351,8 +340,8 @@ class SqliteProtocolProjectMetadataMutationTest {
             FlowResourceRegistry registry = registry(storage);
             UUID initialMetadataMutation = UUID.fromString("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
             String initialMetadata = storage.normalizeProjectMetadataPayload(
-                "{\"serverId\":\"project\",\"resources\":[],\"unknown\":{\"keep\":true}}");
-            storage.saveProjectMetadata(initialMetadata, initialMetadataMutation, 0L);
+                "{\"serverId\":\"project\",\"folderLayout\":\"FRESH\",\"resources\":[],\"unknown\":{\"keep\":true}}");
+            storage.saveProjectMetadata(initialMetadata, initialMetadataMutation, 1L);
             ServerResourceLocator graph = new ServerResourceLocator(SERVER,
                 ContractRef.of(new OwnerId("restudio.resync"), new ResourceTypeId("flow")), "metadata-drift");
             UUID graphMutation = UUID.fromString("cccccccc-cccc-4ccc-8ccc-cccccccccccc");
@@ -382,7 +371,7 @@ class SqliteProtocolProjectMetadataMutationTest {
                 ResourcePayloadCodecs.json().canonicalize(initialPayloadValue).value());
             JsonObject before = readAuthority(directory.resolve("resource.json"));
             JsonObject state = authorityRow(before, "states", "resource", metadataResource);
-            state.addProperty("revision", 1L);
+            state.addProperty("revision", 2L);
             state.addProperty("mutationId", initialMetadataMutation.toString());
             state.addProperty("payloadHash", initialHash.canonicalText());
             state.addProperty("deleted", false);
@@ -395,7 +384,7 @@ class SqliteProtocolProjectMetadataMutationTest {
 
                 assertEquals(1, documents.size());
                 ResourceDocument<Map<String, Object>> document = documents.getFirst();
-                assertEquals(2L, document.revision());
+                assertEquals(3L, document.revision());
                 assertEquals(graphMutation, document.mutationId());
                 assertEquals(SERVER.canonicalText(), document.resource().id());
                 assertEquals(SERVER.canonicalText(), document.payload().get("serverId"));
@@ -409,7 +398,7 @@ class SqliteProtocolProjectMetadataMutationTest {
 
             JsonObject settled = readAuthority(directory.resolve("resource.json"));
             JsonObject settledState = authorityRow(settled, "states", "resource", metadataResource);
-            assertEquals(2L, settledState.get("revision").getAsLong());
+            assertEquals(3L, settledState.get("revision").getAsLong());
             assertEquals(graphMutation.toString(), settledState.get("mutationId").getAsString());
             JsonObject settledReceipt = authorityRow(settled, "mutations", "mutationId", graphMutation.toString());
             assertEquals("APPLIED", settledReceipt.get("status").getAsString());
@@ -426,7 +415,7 @@ class SqliteProtocolProjectMetadataMutationTest {
     }
 
     @Test
-    void exactProtocolResumesCommittedLineageRepairBeforeSqliteSettlement(@TempDir Path directory) throws Exception {
+    void exactProtocolResumesCommittedLineageRepairBeforeAuthoritySettlement(@TempDir Path directory) throws Exception {
         verifyLegacyGenericProjectMetadataLineageGap(directory, true);
     }
 
@@ -436,15 +425,15 @@ class SqliteProtocolProjectMetadataMutationTest {
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(assets, new Gson())) {
             FlowStorage storage = storage(directory, coordinator);
             UUID initialMetadata = UUID.fromString("13131313-1313-4313-8313-131313131313");
-            storage.saveProjectMetadata(projectMetadata("other", "claimed"), initialMetadata, 0L);
+            storage.saveProjectMetadata(projectMetadata("other", "claimed"), initialMetadata, 1L);
             try (JsonAssetStore<JsonObject> legacy = legacyLineageGapStore(assets, directory, coordinator)) {
                 JsonObject source = resourcePayload("claimed", "Text/Templates");
                 source.addProperty("text", "Saved");
                 legacy.save(source, UUID.fromString("14141414-1414-4414-8414-141414141414"), 0L);
                 UUID alignedMetadata = UUID.fromString("15151515-1515-4515-8515-151515151515");
-                storage.saveProjectMetadata(projectMetadata("claimed", "other"), alignedMetadata, 1L);
+                storage.saveProjectMetadata(projectMetadata("claimed", "other"), alignedMetadata, 2L);
                 FlowStorage.ResourceIdentity baseline = storage.readProjectMetadataIdentity(SERVER.canonicalText());
-                assertEquals(2L, baseline.revision());
+                assertEquals(3L, baseline.revision());
 
                 UUID sourceMutation = UUID.fromString("16161616-1616-4616-8616-161616161616");
                 legacy.save(source, sourceMutation, 1L);
@@ -453,7 +442,7 @@ class SqliteProtocolProjectMetadataMutationTest {
                     ReSyncResourceCatalog.TEXT_TEMPLATE, "claimed", 2L, sourceHash, baseline.revision(),
                     UUID.fromString(baseline.mutationId()), baseline.payloadHash());
 
-                assertEquals(3L, repaired.revision());
+                assertEquals(4L, repaired.revision());
                 assertEquals(List.of("other", "claimed"),
                     projectMetadataResourceIds(storage.getProjectMetadata(SERVER.canonicalText())));
             }
@@ -466,7 +455,7 @@ class SqliteProtocolProjectMetadataMutationTest {
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(assets, new Gson())) {
             FlowStorage storage = storage(directory, coordinator);
             UUID initialMetadata = UUID.fromString("21212121-2121-4121-8121-212121212121");
-            storage.saveProjectMetadata(projectMetadata(), initialMetadata, 0L);
+            storage.saveProjectMetadata(projectMetadata(), initialMetadata, 1L);
             FlowStorage.ResourceIdentity baseline = storage.readProjectMetadataIdentity(SERVER.canonicalText());
 
             try (JsonAssetStore<JsonObject> resources = legacyAdminStore(assets, directory,
@@ -497,13 +486,13 @@ class SqliteProtocolProjectMetadataMutationTest {
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(assets, new Gson())) {
             FlowStorage storage = storage(directory, coordinator);
             UUID initialMetadata = UUID.fromString("17171717-1717-4717-8717-171717171717");
-            storage.saveProjectMetadata(projectMetadata("claimed"), initialMetadata, 0L);
+            storage.saveProjectMetadata(projectMetadata("claimed"), initialMetadata, 1L);
             try (JsonAssetStore<JsonObject> legacy = legacyLineageGapStore(assets, directory, coordinator)) {
                 JsonObject source = resourcePayload("claimed", "Text/Templates");
                 source.addProperty("text", "Deleted");
                 legacy.save(source, UUID.fromString("18181818-1818-4818-8818-181818181818"), 0L);
                 FlowStorage.ResourceIdentity baseline = storage.readProjectMetadataIdentity(SERVER.canonicalText());
-                assertEquals(1L, baseline.revision());
+                assertEquals(2L, baseline.revision());
                 String sourceHash = hash(canonicalJson(JsonAssetStore.logicalPayload(legacy.get("claimed")))).canonicalText();
 
                 UUID sourceMutation = UUID.fromString("19191919-1919-4919-8919-191919191919");
@@ -512,7 +501,7 @@ class SqliteProtocolProjectMetadataMutationTest {
                     ReSyncResourceCatalog.TEXT_TEMPLATE, "claimed", 2L, sourceHash, baseline.revision(),
                     UUID.fromString(baseline.mutationId()), baseline.payloadHash());
 
-                assertEquals(2L, repaired.revision());
+                assertEquals(3L, repaired.revision());
                 assertTrue(projectMetadataResourceIds(storage.getProjectMetadata(SERVER.canonicalText())).isEmpty());
             }
         }
@@ -524,13 +513,13 @@ class SqliteProtocolProjectMetadataMutationTest {
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(assets, new Gson())) {
             FlowStorage storage = storage(directory, coordinator);
             UUID initialMetadata = UUID.fromString("20202020-2020-4020-8020-202020202020");
-            storage.saveProjectMetadata(projectMetadata("other", "claimed"), initialMetadata, 0L);
+            storage.saveProjectMetadata(projectMetadata("other", "claimed"), initialMetadata, 1L);
             try (JsonAssetStore<JsonObject> legacy = legacyLineageGapStore(assets, directory, coordinator)) {
                 JsonObject source = resourcePayload("claimed", "Text/Templates");
                 source.addProperty("text", "Claimed");
                 legacy.save(source, UUID.fromString("21212121-2121-4121-8121-212121212121"), 0L);
                 FlowStorage.ResourceIdentity baseline = storage.readProjectMetadataIdentity(SERVER.canonicalText());
-                assertEquals(1L, baseline.revision());
+                assertEquals(2L, baseline.revision());
 
                 UUID combinedMutation = UUID.fromString("23232323-2323-4323-8323-232323232323");
                 AssetTransactionCoordinator.Snapshot snapshot = legacy.coordinatorSnapshot();
@@ -546,7 +535,7 @@ class SqliteProtocolProjectMetadataMutationTest {
                         "claimed", 2L, sourceHash, baseline.revision(), UUID.fromString(baseline.mutationId()),
                         baseline.payloadHash()));
                 assertTrue(failure.getCause().getMessage().contains("unrelated resource asset"));
-                assertEquals(1L, storage.readProjectMetadataIdentity(SERVER.canonicalText()).revision());
+                assertEquals(2L, storage.readProjectMetadataIdentity(SERVER.canonicalText()).revision());
             }
         }
     }
@@ -556,8 +545,7 @@ class SqliteProtocolProjectMetadataMutationTest {
         Path assets = directory.resolve("assets");
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(assets, new Gson())) {
             FlowStorage storage = storage(directory, coordinator);
-            UUID initialMetadataMutation = UUID.fromString("56565656-5656-4656-8656-565656565656");
-            storage.saveProjectMetadata("{\"serverId\":\"project\",\"resources\":[]}", initialMetadataMutation, 0L);
+            UUID initialMetadataMutation = UUID.fromString(storage.readProjectMetadataIdentity(SERVER.canonicalText()).mutationId());
             FlowResourceRegistry registry = registry(storage);
             try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
                 assertEquals(1L, authority.list(SERVER, TYPE, "").getFirst().revision());
@@ -613,8 +601,6 @@ class SqliteProtocolProjectMetadataMutationTest {
         Path assets = directory.resolve("assets");
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(assets, new Gson())) {
             FlowStorage storage = storage(directory, coordinator);
-            UUID initialMetadataMutation = UUID.fromString("89898989-8989-4989-8989-898989898989");
-            storage.saveProjectMetadata("{\"serverId\":\"project\",\"resources\":[]}", initialMetadataMutation, 0L);
             FlowResourceRegistry registry = registry(storage);
             try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
                 assertEquals(1L, authority.list(SERVER, TYPE, "").getFirst().revision());
@@ -670,11 +656,10 @@ class SqliteProtocolProjectMetadataMutationTest {
         Path assets = directory.resolve("assets");
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(assets, new Gson())) {
             FlowStorage storage = storage(directory, coordinator);
-            UUID initialMetadataMutation = UUID.fromString("12121212-1212-4212-8212-121212121212");
-            storage.saveProjectMetadata("{\"serverId\":\"project\",\"resources\":[]}", initialMetadataMutation, 0L);
+            UUID initialMetadataMutation = UUID.fromString(storage.readProjectMetadataIdentity(SERVER.canonicalText()).mutationId());
             try (JsonAssetStore<JsonObject> legacy = new JsonAssetStore<>(assets, directory.resolve("legacy-text"),
                 ReSyncResourceCatalog.TEXT_TEMPLATE, "Text/Templates", json -> JsonParser.parseString(json).getAsJsonObject(),
-                SqliteProtocolProjectMetadataMutationTest::canonicalJson, value -> value.get("id").getAsString(),
+                FileProtocolProjectMetadataMutationTest::canonicalJson, value -> value.get("id").getAsString(),
                 value -> value.has("path") ? value.get("path").getAsString() : "Text/Templates",
                 LegacyRuntimeActivationGate.runtime(directory), coordinator, () -> true)) {
                 FlowResourceRegistry registry = legacyRegistry(storage, legacy);
@@ -733,13 +718,11 @@ class SqliteProtocolProjectMetadataMutationTest {
             FlowResourceRegistry registry = registry(storage);
             registry.setMutationListener(failingMutationListener());
             registry.setCommitListener(failingCommitListener());
-            storage.saveProjectMetadata("{\"serverId\":\"project\",\"resources\":[]}",
-                UUID.fromString("22222222-2222-4222-8222-222222222222"), 0L);
             ServerResourceLocator resource = resource();
             UUID saveMutation = UUID.fromString("33333333-3333-4333-8333-333333333333");
             UUID deleteMutation = UUID.fromString("44444444-4444-4444-8444-444444444444");
             ProtocolEnvelope<Map<String, Object>> save = save(resource,
-                "{\"serverId\":\"project\",\"resources\":[]}",
+                "{\"serverId\":\"project\",\"folderLayout\":\"FRESH\",\"resources\":[]}",
                 saveMutation, 1L);
             ProtocolEnvelope<Map<String, Object>> delete = delete(resource,
                 deleteMutation, 2L);
@@ -766,7 +749,7 @@ class SqliteProtocolProjectMetadataMutationTest {
             }
             try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
                 ProtocolEnvelopeDispatchResult saveReplay = mutate(authority, save(canonicalResource(),
-                    "{\"serverId\":\"" + SERVER.canonicalText() + "\",\"resources\":[]}", saveMutation, 1L));
+                    "{\"serverId\":\"" + SERVER.canonicalText() + "\",\"folderLayout\":\"FRESH\",\"resources\":[]}", saveMutation, 1L));
                 ProtocolEnvelopeDispatchResult deleteReplay = mutate(authority, delete(canonicalResource(), deleteMutation, 2L));
                 assertTrue(saveReplay.handled(), saveReplay.code() + ": " + saveReplay.message());
                 assertTrue(deleteReplay.handled(), deleteReplay.code() + ": " + deleteReplay.message());
@@ -789,14 +772,12 @@ class SqliteProtocolProjectMetadataMutationTest {
 
     @Test
     void exactProtocolRecoversUnreceiptedWorldGenDeleteAfterAuthorityRestart(@TempDir Path directory) throws Exception {
-            UUID initialMetadataMutation = UUID.fromString("12121212-1212-4212-8212-121212121212");
-            UUID saveMutation = UUID.fromString("13131313-1313-4313-8313-131313131313");
-            UUID deleteMutation = UUID.fromString("14141414-1414-4414-8414-141414141414");
-            UUID deleteOperation = UUID.fromString("15151515-1515-4515-8515-151515151515");
-            String projectId = "delete-lineage";
+        UUID saveMutation = UUID.fromString("13131313-1313-4313-8313-131313131313");
+        UUID deleteMutation = UUID.fromString("14141414-1414-4414-8414-141414141414");
+        UUID deleteOperation = UUID.fromString("15151515-1515-4515-8515-151515151515");
+        String projectId = "delete-lineage";
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(directory.resolve("assets"), new Gson())) {
             FlowStorage storage = storage(directory, coordinator);
-            storage.saveProjectMetadata("{\"serverId\":\"project\",\"resources\":[]}", initialMetadataMutation, 0L);
             FlowResourceRegistry registry = registry(storage);
             try (FileProtocolResourceMutationAuthority authority = authority(registry, directory)) {
                 assertEquals(1L, authority.list(SERVER, TYPE, "").getFirst().revision());
@@ -886,7 +867,7 @@ class SqliteProtocolProjectMetadataMutationTest {
              JsonAssetStore<JsonObject> legacy = legacyAdminStore(directory.resolve("assets"), directory,
                  ReSyncResourceCatalog.TEXT_TEMPLATE, coordinator)) {
             FlowStorage storage = storage(directory, coordinator);
-            storage.saveProjectMetadata(projectMetadata("alpha", "beta"), initialMetadataMutation, 0L);
+            storage.saveProjectMetadata(projectMetadata("alpha", "beta"), initialMetadataMutation, 1L);
             legacy.save(initialAlpha, initialAlphaMutation, 0L);
             legacy.save(initialBeta, initialBetaMutation, 0L);
             FlowStorage.ResourceIdentity baseline = storage.readProjectMetadataIdentity(SERVER.canonicalText());
@@ -1201,7 +1182,7 @@ class SqliteProtocolProjectMetadataMutationTest {
                                                                 AssetTransactionCoordinator coordinator) {
         return new JsonAssetStore<>(assets, directory.resolve("legacy-" + type), type,
             ReSyncResourceCatalog.defaultFolder(type), json -> JsonParser.parseString(json).getAsJsonObject(),
-            SqliteProtocolProjectMetadataMutationTest::canonicalJson, value -> value.get("id").getAsString(),
+            FileProtocolProjectMetadataMutationTest::canonicalJson, value -> value.get("id").getAsString(),
             value -> value.get("path").getAsString(), LegacyRuntimeActivationGate.runtime(directory), coordinator,
             () -> true, () -> () -> {
             }, (value, existing, serialized) -> serialized,
@@ -1213,7 +1194,7 @@ class SqliteProtocolProjectMetadataMutationTest {
         return new JsonAssetStore<>(assets, directory.resolve("legacy-lineage-gap"),
             ReSyncResourceCatalog.TEXT_TEMPLATE, "Text/Templates",
             json -> JsonParser.parseString(json).getAsJsonObject(),
-            SqliteProtocolProjectMetadataMutationTest::canonicalJson, value -> value.get("id").getAsString(),
+            FileProtocolProjectMetadataMutationTest::canonicalJson, value -> value.get("id").getAsString(),
             value -> value.has("path") ? value.get("path").getAsString() : "Text/Templates",
             LegacyRuntimeActivationGate.runtime(directory), coordinator, () -> true);
     }
@@ -1221,6 +1202,7 @@ class SqliteProtocolProjectMetadataMutationTest {
     private static String projectMetadata(String... ids) {
         JsonObject metadata = new JsonObject();
         metadata.addProperty("serverId", "project");
+        metadata.addProperty("folderLayout", "FRESH");
         JsonArray folders = new JsonArray();
         JsonObject text = new JsonObject();
         text.addProperty("path", "Text");

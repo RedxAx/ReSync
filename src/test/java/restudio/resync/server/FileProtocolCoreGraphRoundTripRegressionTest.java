@@ -93,7 +93,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class SqliteProtocolCoreGraphRoundTripRegressionTest {
+class FileProtocolCoreGraphRoundTripRegressionTest {
     private static final ServerId SERVER = ServerId.deterministic("core-graph-round-trip-regression");
     private static final OwnerId OWNER = OwnerId.of("restudio.resync");
     private static final CatalogBinding BINDING = CoreCatalogBindingMigration.TARGET;
@@ -721,9 +721,7 @@ class SqliteProtocolCoreGraphRoundTripRegressionTest {
         assertEquals(metadataRevision, result.projectMetadata().revision());
         assertEquals(mutationId, result.projectMetadata().mutationId());
         assertEquals(ResourceActivationState.ACTIVE, result.projectMetadata().activationState());
-        assertEquals(new ResourcePresentationIntent(presentation.displayName(),
-            ReSyncResourceCatalog.byType(resource.resourceType().value()).defaultFolder() + '/' + resource.id() + ".json",
-            presentation.sortOrder()), result.presentation());
+        assertEquals(presentation, result.presentation());
         @SuppressWarnings("unchecked")
         ResourceDocument<Map<String, Object>> primary = (ResourceDocument<Map<String, Object>>) result.resource();
         assertCanonical(primary, resource, 1L, mutationId, ResourceActivationState.ACTIVE);

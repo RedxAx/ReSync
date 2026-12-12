@@ -44,8 +44,8 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class SqliteCompatibleCoreCatalogRebindTest {
-    private static final ServerId SERVER = ServerId.deterministic("sqlite-compatible-core-catalog-rebind-test");
+class FileCompatibleCoreCatalogRebindTest {
+    private static final ServerId SERVER = ServerId.deterministic("file-compatible-core-catalog-rebind-test");
     private static final CatalogBinding SOURCE = new CatalogBinding(54L, new ContentHash("a".repeat(64)),
         new ContentHash("b".repeat(64)));
     private static final CatalogBinding TARGET = new CatalogBinding(55L, new ContentHash("d".repeat(64)),

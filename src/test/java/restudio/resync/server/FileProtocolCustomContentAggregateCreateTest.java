@@ -15,6 +15,7 @@ import restudio.resync.core.Session;
 import restudio.resync.customcontent.CustomContentStorage;
 import restudio.resync.customcontent.ItemAttributeSchemaService;
 import restudio.resync.flow.FlowStorage;
+import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.OperationId;
@@ -57,7 +58,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class SqliteProtocolCustomContentAggregateCreateTest {
+class FileProtocolCustomContentAggregateCreateTest {
     private static final Gson GSON = new Gson();
     private static final OwnerId OWNER = OwnerId.of("restudio.resync");
     private static final ServerId SERVER = ServerId.deterministic("custom-content-aggregate-create");
@@ -117,11 +118,7 @@ class SqliteProtocolCustomContentAggregateCreateTest {
                     ProtocolResourceAuthorizer.serverGranted(), AuthorityEpoch.fixed(1L), registry)) {
                     ServerResourceLocator metadataResource = resource(ReSyncResourceCatalog.PROJECT_METADATA,
                         SERVER.canonicalText());
-                    Map<String, Object> metadataPayload = Map.of("serverId", SERVER.canonicalText(), "resources", List.of());
-                    UUID metadataMutation = UUID.fromString("10000000-0000-4000-8000-000000000001");
-                    ProtocolEnvelopeDispatchResult metadataResult = mutate(authority, envelope(metadataResource,
-                        create(metadataResource, metadataPayload, metadataMutation, null)));
-                    assertTrue(metadataResult.handled(), metadataResult.message());
+                    assertEquals(1L, authority.load(metadataResource).revision());
 
                     CustomContentDefinition definition = CustomContentGraphAdapter.toDefinition(
                         CustomContentGraphAdapter.createContentGraph("steel-wand", "item", "Steel Wand"));
@@ -132,7 +129,7 @@ class SqliteProtocolCustomContentAggregateCreateTest {
                     Map<String, Object> graphPayload = (Map<String, Object>) contentPayload.get("graph");
                     Map<String, Object> nodePayloads = (Map<String, Object>) graphPayload.get("nodes");
                     nodePayloads.values().forEach(node -> ((Map<String, Object>) node).remove("handlerConfig"));
-                    CustomContentDefinition storageValue = adapter.deserialize(GSON.toJson(contentPayload));
+                    CustomContentDefinition storageValue = adapter.deserialize(CanonicalJson.canonicalize(contentPayload));
                     adapter.validate(storageValue);
                     UUID contentMutation = UUID.fromString("20000000-0000-4000-8000-000000000002");
                     ResourcePresentationIntent presentation = new ResourcePresentationIntent(
@@ -236,11 +233,9 @@ class SqliteProtocolCustomContentAggregateCreateTest {
         FlowResourceAdapter<T> adapter = adapter(registry, type);
         assertTrue(registry.available(resource));
         Map<String, Object> payload = GSON.fromJson(adapter.serialize(value), Map.class);
-        T storageValue = adapter.deserialize(GSON.toJson(payload));
+        T storageValue = adapter.deserialize(CanonicalJson.canonicalize(payload));
         adapter.validate(storageValue);
         ResourcePresentationIntent presentation = new ResourcePresentationIntent(displayName, path, sortOrder);
-        ResourcePresentationIntent canonicalPresentation =
-            FileProtocolResourceMutationAuthority.canonicalCreatePresentation(resource, presentation);
         ResourceCreateRequest<Map<String, Object>> create = create(resource, payload, mutationId, presentation);
         ProtocolEnvelope<Map<String, Object>> request = envelope(resource, create);
 
@@ -253,7 +248,7 @@ class SqliteProtocolCustomContentAggregateCreateTest {
         assertEquals(1L, stamp.revision());
         assertEquals(mutationId, adapter(registry, ReSyncResourceCatalog.PROJECT_METADATA)
             .readMutationStamp(SERVER.canonicalText()).mutationId());
-        assertTrue(Files.isRegularFile(temporary.resolve("assets").resolve(canonicalPresentation.path())));
+        assertTrue(Files.isRegularFile(temporary.resolve("assets").resolve(presentation.path())));
         JsonObject metadata = GSON.fromJson(Files.readString(temporary.resolve("assets/project.json")), JsonObject.class);
         JsonObject entry = metadata.getAsJsonArray("resources").asList().stream()
             .map(element -> element.getAsJsonObject())
@@ -261,7 +256,7 @@ class SqliteProtocolCustomContentAggregateCreateTest {
                 && id.equals(element.get("id").getAsString()))
             .findFirst().orElseThrow();
         assertEquals(displayName, entry.get("displayName").getAsString());
-        assertEquals(canonicalPresentation.path(), entry.get("path").getAsString());
+        assertEquals(presentation.path(), entry.get("path").getAsString());
         assertEquals(sortOrder, entry.get("sortOrder").getAsInt());
 
         long sequence = coordinator.read(snapshot -> snapshot.rootSequence());
@@ -269,11 +264,11 @@ class SqliteProtocolCustomContentAggregateCreateTest {
         assertEquals(stamp.payloadHash(), requestPayloadHash);
         FlowStorage.TypedAggregateCreate storageReplay = switch (type) {
             case ReSyncResourceCatalog.GUI -> storage.createGui((GuiDefinition) storageValue, mutationId, 0L,
-                canonicalPresentation, requestPayloadHash);
+                presentation, requestPayloadHash);
             case ReSyncResourceCatalog.SCOREBOARD -> storage.createScoreboard((ScoreboardDefinition) storageValue,
-                mutationId, 0L, canonicalPresentation, requestPayloadHash);
+                mutationId, 0L, presentation, requestPayloadHash);
             case ReSyncResourceCatalog.TAB -> storage.createTab((TabDefinition) storageValue, mutationId, 0L,
-                canonicalPresentation, requestPayloadHash);
+                presentation, requestPayloadHash);
             default -> throw new IllegalArgumentException("Unsupported typed aggregate test resource: " + type);
         };
         assertTrue(storageReplay.replayed());

@@ -193,6 +193,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -213,15 +214,18 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class FlowModule implements Module {
     static final CatalogVersion CATALOG_CONTRACT_VERSION = ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION;
+    private static final Pattern LOCAL_ID_SEPARATOR = Pattern.compile("[^a-z0-9]+");
     private static final int STARTUP_REJECTION_DIAGNOSTIC_LIMIT = 6;
     private static final int STARTUP_REJECTION_FIELD_LIMIT = 96;
     public static final String CATALOG_AUTHORING_CAPABILITY = FlowPacketSender.CATALOG_AUTHORING_CAPABILITY;
@@ -631,11 +635,13 @@ public class FlowModule implements Module {
         this.catalogCompiler = new CatalogCompiler(CATALOG_CONTRACT_VERSION, bindingProof);
         CatalogCompilationResult initialCatalog;
         RuntimeReplacementPlan startupRuntimePlan = null;
-        try {
+        int parallelism = Math.clamp(Runtime.getRuntime().availableProcessors() - 1, 1, 4);
+        try (ForkJoinPool preparation = new ForkJoinPool(parallelism)) {
             long contributionStarted = TemporaryLifecycleDiagnostics.start();
             long contributionWall = System.nanoTime();
-            CatalogBuild catalogBuild = buildStartupCatalog(this.authoredCatalogSources);
+            CatalogBuild catalogBuild = buildStartupCatalog(this.authoredCatalogSources, preparation);
             List<CatalogContribution> contributions = catalogBuild.contributions();
+            var contracts = preparation.submit(() -> CatalogStartupIndex.sourceIdentities(contributions));
             TemporaryLifecycleDiagnostics.event("catalog_contribution_build", contributionStarted,
                 Map.of("operation", "startup", "outcome", "complete", "count", contributions.size()));
             Log.info("Flow catalog contribution build completed in "
@@ -654,13 +660,14 @@ public class FlowModule implements Module {
             long persistedGeneration = persistedBinding != null ? persistedBinding.generation() : 1L;
             long generation = publicationGeneration > persistedGeneration
                 ? Math.addExact(publicationGeneration, 1L) : persistedGeneration;
+            contracts.join();
             CatalogCompilationResult preflight = preflightCatalog(contributions, generation, stagedRuntime, persistedBinding);
             if (!preflight.accepted()) {
                 throw new IllegalStateException(startupCatalogRejection("Flow catalog startup preflight was rejected", preflight.diagnostics()));
             }
             CatalogSnapshot preflightSnapshot = preflight.snapshot().orElseThrow();
             CatalogBinding startupBinding = startupCatalogBinding(persistedBinding, preflightSnapshot.contentChecksum(),
-                preflightSnapshot.bindingManifestHash(), preflightSnapshot.canonicalContent(), publicationGeneration);
+                preflightSnapshot.bindingManifestHash(), preflightSnapshot::canonicalContent, publicationGeneration);
             if (startupBinding.generation() != generation) {
                 generation = startupBinding.generation();
                 preflight = CatalogCompilationResult.accepted(preflightSnapshot.withGeneration(generation),
@@ -3512,6 +3519,12 @@ public class FlowModule implements Module {
     static CatalogBinding startupCatalogBinding(CatalogBinding persisted, ContentHash contentChecksum,
                                                  ContentHash bindingManifestHash, String canonicalContent,
                                                  long publicationGeneration) {
+        return startupCatalogBinding(persisted, contentChecksum, bindingManifestHash, () -> canonicalContent, publicationGeneration);
+    }
+
+    private static CatalogBinding startupCatalogBinding(CatalogBinding persisted, ContentHash contentChecksum,
+                                                        ContentHash bindingManifestHash, Supplier<String> canonicalContent,
+                                                        long publicationGeneration) {
         if (publicationGeneration < 0L) {
             throw new IllegalArgumentException("Catalog publication generation cannot be negative");
         }
@@ -3523,7 +3536,7 @@ public class FlowModule implements Module {
             ? Math.addExact(highWater, 1L) : persistedGeneration;
         CatalogBinding candidate = new CatalogBinding(generation, contentChecksum, bindingManifestHash);
         long provenGeneration = CoreCatalogEvolution.select(candidate).flatMap(evolution ->
-            evolution.bootstrapProof(persisted, candidate, canonicalContent))
+            evolution.bootstrapProof(persisted, candidate, canonicalContent.get()))
             .map(proof -> proof.target().generation()).orElse(generation);
         return new CatalogBinding(Math.max(generation, provenGeneration), contentChecksum, bindingManifestHash);
     }
@@ -4046,20 +4059,20 @@ public class FlowModule implements Module {
         ExtensionRegistryActivation activation = definitionRegistry.activation();
         if (activation != null) {
             return activation.readConsistent(ignored -> buildCatalogContributions(definitionRegistry, handlerRegistry,
-                extensionData, sources, catalogCompiler.contractVersion(), null, optionCatalogRegistry));
+                extensionData, sources, catalogCompiler.contractVersion(), null, optionCatalogRegistry, null));
         }
         return buildCatalogContributions(definitionRegistry, handlerRegistry, extensionData, sources,
-            catalogCompiler.contractVersion(), null, optionCatalogRegistry);
+            catalogCompiler.contractVersion(), null, optionCatalogRegistry, null);
     }
 
-    private CatalogBuild buildStartupCatalog(List<CatalogSourceIngestor.CatalogSource> sources) {
+    private CatalogBuild buildStartupCatalog(List<CatalogSourceIngestor.CatalogSource> sources, ForkJoinPool preparation) {
         Map<NodeDefinition, RuntimeOperationDescriptor> runtimeDescriptors = new IdentityHashMap<>();
         ExtensionRegistryActivation activation = definitionRegistry.activation();
         List<CatalogContribution> contributions = activation != null
             ? activation.readConsistent(ignored -> buildCatalogContributions(definitionRegistry, handlerRegistry,
-                extensionData, sources, catalogCompiler.contractVersion(), runtimeDescriptors, optionCatalogRegistry))
+                extensionData, sources, catalogCompiler.contractVersion(), runtimeDescriptors, optionCatalogRegistry, preparation))
             : buildCatalogContributions(definitionRegistry, handlerRegistry, extensionData, sources,
-                catalogCompiler.contractVersion(), runtimeDescriptors, optionCatalogRegistry);
+                catalogCompiler.contractVersion(), runtimeDescriptors, optionCatalogRegistry, preparation);
         Map<RuntimeOperationDescriptor, NodeDefinition> runtimeDefinitions = new LinkedHashMap<>();
         runtimeDescriptors.forEach((definition, descriptor) -> runtimeDefinitions.putIfAbsent(descriptor, definition));
         return new CatalogBuild(contributions, runtimeDefinitions);
@@ -4076,14 +4089,14 @@ public class FlowModule implements Module {
                                                                   ReSyncExtensionData contributionData,
                                                                   List<CatalogSourceIngestor.CatalogSource> sources) {
         return buildCatalogContributions(definitionsRegistry, handlers, contributionData, sources,
-            catalogCompiler.contractVersion(), null, optionCatalogRegistry);
+            catalogCompiler.contractVersion(), null, optionCatalogRegistry, null);
     }
 
     static List<CatalogContribution> buildCatalogContributions(NodeDefinitionRegistry definitionsRegistry,
                                                                HandlerRegistry handlers, ReSyncExtensionData contributionData,
                                                                List<CatalogSourceIngestor.CatalogSource> sources,
                                                                CatalogVersion contractVersion) {
-        return buildCatalogContributions(definitionsRegistry, handlers, contributionData, sources, contractVersion, null, null);
+        return buildCatalogContributions(definitionsRegistry, handlers, contributionData, sources, contractVersion, null, null, null);
     }
 
     static List<CatalogContribution> buildCatalogContributions(NodeDefinitionRegistry definitionsRegistry,
@@ -4092,7 +4105,7 @@ public class FlowModule implements Module {
                                                                CatalogVersion contractVersion,
                                                                OptionCatalogRegistry optionCatalogs) {
         return buildCatalogContributions(definitionsRegistry, handlers, contributionData, sources, contractVersion, null,
-            optionCatalogs);
+            optionCatalogs, null);
     }
 
     private static List<CatalogContribution> buildCatalogContributions(NodeDefinitionRegistry definitionsRegistry,
@@ -4101,29 +4114,42 @@ public class FlowModule implements Module {
                                                                        List<CatalogSourceIngestor.CatalogSource> sources,
                                                                        CatalogVersion contractVersion,
                                                                        Map<NodeDefinition, RuntimeOperationDescriptor> runtimeDescriptors,
-                                                                       OptionCatalogRegistry optionCatalogs) {
+                                                                       OptionCatalogRegistry optionCatalogs,
+                                                                       ForkJoinPool preparation) {
         Map<OwnerId, List<NodeDefinition>> grouped = new LinkedHashMap<>();
         Map<OwnerId, List<TypeDescriptor>> groupedTypes = catalogTypes();
         List<NodeDefinition> sourceDefinitions = new ArrayList<>(definitionsRegistry.getAllDefinitions().values());
-        List<NodeDefinition> definitions = new ArrayList<>(sourceDefinitions);
-        if (definitions.isEmpty()) {
+        if (sourceDefinitions.isEmpty()) {
             throw new IllegalStateException("Flow catalog contains no node definitions");
         }
-        if (definitions.stream().anyMatch(Objects::isNull)) {
+        if (sourceDefinitions.stream().anyMatch(Objects::isNull)) {
             throw new IllegalArgumentException("Flow catalog contains a null node definition");
         }
         Map<NodeDefinition, RuntimeOperationDescriptor> preparedDescriptors = runtimeDescriptors != null
             ? runtimeDescriptors : new IdentityHashMap<>();
         PropertyRegistry properties = catalogProperties(sourceDefinitions, handlers);
+        List<CatalogInput> inputs = new ArrayList<>(sourceDefinitions.size());
         for (NodeDefinition definition : sourceDefinitions) {
             preparedDescriptors.put(definition, runtimeOperationDescriptor(definition, handlers, properties));
-        }
-        definitions.sort(Comparator.comparing(FlowModule::catalogOwner)
-            .thenComparing(value -> nodeLocalId(catalogOwner(value), value)));
-        for (NodeDefinition definition : definitions) {
             OwnerId owner = catalogOwner(definition);
-            nodeLocalId(owner, definition);
-            grouped.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(definition);
+            inputs.add(new CatalogInput(owner, nodeLocalId(owner, definition), definition));
+        }
+        List<CatalogContribution> authored = ingestAuthoredCatalogSources(sources, inputs, sourceDefinitions,
+            contractVersion, preparedDescriptors, optionCatalogs, preparation);
+        inputs.sort(Comparator.comparing(CatalogInput::owner).thenComparing(CatalogInput::id));
+        Map<String, CatalogNodeDescriptor> authoredNodes = new HashMap<>();
+        for (CatalogContribution contribution : authored) {
+            for (CatalogNodeDescriptor node : contribution.definitions()) {
+                authoredNodes.put(authoredNodeKey(contribution.ownerId(), node.id().value()), node);
+            }
+        }
+        CatalogInput previous = null;
+        for (CatalogInput input : inputs) {
+            if (previous != null && previous.owner().equals(input.owner()) && previous.id().equals(input.id())) {
+                authoredNodes.remove(authoredNodeKey(input.owner(), input.id()));
+            }
+            grouped.computeIfAbsent(input.owner(), ignored -> new ArrayList<>()).add(input.definition());
+            previous = input;
         }
         List<CatalogContribution> contributions = new ArrayList<>();
         Map<RuntimeBindingKey, RuntimeOperationDescriptor> runtimeRequirements = new LinkedHashMap<>();
@@ -4136,8 +4162,9 @@ public class FlowModule implements Module {
             Map<String, InspectorOptionSource> optionSources = new LinkedHashMap<>();
             List<CatalogNodeDescriptor> nodes = new ArrayList<>();
             for (NodeDefinition definition : grouped.getOrDefault(owner, List.of())) {
-                nodes.add(catalogNode(owner, definition, categories, capabilities, optionSources, runtimeRequirements,
-                    handlers, preparedDescriptors, optionCatalogs));
+                nodes.add(catalogNode(owner, definition, categories, capabilities, optionSources,
+                    requirement -> addRuntimeRequirement(runtimeRequirements, requirement), handlers, optionCatalogs,
+                    preparedDescriptors.get(definition), authoredNodes));
             }
             List<TypeDescriptor> types = groupedTypes.getOrDefault(owner, List.of());
             if (!types.isEmpty()) {
@@ -4162,8 +4189,6 @@ public class FlowModule implements Module {
                 .runtimeRequirements(runtimeRequirementsForOwner(owner, runtimeRequirements))
                 .build());
         }
-        List<CatalogContribution> authored = ingestAuthoredCatalogSources(sources, sourceDefinitions, handlers,
-            contractVersion, preparedDescriptors, optionCatalogs);
         if (authored.isEmpty()) {
             return List.copyOf(contributions);
         }
@@ -4301,19 +4326,15 @@ public class FlowModule implements Module {
         Set<String> authoredDefinitionIds = authored.definitions().stream()
             .map(value -> value.id().canonicalText())
             .collect(Collectors.toSet());
-        List<CatalogProvenance.SourceEntry> entries = new ArrayList<>();
+        Set<CatalogProvenance.SourceEntry> entries = new LinkedHashSet<>();
         generated.provenance().entries().stream()
             .filter(entry -> !authoredDefinitionIds.contains(entry.definitionId()))
             .forEach(entries::add);
-        for (CatalogProvenance.SourceEntry entry : authored.provenance().entries()) {
-            if (!entries.contains(entry)) {
-                entries.add(entry);
-            }
-        }
+        entries.addAll(authored.provenance().entries());
         CatalogProvenance authoredProvenance = authored.provenance();
         CatalogProvenance provenance = new CatalogProvenance(authoredProvenance.sourceKind(),
             authoredProvenance.sourceUri(), authoredProvenance.sourceHash(), authoredProvenance.sourceVersion(),
-            authoredProvenance.buildId(), authoredProvenance.loadedAt(), entries);
+            authoredProvenance.buildId(), authoredProvenance.loadedAt(), List.copyOf(entries));
         return CatalogContribution.builder(authored.ownerId(), authored.version(), authored.contractRange(), provenance)
             .dependencies(mergeContributionValues(generated.dependencies(), authored.dependencies(),
                 value -> value.ownerId().canonicalText() + '\u0000' + value.versionRange(), "dependency"))
@@ -4439,44 +4460,51 @@ public class FlowModule implements Module {
 
     private static List<CatalogContribution> ingestAuthoredCatalogSources(
         List<CatalogSourceIngestor.CatalogSource> sources,
+        List<CatalogInput> inputs,
         List<NodeDefinition> sourceDefinitions,
-        HandlerRegistry handlers,
         CatalogVersion contractVersion,
         Map<NodeDefinition, RuntimeOperationDescriptor> runtimeDescriptors,
-        OptionCatalogRegistry optionCatalogs
+        OptionCatalogRegistry optionCatalogs,
+        ForkJoinPool preparation
     ) {
         if (sources == null || sources.isEmpty()) {
             return List.of();
         }
-        Map<String, NodeDefinition> definitions = new HashMap<>();
+        Map<String, RuntimeOperationDescriptor> definitions = new HashMap<>();
         Map<InspectorFieldId, InspectorOptionSource> options = new HashMap<>();
-        for (NodeDefinition definition : sourceDefinitions) {
-            OwnerId owner = catalogOwner(definition);
-            definitions.put(authoredNodeKey(owner, nodeLocalId(owner, definition)), definition);
-            collectAuthoredOptionSources(owner, definition, options, optionCatalogs);
+        for (CatalogInput input : inputs) {
+            definitions.put(authoredNodeKey(input.owner(), input.id()), runtimeDescriptors.get(input.definition()));
+            collectAuthoredOptionSources(input.owner(), input.definition(), options, optionCatalogs);
         }
         List<CatalogCategoryDescriptor> categories = authoredCategories(sourceDefinitions);
-        Map<OwnerId, List<CatalogContribution>> byOwner = new LinkedHashMap<>();
-        CatalogSourceIngestor ingestor = new CatalogSourceIngestor();
+        Map<OwnerId, CatalogSourceIngestor.CatalogIngestionContext> contexts = new HashMap<>();
         for (CatalogSourceIngestor.CatalogSource source : sources) {
-            OwnerId owner = source.owner();
-            CatalogSourceIngestor.CatalogIngestionContext context = new CatalogSourceIngestor.CatalogIngestionContext(
-                new CatalogContractRange(contractVersion, contractVersion),
-                categories,
-                authoredEditor(owner),
+            contexts.computeIfAbsent(source.owner(), owner -> new CatalogSourceIngestor.CatalogIngestionContext(
+                new CatalogContractRange(contractVersion, contractVersion), categories, authoredEditor(owner),
                 id -> Optional.ofNullable(options.get(id)),
-                request -> {
-                    NodeDefinition definition = definitions.get(authoredNodeKey(request.owner(), request.node().value()));
-                    if (definition == null) {
-                        return Optional.empty();
-                    }
-                    RuntimeOperationDescriptor descriptor = runtimeDescriptors != null
-                        ? runtimeDescriptors.get(definition) : null;
-                    return Optional.of(descriptor != null ? descriptor : runtimeOperationDescriptor(definition, handlers));
-                },
-                resource -> Optional.of(canonicalAuthoredResourceType(resource, owner)));
-            CatalogContribution contribution = ingestor.ingest(source, context,
+                request -> Optional.ofNullable(definitions.get(authoredNodeKey(request.owner(), request.node().value()))),
+                resource -> Optional.of(canonicalAuthoredResourceType(resource, owner))));
+        }
+        CatalogSourceIngestor ingestor = new CatalogSourceIngestor();
+        Function<CatalogSourceIngestor.CatalogSource, CatalogContribution> ingest = source ->
+            ingestor.ingest(source, contexts.get(source.owner()),
                 identity -> definitions.containsKey(authoredNodeKey(identity.owner(), identity.id().value())));
+        List<CatalogContribution> accepted;
+        if (preparation == null || sources.size() < 2) {
+            accepted = sources.stream().map(ingest).toList();
+        } else {
+            List<CompletableFuture<CatalogContribution>> tasks = sources.stream()
+                .map(source -> CompletableFuture.supplyAsync(() -> ingest.apply(source), preparation)).toList();
+            try {
+                accepted = tasks.stream().map(CompletableFuture::join).toList();
+            } catch (CompletionException failure) {
+                if (failure.getCause() instanceof RuntimeException cause) throw cause;
+                if (failure.getCause() instanceof Error error) throw error;
+                throw failure;
+            }
+        }
+        Map<OwnerId, List<CatalogContribution>> byOwner = new LinkedHashMap<>();
+        for (CatalogContribution contribution : accepted) {
             byOwner.computeIfAbsent(contribution.ownerId(), ignored -> new ArrayList<>()).add(contribution);
         }
         List<CatalogContribution> result = new ArrayList<>();
@@ -4511,7 +4539,7 @@ public class FlowModule implements Module {
             return;
         }
         String id = exactLocalId(category.getId(), "utility");
-        categories.putIfAbsent(id, new CatalogCategoryDescriptor(id, text(category.getDisplayName(), id),
+        categories.computeIfAbsent(id, ignored -> new CatalogCategoryDescriptor(id, text(category.getDisplayName(), id),
             description("Organizes " + id + " flow capabilities."), category.getPriority()));
     }
 
@@ -4653,37 +4681,11 @@ public class FlowModule implements Module {
                                                      Map<String, CatalogCategoryDescriptor> categories,
                                                      Map<String, CatalogCapabilityDescriptor> capabilities,
                                                      Map<String, InspectorOptionSource> optionSources,
-                                                     Map<RuntimeBindingKey, RuntimeOperationDescriptor> runtimeRequirements,
-                                                     HandlerRegistry handlers) {
-        return catalogNode(owner, definition, categories, capabilities, optionSources, runtimeRequirements, handlers, null, null);
-    }
-
-    private static CatalogNodeDescriptor catalogNode(OwnerId owner, NodeDefinition definition,
-                                                     Map<String, CatalogCategoryDescriptor> categories,
-                                                     Map<String, CatalogCapabilityDescriptor> capabilities,
-                                                     Map<String, InspectorOptionSource> optionSources,
-                                                     Map<RuntimeBindingKey, RuntimeOperationDescriptor> runtimeRequirements,
-                                                     HandlerRegistry handlers,
-                                                     Map<NodeDefinition, RuntimeOperationDescriptor> runtimeDescriptors,
-                                                     OptionCatalogRegistry optionCatalogs) {
-        return catalogNode(owner, definition, categories, capabilities, optionSources,
-            requirement -> {
-                addRuntimeRequirement(runtimeRequirements, requirement);
-                if (runtimeDescriptors != null) {
-                    runtimeDescriptors.put(definition, requirement);
-                }
-            }, handlers, optionCatalogs, runtimeDescriptors != null ? runtimeDescriptors.get(definition) : null);
-    }
-
-    private static CatalogNodeDescriptor catalogNode(OwnerId owner, NodeDefinition definition,
-                                                     Map<String, CatalogCategoryDescriptor> categories,
-                                                     Map<String, CatalogCapabilityDescriptor> capabilities,
-                                                     Map<String, InspectorOptionSource> optionSources,
                                                      Consumer<RuntimeOperationDescriptor> runtimeRequirementSink,
                                                      HandlerRegistry handlers,
                                                      OptionCatalogRegistry optionCatalogs) {
         return catalogNode(owner, definition, categories, capabilities, optionSources, runtimeRequirementSink,
-            handlers, optionCatalogs, null);
+            handlers, optionCatalogs, null, Map.of());
     }
 
     private static CatalogNodeDescriptor catalogNode(OwnerId owner, NodeDefinition definition,
@@ -4693,7 +4695,8 @@ public class FlowModule implements Module {
                                                      Consumer<RuntimeOperationDescriptor> runtimeRequirementSink,
                                                      HandlerRegistry handlers,
                                                      OptionCatalogRegistry optionCatalogs,
-                                                     RuntimeOperationDescriptor preparedRequirement) {
+                                                     RuntimeOperationDescriptor preparedRequirement,
+                                                     Map<String, CatalogNodeDescriptor> authoredNodes) {
         String nodeId = nodeLocalId(owner, definition);
         String categoryId = exactLocalId(definition.getCategory() != null ? definition.getCategory().getId() : "utility", "category");
         CatalogCategoryDescriptor category = categories.computeIfAbsent(categoryId,
@@ -4717,12 +4720,16 @@ public class FlowModule implements Module {
             pins.add(catalogPin(owner, definition, pin, CatalogNodeDescriptor.Direction.OUTPUT, pinIds, capabilities,
                 optionSources, optionCatalogs));
         }
+        runtimeRequirementSink.accept(requirement);
+        CatalogNodeDescriptor admitted = authoredNodes.get(authoredNodeKey(owner, nodeId));
+        if (admitted != null) {
+            return admitted;
+        }
         List<CatalogNodeDescriptor.Branch> branches = List.of(new CatalogNodeDescriptor.Branch("failure", "Failure",
             "Reports that this flow capability could not complete.", List.of(new CatalogNodeDescriptor.Case("failure", "Failure",
             "The flow capability reported a structured failure."))));
         ContractRef<CapabilityId> handler = requirement.capability();
         RuntimeSemantics semantics = requirement.semantics();
-        runtimeRequirementSink.accept(requirement);
         Map<String, Object> metadata = new LinkedHashMap<>(nodeMetadata(definition));
         for (String key : List.of("propertyFamily", "propertyTypes", "propertyActions")) {
             if (requirement.unknown().containsKey(key)) metadata.put(key, requirement.unknown().get(key));
@@ -5470,17 +5477,13 @@ public class FlowModule implements Module {
     }
 
     private static String derivedLocalId(String value, String fallback) {
-        String source = defaultText(value, fallback).toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9._-]+", "-");
-        String[] parts = source.split("[._-]+");
+        String[] parts = LOCAL_ID_SEPARATOR.split(defaultText(value, fallback).toLowerCase(Locale.ROOT));
         StringBuilder result = new StringBuilder();
         for (String part : parts) {
             if (part.isBlank()) {
                 continue;
             }
-            String normalized = part.replaceAll("[^a-z0-9]+", "");
-            if (normalized.isBlank()) {
-                continue;
-            }
+            String normalized = part;
             if (!Character.isLetter(normalized.charAt(0))) {
                 normalized = "x" + normalized;
             }
@@ -5908,6 +5911,9 @@ public class FlowModule implements Module {
             additions = Set.copyOf(Objects.requireNonNull(additions, "Runtime Additions Are Required"));
             retiring = Set.copyOf(Objects.requireNonNull(retiring, "Runtime Retirements Are Required"));
         }
+    }
+
+    private record CatalogInput(OwnerId owner, String id, NodeDefinition definition) {
     }
 
     private record CatalogBuild(

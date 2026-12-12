@@ -61,6 +61,7 @@ import restudio.resync.flow.handler.generic.GenericListHandler;
 import restudio.resync.flow.handler.generic.GenericMapHandler;
 import restudio.resync.flow.handler.generic.GenericMathHandler;
 import restudio.resync.flow.handler.generic.GenericStringHandler;
+import restudio.resync.flow.handler.generic.HologramHandler;
 import restudio.resync.flow.handler.generic.HttpHandler;
 import restudio.resync.flow.handler.generic.InventoryActionHandler;
 import restudio.resync.flow.handler.generic.JsonHandler;
@@ -124,6 +125,7 @@ import restudio.resync.flow.runtime.RuntimeSemantics;
 import restudio.resync.modules.flow.FlowResourceRegistry;
 import restudio.resync.modules.flow.BuiltinOptionCatalogService;
 import restudio.resync.modules.flow.LuckPermsOptionCatalogService;
+import restudio.resync.player.HistoryTypeRegistry;
 import restudio.resync.runtime.data.RuntimeDataOptionCatalogService;
 import restudio.resync.runtime.data.VanillaItemDataAdapter;
 import restudio.resync.storage.AssetPersistenceGate;
@@ -183,6 +185,7 @@ class CoreCatalogBaselineProofTest {
     private static final String MANIFEST_ENVIRONMENT = "RESYNC_CATALOG_PROJECTION_MANIFEST";
     private static final String SNAPSHOT_PROPERTY = "resync.catalog.baseline.snapshot";
     private static final String SNAPSHOT_ENVIRONMENT = "RESYNC_CATALOG_BASELINE_SNAPSHOT";
+    private static final int CURRENT_SOURCE_COUNT = 81;
     private static final String SNAPSHOT_HASH = "7d0b56e501d1723d7aa8893045fb836e69cd8c90eb8998dd5e7370e5c557246e";
     private static final String EVENT_PROPERTY = "resync.catalog.baseline.event";
     private static final String EVENT_ENVIRONMENT = "RESYNC_CATALOG_BASELINE_EVENT";
@@ -345,6 +348,13 @@ class CoreCatalogBaselineProofTest {
             var contextField = FlowRuntimeModule.class.getDeclaredField("moduleContext");
             contextField.setAccessible(true);
             contextField.set(module, context);
+            var storageField = FlowRuntimeModule.class.getDeclaredField("storage");
+            storageField.setAccessible(true);
+            storageField.set(module, flow);
+            HistoryTypeRegistry historyTypes = new HistoryTypeRegistry(json);
+            var historyField = FlowRuntimeModule.class.getDeclaredField("historyTypes");
+            historyField.setAccessible(true);
+            historyField.set(module, historyTypes);
             OptionCatalogRegistry registry = new OptionCatalogRegistry();
             OptionCatalogCaptureExecutor.Bounded captures = OptionCatalogCaptureExecutor.bounded(2, Duration.ofSeconds(5),
                 () -> false, Runnable::run, Thread.ofPlatform().daemon().factory());
@@ -378,7 +388,7 @@ class CoreCatalogBaselineProofTest {
                 }
             }
             ready = true;
-            return new ProviderFixture(registry, content, json, worldGen, structures, captures);
+            return new ProviderFixture(registry, content, json, worldGen, structures, captures, historyTypes);
         } finally {
             if (!ready) {
                 MockBukkit.unmock();
@@ -393,7 +403,7 @@ class CoreCatalogBaselineProofTest {
         long generation,
         boolean exportCurrent
     ) throws Exception {
-        assertEquals(80, sourceFiles.size(), "The current bundled source inventory must be complete");
+        assertEquals(CURRENT_SOURCE_COUNT, sourceFiles.size(), "The current bundled source inventory must be complete");
         NodeDefinitionLoader loader = new NodeDefinitionLoader();
         loader.setValidator(new NodeDefinitionValidator(handlers, options, true));
         Map<ContractRef<NodeId>, JsonObject> inventory = currentDefinitionInventory(sourceFiles);
@@ -518,9 +528,11 @@ class CoreCatalogBaselineProofTest {
 
     private record ProviderFixture(OptionCatalogRegistry registry, CustomContentStorage content,
                                    ReSyncJsonResourceStorage json, WorldGenProjectStorage worldGen,
-                                   StructureLibrary structures, OptionCatalogCaptureExecutor.Bounded captures) implements AutoCloseable {
+                                   StructureLibrary structures, OptionCatalogCaptureExecutor.Bounded captures,
+                                   HistoryTypeRegistry historyTypes) implements AutoCloseable {
         @Override
         public void close() throws Exception {
+            historyTypes.close();
             json.quiescePersistence();
             try {
                 json.closePersistence();
@@ -892,7 +904,7 @@ class CoreCatalogBaselineProofTest {
                     .filter(entry -> !entry.isDirectory() && entry.getName().startsWith("nodes/")
                         && entry.getName().endsWith(".json") && entry.getName().indexOf('/', "nodes/".length()) < 0)
                     .sorted(Comparator.comparing(ZipEntry::getName)).toList();
-                assertEquals(80, entries.size());
+                assertEquals(candidate != null && !candidate.isBlank() ? CURRENT_SOURCE_COUNT : 80, entries.size());
                 for (var entry : entries) {
                     String name = entry.getName().substring("nodes/".length());
                     try (var input = zip.getInputStream(entry)) {
@@ -914,7 +926,7 @@ class CoreCatalogBaselineProofTest {
             paths = files.filter(Files::isRegularFile).filter(path -> path.getFileName().toString().endsWith(".json"))
                 .sorted().toList();
         }
-        assertEquals(80, paths.size());
+        assertEquals(CURRENT_SOURCE_COUNT, paths.size());
         List<NodeDefinitionLoader.SourceFile> sources = new ArrayList<>();
         for (Path path : paths) {
             String name = path.getFileName().toString();
@@ -1018,7 +1030,9 @@ class CoreCatalogBaselineProofTest {
         new TextResourceHandler(null).registerTo(handlers);
         new TimerHandler(automation, tasks).registerTo(handlers);
         new ReSyncRuntimeResourceHandler(new FlowResourceRegistry()).registerTo(handlers);
-        JsonFamilyHandler.registerFamilies(handlers, new PropertyRegistry());
+        PropertyRegistry properties = new PropertyRegistry();
+        JsonFamilyHandler.registerFamilies(handlers, properties);
+        new HologramHandler(() -> null, () -> null, ServerId.parseCanonicalText(SERVER)).registerTo(handlers, properties);
         Plugin plugin = unavailable(Plugin.class);
         WorldGenInstalledDatapackCapability installer = unavailable(WorldGenInstalledDatapackCapability.class);
         WorldGenProjectStorage storage = new WorldGenProjectStorage(temporary.toFile(),

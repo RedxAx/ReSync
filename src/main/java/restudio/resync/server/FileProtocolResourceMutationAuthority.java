@@ -93,11 +93,12 @@ import restudio.resync.storage.AssetTransactionCoordinator.MutationView;
 import restudio.resync.storage.AssetTransactionCoordinator.StartupAdoption;
 import restudio.resync.storage.StorageSafety;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.StringReader;
+import java.io.InputStreamReader;
+import java.io.InterruptedIOException;
 import java.math.BigDecimal;
-import java.nio.ByteBuffer;
 import java.nio.charset.CodingErrorAction;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -107,6 +108,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -128,6 +130,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -254,6 +259,16 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                                                    AggregateResourceCreateStorage aggregateCreateStorage,
                                                    CatalogStartup catalogStartup,
                                                    AssetTransactionCoordinator coordinator) {
+        this(registry, serverId, databasePath, coreAuthority, authorizer, authorityEpoch, aggregateCreateStorage,
+            catalogStartup, coordinator, null);
+    }
+
+    FileProtocolResourceMutationAuthority(FlowResourceRegistry registry, ServerId serverId, Path databasePath,
+                                          CoreGraphResourceAuthority coreAuthority,
+                                          ProtocolResourceAuthorizer authorizer, AuthorityEpoch authorityEpoch,
+                                          AggregateResourceCreateStorage aggregateCreateStorage,
+                                          CatalogStartup catalogStartup, AssetTransactionCoordinator coordinator,
+                                          JournalLoad journal) {
         this.registry = Objects.requireNonNull(registry, "Resource registry is required");
         this.serverId = Objects.requireNonNull(serverId, "Server ID is required");
         this.coreAuthority = coreAuthority == null ? CoreGraphResourceAuthority.unavailable() : coreAuthority;
@@ -280,7 +295,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             Files.createDirectories(databaseParent);
             MigrationPaths.requireDirectory(databaseParent, "resource mutation authority root");
             MigrationPaths.requireNoSymlinkTraversal(scopeRoot, this.databasePath);
-            this.storage = new AuthorityFile(this.databasePath);
+            this.storage = new AuthorityFile(this.databasePath, journal);
             reconcileStartupAdoptions(coordinator);
             restoreCommittedCoreTransitionHighWater();
             recoverStartupPublications();
@@ -1502,9 +1517,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             ServerId serverId = ServerIdentityStore.open(root.resolve(ServerIdentityStore.FILE_NAME)).serverId();
             MigrationPaths.requireNoSymlinkTraversal(root, target);
             requireRegularFile(target);
-            Gson gson = new Gson();
-            ResourcePayloadCodec<Map<String, Object>> payloadCodec = ResourcePayloadCodecs.json();
-            AuthorityCodec codec = new AuthorityCodec(serverId, payloadCodec, state -> canonical(gson, payloadCodec, state.payload()));
+            AuthorityCodec codec = new AuthorityCodec(serverId);
             AuthorityState state;
             try {
                 state = LegacyAuthority.read(connection, serverId);
@@ -1512,7 +1525,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 throw new IOException("Legacy Resource Mutation Authority Contains Invalid Data", exception);
             }
             byte[] bytes = codec.write(state);
-            codec.read(bytes);
+            codec.read(bytes, new HashMap<>());
             if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
                 if (!Arrays.equals(bytes, codec.readBytes(target))) {
                     throw new IOException("Resource Mutation Migration Conflicts With Existing File Authority: " + target);
@@ -6560,7 +6573,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
 
     private static CanonicalPayload<Map<String, Object>> canonical(Gson gson, ResourcePayloadCodec<Map<String, Object>> payloadCodec, String serialized) {
         JsonObjectLike parsed = JsonObjectLike.parse(gson, serialized);
-        return payloadCodec.canonicalize(payload(payloadCodec, parsed.value()));
+        return payloadCodec.canonicalize(parsed.value());
     }
 
     private String canonicalInput(CanonicalPayload<Map<String, Object>> canonical) {
@@ -6730,6 +6743,61 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
     private record ReceiptPayload(MutationRow row, CanonicalPayload<Map<String, Object>> payload) {
     }
 
+    static final class JournalLoad implements AutoCloseable {
+        private final Path path;
+        private final AuthorityCodec codec;
+        private Future<JournalSnapshot> task;
+
+        JournalLoad(Path path, ServerId serverId, ExecutorService executor) {
+            this.path = path;
+            codec = new AuthorityCodec(serverId);
+            task = executor.submit(() -> {
+                MigrationPaths.requireNoSymlinkTraversal(path.getParent().getParent(), path);
+                if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return null;
+                byte[] bytes = codec.readBytes(path);
+                Map<ServerResourceLocator, StatePayload> payloads = new LinkedHashMap<>();
+                AuthorityState state = codec.read(bytes, payloads);
+                return new JournalSnapshot(bytes, state, payloads);
+            });
+        }
+
+        private JournalSnapshot take() throws IOException {
+            try {
+                return task.get();
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Resource Mutation Journal Load Interrupted", failure);
+            } catch (ExecutionException failure) {
+                if (failure.getCause() instanceof Error error) throw error;
+                return null;
+            } finally {
+                close();
+            }
+        }
+
+        @Override
+        public void close() {
+            if (task != null) {
+                task.cancel(true);
+                task = null;
+            }
+        }
+    }
+
+    private record JournalSnapshot(byte[] bytes, AuthorityState state, Map<ServerResourceLocator, StatePayload> payloads) {
+        private boolean matches(Path path) throws IOException {
+            try (InputStream input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+                byte[] buffer = new byte[Math.min(65536, bytes.length)];
+                for (int offset = 0; offset < bytes.length;) {
+                    int count = input.readNBytes(buffer, 0, Math.min(buffer.length, bytes.length - offset));
+                    if (count == 0 || !Arrays.equals(bytes, offset, offset + count, buffer, 0, count)) return false;
+                    offset += count;
+                }
+                return input.read() == -1;
+            }
+        }
+    }
+
     private final class AuthorityFile {
         private final Path path;
         private final AuthorityCodec codec;
@@ -6740,14 +6808,18 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         private FileChannel leaseChannel;
         private FileLock lease;
 
-        private AuthorityFile(Path path) throws IOException {
+        private AuthorityFile(Path path, JournalLoad journal) throws IOException {
             this.path = path;
-            this.codec = new AuthorityCodec(serverId, payloadCodec, FileProtocolResourceMutationAuthority.this::statePayload);
+            if (journal != null && (!path.equals(journal.path) || !serverId.equals(journal.codec.serverId))) {
+                throw new IOException("Resource Mutation Journal Identity Changed During Startup");
+            }
+            this.codec = journal == null ? new AuthorityCodec(serverId) : journal.codec;
+            JournalSnapshot snapshot = journal == null ? null : journal.take();
             requireSafePath();
             rejectLegacyFile();
             acquireLease();
             try {
-                load();
+                load(snapshot);
             } catch (IOException | RuntimeException | Error failure) {
                 try {
                     releaseLease();
@@ -6785,9 +6857,14 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             }
         }
 
-        private void load() throws IOException {
+        private void load(JournalSnapshot snapshot) throws IOException {
             if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
-                committed = codec.read(codec.readBytes(path));
+                if (snapshot != null && snapshot.matches(path)) {
+                    committed = snapshot.state();
+                    statePayloads.putAll(snapshot.payloads());
+                } else {
+                    committed = codec.read(codec.readBytes(path), statePayloads);
+                }
             } else {
                 committed = new AuthorityState();
                 try {
@@ -6921,15 +6998,12 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         private static final int MAX_ENTRIES = 100_000;
         private static final int MAX_DEPTH = 128;
         private final ServerId serverId;
-        private final ResourcePayloadCodec<Map<String, Object>> payloadCodec;
-        private final Function<State, CanonicalPayload<Map<String, Object>>> statePayload;
+        private final ResourcePayloadCodec<Map<String, Object>> payloadCodec = ResourcePayloadCodecs.json();
         private final Gson codec;
+        private Map<Record, byte[]> encodedRows = Map.of();
 
-        private AuthorityCodec(ServerId serverId, ResourcePayloadCodec<Map<String, Object>> payloadCodec,
-                               Function<State, CanonicalPayload<Map<String, Object>>> statePayload) {
+        private AuthorityCodec(ServerId serverId) {
             this.serverId = serverId;
-            this.payloadCodec = payloadCodec;
-            this.statePayload = statePayload;
             this.codec = new GsonBuilder().registerTypeAdapter(ServerResourceLocator.class, new TypeAdapter<ServerResourceLocator>() {
                 @Override
                 public void write(JsonWriter writer, ServerResourceLocator value) throws IOException {
@@ -6946,26 +7020,33 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
         }
 
         private byte[] readBytes(Path path) throws IOException {
+            long size = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).size();
+            if (size > MAX_BYTES) throw new IOException("Resource mutation authority exceeds the size limit");
             try (InputStream input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
-                byte[] bytes = input.readNBytes(MAX_BYTES + 1);
-                if (bytes.length > MAX_BYTES) throw new IOException("Resource mutation authority exceeds the size limit");
+                byte[] bytes = new byte[(int) size];
+                for (int offset = 0; offset < bytes.length;) {
+                    int count = input.read(bytes, offset, Math.min(65536, bytes.length - offset));
+                    if (count < 0) throw new IOException("Resource mutation authority was truncated while reading");
+                    offset += count;
+                }
+                if (input.read() != -1) throw new IOException("Resource mutation authority grew while reading");
                 return bytes;
             }
         }
 
-        private AuthorityState read(byte[] bytes) throws IOException {
+        private AuthorityState read(byte[] bytes, Map<ServerResourceLocator, StatePayload> payloads) throws IOException {
             if (new String(bytes, 0, Math.min(bytes.length, 15), StandardCharsets.US_ASCII).equals("SQLite format 3")) {
                 throw new IOException("Legacy resource mutation database is stored at the JSON authority path");
             }
             try {
-                String text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
-                try (JsonReader reader = new JsonReader(new StringReader(text))) {
+                var decoder = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT);
+                try (JsonReader reader = new JsonReader(new InputStreamReader(new ByteArrayInputStream(bytes), decoder))) {
                     reader.setLenient(false);
                     JsonElement value = readJson(reader, 0, new int[1]);
                     if (reader.peek() != JsonToken.END_DOCUMENT) throw new IOException("Resource mutation authority has trailing content");
                     requireDocument(value);
-                    return admit(codec.fromJson(value, AuthorityDocument.class));
+                    return admit(codec.fromJson(value, AuthorityDocument.class), payloads);
                 }
             } catch (RuntimeException exception) {
                 throw new IOException("Resource mutation authority schema is invalid", exception);
@@ -6976,16 +7057,84 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             if (state.states.size() > MAX_ENTRIES || state.mutations.size() > MAX_ENTRIES) {
                 throw new IOException("Resource mutation authority exceeds the entry limit");
             }
-            byte[] bytes = codec.toJson(document(state)).getBytes(StandardCharsets.UTF_8);
-            if (bytes.length > MAX_BYTES) throw new IOException("Resource mutation authority exceeds the size limit");
+            DocumentWriter writer = new DocumentWriter();
+            writer.field("schema", SCHEMA);
+            writer.field("version", FORMAT_VERSION);
+            writer.field("serverId", serverId.canonicalText());
+            writer.field("sequence", state.sequence);
+            writer.field("mutationSequence", state.mutationSequence);
+            writer.rows("states", state.states.values());
+            writer.rows("mutations", state.mutations.values());
+            writer.rows("aggregates", state.aggregates.values());
+            writer.field("transitions", state.transitions);
+            writer.field("genericPending", state.genericPending);
+            writer.field("aggregatePublished", state.aggregatePublished);
+            writer.evolutions(state.evolutions);
+            writer.field("proofs", state.proofs);
+            writer.rows("startup", state.startup.values());
+            writer.field("copies", state.copies);
+            byte[] bytes = writer.finish();
+            encodedRows = writer.current;
             return bytes;
         }
 
-        private AuthorityDocument document(AuthorityState state) {
-            return new AuthorityDocument(SCHEMA, FORMAT_VERSION, serverId.canonicalText(), state.sequence,
-                state.mutationSequence, List.copyOf(state.states.values()), List.copyOf(state.mutations.values()),
-                List.copyOf(state.aggregates.values()), state.transitions, state.genericPending, state.aggregatePublished,
-                state.evolutions, state.proofs, List.copyOf(state.startup.values()), state.copies);
+        private final class DocumentWriter {
+            private static final byte[] COMMA = {','};
+            private final List<byte[]> parts = new ArrayList<>();
+            private final Map<Record, byte[]> current = new HashMap<>();
+            private int size;
+
+            private void add(byte[] bytes) throws IOException {
+                if (bytes.length > MAX_BYTES - size) throw new IOException("Resource mutation authority exceeds the size limit");
+                parts.add(bytes);
+                size += bytes.length;
+            }
+
+            private void field(String name, Object value) throws IOException {
+                add(((parts.isEmpty() ? "{" : ",") + "\"" + name + "\":").getBytes(StandardCharsets.US_ASCII));
+                add(codec.toJson(value).getBytes(StandardCharsets.UTF_8));
+            }
+
+            private void row(Record value) throws IOException {
+                byte[] bytes = encodedRows.get(value);
+                if (bytes == null) bytes = codec.toJson(value).getBytes(StandardCharsets.UTF_8);
+                add(bytes);
+                current.put(value, bytes);
+            }
+
+            private void rows(String name, Iterable<? extends Record> values) throws IOException {
+                add((",\"" + name + "\":[").getBytes(StandardCharsets.US_ASCII));
+                boolean first = true;
+                for (Record value : values) {
+                    if (!first) add(COMMA);
+                    row(value);
+                    first = false;
+                }
+                add(new byte[]{']'});
+            }
+
+            private void evolutions(Map<UUID, EvolutionReceipt> values) throws IOException {
+                add(",\"evolutions\":{".getBytes(StandardCharsets.US_ASCII));
+                boolean first = true;
+                for (Map.Entry<UUID, EvolutionReceipt> entry : values.entrySet()) {
+                    if (!first) add(COMMA);
+                    add(("\"" + entry.getKey() + "\":").getBytes(StandardCharsets.US_ASCII));
+                    row(entry.getValue());
+                    first = false;
+                }
+                add(new byte[]{'}'});
+            }
+
+            private byte[] finish() throws IOException {
+                add(new byte[]{'}'});
+                byte[] bytes = new byte[size];
+                int offset = 0;
+                for (byte[] part : parts) {
+                    System.arraycopy(part, 0, bytes, offset, part.length);
+                    offset += part.length;
+                }
+                return bytes;
+            }
         }
 
         private void requireDocument(JsonElement value) throws IOException {
@@ -7021,7 +7170,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             }
         }
 
-        private AuthorityState admit(AuthorityDocument document) throws IOException {
+        private AuthorityState admit(AuthorityDocument document, Map<ServerResourceLocator, StatePayload> payloads) throws IOException {
             if (document == null || !(SCHEMA.equals(document.schema()) && document.version() == FORMAT_VERSION
                     || "resource-mutation-authority-v1".equals(document.schema()) && document.version() == 1)
                 || !serverId.canonicalText().equals(document.serverId()) || document.sequence() < 1L
@@ -7037,9 +7186,12 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             admitted.sequence = document.sequence();
             admitted.mutationSequence = document.mutationSequence();
             Set<Long> sequences = new HashSet<>();
+            Map<String, ServerResourceLocator> resources = new HashMap<>();
+            Function<String, ServerResourceLocator> parse = text -> locator(serverId, text);
             for (State state : document.states()) {
-                validateState(state);
+                validateState(state, payloads);
                 if (admitted.states.putIfAbsent(state.resource(), state) != null) throw new IOException("Duplicate typed resource state");
+                resources.put(state.resource().canonicalText(), state.resource());
             }
             for (MutationRow row : document.mutations()) {
                 validateMutation(row);
@@ -7047,7 +7199,10 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     || admitted.mutations.putIfAbsent(row.mutationId(), row) != null) {
                     throw new IOException("Duplicate or invalid resource mutation sequence or identity");
                 }
-                admitted.mutationResources.put(row.mutationId(), locator(serverId, row.responseResource()));
+                resources.computeIfAbsent(row.requestedResource(), parse);
+                admitted.mutationResources.put(row.mutationId(), resources.computeIfAbsent(row.responseResource(), parse));
+                if (row.sourceResource() != null) resources.computeIfAbsent(row.sourceResource(), parse);
+                if (row.targetResource() != null) resources.computeIfAbsent(row.targetResource(), parse);
             }
             for (AggregateReceipt receipt : document.aggregates()) {
                 if (receipt == null || !projectMetadataResource(serverId).equals(receipt.metadataResource())
@@ -7056,7 +7211,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     || admitted.aggregates.putIfAbsent(receipt.mutationId(), receipt) != null) {
                     throw new IOException("Aggregate resource receipt identity is invalid");
                 }
-                if (receipt.metadata() != null) validateState(receipt.metadata());
+                if (receipt.metadata() != null) validateState(receipt.metadata(), payloads);
             }
             for (Map.Entry<UUID, CoreTransitionProof> entry : document.transitions().entrySet()) {
                 MutationRow row = admitted.mutations.get(entry.getKey());
@@ -7119,9 +7274,9 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                         || !sequences.add(settlement.sequence()) || settlement.rootSequence() < 1L) {
                         throw new IOException("Startup adoption settlement is invalid");
                     }
-                    validateState(settlement.after());
+                    validateState(settlement.after(), payloads);
                     if (settlement.before() != null) {
-                        validateState(settlement.before());
+                        validateState(settlement.before(), payloads);
                         if (!settlement.before().resource().equals(settlement.after().resource())
                             || settlement.before().revision() > settlement.after().revision()) throw new IOException("Startup adoption moved backwards");
                     }
@@ -7147,7 +7302,7 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
             return admitted;
         }
 
-        private void validateState(State state) throws IOException {
+        private void validateState(State state, Map<ServerResourceLocator, StatePayload> payloads) throws IOException {
             if (state == null || state.resource() == null || !serverId.equals(state.resource().serverId())
                 || state.revision() < 1L || state.mutationId() == null || state.payloadHash() == null
                 || state.deleted() && (state.payload() != null || state.activationState() != null)
@@ -7163,10 +7318,13 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                     throw new IOException("Generic resource state contains Core identity");
                 }
                 if (!state.deleted()) {
-                    CanonicalPayload<Map<String, Object>> value = statePayload.apply(state);
+                    StatePayload cached = payloads.get(state.resource());
+                    if (cached != null && cached.state().equals(state)) return;
+                    CanonicalPayload<Map<String, Object>> value = canonical(codec, payloadCodec, state.payload());
                     if (!payloadCodec.canonicalInput(value.value()).equals(state.payload()) || !value.checksum().canonicalText().equals(state.payloadHash())) {
                         throw new IOException("Resource state payload differs from its committed hash");
                     }
+                    payloads.putIfAbsent(state.resource(), new StatePayload(state, value));
                 }
             }
         }
@@ -7181,10 +7339,6 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
                 || row.status() == Status.PENDING && row.sequence() != 0L) throw new IOException("Resource mutation receipt is incomplete");
             new ContentHash(row.fingerprint());
             ResourceOperationKind.valueOf(row.operation());
-            locator(serverId, row.requestedResource());
-            locator(serverId, row.responseResource());
-            if (row.sourceResource() != null) locator(serverId, row.sourceResource());
-            if (row.targetResource() != null) locator(serverId, row.targetResource());
             UUID.fromString(row.resultMutationId());
             if (!row.resultHash().isEmpty()) new ContentHash(row.resultHash());
             if (row.resultAssetHash() != null) new ContentHash(row.resultAssetHash());
@@ -7195,6 +7349,9 @@ public final class FileProtocolResourceMutationAuthority implements ProtocolReso
 
         private JsonElement readJson(JsonReader reader, int depth, int[] count) throws IOException {
             if (depth > MAX_DEPTH || ++count[0] > 8_000_000) throw new IOException("Resource mutation authority exceeds JSON limits");
+            if ((count[0] & 1023) == 0 && Thread.currentThread().isInterrupted()) {
+                throw new InterruptedIOException("Resource Mutation Journal Load Interrupted");
+            }
             switch (reader.peek()) {
                 case BEGIN_OBJECT -> {
                     JsonObject object = new JsonObject();

@@ -82,6 +82,28 @@ class FileProtocolResourceMutationAuthorityTest {
         new ResourceTypeId(ReSyncResourceCatalog.FUNCTION));
 
     @Test
+    void rejectsPayloadTamperingBetweenJournalPreloadAndLease(@TempDir Path directory) throws Exception {
+        FlowResourceRegistry registry = registry(new CountingAdapter(new ConcurrentHashMap<>()));
+        Path file = directory.resolve("resource.json");
+        try (var authority = authority(registry, directory)) {
+            assertTrue(mutate(authority, create(resource("preload"), "Draft")).handled());
+        }
+        try (var worker = Executors.newSingleThreadExecutor();
+             var journal = new FileProtocolResourceMutationAuthority.JournalLoad(file, SERVER, worker)) {
+            worker.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            String original = Files.readString(file);
+            String changed = original.replace("Draft", "Graft");
+            assertNotEquals(original, changed);
+            AtomicFiles.write(file, changed.getBytes(StandardCharsets.UTF_8));
+            assertThrows(IllegalStateException.class, () -> new FileProtocolResourceMutationAuthority(registry, SERVER,
+                file, CoreGraphResourceAuthority.unavailable(), ProtocolResourceAuthorizer.serverGranted(),
+                AuthorityEpoch.fixed(1L), AggregateResourceCreateStorage.unavailable(),
+                FileProtocolResourceMutationAuthority.CatalogStartup.IMMEDIATE, null, journal));
+            assertEquals(changed, Files.readString(file));
+        }
+    }
+
+    @Test
     void handshakeCapabilityDoesNotWaitForMutationAwaitingServerThread(@TempDir Path directory) throws Exception {
         CountingAdapter adapter = new CountingAdapter(new ConcurrentHashMap<>());
         CountDownLatch saving = new CountDownLatch(1);

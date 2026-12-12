@@ -1,5 +1,6 @@
 package restudio.resync.flow.runtime;
 
+import restudio.resync.contract.canonical.CanonicalCodec;
 import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.ContentHash;
@@ -32,6 +33,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -41,15 +43,18 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 
 public final class DurableRuntimeReceiptStore
@@ -83,6 +88,7 @@ public final class DurableRuntimeReceiptStore
     private long baselineGeneration;
     private Map<Key, String> baselineEntrySignatures = Map.of();
     private String baselineDocumentHash = "";
+    private boolean reusableBaseline;
     private final Map<OperationKey, Key> operations = new HashMap<>();
     private final TreeMap<OrderKey, Key> orderedEntries = new TreeMap<>();
     private final TreeMap<OrderKey, Key> pendingAudits = new TreeMap<>();
@@ -129,11 +135,57 @@ public final class DurableRuntimeReceiptStore
         }
     }
 
+    public static final class Startup implements AutoCloseable {
+        private final Path root;
+        private final Path file;
+        private Future<LoadedDocument> pending;
+
+        public Startup(Path dataRoot, ExecutorService executor) {
+            root = MigrationPaths.requirePath(dataRoot, "dataRoot");
+            file = root.resolve(DIRECTORY).resolve(FILE_NAME);
+            pending = executor.submit(() -> {
+                MigrationPaths.requireNoSymlinkTraversal(root, file);
+                if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return null;
+                LoadedDocument document = readDocument(file);
+                document.entries().forEach((key, entry) -> entry.canonical(key));
+                return document;
+            });
+        }
+
+        public DurableRuntimeReceiptStore open() {
+            if (pending == null) throw new IllegalStateException("Runtime Receipt Startup Already Closed");
+            LoadedDocument prepared = null;
+            try {
+                prepared = pending.get();
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Runtime Receipt Startup Interrupted", failure);
+            } catch (ExecutionException failure) {
+                if (failure.getCause() instanceof Error error) throw error;
+            } finally {
+                close();
+            }
+            return new DurableRuntimeReceiptStore(root, file, prepared);
+        }
+
+        @Override
+        public void close() {
+            if (pending != null) {
+                pending.cancel(true);
+                pending = null;
+            }
+        }
+    }
+
     public DurableRuntimeReceiptStore(Path dataRoot) {
         this(dataRoot, MigrationPaths.requirePath(dataRoot, "dataRoot").resolve(DIRECTORY).resolve(FILE_NAME));
     }
 
     public DurableRuntimeReceiptStore(Path scopeRoot, Path receiptFile) {
+        this(scopeRoot, receiptFile, null);
+    }
+
+    private DurableRuntimeReceiptStore(Path scopeRoot, Path receiptFile, LoadedDocument prepared) {
         this.scopeRoot = MigrationPaths.requirePath(scopeRoot, "scopeRoot");
         this.activeScopeRoot = this.scopeRoot;
         this.activeFile = MigrationPaths.requirePath(receiptFile, "receiptFile");
@@ -144,7 +196,7 @@ public final class DurableRuntimeReceiptStore
             try {
                 ensureParent(activeFile);
                 MigrationPaths.requireNoSymlinkTraversal(this.activeScopeRoot, activeFile.getParent());
-                LoadedDocument loaded = readOrBootstrap(activeFile);
+                LoadedDocument loaded = readOrBootstrap(activeFile, prepared);
                 adoptLoadedDocument(loaded);
             } catch (IOException | RuntimeException exception) {
                 faulted = true;
@@ -411,6 +463,7 @@ public final class DurableRuntimeReceiptStore
                     throw new IllegalStateException("Pending Audit Requires A Completed Runtime Receipt");
                 }
                 requireCompleteProvenance(provenance, entry.inputHash);
+                reusableBaseline = false;
                 entry.provenance = provenance;
                 validateProvenance(key, entry);
                 entry.audit = auditEvent;
@@ -617,8 +670,8 @@ public final class DurableRuntimeReceiptStore
                     MigrationPaths.requireNoSymlinkTraversal(activeScopeRoot, activeFile.getParent());
                     try (FileLockHandle ignored = acquireFileLock(activeFile)) {
                         recoverAtomicTemps(activeFile.getParent(), activeFile.getFileName().toString());
-                        requireExisting(activeFile);
-                        adoptLoadedDocument(readDocument(activeFile));
+                        LoadedDocument loaded = readChangedDocument(activeFile);
+                        if (loaded != null) adoptLoadedDocument(loaded);
                     }
                 } catch (IOException | RuntimeException exception) {
                     faultReason = reason(exception);
@@ -655,11 +708,11 @@ public final class DurableRuntimeReceiptStore
                 MigrationPaths.requireNoSymlinkTraversal(candidateScope, candidateFile.getParent());
                 try (FileLockHandle ignored = acquireFileLock(candidateFile)) {
                     recoverAtomicTemps(candidateFile.getParent(), candidateFile.getFileName().toString());
-                    candidate = readDocument(candidateFile);
+                    candidate = readChangedDocument(candidateFile);
                 }
                 activeFile = candidateFile;
                 activeScopeRoot = candidateScope;
-                adoptLoadedDocument(candidate);
+                if (candidate != null) adoptLoadedDocument(candidate);
             }
         }
     }
@@ -675,9 +728,8 @@ public final class DurableRuntimeReceiptStore
                     MigrationPaths.requireNoSymlinkTraversal(activeScopeRoot, activeFile.getParent());
                     try (FileLockHandle ignored = acquireFileLock(activeFile)) {
                         recoverAtomicTemps(activeFile.getParent(), activeFile.getFileName().toString());
-                        requireExisting(activeFile);
-                        LoadedDocument loaded = readDocument(activeFile);
-                        if (!sameBaselineDocument(loaded)) {
+                        LoadedDocument loaded = readChangedDocument(activeFile);
+                        if (loaded != null && !sameBaselineDocument(loaded)) {
                             adoptLoadedDocument(loaded);
                         }
                     }
@@ -774,9 +826,12 @@ public final class DurableRuntimeReceiptStore
                 requireExisting(activeFile);
                 requireRegularFile(activeFile, "Runtime Receipt File");
                 byte[] activeBytes = readBytesCapped(activeFile, "Runtime Receipt File");
-                boolean externalChange = !baselineDocumentHash.equals(hex(sha256(activeBytes)));
+                String activeHash = hex(sha256(activeBytes));
+                boolean externalChange = !baselineDocumentHash.equals(activeHash);
                 if (externalChange) {
-                    reconcileActiveDocument(readDocument(activeFile));
+                    reconcileActiveDocument(decodeDocument(activeBytes, activeHash));
+                } else if (reusableBaseline) {
+                    return;
                 }
                 long nextGeneration = nextGeneration(generation);
                 StringBuilder document = new StringBuilder("{\"entries\":[");
@@ -796,6 +851,7 @@ public final class DurableRuntimeReceiptStore
                 baselineGeneration = generation;
                 baselineDocumentHash = hex(sha256(bytes));
                 Map<Key, String> signatures = new HashMap<>();
+                reusableBaseline = false;
                 entries.forEach((key, entry) -> signatures.put(key, entry.recoveredCanonical(key)));
                 baselineEntrySignatures = signatures;
                 if (externalChange) {
@@ -810,6 +866,7 @@ public final class DurableRuntimeReceiptStore
     }
 
     private void persistLocked(Key key, Entry entry) {
+        reusableBaseline = false;
         entry.canonical = null;
         entry.recoveredCanonical = null;
         persistLocked();
@@ -821,6 +878,7 @@ public final class DurableRuntimeReceiptStore
         if (existing != null && !existing.equals(key)) {
             throw new IllegalStateException("Duplicate Runtime Receipt Operation");
         }
+        reusableBaseline = false;
         entries.put(key, entry);
         orderedEntries.put(entry.order(key), key);
     }
@@ -868,7 +926,7 @@ public final class DurableRuntimeReceiptStore
         }
     }
 
-    private static LoadedDocument readOrBootstrap(Path file) throws IOException {
+    private static LoadedDocument readOrBootstrap(Path file, LoadedDocument prepared) throws IOException {
         Path normalized = MigrationPaths.requirePath(file, "receipt file");
         try (FileLockHandle ignored = acquireFileLock(normalized)) {
             ensureParent(normalized);
@@ -876,45 +934,47 @@ public final class DurableRuntimeReceiptStore
             if (Files.notExists(normalized, LinkOption.NOFOLLOW_LINKS)) {
                 String document = CanonicalJson.canonicalize(documentValue(Map.of(), 0));
                 writeAtomic(normalized, document.getBytes(StandardCharsets.UTF_8), false);
-                return readDocument(normalized);
             }
-            return readDocument(normalized);
+            byte[] bytes = readDocumentBytes(normalized);
+            String hash = hex(sha256(bytes));
+            return prepared != null && prepared.documentHash().equals(hash) ? prepared : decodeDocument(bytes, hash);
         }
     }
 
-    private static Map<Key, Entry> read(Path file) throws IOException {
-        return readDocument(file).entries();
+    private LoadedDocument readChangedDocument(Path file) throws IOException {
+        byte[] bytes = readDocumentBytes(file);
+        String hash = hex(sha256(bytes));
+        return reusableBaseline && activeFile.equals(file) && baselineDocumentHash.equals(hash)
+            ? null : decodeDocument(bytes, hash);
+    }
+
+    private static byte[] readDocumentBytes(Path file) throws IOException {
+        Path normalized = MigrationPaths.requirePath(file, "receipt file");
+        requireExisting(normalized);
+        requireRegularFile(normalized, "Runtime Receipt File");
+        return readBytesCapped(normalized, "Runtime Receipt File");
     }
 
     private static LoadedDocument readDocument(Path file) throws IOException {
-        Path normalized = MigrationPaths.requirePath(file, "receipt file");
-        if (Files.isSymbolicLink(normalized)) {
-            throw new IOException("Runtime Receipt File Cannot Be A Symbolic Link");
+        byte[] bytes = readDocumentBytes(file);
+        return decodeDocument(bytes, hex(sha256(bytes)));
+    }
+
+    private static LoadedDocument decodeDocument(byte[] bytes, String hash) throws IOException {
+        Object parsed;
+        try {
+            parsed = CanonicalCodec.decode(bytes).toJava();
+        } catch (IllegalArgumentException failure) {
+            throw new IOException("Runtime Receipt File Is Not Canonical", failure);
         }
-        if (!Files.exists(normalized, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("Runtime Receipt File Is Missing: " + normalized);
-        }
-        if (!Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("Runtime Receipt File Must Be A Regular File");
-        }
-        byte[] bytes = readBytesCapped(normalized, "Runtime Receipt File");
-        String raw = new String(bytes, StandardCharsets.UTF_8);
-        if (!Arrays.equals(bytes, raw.getBytes(StandardCharsets.UTF_8))) {
-            throw new IOException("Runtime Receipt File Is Not Valid UTF-8");
-        }
-        Object parsed = CanonicalJson.parse(raw);
-        if (!CanonicalJson.canonicalize(parsed).equals(raw)) {
-            throw new IOException("Runtime Receipt File Is Not Canonical");
-        }
-        LoadedDocument decoded = decodeDocument(parsed);
-        return new LoadedDocument(decoded.entries(), decoded.generation(),
-            semanticHash(decoded.entries()), hex(sha256(bytes)));
+        return decodeDocument(parsed, hash);
     }
 
     private void adoptLoadedDocument(LoadedDocument loaded) {
         entries = loaded.entries();
         generation = loaded.generation();
         recordBaseline(loaded);
+        reusableBaseline = !loaded.recovered();
         rebuildIndexes(true);
     }
 
@@ -1029,7 +1089,7 @@ public final class DurableRuntimeReceiptStore
             "phase", event.phase());
     }
 
-    private static LoadedDocument decodeDocument(Object raw) {
+    private static LoadedDocument decodeDocument(Object raw, String hash) {
         Map<String, Object> document = object(raw, "runtime receipt document");
         requireFields(document, DOCUMENT_FIELDS, "runtime receipt document");
         if (!KIND.equals(text(document.get("kind"), "runtime receipt kind")) || integer(document.get("version"), "runtime receipt version") != VERSION) {
@@ -1045,6 +1105,7 @@ public final class DurableRuntimeReceiptStore
             throw new IllegalArgumentException("Runtime receipt entries must be an array");
         }
         Map<Key, Entry> result = new LinkedHashMap<>();
+        boolean recovered = false;
         Set<OperationKey> operations = new HashSet<>();
         for (Object rawEntry : values) {
             Map<String, Object> entryValue = object(rawEntry, "runtime receipt entry");
@@ -1064,6 +1125,7 @@ public final class DurableRuntimeReceiptStore
                 entry.outcomeValue = RuntimeResult.fromCanonical(object(entryValue.get("outcome"), "runtime receipt outcome"));
                 entry.outcome.complete(entry.outcomeValue);
             } else if (entry.state == State.RESERVED) {
+                recovered = true;
                 entry.outcomeValue = RuntimeResult.recoveredReservation(keyText(key));
                 entry.state = State.COMPLETED;
                 entry.outcome.complete(entry.outcomeValue);
@@ -1099,7 +1161,7 @@ public final class DurableRuntimeReceiptStore
                 throw new IllegalArgumentException("Duplicate runtime receipt key");
             }
         }
-        return new LoadedDocument(result, generation, "", "");
+        return new LoadedDocument(result, generation, recovered, hash);
     }
 
     private static Key decodeKey(Object raw) {
@@ -1452,7 +1514,7 @@ public final class DurableRuntimeReceiptStore
             if (!document.documentHash().equals(hex(sha256(bytes)))) {
                 throw new IOException("Runtime Receipt Atomic Temp Checksum Changed: " + temporary);
             }
-            candidates.add(new Candidate(temporary, document, bytes));
+            candidates.add(new Candidate(temporary, document, bytes, semanticHash(document.entries())));
         }
         if (Files.notExists(target, LinkOption.NOFOLLOW_LINKS)) {
             promoteAbsentTarget(normalizedRoot, target, targetName, candidates);
@@ -1462,9 +1524,10 @@ public final class DurableRuntimeReceiptStore
         List<Candidate> newer = candidates.stream()
             .filter(candidate -> candidate.document().generation() > targetDocument.generation())
             .toList();
+        String targetHash = semanticHash(targetDocument.entries());
         List<Candidate> conflicting = candidates.stream()
             .filter(candidate -> candidate.document().generation() == targetDocument.generation()
-                && !candidate.contentHash().equals(targetDocument.contentHash()))
+                && !candidate.contentHash().equals(targetHash))
             .toList();
         if (!conflicting.isEmpty()) {
             throw new IOException("Runtime Receipt Atomic Temps Conflict With The Active Generation");
@@ -1645,7 +1708,7 @@ public final class DurableRuntimeReceiptStore
 
     private static void verifyBytes(Path file, byte[] expected, String label) throws IOException {
         byte[] actual = readBytesCapped(file, label);
-        if (actual.length != expected.length || !Arrays.equals(sha256(actual), sha256(expected))) {
+        if (!Arrays.equals(actual, expected)) {
             throw new IOException(label + " Content Verification Failed: " + file);
         }
     }
@@ -1655,9 +1718,11 @@ public final class DurableRuntimeReceiptStore
         if (size > MAX_DOCUMENT_BYTES) {
             throw new IOException(label + " Exceeds The Maximum Supported Size: " + file);
         }
-        byte[] bytes = Files.readAllBytes(file);
-        if (bytes.length > MAX_DOCUMENT_BYTES) {
-            throw new IOException(label + " Exceeds The Maximum Supported Size: " + file);
+        byte[] bytes = new byte[(int) size];
+        try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+            if (input.readNBytes(bytes, 0, bytes.length) != bytes.length || input.read() != -1) {
+                throw new IOException(label + " Changed During Read: " + file);
+            }
         }
         return bytes;
     }
@@ -1677,11 +1742,7 @@ public final class DurableRuntimeReceiptStore
     }
 
     private static String hex(byte[] value) {
-        StringBuilder result = new StringBuilder(value.length * 2);
-        for (byte element : value) {
-            result.append(String.format(Locale.ROOT, "%02x", element & 0xff));
-        }
-        return result.toString();
+        return HexFormat.of().formatHex(value);
     }
 
     private static void ensureParent(Path file) throws IOException {
@@ -1709,22 +1770,21 @@ public final class DurableRuntimeReceiptStore
         return normalized;
     }
 
+    @SuppressWarnings("unchecked")
     private static Map<String, Object> object(Object raw, String label) {
         if (!(raw instanceof Map<?, ?> source)) {
             throw new IllegalArgumentException(label + " must be an object");
         }
-        Map<String, Object> result = new LinkedHashMap<>();
-        source.forEach((key, value) -> {
-            if (!(key instanceof String text)) {
+        for (Object key : source.keySet()) {
+            if (!(key instanceof String)) {
                 throw new IllegalArgumentException(label + " keys must be strings");
             }
-            result.put(text, value);
-        });
-        return result;
+        }
+        return (Map<String, Object>) source;
     }
 
     private static void requireFields(Map<String, Object> value, Set<String> known, String label) {
-        if (!value.keySet().equals(known) && !known.containsAll(value.keySet())) {
+        if (!known.containsAll(value.keySet())) {
             throw new IllegalArgumentException(label + " contains unknown fields");
         }
     }
@@ -1759,7 +1819,7 @@ public final class DurableRuntimeReceiptStore
     private static long integer(Object raw, String label) {
         if (raw instanceof Number number) {
             try {
-                return new BigDecimal(number.toString()).longValueExact();
+                return number instanceof BigDecimal decimal ? decimal.longValueExact() : new BigDecimal(number.toString()).longValueExact();
             } catch (ArithmeticException exception) {
                 throw new IllegalArgumentException(label + " must be an integer", exception);
             }
@@ -1793,14 +1853,10 @@ public final class DurableRuntimeReceiptStore
         RECORDED
     }
 
-    private record LoadedDocument(Map<Key, Entry> entries, long generation,
-                                  String contentHash, String documentHash) {
+    private record LoadedDocument(Map<Key, Entry> entries, long generation, boolean recovered, String documentHash) {
     }
 
-    private record Candidate(Path path, LoadedDocument document, byte[] bytes) {
-        private String contentHash() {
-            return document.contentHash();
-        }
+    private record Candidate(Path path, LoadedDocument document, byte[] bytes, String contentHash) {
     }
 
     private static final class FileLockHandle implements AutoCloseable {

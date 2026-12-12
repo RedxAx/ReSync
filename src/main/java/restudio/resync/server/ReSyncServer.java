@@ -483,7 +483,10 @@ public class ReSyncServer {
             TemporaryLifecycleDiagnostics.close(lifecycleDiagnosticSink);
             throw failure;
         }
-        try {
+        Path mutationJournal = dataRoot.resolve("runtime").resolve("resource-mutations.json");
+        try (var journal = protocolEnvelopeHandler == null
+            ? new FileProtocolResourceMutationAuthority.JournalLoad(mutationJournal, moduleContext.getRequiredService(ServerIdentityStore.class).serverId(), scheduler)
+            : null) {
             registerCoreServices();
             Path extensionDirectory = dataRoot.resolve("extensions");
             this.extensionManager = new ReSyncExtensionManager(moduleContext, extensionDirectory);
@@ -544,10 +547,10 @@ public class ReSyncServer {
                     long authorityStarted = TemporaryLifecycleDiagnostics.start();
                     try {
                         resourceMutationAuthority = new FileProtocolResourceMutationAuthority(resourceRegistry, serverId,
-                            dataRoot.resolve("runtime").resolve("resource-mutations.json"),
+                            mutationJournal,
                             coreGraphResourceAuthority, ProtocolResourceAuthorizer.serverGranted(), authorityEpoch,
                             resourceRegistry,
-                            FileProtocolResourceMutationAuthority.CatalogStartup.DEFERRED, assetTransactions);
+                            FileProtocolResourceMutationAuthority.CatalogStartup.DEFERRED, assetTransactions, journal);
                         setProtocolEnvelopeHandler(new FlowResourceProtocolEnvelopeHandler(resourceRegistry, serverId, resourceMutationAuthority,
                             ProtocolResourceAuthorizer.serverGranted(), authorityEpoch, authoringTemplateProducer, providerOptionQueryService));
                         TemporaryLifecycleDiagnostics.event("protocol_authority_binding", authorityStarted,
@@ -826,6 +829,12 @@ public class ReSyncServer {
     }
 
     private void registerCoreServices() {
+        try (var receipts = new DurableRuntimeReceiptStore.Startup(dataRoot, scheduler)) {
+            registerCoreServices(receipts);
+        }
+    }
+
+    private void registerCoreServices(DurableRuntimeReceiptStore.Startup receipts) {
         long stageStarted = TemporaryLifecycleDiagnostics.start();
         LegacyRuntimeActivationGate legacyRuntimeGate = LegacyRuntimeActivationGate.runtime(dataRoot);
         ServerIdentityStore serverIdentity = moduleContext.getService(ServerIdentityStore.class);
@@ -901,7 +910,7 @@ public class ReSyncServer {
             runtimeAuthority,
             () -> runtimeRegistryReference.get() == null ? null : runtimeRegistryReference.get().snapshot(),
             principalAuthority);
-        DurableRuntimeReceiptStore runtimeReceipts = new DurableRuntimeReceiptStore(dataRoot);
+        DurableRuntimeReceiptStore runtimeReceipts = receipts.open();
         ReceiptRuntimeAuditBoundary runtimeAudit = new ReceiptRuntimeAuditBoundary(runtimeReceipts);
         FlowRuntimeExecutionBoundary runtimeExecution = FlowRuntimeExecutionBoundary.bukkit(plugin);
         RuntimeBindingRegistry runtimeRegistry = new RuntimeBindingRegistry(

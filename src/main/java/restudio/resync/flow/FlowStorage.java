@@ -661,7 +661,7 @@ public class FlowStorage {
     private void retainCoreGraph(AssetTransactionCoordinator coordinator, AssetTransactionCoordinator.AssetKey key,
                                  AssetTransactionCoordinator.CommittedAsset stamp,
                                  CoreGraphStorageBoundary.Decoded decoded, int length) {
-        long bytes = Math.multiplyExact((long) length, 4L);
+        long bytes = Math.multiplyExact((long) length, 5L);
         synchronized (coreGraphs) {
             removeResidentCoreGraph(key);
             if (bytes <= 32L * 1024 * 1024) {

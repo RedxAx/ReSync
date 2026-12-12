@@ -9,6 +9,7 @@ import restudio.resync.contract.canonical.JsonValue.JsonNumber;
 import restudio.resync.contract.canonical.JsonValue.JsonObject;
 import restudio.resync.contract.canonical.JsonValue.JsonString;
 import restudio.resync.contract.identity.IdentityCodec;
+import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.catalog.CatalogVersion;
 import restudio.resync.flow.identity.BranchId;
 import restudio.resync.flow.identity.CaseId;
@@ -32,6 +33,7 @@ import restudio.resync.flow.type.TypeValueCodec;
 import restudio.resync.flow.type.TypedValue;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -85,7 +87,27 @@ public final class GraphDocumentCodec implements CanonicalCodec<GraphDocument> {
         if (!expected.equals(value.canonicalText())) {
             throw new IllegalArgumentException("Graph document is not in the exact canonical shape");
         }
+        if (stableNumbers(value)) {
+            decoded.retainChecksum(ContentHash.of(CanonicalJson.sha256Canonical(CanonicalJson.GRAPH_HASH_DOMAIN,
+                expected.getBytes(StandardCharsets.UTF_8))));
+        }
         return decoded;
+    }
+
+    private static boolean stableNumbers(JsonValue value) {
+        if (value instanceof JsonNumber number) {
+            return number.value().getClass() == BigDecimal.class;
+        }
+        if (value instanceof JsonObject object) {
+            for (JsonValue field : object.fields().values()) {
+                if (!stableNumbers(field)) return false;
+            }
+        } else if (value instanceof JsonArray array) {
+            for (JsonValue item : array.values()) {
+                if (!stableNumbers(item)) return false;
+            }
+        }
+        return true;
     }
 
     private static void rejectLegacyInspectorValues(GraphDocument graph) {

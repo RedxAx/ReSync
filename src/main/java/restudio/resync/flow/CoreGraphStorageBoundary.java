@@ -87,19 +87,12 @@ public final class CoreGraphStorageBoundary {
     }
 
     public byte[] encode(Decoded decoded) {
-        return codec.encode(toCore(decoded));
+        return codec.encode(Objects.requireNonNull(decoded, "Decoded asset is required").asset);
     }
 
     public Optional<byte[]> legacyRepresentation(Decoded current, ContentHash legacyAssetHash) {
-        return codec.legacyRepresentation(toCore(current), legacyAssetHash);
-    }
-
-    private CoreGraphAssetCodec.Asset toCore(Decoded decoded) {
-        Decoded checked = Objects.requireNonNull(decoded, "Decoded asset is required");
-        CoreGraphAssetCodec.Envelope envelope = toCore(checked.envelope());
-        return checked.graphDocument() != null
-            ? codec.reconstruct(envelope, checked.graphDocument())
-            : codec.reconstruct(envelope, checked.functionSourceDocument());
+        encode(current);
+        return codec.legacyRepresentation(current.asset, legacyAssetHash);
     }
 
     public JsonValue.JsonObject encodeValue(GraphDocument graph, AssetMetadata metadata) {
@@ -175,11 +168,7 @@ public final class CoreGraphStorageBoundary {
     public void verifyRevisionRepair(Decoded repaired, ServerResourceLocator expectedResource,
                                      AssetMetadata sourceMetadata, ContentHash sourceAssetHash) {
         Decoded checked = Objects.requireNonNull(repaired, "Repaired Core asset is required");
-        CoreGraphAssetCodec.Envelope envelope = toCore(checked.envelope());
-        CoreGraphAssetCodec.Asset asset = checked.graphDocument() != null
-            ? codec.reconstruct(envelope, checked.graphDocument())
-            : codec.reconstruct(envelope, checked.functionSourceDocument());
-        codec.verifyRevisionRepair(asset, expectedResource, toCore(sourceMetadata), sourceAssetHash);
+        codec.verifyRevisionRepair(checked.asset, expectedResource, toCore(sourceMetadata), sourceAssetHash);
     }
 
     public GraphDocument decodeGraph(byte[] input) {
@@ -278,13 +267,6 @@ public final class CoreGraphStorageBoundary {
             checked.assetMutationId(), checked.assetActivationState());
     }
 
-    private static CoreGraphAssetCodec.Envelope toCore(AssetEnvelope envelope) {
-        AssetEnvelope checked = Objects.requireNonNull(envelope, "Asset envelope is required");
-        return new CoreGraphAssetCodec.Envelope(checked.resourceType(), checked.assetFormatVersion(),
-            checked.assetRevision(), checked.assetMutationId(), checked.assetActivationState(), checked.assetHash(),
-            checked.corePayloadKind(), checked.corePayloadVersion());
-    }
-
     private static CoreGraphAssetCodec.Tombstone toCore(CoreGraphTombstone tombstone) {
         CoreGraphTombstone checked = Objects.requireNonNull(tombstone, "Core graph tombstone is required");
         return new CoreGraphAssetCodec.Tombstone(checked.resource(), checked.revision(), checked.mutationId(),
@@ -292,8 +274,7 @@ public final class CoreGraphStorageBoundary {
     }
 
     private static Decoded fromCore(CoreGraphAssetCodec.Asset asset) {
-        AssetEnvelope envelope = fromCore(asset.envelope());
-        return new Decoded(envelope, asset.graphDocument(), asset.functionSourceDocument());
+        return new Decoded(asset);
     }
 
     private static AssetEnvelope fromCore(CoreGraphAssetCodec.Envelope envelope) {
@@ -379,17 +360,11 @@ public final class CoreGraphStorageBoundary {
 
     public static final class Decoded {
         private final AssetEnvelope envelope;
-        private final GraphDocument graphDocument;
-        private final FunctionSourceDocument functionSourceDocument;
+        private final CoreGraphAssetCodec.Asset asset;
 
-        private Decoded(AssetEnvelope envelope, GraphDocument graphDocument,
-                        FunctionSourceDocument functionSourceDocument) {
-            this.envelope = Objects.requireNonNull(envelope, "Asset envelope is required");
-            if ((graphDocument == null) == (functionSourceDocument == null)) {
-                throw new IllegalArgumentException("Exactly one Core payload is required");
-            }
-            this.graphDocument = graphDocument;
-            this.functionSourceDocument = functionSourceDocument;
+        private Decoded(CoreGraphAssetCodec.Asset asset) {
+            this.asset = Objects.requireNonNull(asset, "Decoded asset is required");
+            this.envelope = fromCore(asset.envelope());
         }
 
         public AssetEnvelope envelope() {
@@ -397,15 +372,15 @@ public final class CoreGraphStorageBoundary {
         }
 
         public GraphDocument graphDocument() {
-            return graphDocument;
+            return asset.graphDocument();
         }
 
         public FunctionSourceDocument functionSourceDocument() {
-            return functionSourceDocument;
+            return asset.functionSourceDocument();
         }
 
         public Object payload() {
-            return graphDocument != null ? graphDocument : functionSourceDocument;
+            return asset.payload();
         }
 
         public String corePayloadKind() {

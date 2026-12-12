@@ -68,10 +68,10 @@ public final class OpaqueData {
     }
 
     static Map<String, Object> mergeKnownFields(OpaqueData unknown, Map<String, Object> known) {
-        LinkedHashMap<String, Object> result = new LinkedHashMap<>();
-        if (unknown != null) {
-            result.putAll(unknown.fields);
+        if (unknown == null || unknown.isEmpty()) {
+            return Collections.unmodifiableMap(known);
         }
+        LinkedHashMap<String, Object> result = new LinkedHashMap<>(unknown.fields);
         known.forEach((key, value) -> {
             if (result.containsKey(key)) {
                 throw new IllegalArgumentException("Unknown data collides with known field: " + key);

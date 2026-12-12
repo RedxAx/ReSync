@@ -20,6 +20,7 @@ import restudio.resync.flow.identity.ResourceTypeId;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.protocol.ResourceActivationState;
+import restudio.resync.flow.storage.CoreGraphAssetCodec;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -130,6 +131,7 @@ class CoreGraphStorageBoundaryTest {
         JsonValue.JsonObject currentObject = assertObject(current);
         Map<String, JsonValue> legacyFields = new LinkedHashMap<>(currentObject.fields());
         legacyFields.remove(CoreGraphStorageBoundary.ASSET_ACTIVATION_STATE);
+        legacyFields.remove(CoreGraphAssetCodec.ASSET_ID);
         legacyFields.put(CoreGraphStorageBoundary.ASSET_FORMAT_VERSION, JsonValue.of(3));
         legacyFields.remove(CoreGraphStorageBoundary.ASSET_HASH);
         legacyFields.put(CoreGraphStorageBoundary.ASSET_HASH, JsonValue.of("0".repeat(64)));

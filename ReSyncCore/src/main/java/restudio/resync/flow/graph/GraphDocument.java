@@ -34,6 +34,7 @@ public final class GraphDocument {
     private final List<GraphVariable> variables;
     private final List<FunctionBinding> functions;
     private final OpaqueData unknown;
+    private volatile ContentHash checksum;
 
     public GraphDocument(CatalogVersion schemaVersion, ServerResourceLocator resource, long revision, CatalogBinding catalogBinding,
                          Set<ContractRef<CapabilityId>> requiredCapabilities, List<GraphNode> nodes, List<GraphConnection> connections,
@@ -118,7 +119,16 @@ public final class GraphDocument {
     }
 
     public ContentHash checksum() {
-        return new ContentHash(CanonicalJson.sha256(CanonicalJson.GRAPH_HASH_DOMAIN, canonicalValue()));
+        ContentHash resident = checksum;
+        return resident != null ? resident : new ContentHash(CanonicalJson.sha256(CanonicalJson.GRAPH_HASH_DOMAIN, canonicalValue()));
+    }
+
+    synchronized void retainChecksum(ContentHash admitted) {
+        Objects.requireNonNull(admitted, "Admitted graph checksum is required");
+        if (checksum != null && !checksum.equals(admitted)) {
+            throw new IllegalArgumentException("Admitted graph checksum cannot change");
+        }
+        checksum = admitted;
     }
 
     public String canonicalJson() {

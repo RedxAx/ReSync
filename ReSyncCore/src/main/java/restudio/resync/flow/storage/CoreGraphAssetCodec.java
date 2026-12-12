@@ -102,8 +102,16 @@ public final class CoreGraphAssetCodec {
         return encodeValue(source, metadata, expectedResource, CURRENT_ASSET_FORMAT_VERSION).canonicalBytes();
     }
 
+    private boolean standardCodecs() {
+        return graphCodec == GraphDocumentCodec.INSTANCE && functionCodec == FunctionSourceDocumentCodec.INSTANCE;
+    }
+
     public byte[] encode(Asset asset) {
         Asset checked = Objects.requireNonNull(asset, "Decoded asset is required");
+        byte[] resident = checked.canonicalBytes;
+        if (resident != null && standardCodecs()) {
+            return resident.clone();
+        }
         JsonValue.JsonObject encoded = checked.graphDocument() != null
             ? encodeValue(checked.graphDocument(), checked.envelope().metadata(), null,
                 checked.envelope().assetFormatVersion())
@@ -191,19 +199,19 @@ public final class CoreGraphAssetCodec {
     }
 
     public Asset decode(byte[] input) {
-        return decode(CanonicalCodec.decode(Objects.requireNonNull(input, "Asset bytes are required")), null);
+        return decode(input, null);
     }
 
     public Asset decode(byte[] input, ServerResourceLocator expectedResource) {
-        return decode(CanonicalCodec.decode(Objects.requireNonNull(input, "Asset bytes are required")), expectedResource);
+        return decode(CanonicalCodec.decode(Objects.requireNonNull(input, "Asset bytes are required")), expectedResource, true);
     }
 
     public Asset decodeText(String input) {
-        return decode(CanonicalCodec.decode(Objects.requireNonNull(input, "Asset text is required")), null);
+        return decodeText(input, null);
     }
 
     public Asset decodeText(String input, ServerResourceLocator expectedResource) {
-        return decode(CanonicalCodec.decode(Objects.requireNonNull(input, "Asset text is required")), expectedResource);
+        return decode(CanonicalCodec.decode(Objects.requireNonNull(input, "Asset text is required")), expectedResource, true);
     }
 
     public Asset decode(JsonValue value) {
@@ -211,6 +219,10 @@ public final class CoreGraphAssetCodec {
     }
 
     public Asset decode(JsonValue value, ServerResourceLocator expectedResource) {
+        return decode(value, expectedResource, false);
+    }
+
+    private Asset decode(JsonValue value, ServerResourceLocator expectedResource, boolean detached) {
         JsonValue.JsonObject object = CanonicalCodec.requireObject(value);
         EnvelopeValues envelope = decodeEnvelope(object);
         JsonValue.JsonObject coreObject = coreObject(object);
@@ -228,7 +240,11 @@ public final class CoreGraphAssetCodec {
             validatePayloadRevision(source, envelope.metadata());
             decoded = Asset.function(envelope.toPublic(), source);
         }
-        requireCanonicalReencoding(object, encode(decoded));
+        byte[] canonical = encode(decoded);
+        requireCanonicalReencoding(object, canonical);
+        if (detached && standardCodecs()) {
+            decoded.canonicalBytes = canonical;
+        }
         return decoded;
     }
 
@@ -816,6 +832,7 @@ public final class CoreGraphAssetCodec {
         private final Envelope envelope;
         private final GraphDocument graphDocument;
         private final FunctionSourceDocument functionSourceDocument;
+        private volatile byte[] canonicalBytes;
 
         private Asset(Envelope envelope, GraphDocument graphDocument, FunctionSourceDocument functionSourceDocument) {
             this.envelope = Objects.requireNonNull(envelope, "Asset envelope is required");

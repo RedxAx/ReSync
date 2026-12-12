@@ -2,6 +2,9 @@ package restudio.resync.network;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.TypeAdapter;
@@ -21,6 +24,9 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -28,6 +34,7 @@ import java.util.Comparator;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -54,6 +61,10 @@ public final class FileNetworkHubStore implements NetworkHubStore {
     private static final int MAXIMUM_STORE_BYTES = 268_435_456;
     private static final int MAXIMUM_RECORDS = 1_000_000;
     private static final int MAXIMUM_AUDITS = 4096;
+    private static final int MINIMUM_CHECKPOINT_BYTES = 65_536;
+    private static final int MAXIMUM_LOG_BYTES = 4_194_304;
+    private static final int MAXIMUM_COMMITS = 256;
+    private static final byte RECORD_SEPARATOR = 0x1e;
     private static final Set<NetworkTransferStatus> TERMINAL_TRANSFERS = Set.of(NetworkTransferStatus.COMMITTED, NetworkTransferStatus.ABORTED, NetworkTransferStatus.TIMED_OUT);
     private static final Gson JSON = new GsonBuilder().registerTypeAdapter(byte[].class, new TypeAdapter<byte[]>() {
         @Override
@@ -85,7 +96,11 @@ public final class FileNetworkHubStore implements NetworkHubStore {
     private volatile Thread worker;
     private boolean closing;
     private State resident;
-    private byte[] durableBytes;
+    private int checkpointBytes;
+    private int logBytes;
+    private int commits;
+    private String previousDigest;
+    private BasicFileAttributes stamp;
     private FileChannel leaseChannel;
     private FileLock lease;
 
@@ -117,6 +132,7 @@ public final class FileNetworkHubStore implements NetworkHubStore {
             if (resident != null) {
                 return null;
             }
+            if (lease != null) throw new IOException("Network Store Requires Close And Reopen");
             MigrationPaths.requireWritableParent(file);
             Files.createDirectories(file.getParent());
             acquireLease();
@@ -150,59 +166,127 @@ public final class FileNetworkHubStore implements NetworkHubStore {
     }
 
     private void releaseLease() throws IOException {
-        try {
-            if (lease != null) lease.release();
-        } finally {
-            if (leaseChannel != null) leaseChannel.close();
+        try (FileChannel channel = leaseChannel; FileLock lock = lease) {
+            lease = null;
+            leaseChannel = null;
         }
     }
 
     private void load() throws IOException {
-            for (String name : List.of("network.db", "network.db-wal", "network.db-shm", "network.db-journal")) {
-                Path legacy = file.resolveSibling(name);
-                if (!legacy.equals(file) && Files.exists(legacy, LinkOption.NOFOLLOW_LINKS)) {
-                    throw legacyDatabase(legacy);
-                }
+        for (String name : List.of("network.db", "network.db-wal", "network.db-shm", "network.db-journal")) {
+            Path legacy = file.resolveSibling(name);
+            if (!legacy.equals(file) && Files.exists(legacy, LinkOption.NOFOLLOW_LINKS)) {
+                throw legacyDatabase(legacy);
             }
-            if (Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
-                if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > MAXIMUM_STORE_BYTES) {
-                    throw new IOException("Network Store Must Be A Bounded Regular File");
+        }
+        if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
+            persist(new State().freeze());
+            return;
+        }
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > MAXIMUM_STORE_BYTES) {
+            throw new IOException("Network Store Must Be A Bounded Regular File");
+        }
+        byte[] bytes;
+        try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+            bytes = input.readNBytes(MAXIMUM_STORE_BYTES + 1);
+        }
+        if (bytes.length > MAXIMUM_STORE_BYTES) {
+            throw new IOException("Network Store Exceeds " + MAXIMUM_STORE_BYTES + " Bytes");
+        }
+        if (bytes.length >= 16 && new String(bytes, 0, 16, StandardCharsets.US_ASCII).equals("SQLite format 3\u0000")) {
+            throw legacyDatabase(file);
+        }
+        int end = 0;
+        while (end < bytes.length && bytes[end] != RECORD_SEPARATOR) end++;
+        JsonObject document = parse(bytes, 0, end).getAsJsonObject();
+        for (String name : List.of("format", "version", "sequence", "nodes", "enrollments", "credentials", "metrics", "variables", "events", "acknowledgements", "resources", "transfers", "leases", "snapshots", "audits")) {
+            if (!document.has(name) || document.get(name).isJsonNull()) {
+                throw new IOException("Network Store Is Missing " + name);
+            }
+        }
+        if (end < bytes.length) replay(document, bytes, end);
+        State loaded = JSON.fromJson(document, State.class);
+        validate(loaded);
+        if (end < bytes.length) {
+            persist(loaded.freeze());
+        } else {
+            install(loaded.freeze(), bytes);
+        }
+    }
+
+    private static JsonElement parse(byte[] bytes, int start, int end) throws IOException {
+        return JsonParser.parseString(StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes, start, end - start)).toString());
+    }
+
+    private static void replay(JsonObject document, byte[] bytes, int start) throws IOException {
+        if (start < MINIMUM_CHECKPOINT_BYTES || bytes.length - start > MAXIMUM_LOG_BYTES) {
+            throw new IOException("Invalid Network Store Log Size");
+        }
+        String previous = digest(bytes, start);
+        Set<String> tables = new State().tables().keySet();
+        int count = 0;
+        while (start < bytes.length) {
+            if (bytes[start] != RECORD_SEPARATOR || ++count > MAXIMUM_COMMITS) {
+                throw new IOException("Invalid Network Store Record Boundary");
+            }
+            int end = start + 1;
+            while (end < bytes.length && bytes[end] != '\n') {
+                if (bytes[end] == RECORD_SEPARATOR) throw new IOException("Incomplete Network Store Record Before Another Commit");
+                end++;
+            }
+            if (end == bytes.length) {
+                if (start + 1 == end) return;
+                if (bytes[start + 1] != '[') throw new IOException("Invalid Network Store Record");
+                int length = 0;
+                for (int i = start + 2; i < end; i++) {
+                    if (bytes[i] == ',') {
+                        if (end - i - 1 >= length) throw new IOException("Invalid Network Store Commit Terminator");
+                        break;
+                    }
+                    if (bytes[i] < '0' || bytes[i] > '9') throw new IOException("Invalid Network Store Record Length");
+                    length = length * 10 + bytes[i] - '0';
+                    if (length > MAXIMUM_LOG_BYTES) throw new IOException("Network Store Record Is Too Large");
                 }
-                byte[] bytes;
-                try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-                    bytes = input.readNBytes(MAXIMUM_STORE_BYTES + 1);
-                }
-                if (bytes.length > MAXIMUM_STORE_BYTES) {
-                    throw new IOException("Network Store Exceeds " + MAXIMUM_STORE_BYTES + " Bytes");
-                }
-                if (bytes.length >= 16 && new String(bytes, 0, 16, StandardCharsets.US_ASCII).equals("SQLite format 3\u0000")) {
-                    throw legacyDatabase(file);
-                }
-                JsonObject document = JsonParser.parseString(StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()).getAsJsonObject();
-                for (String name : List.of("format", "version", "sequence", "nodes", "enrollments", "credentials", "metrics", "variables", "events", "acknowledgements", "resources", "transfers", "leases", "snapshots", "audits")) {
-                    if (!document.has(name) || document.get(name).isJsonNull()) {
-                        throw new IOException("Network Store Is Missing " + name);
+                return;
+            }
+            JsonArray record = parse(bytes, start + 1, end).getAsJsonArray();
+            JsonObject change = record.get(2).getAsJsonObject();
+            Commit commit = Commit.encode(change);
+            if (!Arrays.equals(bytes, start, end + 1, commit.bytes(), 0, commit.bytes().length)
+                || !previous.equals(change.get("previous").getAsString())
+                || change.get("sequence").getAsLong() != Math.incrementExact(document.get("sequence").getAsLong())) {
+                throw new IOException("Network Store Commit Checksum Or Sequence Mismatch");
+            }
+            for (var entry : change.getAsJsonObject("changes").entrySet()) {
+                String name = entry.getKey();
+                if (!tables.contains(name)) throw new IOException("Unknown Network Store Table");
+                JsonObject table = document.getAsJsonObject(name);
+                for (var row : entry.getValue().getAsJsonObject().entrySet()) {
+                    if (row.getValue().isJsonNull()) {
+                        if (table.remove(row.getKey()) == null) throw new IOException("Missing Network Store Record");
+                    } else {
+                        table.add(row.getKey(), row.getValue());
                     }
                 }
-                State loaded = JSON.fromJson(document, State.class);
-                validate(loaded);
-                resident = loaded.freeze();
-                durableBytes = bytes;
-            } else {
-                State initial = new State();
-                persist(initial.freeze());
             }
+            document.getAsJsonArray("audits").addAll(change.getAsJsonArray("audits"));
+            document.add("sequence", change.get("sequence"));
+            previous = commit.digest();
+            start = end + 1;
+        }
     }
 
     @Override
     public CompletableFuture<NetworkNode> registerNode(NetworkNode node) {
-        return write("Register Network Node", state -> {
+        return submit("Register Network Node", () -> {
+            requireOpen();
             String key = key(node.networkId(), node.nodeId());
-            NetworkNode old = state.nodes.get(key);
+            NetworkNode old = resident.nodes.get(key);
             NetworkNode stored = new NetworkNode(node.networkId(), node.nodeId(), node.displayName(), node.role(),
                 node.capabilities().stream().map(String::trim).filter(value -> !value.isBlank()).collect(Collectors.toSet()),
                 old != null && old.revokedAt() > 0 ? NetworkNodeStatus.REVOKED : node.status(), node.heartbeatAt(), old == null ? node.revokedAt() : old.revokedAt());
-            state.nodes.put(key, stored);
+            if (!stored.equals(old)) mutate(state -> state.nodes.put(key, stored));
             return stored;
         });
     }
@@ -254,12 +338,14 @@ public final class FileNetworkHubStore implements NetworkHubStore {
     @Override
     public CompletableFuture<Void> seedEnrollment(String networkId, String nodeId, byte[] tokenHash, long expiresAt, long createdAt) {
         byte[] token = tokenHash == null ? null : tokenHash.clone();
-        return write("Seed Network Enrollment", state -> {
+        return submit("Seed Network Enrollment", () -> {
+            requireOpen();
             copyHash(token, "Enrollment Token Hash");
             String key = nodeKey(networkId, nodeId);
-            Enrollment old = state.enrollments.get(key);
+            Enrollment old = resident.enrollments.get(key);
             boolean same = old != null && NetworkCredentials.matches(old.hash(), token);
-            state.enrollments.put(key, new Enrollment(token, expiresAt, same ? old.consumedAt() : 0, same ? old.createdAt() : createdAt));
+            if (same && old.expiresAt() == expiresAt) return null;
+            mutate(state -> state.enrollments.put(key, new Enrollment(token, expiresAt, same ? old.consumedAt() : 0, same ? old.createdAt() : createdAt)));
             return null;
         });
     }
@@ -268,18 +354,23 @@ public final class FileNetworkHubStore implements NetworkHubStore {
     public CompletableFuture<Boolean> enrollNode(String networkId, String nodeId, byte[] tokenHash, byte[] credentialHash, long now) {
         byte[] token = tokenHash == null ? null : tokenHash.clone();
         byte[] credential = credentialHash == null ? null : credentialHash.clone();
-        return write("Enroll Network Node", state -> {
+        return submit("Enroll Network Node", () -> {
+            requireOpen();
             copyHash(token, "Enrollment Token Hash");
             copyHash(credential, "Node Credential Hash");
             String key = nodeKey(networkId, nodeId);
-            Enrollment expected = state.enrollments.get(key);
+            NetworkNode node = resident.nodes.get(key);
+            if (node == null || node.revokedAt() != 0) return false;
+            Enrollment expected = resident.enrollments.get(key);
             if (expected == null || expected.consumedAt() > 0 || expected.expiresAt() > 0 && expected.expiresAt() <= now || !NetworkCredentials.matches(expected.hash(), token)) {
                 return false;
             }
-            state.enrollments.put(key, new Enrollment(expected.hash(), expected.expiresAt(), now, expected.createdAt()));
-            state.credentials.put(key, new Credential(credential, now, 0));
-            audit(state, required(networkId, "Network ID"), required(nodeId, "Node ID"), "node.enrolled", nodeId, "", now);
-            return true;
+            return mutate(state -> {
+                state.enrollments.put(key, new Enrollment(expected.hash(), expected.expiresAt(), now, expected.createdAt()));
+                state.credentials.put(key, new Credential(credential, now, 0));
+                audit(state, required(networkId, "Network ID"), required(nodeId, "Node ID"), "node.enrolled", nodeId, "", now);
+                return true;
+            });
         });
     }
 
@@ -288,24 +379,11 @@ public final class FileNetworkHubStore implements NetworkHubStore {
         byte[] credential = credentialHash == null ? null : credentialHash.clone();
         return read("Authenticate Network Node", state -> {
             copyHash(credential, "Node Credential Hash");
-            Credential stored = state.credentials.get(nodeKey(networkId, nodeId));
+            String key = nodeKey(networkId, nodeId);
+            NetworkNode node = state.nodes.get(key);
+            if (node == null || node.revokedAt() != 0) return false;
+            Credential stored = state.credentials.get(key);
             return NetworkCredentials.matches(stored == null || stored.revokedAt() != 0 ? null : stored.hash(), credential);
-        });
-    }
-
-    @Override
-    public CompletableFuture<NetworkNodeMetrics> updateNodeMetrics(NetworkNodeMetrics metrics) {
-        return write("Update Network Node Metrics", state -> {
-            state.metrics.put(key(metrics.networkId(), metrics.nodeId()), metrics);
-            return metrics;
-        });
-    }
-
-    @Override
-    public CompletableFuture<List<NetworkNodeMetrics>> listNodeMetrics(String networkId) {
-        return read("List Network Node Metrics", state -> {
-            String network = required(networkId, "Network ID");
-            return state.metrics.values().stream().filter(value -> value.networkId().equals(network)).sorted(Comparator.comparing(NetworkNodeMetrics::nodeId)).toList();
         });
     }
 
@@ -433,11 +511,16 @@ public final class FileNetworkHubStore implements NetworkHubStore {
 
     @Override
     public CompletableFuture<Integer> purgeEvents(long before, long now) {
-        return write("Purge Network Events", state -> {
-            int count = state.events.size();
-            state.events.values().removeIf(event -> event.createdAt() < before || event.expiresAt() > 0 && event.expiresAt() <= now);
-            state.acknowledgements.values().removeIf(ack -> !state.events.containsKey(ack.eventId()));
-            return count - state.events.size();
+        return submit("Purge Network Events", () -> {
+            requireOpen();
+            Set<String> expired = resident.events.values().stream().filter(event -> event.createdAt() < before || event.expiresAt() > 0 && event.expiresAt() <= now)
+                .map(NetworkEvent::eventId).collect(Collectors.toSet());
+            if (expired.isEmpty()) return 0;
+            return mutate(state -> {
+                expired.forEach(state.events::remove);
+                state.acknowledgements.values().removeIf(ack -> expired.contains(ack.eventId()));
+                return expired.size();
+            });
         });
     }
 
@@ -459,6 +542,7 @@ public final class FileNetworkHubStore implements NetworkHubStore {
             }
             NetworkResource changed = new NetworkResource(network, mutation.type(), mutation.resourceId(), Math.incrementExact(revision), NetworkPayloads.sha256(payload), payload, mutation.deleted(), origin, updatedAt);
             state.resources.put(key, changed);
+            state.resourceMetadata = null;
             audit(state, network, origin, mutation.deleted() ? "resource.deleted" : "resource.saved", mutation.type() + ":" + mutation.resourceId(), Long.toString(changed.revision()), updatedAt);
             return changed;
         });
@@ -469,19 +553,33 @@ public final class FileNetworkHubStore implements NetworkHubStore {
         return read("Read Network Resource", state -> Optional.ofNullable(state.resources.get(resourceKey(networkId, type, resourceId))));
     }
 
+    public CompletableFuture<List<NetworkResource>> liveResources(String networkId, String type) {
+        return read("Read Network Resources", state -> {
+            String network = required(networkId, "Network ID");
+            String requested = normalized(type).toLowerCase(Locale.ROOT);
+            return state.resources.values().stream().filter(resource -> resource.networkId().equals(network) && resource.type().equals(requested) && !resource.deleted())
+                .sorted(Comparator.comparing(NetworkResource::resourceId)).toList();
+        });
+    }
+
     @Override
     public CompletableFuture<NetworkResourcePage> listResources(String networkId, NetworkResourceQuery query) {
         NetworkResourceQuery requested = query == null ? NetworkResourceQuery.firstPage() : query;
         return read("List Network Resources", state -> {
             String network = required(networkId, "Network ID");
-            List<NetworkResourceMetadata> values = new ArrayList<>(state.resources.values().stream().filter(value -> value.networkId().equals(network)
-                && (value.type().compareTo(requested.afterType()) > 0 || value.type().equals(requested.afterType()) && value.resourceId().compareTo(requested.afterResourceId()) > 0))
-                .sorted(Comparator.comparing(NetworkResource::type).thenComparing(NetworkResource::resourceId)).limit(requested.limit() + 1L).map(NetworkResource::metadata).toList());
-            boolean more = values.size() > requested.limit();
-            if (more) {
-                values.removeLast();
+            List<NetworkResourceMetadata> metadata = state.resourceMetadata(network);
+            int start = 0;
+            int end = metadata.size();
+            while (start < end) {
+                int middle = (start + end) >>> 1;
+                NetworkResourceMetadata value = metadata.get(middle);
+                int type = value.type().compareTo(requested.afterType());
+                if (type < 0 || type == 0 && value.resourceId().compareTo(requested.afterResourceId()) <= 0) start = middle + 1;
+                else end = middle;
             }
-            NetworkResourceMetadata cursor = more && !values.isEmpty() ? values.getLast() : null;
+            end = Math.min(metadata.size(), start + requested.limit());
+            List<NetworkResourceMetadata> values = metadata.subList(start, end);
+            NetworkResourceMetadata cursor = end < metadata.size() ? values.getLast() : null;
             return new NetworkResourcePage(values, cursor == null ? "" : cursor.type(), cursor == null ? "" : cursor.resourceId());
         });
     }
@@ -627,15 +725,21 @@ public final class FileNetworkHubStore implements NetworkHubStore {
 
     @Override
     public CompletableFuture<Integer> expireTransfers(String networkId, long now) {
-        return write("Expire Player Transfers", state -> {
+        return expirePendingTransfers(networkId, now).thenApply(List::size);
+    }
+
+    public CompletableFuture<List<PlayerTransfer>> expirePendingTransfers(String networkId, long now) {
+        return submit("Expire Player Transfers", () -> {
+            requireOpen();
             String network = required(networkId, "Network ID");
-            List<PlayerTransfer> expired = state.transfers.values().stream().filter(value -> value.networkId().equals(network) && value.deadline() > 0 && value.deadline() <= now && !TERMINAL_TRANSFERS.contains(value.status())).toList();
-            for (PlayerTransfer transfer : expired) {
+            List<PlayerTransfer> expired = resident.transfers.values().stream().filter(value -> value.networkId().equals(network) && value.deadline() > 0 && value.deadline() <= now && !TERMINAL_TRANSFERS.contains(value.status())).toList();
+            if (expired.isEmpty()) return List.of();
+            return mutate(state -> expired.stream().map(transfer -> {
                 clearPendingOwner(state, transfer, now, false);
-                updateTransfer(state, transfer, NetworkTransferStatus.TIMED_OUT, transfer.snapshotId(), "Transfer Deadline Expired", now);
+                PlayerTransfer timedOut = updateTransfer(state, transfer, NetworkTransferStatus.TIMED_OUT, transfer.snapshotId(), "Transfer Deadline Expired", now);
                 audit(state, transfer.networkId(), transfer.sourceNodeId(), "transfer.timed_out", transfer.transferId(), transfer.targetNodeId(), now);
-            }
-            return expired.size();
+                return timedOut;
+            }).toList());
         });
     }
 
@@ -654,21 +758,24 @@ public final class FileNetworkHubStore implements NetworkHubStore {
 
     @Override
     public CompletableFuture<PlayerLease> claimOwnership(String networkId, UUID playerId, String nodeId, long now) {
-        return write("Claim Player Ownership", state -> {
+        return submit("Claim Player Ownership", () -> {
+            requireOpen();
             String network = required(networkId, "Network ID");
             String node = required(nodeId, "Node ID");
             String key = playerKey(network, playerId);
-            PlayerLease existing = state.leases.get(key);
+            PlayerLease existing = resident.leases.get(key);
             if (existing != null) {
                 if (!existing.pendingNodeId().isBlank()) {
                     throw new NetworkStoreException("Player Ownership Has A Pending Transfer");
                 }
                 return existing;
             }
-            PlayerLease lease = new PlayerLease(network, playerId, node, "", 1, 0, now);
-            state.leases.put(key, lease);
-            audit(state, network, node, "ownership.claimed", NetworkPayloads.sha256(playerId.toString().getBytes(StandardCharsets.UTF_8)), "1", now);
-            return lease;
+            return mutate(state -> {
+                PlayerLease lease = new PlayerLease(network, playerId, node, "", 1, 0, now);
+                state.leases.put(key, lease);
+                audit(state, network, node, "ownership.claimed", NetworkPayloads.sha256(playerId.toString().getBytes(StandardCharsets.UTF_8)), "1", now);
+                return lease;
+            });
         });
     }
 
@@ -789,25 +896,28 @@ public final class FileNetworkHubStore implements NetworkHubStore {
 
     @Override
     public CompletableFuture<Integer> purgeSnapshots(String networkId, long before, int retainPerPlayerFamily, long now) {
-        return write("Purge Player Snapshots", state -> {
+        return submit("Purge Player Snapshots", () -> {
+            requireOpen();
             String network = required(networkId, "Network ID");
             int retain = Math.clamp(retainPerPlayerFamily, 1, 1000);
+            if (resident.snapshots.size() <= retain) return 0;
             Set<String> active = new HashSet<>();
-            state.transfers.values().stream().filter(value -> value.networkId().equals(network) && !value.snapshotId().isEmpty() && !TERMINAL_TRANSFERS.contains(value.status())).forEach(value -> active.add(value.snapshotId()));
+            resident.transfers.values().stream().filter(value -> value.networkId().equals(network) && !value.snapshotId().isEmpty() && !TERMINAL_TRANSFERS.contains(value.status())).forEach(value -> active.add(value.snapshotId()));
             Map<String, Integer> positions = new HashMap<>();
             List<String> expired = new ArrayList<>();
-            state.snapshots.values().stream().filter(value -> value.networkId().equals(network)).sorted(Comparator.comparingLong(PlayerStateSnapshot::createdAt).reversed()).forEach(snapshot -> {
+            resident.snapshots.values().stream().filter(value -> value.networkId().equals(network)).sorted(Comparator.comparingLong(PlayerStateSnapshot::createdAt).reversed()).forEach(snapshot -> {
                 int position = positions.merge(key(snapshot.playerId().toString(), snapshot.family()), 1, Integer::sum);
                 if (!snapshot.pinned() && snapshot.createdAt() < before && position > retain && !active.contains(snapshot.snapshotId())) {
                     expired.add(snapshot.snapshotId());
                 }
             });
-            expired.forEach(state.snapshots::remove);
-            if (!expired.isEmpty()) {
+            if (expired.isEmpty()) return 0;
+            return mutate(state -> {
+                expired.forEach(state.snapshots::remove);
                 state.snapshotsIndexed = false;
                 audit(state, network, "hub", "snapshot.retention", "expired", Integer.toString(expired.size()), now);
-            }
-            return expired.size();
+                return expired.size();
+            });
         });
     }
 
@@ -819,7 +929,7 @@ public final class FileNetworkHubStore implements NetworkHubStore {
             if (Files.exists(backup, LinkOption.NOFOLLOW_LINKS)) {
                 throw new NetworkStoreException("Network Backup Already Exists");
             }
-            AtomicFiles.writeNew(backup, durableBytes);
+            AtomicFiles.writeNew(backup, checkpoint(resident));
             return backup;
         });
     }
@@ -838,12 +948,15 @@ public final class FileNetworkHubStore implements NetworkHubStore {
             if (!closing) {
                 closing = true;
                 executor.execute(() -> {
-                    resident = null;
-                    durableBytes = null;
                     try {
-                        releaseLease();
+                        try {
+                            if (resident != null && commits > 0) persist(resident);
+                        } finally {
+                            resident = null;
+                            releaseLease();
+                        }
                         closed.complete(null);
-                    } catch (IOException failure) {
+                    } catch (IOException | RuntimeException failure) {
                         closed.completeExceptionally(failure);
                     }
                 });
@@ -973,6 +1086,7 @@ public final class FileNetworkHubStore implements NetworkHubStore {
     private static void audit(State state, String networkId, String actorNodeId, String action, String subject, String detail, long createdAt) {
         state.audits.add(new Audit(networkId, auditText(actorNodeId, 128), auditText(action, 128),
             auditText(subject, 256), auditText(detail, 1024), createdAt));
+        state.addedAudits++;
         if (state.audits.size() > MAXIMUM_AUDITS) {
             state.audits.subList(0, state.audits.size() - MAXIMUM_AUDITS).clear();
         }
@@ -1019,16 +1133,103 @@ public final class FileNetworkHubStore implements NetworkHubStore {
     private void commit(State candidate) throws IOException {
         candidate.sequence = Math.incrementExact(resident.sequence);
         requireBounds(candidate);
-        persist(candidate.freeze());
+        State frozen = candidate.freeze();
+        if (checkpointBytes >= MINIMUM_CHECKPOINT_BYTES && commits < MAXIMUM_COMMITS) {
+            Commit commit = Commit.encode(candidate.changes(resident, previousDigest));
+            int remaining = Math.min(MAXIMUM_LOG_BYTES, MAXIMUM_STORE_BYTES - checkpointBytes) - logBytes;
+            if (commit.bytes().length <= remaining) {
+                append(commit.bytes());
+                previousDigest = commit.digest();
+                logBytes += commit.bytes().length;
+                commits++;
+                resident = frozen;
+                return;
+            }
+        }
+        persist(frozen);
     }
 
-    private void persist(State candidate) throws IOException {
+    private void append(byte[] bytes) throws IOException {
+        verifyFile();
+        int position = checkpointBytes + logBytes;
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+            if (channel.size() != position) throw new IOException("Network Store Changed While Open");
+            channel.position(position);
+            try {
+                ByteBuffer buffer = ByteBuffer.wrap(bytes);
+                while (buffer.hasRemaining()) {
+                    if (channel.write(buffer) <= 0) throw new IOException("Network Store Append Made No Progress");
+                }
+                channel.force(true);
+            } catch (IOException | RuntimeException failure) {
+                try {
+                    channel.truncate(position);
+                    channel.force(true);
+                    stamp = attributes();
+                } catch (IOException | RuntimeException rollback) {
+                    failure.addSuppressed(rollback);
+                    resident = null;
+                }
+                throw failure;
+            }
+        }
+        stamp = attributes();
+    }
+
+    private BasicFileAttributes attributes() throws IOException {
+        return Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+    }
+
+    private void verifyFile() throws IOException {
+        BasicFileAttributes current = attributes();
+        if (!current.isRegularFile() || !Objects.equals(stamp.fileKey(), current.fileKey()) || stamp.size() != current.size()
+            || !stamp.lastModifiedTime().equals(current.lastModifiedTime())) {
+            throw new IOException("Network Store Changed While Open");
+        }
+    }
+
+    private static String digest(byte[] bytes, int length) {
+        try {
+            MessageDigest hash = MessageDigest.getInstance("SHA-256");
+            hash.update(bytes, 0, length);
+            return HexFormat.of().formatHex(hash.digest());
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException(exception);
+        }
+    }
+
+    private record Commit(String digest, byte[] bytes) {
+        private static Commit encode(JsonObject change) {
+            String body = change.toString();
+            byte[] data = body.getBytes(StandardCharsets.UTF_8);
+            String hash = FileNetworkHubStore.digest(data, data.length);
+            byte[] tail = ("\"" + hash + "\"," + body + "]\n").getBytes(StandardCharsets.UTF_8);
+            byte[] header = ("[" + tail.length + ",").getBytes(StandardCharsets.US_ASCII);
+            return new Commit(hash, ByteBuffer.allocate(1 + header.length + tail.length).put(RECORD_SEPARATOR).put(header).put(tail).array());
+        }
+    }
+
+    private static byte[] checkpoint(State candidate) throws IOException {
         byte[] bytes = JSON.toJson(candidate).getBytes(StandardCharsets.UTF_8);
         if (bytes.length > MAXIMUM_STORE_BYTES) {
             throw new IOException("Network Store Exceeds " + MAXIMUM_STORE_BYTES + " Bytes. Purge Expired Events, Variables And Unpinned Player Snapshots");
         }
+        return bytes;
+    }
+
+    private void persist(State candidate) throws IOException {
+        byte[] bytes = checkpoint(candidate);
+        if (resident != null && previousDigest != null) verifyFile();
         AtomicFiles.write(file, bytes);
-        durableBytes = bytes;
+        install(candidate, bytes);
+    }
+
+    private void install(State candidate, byte[] bytes) throws IOException {
+        stamp = bytes.length < MINIMUM_CHECKPOINT_BYTES ? null : attributes();
+        checkpointBytes = bytes.length;
+        logBytes = 0;
+        commits = 0;
+        previousDigest = checkpointBytes < MINIMUM_CHECKPOINT_BYTES ? null : digest(bytes, bytes.length);
         resident = candidate;
     }
 
@@ -1124,8 +1325,8 @@ public final class FileNetworkHubStore implements NetworkHubStore {
     }
 
     private static void requireBounds(State state) throws IOException {
-        long records = 0L;
-        for (Map<?, ?> map : List.of(state.nodes, state.enrollments, state.credentials, state.metrics, state.variables, state.events, state.acknowledgements, state.resources, state.transfers, state.leases, state.snapshots)) {
+        long records = state.metrics.size();
+        for (Map<?, ?> map : state.tables().values()) {
             records += map.size();
             if (records > MAXIMUM_RECORDS) {
                 throw new IOException("Network Store Record Limit Exceeded");
@@ -1226,7 +1427,7 @@ public final class FileNetworkHubStore implements NetworkHubStore {
         private Map<String, NetworkNode> nodes = new LinkedHashMap<>();
         private Map<String, Enrollment> enrollments = new LinkedHashMap<>();
         private Map<String, Credential> credentials = new LinkedHashMap<>();
-        private Map<String, NetworkNodeMetrics> metrics = new LinkedHashMap<>();
+        private Map<String, NetworkNodeMetrics> metrics = Map.of();
         private Map<String, NetworkVariable> variables = new LinkedHashMap<>();
         private Map<String, NetworkEvent> events = new LinkedHashMap<>();
         private Map<String, Acknowledgement> acknowledgements = new LinkedHashMap<>();
@@ -1235,6 +1436,8 @@ public final class FileNetworkHubStore implements NetworkHubStore {
         private Map<String, PlayerLease> leases = new LinkedHashMap<>();
         private Map<String, PlayerStateSnapshot> snapshots = new LinkedHashMap<>();
         private List<Audit> audits = new ArrayList<>();
+        private transient int addedAudits;
+        private transient Map<String, List<NetworkResourceMetadata>> resourceMetadata;
         private transient Map<String, PlayerStateSnapshot> latestFamilies = Map.of();
         private transient Map<String, Map<String, PlayerStateSnapshot>> latestRealms = Map.of();
         private transient boolean snapshotsIndexed;
@@ -1247,11 +1450,11 @@ public final class FileNetworkHubStore implements NetworkHubStore {
             nodes = copy(source.nodes, frozen);
             enrollments = copy(source.enrollments, frozen);
             credentials = copy(source.credentials, frozen);
-            metrics = copy(source.metrics, frozen);
             variables = copy(source.variables, frozen);
             events = copy(source.events, frozen);
             acknowledgements = copy(source.acknowledgements, frozen);
             resources = copy(source.resources, frozen);
+            resourceMetadata = source.resourceMetadata;
             transfers = copy(source.transfers, frozen);
             leases = copy(source.leases, frozen);
             snapshots = copy(source.snapshots, frozen);
@@ -1265,6 +1468,42 @@ public final class FileNetworkHubStore implements NetworkHubStore {
         private State freeze() {
             indexSnapshots();
             return new State(this, true);
+        }
+
+        private Map<String, Map<String, ?>> tables() {
+            return Map.of("nodes", nodes, "enrollments", enrollments, "credentials", credentials, "variables", variables,
+                "events", events, "acknowledgements", acknowledgements, "resources", resources, "transfers", transfers,
+                "leases", leases, "snapshots", snapshots);
+        }
+
+        private JsonObject changes(State previous, String digest) {
+            JsonObject changes = new JsonObject();
+            var before = previous.tables();
+            tables().forEach((name, current) -> {
+                Map<String, ?> old = before.get(name);
+                JsonObject rows = new JsonObject();
+                current.forEach((key, value) -> {
+                    if (old.get(key) != value) rows.add(key, JSON.toJsonTree(value));
+                });
+                old.keySet().forEach(key -> {
+                    if (!current.containsKey(key)) rows.add(key, JsonNull.INSTANCE);
+                });
+                if (!rows.entrySet().isEmpty()) changes.add(name, rows);
+            });
+            JsonObject change = new JsonObject();
+            change.addProperty("previous", digest);
+            change.addProperty("sequence", sequence);
+            change.add("changes", changes);
+            change.add("audits", JSON.toJsonTree(audits.subList(Math.max(0, audits.size() - addedAudits), audits.size())));
+            return change;
+        }
+
+        private List<NetworkResourceMetadata> resourceMetadata(String network) {
+            if (resourceMetadata == null) {
+                resourceMetadata = resources.values().stream().sorted(Comparator.comparing(NetworkResource::type).thenComparing(NetworkResource::resourceId))
+                    .collect(Collectors.groupingBy(NetworkResource::networkId, Collectors.mapping(NetworkResource::metadata, Collectors.toUnmodifiableList())));
+            }
+            return resourceMetadata.getOrDefault(network, List.of());
         }
 
         private void indexSnapshots() {

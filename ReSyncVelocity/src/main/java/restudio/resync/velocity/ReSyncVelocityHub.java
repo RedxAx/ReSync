@@ -47,7 +47,6 @@ import restudio.resync.network.NetworkRequestContext;
 import restudio.resync.network.NetworkResource;
 import restudio.resync.network.NetworkResourceCodec;
 import restudio.resync.network.NetworkResourceKey;
-import restudio.resync.network.NetworkResourceMetadata;
 import restudio.resync.network.NetworkResourceMutation;
 import restudio.resync.network.NetworkResourceQuery;
 import restudio.resync.network.NetworkRoute;
@@ -83,6 +82,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -110,6 +110,7 @@ import java.util.stream.Collectors;
 public class ReSyncVelocityHub extends WebSocketServer {
     private static final int PROTOCOL_VERSION = 1;
     private static final int EVENT_DELIVERY_BATCH = 100;
+    private static final int MAXIMUM_OPERATOR_SESSIONS = 8;
     private static final int MAXIMUM_ACTIVE_SNAPSHOT_UPLOADS = 32;
     private static final long MAXIMUM_EVENT_RETENTION_MILLIS = TimeUnit.DAYS.toMillis(7);
     private static final long MAXIMUM_TRANSFER_MILLIS = TimeUnit.MINUTES.toMillis(2);
@@ -118,6 +119,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
     private static final int RECONCILIATION_BATCH_SIZE = 5_000;
     private final Object sessionMonitor = new Object();
     private final AtomicBoolean stopping = new AtomicBoolean();
+    private volatile boolean proxyRegistered;
     private final CompletableFuture<Void> transportStopped = new CompletableFuture<>();
     private final CompletableFuture<Void> listening = new CompletableFuture<>();
     private final VelocityNetworkConfig config;
@@ -131,8 +133,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
     private final Map<WebSocket, SocketOutput> outputs = new ConcurrentHashMap<>();
     private final VelocityEditorGateway editors;
     private final Map<WebSocket, Session> sessions = new ConcurrentHashMap<>();
-    private final Map<String, WebSocket> connectionsByNode = new ConcurrentHashMap<>();
-    private final Map<String, NetworkNodeMetrics> latestMetrics = new ConcurrentHashMap<>();
+    private final Map<String, WebSocket> primaryConnections = new ConcurrentHashMap<>();
     private volatile Map<String, NodeAccess> nodeAccess = Map.of();
     private volatile Map<String, VelocityNetworkConfig.EnrollmentNode> enrollmentNodes = Map.of();
     private final Map<String, NetworkNodeStatus> nodeModes = new ConcurrentHashMap<>();
@@ -173,7 +174,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
             public VelocityEditorGateway.Endpoint backend(String nodeId) {
                 NodeAccess access = nodeAccess.get(nodeId);
                 VelocityNetworkConfig.EnrollmentNode node = access == null ? null : access.node();
-                WebSocket connection = connectionsByNode.get(nodeId);
+                WebSocket connection = primaryConnections.get(nodeId);
                 Session session = connection == null ? null : sessions.get(connection);
                 return node != null && "BACKEND".equalsIgnoreCase(node.role()) && session != null && isActiveSession(connection, session)
                     ? new VelocityEditorGateway.Endpoint(connection, session, nodeId) : null;
@@ -197,7 +198,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
 
             @Override
             public boolean connected(String nodeId) {
-                WebSocket connection = connectionsByNode.get(nodeId);
+                WebSocket connection = primaryConnections.get(nodeId);
                 return connection != null && connection.isOpen() && sessions.containsKey(connection);
             }
 
@@ -208,7 +209,8 @@ public class ReSyncVelocityHub extends WebSocketServer {
 
             @Override
             public NetworkNodeMetrics metrics(String nodeId) {
-                return latestMetrics.get(nodeId);
+                Session session = activeNode(nodeId);
+                return session == null ? null : session.metrics;
             }
         }, config.routeSet());
         this.events = new NetworkEventDeliveryService(store, config.networkId(), EVENT_DELIVERY_BATCH, new NetworkEventDeliveryService.DeliveryTarget() {
@@ -220,7 +222,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
             @Override
             public NetworkEventDeliveryService.DeliverySession capture(String nodeId) {
                 synchronized (sessionMonitor) {
-                    WebSocket connection = connectionsByNode.get(nodeId);
+                    WebSocket connection = primaryConnections.get(nodeId);
                     Session session = connection == null ? null : sessions.get(connection);
                     return session != null && session.eventDeliveryReady && isActiveSession(connection, session) && sessionScopes(session).contains("events.consume")
                         ? session.delivery : null;
@@ -238,7 +240,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
             public boolean send(NetworkEventDeliveryService.DeliverySession delivery, NetworkEvent event, BooleanSupplier admit) {
                 synchronized (sessionMonitor) {
                     if (!matches(delivery) || !admit.getAsBoolean()) return false;
-                    WebSocket connection = connectionsByNode.get(delivery.nodeId());
+                    WebSocket connection = primaryConnections.get(delivery.nodeId());
                     Session session = sessions.get(connection);
                     return ReSyncVelocityHub.this.send(connection, session, NetworkFrameType.EVENT_DELIVERY, NetworkChannels.EVENTS,
                         "event-" + event.eventId(), NetworkEventCodec.encodeEvent(event), Set.of("events.consume"));
@@ -256,11 +258,11 @@ public class ReSyncVelocityHub extends WebSocketServer {
         store.open().join();
         long now = Instant.now().toEpochMilli();
         store.registerNode(new NetworkNode(config.networkId(), config.nodeId(), config.displayName(), "PROXY", Set.of("hub", "presence", "routing"), NetworkNodeStatus.ONLINE, now, 0)).join();
+        proxyRegistered = true;
         for (VelocityNetworkConfig.EnrollmentNode node : enrollmentNodes.values()) {
             store.registerNode(new NetworkNode(config.networkId(), node.nodeId(), node.displayName(), node.role(), node.capabilities(), NetworkNodeStatus.OFFLINE, 0, 0)).join();
             store.seedEnrollment(config.networkId(), node.nodeId(), node.tokenHash(), node.expiresAt(), now).join();
         }
-        store.listNodeMetrics(config.networkId()).join().forEach(metrics -> latestMetrics.put(metrics.nodeId(), metrics));
         if (config.tls().enabled()) {
             setWebSocketFactory(new DefaultSSLWebSocketServerFactory(VelocityNetworkTls.create(config.tls())));
         }
@@ -302,6 +304,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
             } catch (RuntimeException exception) {
                 logger.warn("Failed to stop network transport", exception);
             }
+            if (!proxyRegistered) return;
             try {
                 store.updateNodeStatus(config.networkId(), config.nodeId(), NetworkNodeStatus.OFFLINE, Instant.now().toEpochMilli()).get(5, TimeUnit.SECONDS);
             } catch (InterruptedException exception) {
@@ -321,36 +324,13 @@ public class ReSyncVelocityHub extends WebSocketServer {
     }
 
     public CompletableFuture<List<NetworkResource>> resources(String type) {
-        String normalizedType = type == null ? "" : type.trim().toLowerCase(Locale.ROOT);
-        return resourceMetadata(NetworkResourceQuery.firstPage(), normalizedType, new ArrayList<>())
-            .thenCompose(metadata -> loadResources(metadata, 0, new ArrayList<>()));
-    }
-
-    private CompletableFuture<List<NetworkResource>> loadResources(List<NetworkResourceMetadata> metadata, int offset, List<NetworkResource> loaded) {
-        if (offset >= metadata.size()) return CompletableFuture.completedFuture(List.copyOf(loaded));
-        int end = Math.min(metadata.size(), offset + 64);
-        List<CompletableFuture<Optional<NetworkResource>>> requests = metadata.subList(offset, end).stream()
-            .map(resource -> store.getResource(config.networkId(), resource.type(), resource.resourceId())).toList();
-        return CompletableFuture.allOf(requests.toArray(new CompletableFuture[0])).thenCompose(ignored -> {
-            requests.stream().map(CompletableFuture::join).flatMap(Optional::stream).filter(resource -> !resource.deleted()).forEach(loaded::add);
-            return loadResources(metadata, end, loaded);
-        });
+        return store.liveResources(config.networkId(), type);
     }
 
     public void addResourceListener(Consumer<NetworkResource> listener) {
         if (listener != null) {
             resourceListeners.add(listener);
         }
-    }
-
-    private CompletableFuture<List<NetworkResourceMetadata>> resourceMetadata(NetworkResourceQuery query, String type, List<NetworkResourceMetadata> resources) {
-        return store.listResources(config.networkId(), query).thenCompose(page -> {
-            page.resources().stream().filter(resource -> type.equals(resource.type()) && !resource.deleted()).forEach(resources::add);
-            if (!page.hasNext()) {
-                return CompletableFuture.completedFuture(List.copyOf(resources));
-            }
-            return resourceMetadata(new NetworkResourceQuery(page.nextType(), page.nextResourceId(), 128), type, resources);
-        });
     }
 
     @Override
@@ -445,14 +425,10 @@ public class ReSyncVelocityHub extends WebSocketServer {
         pendingAuthentication.remove(connection);
         synchronized (sessionMonitor) {
             Session session = removeSession(connection, "Network Session Closed");
-            if (session == null || !connectionsByNode.remove(session.nodeId(), connection)) {
+            if (session == null || primaryConnections.containsKey(session.nodeId())) {
                 return;
             }
-            long now = Instant.now().toEpochMilli();
-            store.updateNodeStatus(config.networkId(), session.nodeId(), NetworkNodeStatus.OFFLINE, now).thenAccept(node -> publishPresence(presence(node, NetworkNodeStatus.OFFLINE, now))).exceptionally(throwable -> {
-                logger.warn("Failed to mark network node {} offline", session.nodeId(), throwable);
-                return null;
-            });
+            publishPresence(presence(session.nodeId(), NetworkNodeStatus.OFFLINE, System.currentTimeMillis()));
         }
     }
 
@@ -515,10 +491,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
             }
             if (frame.type() == NetworkFrameType.ROUTE_RECONCILE && frame.channel().equals(NetworkChannels.ROUTING)) {
                 requireScope(session, "routes.write");
-                byte[] payload = frame.payload();
-                String hash = NetworkPayloads.sha256(payload);
-                submit(connection, session, "routes.write", () -> store.appendAudit(config.networkId(), session.nodeId(), "routes.reconcile.requested", "proxy", hash, Instant.now().toEpochMilli())).join();
-                reconcileRoutes(session.nodeId(), payload);
+                reconcileRoutes(connection, session, frame.payload());
                 send(connection, session, NetworkFrameType.RESPONSE, NetworkChannels.ROUTING, frame.context().requestId(), new byte[0], Set.of("routes.write"));
                 return;
             }
@@ -672,9 +645,8 @@ public class ReSyncVelocityHub extends WebSocketServer {
     }
 
     private void authorize(WebSocket connection, VelocityNetworkConfig.EnrollmentNode node, String credential, NetworkFrameType responseType) {
-        WebSocket previous = null;
+        List<WebSocket> replaced = List.of();
         Session session = null;
-        CompletableFuture<NetworkNode> registration = null;
         String rejection = null;
         synchronized (sessionMonitor) {
             PendingAuthentication pending = pendingAuthentication.remove(connection);
@@ -685,80 +657,53 @@ public class ReSyncVelocityHub extends WebSocketServer {
             } else if (currentNode == null || !sameNode(currentNode, node)) {
                 rejection = "Network Node Configuration Changed";
             } else {
-                long now = Instant.now().toEpochMilli();
-                session = new Session(node.nodeId(), scopes(node.capabilities()));
-                previous = connectionsByNode.put(node.nodeId(), connection);
-                sessions.put(connection, session);
-                latestMetrics.remove(node.nodeId());
-                if (previous != null && previous != connection) removeSession(previous, "Network Session Replaced");
-                NetworkNodeStatus status = nodeModes.getOrDefault(node.nodeId(), NetworkNodeStatus.ONLINE);
-                registration = store.updateNodeStatus(config.networkId(), node.nodeId(), status, now);
+                String nodeId = node.nodeId();
+                boolean operator = "OPERATOR".equalsIgnoreCase(node.role());
+                boolean shared = operator && responseType == NetworkFrameType.RESPONSE;
+                List<WebSocket> existing = operator ? operatorConnections(nodeId) : List.of();
+                if (shared && existing.size() >= MAXIMUM_OPERATOR_SESSIONS) {
+                    rejection = "Network Operator Session Limit Reached";
+                } else {
+                    session = new Session(nodeId, operator);
+                    if (shared) {
+                        primaryConnections.putIfAbsent(nodeId, connection);
+                    } else {
+                        WebSocket previous = primaryConnections.put(nodeId, connection);
+                        if (previous != null) replaced = operator ? existing : List.of(previous);
+                        for (WebSocket retired : replaced) removeSession(retired, "Network Session Replaced");
+                    }
+                    sessions.put(connection, session);
+                }
             }
         }
         if (rejection != null) {
             connection.close(CloseFrame.POLICY_VALIDATION, rejection);
             return;
         }
-        if (previous != null && previous != connection) previous.close(CloseFrame.NORMAL, "Network Node Reconnected");
-        Session admitted = session;
-        registration.whenComplete((updated, throwable) -> {
-            if (throwable != null) {
-                boolean retired;
-                synchronized (sessionMonitor) {
-                    retired = sessions.get(connection) == admitted;
-                    if (retired) {
-                        removeSession(connection, "Network Session Registration Failed");
-                        connectionsByNode.remove(node.nodeId(), connection);
-                    }
-                }
-                if (retired) connection.close(CloseFrame.UNEXPECTED_CONDITION, "Node Registration Failed");
-                return;
-            }
-            if (!isActiveSession(connection, admitted)) {
-                return;
-            }
-            Set<String> scopes = sessionScopes(admitted);
-            if (!send(connection, admitted, responseType, NetworkChannels.CONTROL, "session", credential.getBytes(StandardCharsets.UTF_8), scopes)) {
-                return;
-            }
-            admitted.eventDeliveryReady = true;
-            if (scopes.contains("presence.read")) {
-                sendPresenceSnapshot(connection);
-            }
-            if (scopes.contains("events.consume")) {
-                events.deliver(node.nodeId());
-            }
-            if (scopes.contains("state.transfer")) {
-                recoverTransfers(node.nodeId());
-                recoverOwnership(node.nodeId());
-            }
-        });
+        for (WebSocket retired : replaced) retired.close(CloseFrame.NORMAL, "Network Node Reconnected");
+        Set<String> scopes = sessionScopes(session);
+        if (!send(connection, session, responseType, NetworkChannels.CONTROL, "session", credential.getBytes(StandardCharsets.UTF_8), scopes)) return;
+        session.eventDeliveryReady = true;
+        if (scopes.contains("presence.read")) sendPresenceSnapshot(connection);
+        if (scopes.contains("events.consume")) events.deliver(node.nodeId());
+        if (scopes.contains("state.transfer")) {
+            recoverTransfers(node.nodeId());
+            recoverOwnership(node.nodeId());
+        }
     }
 
     private void heartbeat(WebSocket connection, Session session, NetworkFrame request, NetworkNodeMetrics metrics) {
-        long now = Instant.now().toEpochMilli();
         String scope = metrics == null ? "node.heartbeat" : "presence.write";
-        NetworkNodeStatus status = nodeModes.getOrDefault(session.nodeId(), NetworkNodeStatus.ONLINE);
-        CompletableFuture<NetworkNode> update = submit(connection, session, scope, () -> {
+        synchronized (sessionMonitor) {
+            requireSession(connection, session, scope);
             session.lastHeartbeat = System.nanoTime();
-            return store.updateNodeStatus(config.networkId(), session.nodeId(), status, now);
-        });
-        CompletableFuture<?> completed = metrics == null ? update : update.thenCompose(node -> store.updateNodeMetrics(new NetworkNodeMetrics(config.networkId(), session.nodeId(), metrics.players(), metrics.capacity(), metrics.tps(), metrics.mspt(), metrics.heapUsed(), metrics.heapMaximum(), now)));
-        completed.whenComplete((unused, throwable) -> {
-            if (throwable != null) {
-                sendError(connection, session, request.context().requestId(), rootMessage(throwable));
-                return;
+            session.observedAt = System.currentTimeMillis();
+            if (metrics != null) {
+                session.metrics = new NetworkNodeMetrics(config.networkId(), session.nodeId(), metrics.players(), metrics.capacity(), metrics.tps(), metrics.mspt(), metrics.heapUsed(), metrics.heapMaximum(), session.observedAt);
+                publishPresence(presence(session.nodeId(), NetworkNodeStatus.ONLINE, session.observedAt));
             }
-            synchronized (sessionMonitor) {
-                if (!isActiveSession(connection, session) || !sessionScopes(session).contains(scope)) return;
-                if (metrics != null) {
-                    NetworkNodeMetrics observed = new NetworkNodeMetrics(config.networkId(), session.nodeId(), metrics.players(), metrics.capacity(), metrics.tps(), metrics.mspt(), metrics.heapUsed(), metrics.heapMaximum(), now);
-                    latestMetrics.put(session.nodeId(), observed);
-                    publishPresence(new NetworkNodePresence(config.networkId(), session.nodeId(), status, observed.players(), observed.capacity(), observed.tps(), observed.mspt(), observed.heapUsed(), observed.heapMaximum(), observed.observedAt()));
-                }
-                send(connection, session, NetworkFrameType.RESPONSE, NetworkChannels.CONTROL, request.context().requestId(), new byte[0], Set.of(scope));
-            }
-        });
+            send(connection, session, NetworkFrameType.RESPONSE, NetworkChannels.CONTROL, request.context().requestId(), new byte[0], Set.of(scope));
+        }
     }
 
     private void validateSession(NetworkFrame frame, Session session) {
@@ -797,13 +742,11 @@ public class ReSyncVelocityHub extends WebSocketServer {
         List<WebSocket> expired = new ArrayList<>();
         synchronized (sessionMonitor) {
             long now = System.nanoTime();
-            for (Map.Entry<String, WebSocket> entry : connectionsByNode.entrySet()) {
-                Session session = sessions.get(entry.getValue());
-                if (session != null && now - session.lastHeartbeat >= TimeUnit.MILLISECONDS.toNanos(config.heartbeatTimeoutMillis())) {
-                    onClose(entry.getValue(), CloseFrame.GOING_AWAY, "Heartbeat Timeout", false);
-                    expired.add(entry.getValue());
-                }
-            }
+            long timeout = TimeUnit.MILLISECONDS.toNanos(config.heartbeatTimeoutMillis());
+            sessions.forEach((connection, session) -> {
+                if (now - session.lastHeartbeat >= timeout) expired.add(connection);
+            });
+            for (WebSocket connection : expired) onClose(connection, CloseFrame.GOING_AWAY, "Heartbeat Timeout", false);
         }
         expired.forEach(connection -> connection.close(CloseFrame.GOING_AWAY, "Heartbeat Timeout"));
     }
@@ -895,7 +838,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
         if (stalePlayers.isEmpty()) {
             return CompletableFuture.completedFuture(null);
         }
-        WebSocket target = connectionsByNode.get(nodeId);
+        WebSocket target = primaryConnections.get(nodeId);
         Session targetSession = target == null ? null : sessions.get(target);
         if (target == null || targetSession == null || !sessionScopes(targetSession).contains("state.reconcile")) {
             return CompletableFuture.failedFuture(new IllegalStateException("ReSync Backend " + nodeId + " Is Not Connected"));
@@ -1030,14 +973,13 @@ public class ReSyncVelocityHub extends WebSocketServer {
                     logger.warn("ReSync network resource listener failed", exception);
                 }
             });
-            publishResource(resource, session.nodeId());
+            publishResource(resource, connection, payload);
         });
     }
 
-    private void publishResource(NetworkResource resource, String sourceNodeId) {
-        byte[] payload = NetworkResourceCodec.encodeResource(resource);
+    private void publishResource(NetworkResource resource, WebSocket source, byte[] payload) {
         sessions.forEach((connection, session) -> {
-            if (!session.nodeId().equals(sourceNodeId) && sessionScopes(session).contains("resources.read")) {
+            if (connection != source && sessionScopes(session).contains("resources.read")) {
                 send(connection, session, NetworkFrameType.RESOURCE_CHANGED, NetworkChannels.RESOURCES, "resource-" + resource.type() + "-" + resource.revision(), payload, Set.of("resources.read"));
             }
         });
@@ -1187,9 +1129,15 @@ public class ReSyncVelocityHub extends WebSocketServer {
         });
     }
 
+    private List<WebSocket> operatorConnections(String nodeId) {
+        return sessions.entrySet().stream().filter(entry -> entry.getValue().operator && entry.getValue().nodeId().equals(nodeId))
+            .map(Map.Entry::getKey).toList();
+    }
+
     private boolean isActiveSession(WebSocket connection, Session session) {
         SocketOutput output = outputs.get(connection);
-        return !stopping.get() && connection.isOpen() && output != null && !output.full && sessions.get(connection) == session && connectionsByNode.get(session.nodeId()) == connection;
+        return !stopping.get() && connection.isOpen() && output != null && !output.full && sessions.get(connection) == session
+            && (session.operator || primaryConnections.get(session.nodeId()) == connection);
     }
 
     private Session removeSession(WebSocket connection, String reason) {
@@ -1200,6 +1148,15 @@ public class ReSyncVelocityHub extends WebSocketServer {
                 snapshotUploads.discardOwners(session, reason);
                 events.remove(session.delivery);
                 failReconciliations(session, "ReSync Backend Disconnected During State Reconciliation");
+                String nodeId = session.nodeId();
+                if (primaryConnections.remove(nodeId, connection) && session.operator && !stopping.get()) {
+                    for (WebSocket candidate : operatorConnections(nodeId)) {
+                        if (!isActiveSession(candidate, sessions.get(candidate))) continue;
+                        primaryConnections.put(nodeId, candidate);
+                        events.deliver(nodeId);
+                        break;
+                    }
+                }
             }
             return session;
         }
@@ -1484,7 +1441,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
                 return prepareSnapshotRestore(playerId, target, realm, deadline, targetServer);
             }
             RegisteredServer owner = routes.routes().values().stream().filter(route -> route.nodeId().equals(lease.ownerNodeId()) && stateRealms(route.nodeId()).contains(realm) && acceptsRoute(route.routeName())).map(NetworkRoute::routeName).map(proxyServer::getServer).flatMap(Optional::stream).findFirst().orElse(null);
-            if (owner != null && connectionsByNode.containsKey(lease.ownerNodeId())) {
+            if (owner != null && primaryConnections.containsKey(lease.ownerNodeId())) {
                 return CompletableFuture.completedFuture(owner);
             }
             return prepareSnapshotRestore(playerId, target, realm, deadline, targetServer);
@@ -1540,7 +1497,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
     }
 
     private void notifyOwnership(String nodeId, PlayerLease lease) {
-        WebSocket connection = connectionsByNode.get(nodeId);
+        WebSocket connection = primaryConnections.get(nodeId);
         Session session = connection == null ? null : sessions.get(connection);
         if (connection != null && session != null && sessionScopes(session).contains("state.transfer")) {
             send(connection, session, NetworkFrameType.OWNER_CLAIM, NetworkChannels.STATE, "ownership-" + lease.playerId(), NetworkOwnershipCodec.encode(lease), Set.of("state.transfer"));
@@ -1711,13 +1668,13 @@ public class ReSyncVelocityHub extends WebSocketServer {
     }
 
     private void requireTransferNode(String nodeId, String role) {
-        if (!enrollmentNodes.containsKey(nodeId) || !connectionsByNode.containsKey(nodeId) || !routes.containsNode(nodeId)) {
+        if (!enrollmentNodes.containsKey(nodeId) || !primaryConnections.containsKey(nodeId) || !routes.containsNode(nodeId)) {
             throw new IllegalStateException("Transfer " + role + " Is Not An Online Routed Node");
         }
     }
 
     private void requireStateTransferSession(String nodeId, String role) {
-        WebSocket connection = connectionsByNode.get(nodeId);
+        WebSocket connection = primaryConnections.get(nodeId);
         Session session = connection == null ? null : sessions.get(connection);
         if (session == null || !isActiveSession(connection, session) || !sessionScopes(session).contains("state.transfer")) {
             throw new IllegalStateException("Transfer " + role + " State Agent Is Not Available");
@@ -1775,7 +1732,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
     private void deliverSnapshotToNode(String nodeId, PlayerTransfer transfer, PlayerStateSnapshot snapshot) {
         if (transfer.status() == NetworkTransferStatus.COMMITTED) return;
         requireTransferDeadline(transfer);
-        WebSocket connection = connectionsByNode.get(nodeId);
+        WebSocket connection = primaryConnections.get(nodeId);
         Session session = connection == null ? null : sessions.get(connection);
         if (connection == null || session == null || !sessionScopes(session).contains("state.transfer")) {
             return;
@@ -1788,7 +1745,7 @@ public class ReSyncVelocityHub extends WebSocketServer {
     }
 
     private void notifyTransfer(String nodeId, NetworkFrameType type, PlayerTransfer transfer) {
-        WebSocket connection = connectionsByNode.get(nodeId);
+        WebSocket connection = primaryConnections.get(nodeId);
         Session session = connection == null ? null : sessions.get(connection);
         if (connection != null && session != null && sessionScopes(session).contains("state.transfer")) {
             send(connection, session, type, NetworkChannels.TRANSFER, "transfer-" + transfer.transferId() + "-" + type.code(), NetworkTransferCodec.encodeTransfer(transfer), Set.of("state.transfer"));
@@ -1884,12 +1841,12 @@ public class ReSyncVelocityHub extends WebSocketServer {
     }
 
     private void expireTransfers(long now) {
-        store.recoverableTransfers(config.networkId(), now).thenCompose(transfers -> store.expireTransfers(config.networkId(), now).thenApply(expired -> transfers.stream().filter(transfer -> transfer.deadline() <= now).toList())).thenAccept(expired -> expired.forEach(transfer -> store.getTransfer(transfer.transferId()).thenAccept(stored -> stored.ifPresent(timedOut -> {
+        store.expirePendingTransfers(config.networkId(), now).thenAccept(expired -> expired.forEach(timedOut -> {
             snapshotUploads.removeTransfer(timedOut.transferId());
             failReadiness(timedOut);
             notifyTransfer(timedOut.sourceNodeId(), NetworkFrameType.TRANSFER_ABORT, timedOut);
             notifyTransfer(timedOut.targetNodeId(), NetworkFrameType.TRANSFER_ABORT, timedOut);
-        })))).exceptionally(throwable -> {
+        })).exceptionally(throwable -> {
             logger.warn("Failed to expire player transfers", throwable);
             return null;
         });
@@ -1944,17 +1901,21 @@ public class ReSyncVelocityHub extends WebSocketServer {
         });
     }
 
-    private void reconcileRoutes(String actorNodeId, byte[] payload) {
+    private void reconcileRoutes(WebSocket connection, Session session, byte[] payload) {
         NetworkRouteSet desired = NetworkRouteSetCodec.decode(payload);
         String fingerprint = NetworkPayloads.sha256(payload);
-        routes.reconcile(desired, fingerprint, () -> reloadManagedNodes(actorNodeId), () -> store.appendAudit(config.networkId(), actorNodeId, "routes.reconciled", String.valueOf(desired.revision()), fingerprint, Instant.now().toEpochMilli()).join());
+        String actor = session.nodeId();
+        routes.reconcile(desired, fingerprint, () -> {
+            submit(connection, session, "routes.write", () -> store.appendAudit(config.networkId(), actor, "routes.reconcile.requested", "proxy", fingerprint, Instant.now().toEpochMilli())).join();
+            reloadManagedNodes(actor);
+        }, () -> store.appendAudit(config.networkId(), actor, "routes.reconciled", String.valueOf(desired.revision()), fingerprint, Instant.now().toEpochMilli()).join());
     }
 
     private void setNodeMode(String actorNodeId, NetworkNodeMode mode) {
         if (!enrollmentNodes.containsKey(mode.nodeId())) {
             throw new IllegalArgumentException("Network Node Is Not Runtime Managed");
         }
-        if (!connectionsByNode.containsKey(mode.nodeId())) {
+        if (!primaryConnections.containsKey(mode.nodeId())) {
             throw new IllegalStateException("Network Node Is Offline");
         }
         RegisteredServer source = mode.status() == NetworkNodeStatus.MAINTENANCE ? routes.serverForNode(mode.nodeId()) : null;
@@ -1972,7 +1933,9 @@ public class ReSyncVelocityHub extends WebSocketServer {
         try {
             NetworkNode updated = store.updateNodeStatus(config.networkId(), mode.nodeId(), mode.status(), now).join();
             store.appendAudit(config.networkId(), actorNodeId, "node.mode", mode.nodeId(), mode.status().name(), now).join();
-            publishPresence(presence(updated, mode.status(), now));
+            synchronized (sessionMonitor) {
+                publishPresence(presence(updated.nodeId(), NetworkNodeStatus.OFFLINE, now));
+            }
         } catch (RuntimeException exception) {
             if (previous == null) {
                 nodeModes.remove(mode.nodeId());
@@ -2044,34 +2007,35 @@ public class ReSyncVelocityHub extends WebSocketServer {
         synchronized (sessionMonitor) {
             enrollmentNodes = Map.copyOf(refreshed.enrollmentNodes());
             nodeAccess = nextAccess;
-            for (String nodeId : removed) {
-                WebSocket connection = connectionsByNode.remove(nodeId);
-                if (connection != null) {
-                    removeSession(connection, "Network Node Removed");
+            sessions.forEach((connection, session) -> {
+                String nodeId = session.nodeId();
+                VelocityNetworkConfig.EnrollmentNode node = enrollmentNodes.get(nodeId);
+                if (node == null || !node.role().equalsIgnoreCase(previous.get(nodeId).role())) {
+                    primaryConnections.remove(nodeId);
                     removedConnections.add(connection);
+                    return;
                 }
-                events.remove(nodeId);
-            }
-            connectionsByNode.forEach((nodeId, connection) -> {
-                Session session = sessions.get(connection);
-                if (session == null || !sessionScopes(session).contains("events.consume")) events.remove(nodeId);
-                if (session != null && !sessionScopes(session).contains("state.reconcile")) failReconciliations(session, "ReSync Backend State Reconciliation Grant Was Revoked");
-                if (session != null && !sessionScopes(session).contains("state.transfer")) snapshotUploads.discardOwners(session, "Network State Transfer Grant Was Revoked");
+                Set<String> granted = sessionScopes(session);
+                if (!granted.contains("presence.write")) session.metrics = null;
+                if (!granted.contains("events.consume")) events.remove(nodeId);
+                if (!granted.contains("state.reconcile")) failReconciliations(session, "ReSync Backend State Reconciliation Grant Was Revoked");
+                if (!granted.contains("state.transfer")) snapshotUploads.discardOwners(session, "Network State Transfer Grant Was Revoked");
             });
+            removedConnections.forEach(connection -> removeSession(connection, "Network Node Removed"));
+            removed.forEach(events::remove);
             editors.expire();
         }
         removedConnections.forEach(connection -> connection.close(CloseFrame.POLICY_VALIDATION, "Network Node Removed"));
         for (String nodeId : removed) {
             store.revokeNode(config.networkId(), nodeId, now).join();
             nodeModes.remove(nodeId);
-            NetworkNodeMetrics metrics = latestMetrics.get(nodeId);
-            publishPresence(new NetworkNodePresence(config.networkId(), nodeId, NetworkNodeStatus.REVOKED, metrics == null ? 0 : metrics.players(), metrics == null ? 0 : metrics.capacity(), metrics == null ? -1 : metrics.tps(), metrics == null ? -1 : metrics.mspt(), metrics == null ? 0 : metrics.heapUsed(), metrics == null ? 0 : metrics.heapMaximum(), now));
+            publishPresence(presence(nodeId, NetworkNodeStatus.REVOKED, now));
         }
-        connectionsByNode.forEach((nodeId, connection) -> {
-            Session session = sessions.get(connection);
-            if (session != null && sessionScopes(session).contains("events.consume")) events.deliver(nodeId);
+        sessions.forEach((connection, session) -> {
+            String nodeId = session.nodeId();
+            if (primaryConnections.get(nodeId) == connection && sessionScopes(session).contains("events.consume")) events.deliver(nodeId);
             VelocityNetworkConfig.EnrollmentNode previousNode = previous.get(nodeId);
-            if (session != null && sessionScopes(session).contains("presence.read") && (previousNode == null || !previousNode.capabilities().contains("observe"))) sendPresenceSnapshot(connection);
+            if (sessionScopes(session).contains("presence.read") && (previousNode == null || !previousNode.capabilities().contains("observe"))) sendPresenceSnapshot(connection);
         });
     }
 
@@ -2082,8 +2046,14 @@ public class ReSyncVelocityHub extends WebSocketServer {
     private void sendPresenceSnapshot(WebSocket connection) {
         Session session = sessions.get(connection);
         store.listNodes(config.networkId()).thenAccept(nodes -> {
-            if (session == null || !isActiveSession(connection, session)) return;
-            nodes.forEach(node -> send(connection, session, NetworkFrameType.PRESENCE_SNAPSHOT, NetworkChannels.PRESENCE, "presence-snapshot", NetworkNodePresenceCodec.encode(presence(node, node.status(), node.heartbeatAt())), Set.of("presence.read")));
+            synchronized (sessionMonitor) {
+                if (session == null || !isActiveSession(connection, session)) return;
+                for (NetworkNode node : nodes) {
+                    NetworkNodeStatus status = node.revokedAt() != 0 || node.nodeId().equals(config.nodeId()) ? node.status() : NetworkNodeStatus.OFFLINE;
+                    NetworkNodePresence current = presence(node.nodeId(), status, node.heartbeatAt());
+                    send(connection, session, NetworkFrameType.PRESENCE_SNAPSHOT, NetworkChannels.PRESENCE, "presence-snapshot", NetworkNodePresenceCodec.encode(current), Set.of("presence.read"));
+                }
+            }
         }).exceptionally(throwable -> {
             logger.warn("Failed to send network presence snapshot", throwable);
             return null;
@@ -2099,13 +2069,26 @@ public class ReSyncVelocityHub extends WebSocketServer {
         });
     }
 
-    private NetworkNodePresence presence(NetworkNode node, NetworkNodeStatus status, long observedAt) {
-        NetworkNodeMetrics metrics = latestMetrics.get(node.nodeId());
-        if (status == NetworkNodeStatus.ONLINE || status == NetworkNodeStatus.MAINTENANCE) observedAt = metrics == null ? 0 : metrics.observedAt();
-        if (metrics == null) {
-            return new NetworkNodePresence(config.networkId(), node.nodeId(), status, 0, 0, -1, -1, 0, 0, observedAt);
+    private Session activeNode(String nodeId) {
+        WebSocket connection = primaryConnections.get(nodeId);
+        Session session = connection == null ? null : sessions.get(connection);
+        if (session == null || !isActiveSession(connection, session)) return null;
+        if (!session.operator) return session;
+        return sessions.entrySet().stream().filter(entry -> entry.getValue().nodeId().equals(nodeId) && isActiveSession(entry.getKey(), entry.getValue()))
+            .map(Map.Entry::getValue).max(Comparator.comparingLong(value -> value.lastHeartbeat)).orElse(null);
+    }
+
+    private NetworkNodePresence presence(String nodeId, NetworkNodeStatus status, long observedAt) {
+        Session session = activeNode(nodeId);
+        if (session != null) {
+            status = nodeModes.getOrDefault(nodeId, NetworkNodeStatus.ONLINE);
+            observedAt = session.observedAt;
+            NetworkNodeMetrics metrics = session.metrics;
+            if (metrics != null) {
+                return new NetworkNodePresence(config.networkId(), nodeId, status, metrics.players(), metrics.capacity(), metrics.tps(), metrics.mspt(), metrics.heapUsed(), metrics.heapMaximum(), observedAt);
+            }
         }
-        return new NetworkNodePresence(config.networkId(), node.nodeId(), status, metrics.players(), metrics.capacity(), metrics.tps(), metrics.mspt(), metrics.heapUsed(), metrics.heapMaximum(), Math.max(observedAt, metrics.observedAt()));
+        return new NetworkNodePresence(config.networkId(), nodeId, status, 0, 0, -1, -1, 0, 0, observedAt);
     }
 
     private void sendError(WebSocket connection, Session session, String requestId, String message) {
@@ -2187,18 +2170,19 @@ public class ReSyncVelocityHub extends WebSocketServer {
     private static final class Session {
         private final NetworkEventDeliveryService.DeliverySession delivery;
         private final String nodeId;
-        private final Set<String> scopes;
+        private final boolean operator;
         private volatile long lastHeartbeat = System.nanoTime();
+        private volatile long observedAt = System.currentTimeMillis();
+        private volatile NetworkNodeMetrics metrics;
         private volatile boolean eventDeliveryReady;
 
-        private Session(String nodeId, Set<String> scopes) {
+        private Session(String nodeId, boolean operator) {
             this.nodeId = nodeId;
             this.delivery = new NetworkEventDeliveryService.DeliverySession(nodeId, UUID.randomUUID());
-            this.scopes = Set.copyOf(scopes);
+            this.operator = operator;
         }
 
         private String nodeId() { return nodeId; }
-        private Set<String> scopes() { return scopes; }
     }
 
     private record PendingReconciliation(Session session, CompletableFuture<Void> result) {

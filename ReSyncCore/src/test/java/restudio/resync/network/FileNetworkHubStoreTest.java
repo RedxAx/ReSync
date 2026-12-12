@@ -10,6 +10,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletionException;
@@ -102,9 +103,12 @@ class FileNetworkHubStoreTest {
     }
 
     @Test
-    void storesRevisionedResourcesAndDurableTombstones() {
-        try (FileNetworkHubStore store = store()) {
-            byte[] firstPayload = bytes("{\"id\":\"welcome\"}");
+    void storesRevisionedResourcesAndDurableTombstones() throws Exception {
+        Path database = temporaryDirectory.resolve("resources.json");
+        Path interrupted = temporaryDirectory.resolve("interrupted.json");
+        try (FileNetworkHubStore store = new FileNetworkHubStore(database)) {
+            store.open().join();
+            byte[] firstPayload = bytes("{\"id\":\"welcome\",\"text\":\"" + "a".repeat(70_000) + "\"}");
             NetworkResource first = store.compareAndSetResource("network", "lobby", NetworkResourceMutation.save("function", "welcome", 0, firstPayload), 1_000).join();
 
             assertEquals(1, first.revision());
@@ -119,6 +123,15 @@ class FileNetworkHubStoreTest {
             assertTrue(deleted.deleted());
             assertArrayEquals(new byte[0], deleted.payload());
             assertTrue(store.getResource("network", "function", "welcome").join().orElseThrow().deleted());
+            store.compareAndSetResource("network", "lobby", NetworkResourceMutation.save("function", "welcome", 2, bytes("{}")), 1_003).join();
+            byte[] live = Files.readAllBytes(database);
+            Files.write(interrupted, Arrays.copyOf(live, live.length - 8));
+        }
+        try (FileNetworkHubStore recovered = new FileNetworkHubStore(interrupted)) {
+            recovered.open().join();
+            NetworkResource resource = recovered.getResource("network", "function", "welcome").join().orElseThrow();
+            assertEquals(2, resource.revision());
+            assertTrue(resource.deleted());
         }
     }
 
@@ -299,7 +312,7 @@ class FileNetworkHubStoreTest {
     }
 
     private FileNetworkHubStore store() {
-        FileNetworkHubStore store = new FileNetworkHubStore(temporaryDirectory.resolve(UUID.randomUUID() + ".db"));
+        FileNetworkHubStore store = new FileNetworkHubStore(temporaryDirectory.resolve(UUID.randomUUID() + ".json"));
         store.open().join();
         return store;
     }

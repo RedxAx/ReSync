@@ -23,10 +23,6 @@ public interface NetworkHubStore extends AutoCloseable {
 
     CompletableFuture<Boolean> authenticateNode(String networkId, String nodeId, byte[] credentialHash);
 
-    CompletableFuture<NetworkNodeMetrics> updateNodeMetrics(NetworkNodeMetrics metrics);
-
-    CompletableFuture<List<NetworkNodeMetrics>> listNodeMetrics(String networkId);
-
     CompletableFuture<NetworkVariable> compareAndSetVariable(NetworkVariable variable, long expectedRevision);
 
     CompletableFuture<Optional<NetworkVariable>> getVariable(String networkId, NetworkVariableScope scope, String scopeId, String key, long now);

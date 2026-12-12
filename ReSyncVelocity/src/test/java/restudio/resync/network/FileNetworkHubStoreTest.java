@@ -262,7 +262,7 @@ class FileNetworkHubStoreTest {
     }
 
     private FileNetworkHubStore store() {
-        FileNetworkHubStore store = new FileNetworkHubStore(temporaryDirectory.resolve(UUID.randomUUID() + ".db"));
+        FileNetworkHubStore store = new FileNetworkHubStore(temporaryDirectory.resolve(UUID.randomUUID() + ".json"));
         store.open().join();
         return store;
     }

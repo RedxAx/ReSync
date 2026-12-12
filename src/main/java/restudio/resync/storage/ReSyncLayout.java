@@ -93,6 +93,9 @@ public final class ReSyncLayout {
                 }
                 Path from = source.resolve(name);
                 Path to = target.resolve(name);
+                if (exists(from) && exists(to) && emptyNetworkTarget(from, to)) {
+                    removeEmptyDirectories(to);
+                }
                 if (exists(from) && !exists(to)) {
                     MigrationPaths.requireNoSymlinkTraversal(target, to);
                     Files.move(from, to);
@@ -180,10 +183,27 @@ public final class ReSyncLayout {
             Path from = source.resolve(name);
             Path to = target.resolve(name);
             MigrationPaths.requireNoSymlinkTraversal(target, to);
-            if (exists(from) && exists(to) && !identical(from, to)) {
+            if (exists(from) && exists(to) && !emptyNetworkTarget(from, to) && !identical(from, to)) {
                 throw new IOException("ReSync Layout Move Conflicts At " + to + ". Both Copies Were Preserved");
             }
         }
+    }
+
+    private static boolean emptyNetworkTarget(Path source, Path target) throws IOException {
+        if (!target.getFileName().toString().equals("network") || !Files.isDirectory(source, LinkOption.NOFOLLOW_LINKS)) {
+            return false;
+        }
+        try (var entries = Files.walk(target)) {
+            return entries.allMatch(path -> Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS));
+        }
+    }
+
+    private static void removeEmptyDirectories(Path root) throws IOException {
+        MigrationPaths.requireDirectory(root, "empty network directory");
+        for (String name : names(root)) {
+            removeEmptyDirectories(root.resolve(name));
+        }
+        Files.delete(root);
     }
 
     private static boolean identical(Path source, Path target) throws IOException {

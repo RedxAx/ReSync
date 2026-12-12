@@ -3,6 +3,7 @@ package restudio.resync.server;
 import restudio.resync.contract.canonical.CanonicalCodec;
 import restudio.resync.contract.canonical.CanonicalHash;
 import restudio.resync.contract.canonical.JsonValue;
+import restudio.resync.contract.install.ReSyncInstallationStatus;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.migration.AtomicFiles;
 import restudio.resync.migration.MigrationPaths;
@@ -165,10 +166,7 @@ public final class ServerIdentityStore implements RebindablePersistenceParticipa
                 }
             }
         }
-        for (String name : Set.of(LEGACY_AUTHORITY_FILE, LEGACY_AUTHORITY_FILE + "-wal", LEGACY_AUTHORITY_FILE + "-shm",
-            LEGACY_AUTHORITY_FILE + "-journal", ".resync-install.bootstrap", ".resync-install.bootstrap.tmp",
-            ".resync-install.server-id.tmp", ".resync-install.signal.tmp", "server-id.tmp", "server-id-unforced.tmp",
-            "assets/.store/state.json", "runtime", "core-runtime", "flow-runtime")) {
+        for (String name : ReSyncInstallationStatus.INSTALL_ARTIFACTS) {
             Path path = root.resolve(name);
             MigrationPaths.requireNoSymlinkTraversal(root, path);
             if (exists(path)) {

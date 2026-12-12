@@ -2063,7 +2063,7 @@ public class WorldGenDatapackInstaller implements WorldGenInstalledDatapackCapab
     private WindowsFileIdentity.Observation windowsObservation(Path path) throws IOException {
         Path normalized = requireAbsolutePath(path, "path");
         WindowsFileIdentity.Observation observation = windowsFileMutation.observe(normalized);
-        if (!normalized.toString().equals(observation.path().toString())) {
+        if (!normalized.equals(observation.path())) {
             throw new IOException("Installed Datapack Windows Final Path Changed: " + normalized);
         }
         if (observation.isReparsePoint()) {

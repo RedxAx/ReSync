@@ -3,9 +3,12 @@ package restudio.resync.contract.install;
 import restudio.resync.contract.canonical.JsonValue;
 
 import java.math.BigDecimal;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.function.Function;
 
 public record ReSyncInstallationStatus(int formatVersion, State state, String title, String summary,
                                        String detail, String actionLabel, String markerPath,
@@ -13,6 +16,10 @@ public record ReSyncInstallationStatus(int formatVersion, State state, String ti
     public static final int FORMAT_VERSION = 1;
     public static final String FILE_PATH = "plugins/.resync-installation-status.json";
     public static final String ARCHIVE_MARKER_PATH = "plugins/.resync-archive-legacy-and-start-fresh";
+    public static final Set<String> INSTALL_ARTIFACTS = Set.of(".resync-install-authority.db", ".resync-install-authority.db-wal",
+        ".resync-install-authority.db-shm", ".resync-install-authority.db-journal", ".resync-install.bootstrap", ".resync-install.bootstrap.tmp",
+        ".resync-install.server-id.tmp", ".resync-install.signal.tmp", "server-id.tmp", "server-id-unforced.tmp",
+        "assets/.store/state.json", "runtime", "core-runtime", "flow-runtime");
 
     public ReSyncInstallationStatus {
         if (formatVersion != FORMAT_VERSION) {
@@ -28,6 +35,19 @@ public record ReSyncInstallationStatus(int formatVersion, State state, String ti
         if (state == State.LEGACY_DATA_BLOCKED && (actionLabel.isBlank() || markerPath.isBlank())) {
             throw new IllegalArgumentException("Blocked legacy data requires a recovery action");
         }
+    }
+
+    public static String upgradeIssue(Collection<String> root, Function<String, Collection<String>> children) {
+        boolean identity = root.contains("server-id");
+        boolean signal = root.contains(".resync-install.signal");
+        if (root.contains(".layout-move.json") || identity && signal) return "";
+        Collection<String> authority = root.contains("authority") ? children.apply("authority") : Set.of();
+        if (authority.contains("install.json")) return "";
+        if (identity || signal || !authority.isEmpty() || root.stream().anyMatch(INSTALL_ARTIFACTS::contains)
+            || root.contains("assets") && !children.apply("assets").isEmpty()) {
+            return "ReSync Data Has No Complete Install Identity. Keep The Current Plugin Or Stop The Server And Archive plugins/ReSync Before Starting Fresh";
+        }
+        return "";
     }
 
     public static ReSyncInstallationStatus legacyDataBlocked() {

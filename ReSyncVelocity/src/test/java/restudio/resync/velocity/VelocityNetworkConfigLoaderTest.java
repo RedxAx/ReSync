@@ -2,6 +2,7 @@ package restudio.resync.velocity;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import restudio.resync.network.FileNetworkHubStore;
 import restudio.resync.network.NetworkCredentials;
 import restudio.resync.network.NetworkRoutingStrategy;
 import restudio.resync.network.NetworkRouteSetCodec;
@@ -60,7 +61,14 @@ class VelocityNetworkConfigLoaderTest {
         VelocityNetworkConfig config = VelocityNetworkConfigLoader.load(directory);
 
         assertTrue(config.enabled());
-        assertEquals(directory.resolve("network/network.db").toAbsolutePath().normalize(), config.databasePath());
+        assertEquals(directory.resolve("network/network.json").toAbsolutePath().normalize(), config.databasePath());
+        try (FileNetworkHubStore store = new FileNetworkHubStore(config.databasePath())) {
+            store.open().join();
+        }
+        assertEquals(config.databasePath(), VelocityNetworkConfigLoader.load(directory).databasePath());
+        Path previous = Files.move(config.databasePath(), config.databasePath().resolveSibling("network.db"));
+        Files.writeString(directory.resolve("network.properties"), "hub.database=network/network.json\n");
+        assertEquals(previous, VelocityNetworkConfigLoader.load(directory).databasePath());
         assertEquals(1, config.enrollmentNodes().size());
         VelocityNetworkConfig.EnrollmentNode node = config.enrollmentNodes().get("lobby-one");
         assertEquals("Lobby", node.displayName());

@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.Base64;
 import java.util.ArrayList;
@@ -77,8 +78,12 @@ public final class VelocityNetworkConfigLoader {
                     properties.getProperty(prefix + "fallback", ""), values(properties.getProperty(prefix + "forced-hosts", "")),
                     properties.getProperty(prefix + "permission", "")));
         }
-        String databaseValue = properties.getProperty("hub.database", "network/network.json").trim();
-        Path database = path(root, databaseValue.isBlank() ? "network/network.json" : databaseValue);
+        Path database = path(root, properties.getProperty("hub.database", ""));
+        Path current = root.resolve("network/network.json");
+        Path previous = current.resolveSibling("network.db");
+        if (database == null || database.equals(current) || database.equals(previous)) {
+            database = Files.notExists(current, LinkOption.NOFOLLOW_LINKS) && Files.exists(previous, LinkOption.NOFOLLOW_LINKS) ? previous : current;
+        }
         return new VelocityNetworkConfig(booleanValue(properties, "network.enabled", false), properties.getProperty("network.id", ""), properties.getProperty("network.node-id", ""), properties.getProperty("network.display-name", "Proxy"), properties.getProperty("hub.bind-host", "127.0.0.1"), integer(properties, "hub.port", 12442), database, integer(properties, "hub.maximum-frame-bytes", 1_048_576), integer(properties, "hub.maximum-payload-bytes", 524_288), longValue(properties, "hub.heartbeat-timeout-millis", 15_000), longValue(properties, "snapshot.retention-millis", 2_592_000_000L), integer(properties, "snapshot.retention-per-player-family", 20), tls, nodes, routes, properties.getProperty("maintenance-route", ""), groups, root);
     }
 

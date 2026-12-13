@@ -64,6 +64,7 @@ class CustomContentStorageMutationIdentityTest {
                     if (intended == null || intended.revision() != 1L || !expectedHash.equals(intended.payloadHash())) {
                         throw new IllegalArgumentException("The new graph has no admitted resource identity");
                     }
+                    return null;
                 });
 
                 storage.save(definition, SAVE_MUTATION, 0L, expectedHash);

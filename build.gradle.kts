@@ -39,6 +39,7 @@ dependencies {
     implementation("com.github.retrooper:packetevents-spigot:2.15.0")
     implementation("net.java.dev.jna:jna:5.17.0")
     implementation("org.xerial:sqlite-jdbc:3.53.2.0")
+    implementation("org.tukaani:xz:1.10")
 
     testImplementation("org.junit.jupiter:junit-jupiter:6.0.3")
     testImplementation("org.mockbukkit.mockbukkit:mockbukkit-v1.21:4.99.0")

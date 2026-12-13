@@ -7,6 +7,7 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Animals;
+import org.bukkit.entity.ItemDisplay;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Monster;
 import org.bukkit.entity.Player;
@@ -19,6 +20,7 @@ import org.bukkit.event.server.PluginDisableEvent;
 import org.bukkit.event.server.PluginEnableEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.util.Vector;
 import restudio.flow.data.CustomAbilityBinding;
 import restudio.flow.data.CustomContentGraphAdapter;
 import restudio.flow.data.CustomContentDefinition;
@@ -592,6 +594,29 @@ public class CustomContentService implements Listener {
     }
 
     private record ProviderReference(String providerId, String externalId) {
+    }
+
+    public CustomContentProvider.FurnitureHit traceFurniture(Player viewer, Location eye, Vector direction, double blockRange, double entityRange) {
+        CustomContentProvider.FurnitureHit nearest = null;
+        for (CustomContentProvider provider : providers.values()) {
+            if (!provider.isAvailable()) continue;
+            var target = provider.traceFurniture(viewer, eye, direction, blockRange, entityRange);
+            if (target == null) continue;
+            nearest = target;
+            double distance = eye.toVector().distance(target.hit().getHitPosition());
+            blockRange = Math.min(blockRange, distance);
+            entityRange = Math.min(entityRange, distance);
+        }
+        return nearest;
+    }
+
+    public CustomContentProvider.Furniture furniture(ItemDisplay display, Player viewer) {
+        for (CustomContentProvider provider : providers.values()) {
+            if (!provider.isAvailable()) continue;
+            CustomContentProvider.Furniture furniture = provider.furniture(display, viewer);
+            if (furniture != null) return furniture;
+        }
+        return null;
     }
 
     public String identifyItem(ItemStack item) {

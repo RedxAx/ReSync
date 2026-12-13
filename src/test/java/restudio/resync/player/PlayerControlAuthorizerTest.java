@@ -24,7 +24,7 @@ class PlayerControlAuthorizerTest {
         PlayerControlAuthorizer authorizer = new PlayerControlAuthorizer();
         Session session = new Session("session", "client", null, new ClientIdentity("client", "2.1.0"));
 
-        for (String action : List.of("playerDataSnapshot", "inventorySnapshot", "enderSnapshot", "inventoryEdit", "inventoryEditBatch", "gameRulesList", "gameRuleSet", "liveSettingsList", "liveSettingSet")) {
+        for (String action : List.of("playerDataSnapshot", "inventorySnapshot", "enderSnapshot", "inventoryEdit", "inventoryEditBatch", "gameRulesList", "gameRuleSet", "liveSettingsList", "liveSettingSet", "impersonateStart", "impersonateInput", "impersonateStop")) {
             assertTrue(authorizer.allows(session, action), action);
         }
     }
@@ -44,6 +44,6 @@ class PlayerControlAuthorizerTest {
         PlayerControlAuthorizer authorizer = new PlayerControlAuthorizer();
         Session session = new Session("session", "client", null, new ClientIdentity("client", "2.1.0"));
 
-        assertEquals(List.of("playerData", "onlineInventoryEdit", "gameRules", "liveSettings"), authorizer.operations(session));
+        assertEquals(List.of("playerData", "onlineInventoryEdit", "gameRules", "liveSettings", "impersonate"), authorizer.operations(session));
     }
 }

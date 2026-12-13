@@ -22,6 +22,7 @@ import org.bukkit.Location;
 import org.bukkit.GameRule;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.Pose;
@@ -40,6 +41,8 @@ import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityPickupItemEvent;
 import org.bukkit.event.entity.EntityRegainHealthEvent;
 import org.bukkit.event.entity.FoodLevelChangeEvent;
+import org.bukkit.event.entity.ItemSpawnEvent;
+import org.bukkit.event.entity.ProjectileLaunchEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryOpenEvent;
@@ -61,6 +64,8 @@ import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.MainHand;
+import org.bukkit.inventory.DoubleChestInventory;
+import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.MenuType;
 import org.bukkit.inventory.MerchantRecipe;
@@ -103,6 +108,11 @@ import restudio.resync.player.PlayerTrackingUpdate;
 import restudio.resync.player.PlayerControlAuthorizer;
 import restudio.resync.protocol.Codec;
 import restudio.resync.protocol.FrameSender;
+import restudio.resync.protocol.PlayerControl;
+import restudio.resync.protocol.PlayerSceneView;
+import restudio.resync.protocol.PlayerRecording;
+import restudio.resync.modules.PlayerPreviewScene.OpenChest;
+import restudio.resync.modules.PlayerPreviewScene.Position;
 import restudio.resync.protocol.messages.DataMessage;
 import restudio.resync.protocol.messages.SubscribeRequest;
 import restudio.resync.protocol.messages.UnsubscribeRequest;
@@ -163,11 +173,17 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private final Map<UUID, HistoryCursor> historyCursors = new LinkedHashMap<>(16, 0.75f, true);
     private final Map<Session, Map<UUID, VisualLease>> visualWatches = new ConcurrentHashMap<>();
     private final Map<UUID, VisualState> visualStates = new ConcurrentHashMap<>();
+    private PlayerSceneEffects sceneEffects;
+    private PlayerRecordingStore recordings;
+    private final Map<UUID, PlayerRecordingCapture> captures = new HashMap<>();
+    private final Set<UUID> starting = new HashSet<>();
+    private Map<UUID, OpenChest> openChests;
     private int visualTaskId = -1;
     private long visualSequence;
-    private long visualLeaseSequence;
+    private long motionSequence;
     private final GsonComponentSerializer visualComponents = GsonComponentSerializer.gson();
     private final PlainTextComponentSerializer visualText = PlainTextComponentSerializer.plainText();
+    private PlayerImpersonation impersonation;
     private final PlayerControlAuthorizer controlAuthorizer = new PlayerControlAuthorizer();
     private final Gson gson = new Gson();
     private ModuleContext context;
@@ -208,6 +224,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         metricsAt = System.nanoTime();
         captureNanos = capturePeak = captureCount = encodeNanos = encodePeak = encodeCount = sentBytes = sentFrames = 0;
         running = true;
+        recordings = new PlayerRecordingStore(context.getPlugin().getDataFolder().toPath().resolve("recordings"),
+                Math.min(codec.getMaxEncodedFrameBytes(), codec.getMaxDecompressedPayloadBytes()));
+        ChunkModule chunks = context.getService(ChunkModule.class);
+        if (chunks != null) chunks.previewChanges(this::previewChanged);
+        impersonation = new PlayerImpersonation(this, context.getPlugin());
         trackingService.addListener(this);
         Bukkit.getPluginManager().registerEvents(this, context.getPlugin());
         attachFlowExecutor(context.getService(FlowExecutor.class));
@@ -225,11 +246,18 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     @Override
     public void stop(ModuleContext context) {
         running = false;
+        if (impersonation != null) impersonation.close();
         lifecycle++;
+        for (PlayerRecordingCapture capture : captures.values()) saveRecording(capture, true, null, null);
+        captures.clear();
+        starting.clear();
+        if (recordings != null) recordings.shutdown();
         for (Player player : Bukkit.getOnlinePlayers()) {
             track(trackingService.markOfflineAsync(player.getUniqueId(), player.getName(), "shutdown"));
             sessionLinkService.unlinkPlayer(player.getUniqueId());
         }
+        ChunkModule chunks = context.getService(ChunkModule.class);
+        if (chunks != null) chunks.previewChanges(null);
         trackingService.removeListener(this);
         if (flowExecutor != null) {
             flowExecutor.removeExecutionListener(this);
@@ -251,6 +279,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         historyWatches.clear();
         historyCursors.clear();
         visualWatches.clear();
+        refreshEffects();
+        openChests = null;
         visualStates.clear();
         if (visualTaskId >= 0) {
             Bukkit.getScheduler().cancelTask(visualTaskId);
@@ -361,6 +391,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     private void removeSubscription(Session session) {
+        if (impersonation != null) impersonation.release(session);
         subscribedSessions.remove(session);
         legacyBroadSessions.remove(session);
         streamSessions.remove(session);
@@ -380,7 +411,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         watchedPlayers.remove(session);
         historyWatches.remove(session);
         if (historyWatches.isEmpty()) historyCursors.clear();
-        visualWatches.remove(session);
+        if (visualWatches.remove(session) != null) refreshEffects();
         releaseVisuals();
     }
 
@@ -428,6 +459,13 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             try {
                 JsonObject payload = gson.fromJson(new String(req.getPayload(), StandardCharsets.UTF_8), JsonObject.class);
                 if (acceptLiveData(session, payload, receivedAt)) return;
+                if (payload != null && payload.has("type") && "player_control".equals(payload.get("type").getAsString())
+                        && payload.has("action") && payload.get("action").getAsString().startsWith("impersonate")) {
+                    if (subscribedSessions.contains(session) && req.getPayload().length <= 2048) {
+                        impersonate(session, gson.fromJson(payload, PlayerImpersonation.Request.class));
+                    }
+                    return;
+                }
             } catch (RuntimeException ignored) {
             }
         }
@@ -441,6 +479,10 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             TrackingRequest request = gson.fromJson(json, TrackingRequest.class);
             if (request == null || request.action == null || request.action.isBlank()) {
                 sendSnapshot(session);
+                return;
+            }
+            if ("player_recording".equals(request.type)) {
+                handleRecording(session, request);
                 return;
             }
             if ("player_control".equalsIgnoreCase(request.type)) {
@@ -460,6 +502,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                 case "watch" -> watchPlayer(session, request.playerId);
                 case "unwatch" -> unwatchPlayer(session, request.playerId);
                 case "watchVisuals" -> watchVisuals(session, request.playerId);
+                case "previewScene" -> previewScene(session, request);
+                case "camera" -> camera(session, request);
                 case "unwatchVisuals" -> unwatchVisuals(session, request.playerId);
                 case "watchHistory" -> watchHistory(session, request);
                 case "unwatchHistory" -> {
@@ -535,6 +579,9 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
+        chestChanged(player, null);
+        PlayerRecordingCapture capture = captures.remove(player.getUniqueId());
+        if (capture != null) saveRecording(capture, true, null, null);
         observePresence(player, false);
         track(trackingService.recordEventAsync(player.getUniqueId(), player.getName(), getModuleId(), "state", "quit", Map.of()));
         track(trackingService.markOfflineAsync(player.getUniqueId(), player.getName(), "bukkit"));
@@ -567,6 +614,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         VisualState state = visualStates.get(player.getUniqueId());
         if (state == null || !block.equals(state.breaking)) return;
         state.breaking = null;
+        recordAction(player, "breakStop", "main", Map.of());
         for (Map.Entry<Session, Map<UUID, VisualLease>> watch : visualWatches.entrySet()) {
             if (watch.getValue().containsKey(player.getUniqueId())) sendVisual(watch.getKey(), player, "breakStop", "main", Map.of());
         }
@@ -587,6 +635,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     public void onPlayerInteract(PlayerInteractEvent event) {
         if (event.getAction() != Action.RIGHT_CLICK_AIR && event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
         if (event.useInteractedBlock() == Event.Result.DENY && event.useItemInHand() == Event.Result.DENY) return;
+        if (event.getClickedBlock() != null) previewChanged(event.getClickedBlock());
         sendVisualAction(event.getPlayer(), "interact", event.getHand());
     }
 
@@ -629,7 +678,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         Map<Session, VisualLease> recipients = new LinkedHashMap<>();
         for (Map.Entry<Session, Map<UUID, VisualLease>> watch : visualWatches.entrySet()) {
             VisualLease lease = watch.getValue().get(uuid);
-            if (lease != null && acceptedNanos - lease.startedNanos() >= 0 && watch.getKey().getConnection().isOpen()) recipients.put(watch.getKey(), lease);
+            if (lease != null && acceptedNanos - lease.startedNanos >= 0 && watch.getKey().getConnection().isOpen()) recipients.put(watch.getKey(), lease);
         }
         if (recipients.isEmpty()) return;
         onServer(() -> {
@@ -707,6 +756,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     @EventHandler(priority = EventPriority.MONITOR)
     public void onInventoryClose(InventoryCloseEvent event) {
         if (event.getPlayer() instanceof Player player) {
+            chestChanged(player, null);
             scheduleLivePlayerDataBroadcast(player, 1L);
             if (hasVisualWatch(player.getUniqueId())) {
                 VisualState state = visualStates.computeIfAbsent(player.getUniqueId(), ignored -> new VisualState());
@@ -718,7 +768,9 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onInventoryOpen(InventoryOpenEvent event) {
-        if (event.getPlayer() instanceof Player player && hasVisualWatch(player.getUniqueId())) {
+        if (!(event.getPlayer() instanceof Player player)) return;
+        if (openChests != null) chestChanged(player, chest(player, event.getInventory()));
+        if (hasVisualWatch(player.getUniqueId())) {
             VisualState state = visualStates.computeIfAbsent(player.getUniqueId(), ignored -> new VisualState());
             state.pendingContainer = new PendingContainer(player, event.getView(), event.titleOverride(), Bukkit.getCurrentTick() + 1);
             queueFlush();
@@ -960,16 +1012,256 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         response.put("version", 2);
         response.put("provider", "resync");
         response.put("sections", List.of("overview", "activity", "history", "inventory", "enderChest", "effects", "extensions"));
-        response.put("operations", controlAuthorizer.operations(session));
+        boolean control = impersonation != null && controlAuthorizer.allows(session, PlayerControl.START) && PlayerImpersonation.available();
+        List<String> operations = controlAuthorizer.operations(session);
+        response.put("operations", control ? operations : operations.stream().filter(operation -> !"impersonate".equals(operation)).toList());
         response.put("inventoryDrops", true);
         response.put("playerVisuals", true);
+        response.put("playerSceneVersion", PlayerSceneView.VERSION);
+        response.put("playerLandscapeVersion", 3);
+        response.put("playerFirstPersonVersion", 2);
         response.put("playerContainers", true);
+        if (control) {
+            response.put("playerImpersonationVersion", PlayerControl.VERSION);
+        }
         response.put("playerBatchVersion", 1);
         response.put("playerLiveVersion", 1);
         response.put("playerDiagnosticsVersion", 1);
         response.put("playerHistoryVersion", 1);
+        if (recordings != null && controlAuthorizer.allows(session, "playerDataSnapshot")) response.put("playerRecordingVersion", PlayerRecording.VERSION);
         response.put("playerHistoryScopes", List.of("Global", "Player"));
         sendRaw(session, response);
+    }
+
+    private void impersonate(Session session, PlayerImpersonation.Request request) {
+        boolean reply = request.requestId != null && !request.requestId.isBlank() && request.requestId.length() <= 128;
+        if (!reply && PlayerControl.START.equals(request.action)) return;
+        PlayerImpersonation.Result result = impersonation != null && controlAuthorizer.allows(session, request.action)
+                ? impersonation.request(session, parsePlayerId(request.playerId), request)
+                : PlayerImpersonation.Result.reject("Unauthorized");
+        if (!reply) return;
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("type", "player_control_response");
+        response.put("version", 2);
+        response.put("requestId", request.requestId);
+        response.put("action", request.action);
+        response.put("success", result.success());
+        response.put("reason", result.reason());
+        response.putAll(result.data());
+        sendRaw(session, response);
+        flushFrames(session);
+    }
+
+    boolean controlView(Session session, UUID id, String viewId) {
+        if (!running || !currentSession(session) || viewId == null || !subscribedSessions.contains(session)) return false;
+        VisualLease watch = visualWatches.getOrDefault(session, Map.of()).get(id);
+        PlayerPreviewScene view = watch == null ? null : watch.scenes.get(viewId);
+        return view != null && view.firstPerson();
+    }
+
+    boolean controlContainer(UUID id, InventoryView view, long containerId, int slot) {
+        VisualState state = visualStates.get(id);
+        ContainerState container = state == null ? null : state.container;
+        return container != null && container.id == containerId && container.view == view && slot < container.slots.length;
+    }
+
+    void controlFeedback(Session session, Player player, Component line) {
+        try {
+            String component = visualComponent(line);
+            if (component != null) sendVisual(session, player, "chat", "main", Map.of("component", component, "message", ""));
+        } catch (IllegalArgumentException ignored) {}
+    }
+
+    long controlHands(Player player) {
+        syncInventoryRevisionIfChanged(player);
+        scheduleLivePlayerDataBroadcast(player, 1L);
+        return inventoryRevision(player.getUniqueId());
+    }
+
+    long controlClick(Player player) {
+        VisualState state = visualStates.get(player.getUniqueId());
+        if (state == null) return -1L;
+        refreshContainer(player, state);
+        return state.containerRevision;
+    }
+
+    long controlInventory(Player player) {
+        VisualState state = visualStates.computeIfAbsent(player.getUniqueId(), ignored -> new VisualState());
+        state.pendingContainer = null;
+        openContainer(player, state, player.getOpenInventory(), Component.text("Inventory"));
+        return state.container == null ? 0 : state.container.id;
+    }
+
+    private void recordingResponse(Session session, TrackingRequest request, Map<String, Object> payload, String error) {
+        if (session == null || !currentSession(session) || !subscribedSessions.contains(session)) return;
+        sendPayload(session, recordingReply(request, payload, error));
+    }
+
+    private Map<String, Object> recordingReply(TrackingRequest request, Map<String, Object> payload, String error) {
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("type", "player_recording");
+        response.put("action", request.action);
+        response.put("requestId", request.requestId);
+        response.put("playerId", request.playerId);
+        response.put("success", error == null);
+        if (error != null) response.put("error", error);
+        else response.putAll(payload);
+        return response;
+    }
+
+    private void handleRecording(Session session, TrackingRequest request) {
+        if (request.requestId == null || request.requestId.isBlank() || request.requestId.length() > 128) return;
+        if (recordings == null || !controlAuthorizer.allows(session, "playerDataSnapshot")) {
+            recordingResponse(session, request, null, "Unauthorized");
+            return;
+        }
+        UUID playerId = parsePlayerId(request.playerId);
+        UUID id = parsePlayerId("start".equals(request.action) ? request.requestId : request.recordingId);
+        if (playerId == null || id == null && !"list".equals(request.action) || request.page < 0 || request.page > 720
+                || request.part < 0 || request.part >= 128) {
+            recordingResponse(session, request, null, "Invalid Recording Request");
+            return;
+        }
+        if ("delete".equals(request.action) && (!id.toString().equalsIgnoreCase(request.recordingId)
+                || !playerId.toString().equalsIgnoreCase(request.playerId))) {
+            recordingResponse(session, request, null, "Invalid Recording Identity");
+            return;
+        }
+        PlayerRecordingStore store = recordings;
+        PlayerRecordingCapture active = captures.get(playerId);
+        if ("start".equals(request.action) && active == null) {
+            Player player = Bukkit.getPlayer(playerId);
+            if (player == null || !player.isOnline()) {
+                recordingResponse(session, request, null, "Player Offline");
+                return;
+            }
+            if (captures.size() + starting.size() >= 4 || !starting.add(playerId)) {
+                recordingResponse(session, request, null, "Recording Server Busy");
+                return;
+            }
+            String name = player.getName();
+            store.submit(false, () -> store.create(id, playerId, name), (start, error) -> onServer(() -> {
+                if (store != recordings) return;
+                starting.remove(playerId);
+                if (error != null) {
+                    recordingResponse(session, request, null, error);
+                    return;
+                }
+                if (start.created()) {
+                    try {
+                        if (!player.isOnline()) throw new IllegalStateException("Player Offline");
+                        beginRecording(id, player);
+                    } catch (RuntimeException failure) {
+                        captures.remove(playerId);
+                        refreshEffects();
+                        releaseVisuals();
+                        store.submit(true, () -> store.append(id, 0, true, "", 0, 0, List.of()), (ignored, reason) -> {});
+                        Log.warn("Player Recording Could Not Start: " + failure.getMessage());
+                        recordingResponse(session, request, null, "Recording Could Not Start");
+                        return;
+                    }
+                }
+                recordingResponse(session, request, Map.of("recording", start.recording()), null);
+            }));
+            return;
+        }
+        if ("stop".equals(request.action) && active != null && id.equals(active.id)) {
+            captures.remove(playerId);
+            saveRecording(active, true, session, request);
+            return;
+        }
+        if ("page".equals(request.action)) {
+            store.submit(false, () -> {
+                Map<String, Object> page = store.read(id, playerId, request.page, request.part, request.baseline, request.packedTerrain);
+                DataMessage message = new DataMessage();
+                message.setChannel(channelId);
+                message.setPayload(gson.toJson(recordingReply(request, page, null)).getBytes(StandardCharsets.UTF_8));
+                return codec.encodeFrame(message, channelId, true);
+            }, (frame, error) -> onServer(() -> {
+                if (store != recordings || !currentSession(session) || !subscribedSessions.contains(session)) return;
+                if (error != null) recordingResponse(session, request, null, error);
+                else {
+                    session.getConnection().getFrameSender().send(frame);
+                    sentFrames++;
+                    sentBytes += frame.length;
+                }
+            }));
+            return;
+        }
+        store.submit(false, () -> switch (request.action) {
+            case "list" -> store.list(playerId, request.page, request.since, request.order);
+            case "delete" -> store.delete(id, playerId, request.requestId);
+            case "start", "stop", "open", "status" -> {
+                PlayerRecordingStore.Metadata metadata = store.info(id, playerId);
+                if ("open".equals(request.action) && (metadata.active() || metadata.pages() == 0)) throw new IllegalArgumentException("Recording Not Ready");
+                if ("stop".equals(request.action) && metadata.active()) throw new IllegalArgumentException("Recording Is Starting");
+                yield Map.<String, Object>of("recording", metadata);
+            }
+            default -> throw new IllegalArgumentException("Unknown Recording Request");
+        }, (payload, error) -> onServer(() -> {
+            if (store == recordings) recordingResponse(session, request, payload, error);
+        }));
+    }
+
+    private void beginRecording(UUID id, Player player) {
+        UUID target = player.getUniqueId();
+        VisualState state = visualStates.computeIfAbsent(target, ignored -> new VisualState());
+        refreshContainer(player, state);
+        sampleVisualPosition(player, state);
+        ensureChests();
+        PlayerPreviewScene scene = new PlayerPreviewScene("1", true, true, true, openChests.values(), PlayerSceneView.MAX_ACTORS, true, true);
+        scene.camera(0, 0, 0, PlayerSceneView.MAX_ASPECT, PlayerSceneView.EYE_FOV);
+        scene.encoder().enableEffects(true);
+        PlayerRecordingCapture capture = new PlayerRecordingCapture(id, target, scene, context.getService(ChunkModule.class), Bukkit.getCurrentTick());
+        captures.put(target, capture);
+        if (sceneEffects == null) sceneEffects = new PlayerSceneEffects();
+        refreshEffects();
+        ensureVisualTask();
+        recordTick(capture, player, state, capture.start, visualPose(player, state));
+    }
+
+    private void recordAction(Player player, String action, String hand, Map<String, Object> data) {
+        PlayerRecordingCapture capture = captures.get(player.getUniqueId());
+        if (capture != null) capture.event(visualEvent(player, action, hand, data));
+    }
+
+    private void recordTick(PlayerRecordingCapture capture, Player player, VisualState state, int tick, Map<String, Object> pose) {
+        int time = tick - capture.start;
+        if (time >= PlayerRecordingCapture.LIMIT) {
+            captures.remove(capture.target);
+            saveRecording(capture, true, null, null);
+            return;
+        }
+        boolean checkpoint = time % PlayerRecording.PAGE_TICKS == 0;
+        if (checkpoint && time != 0) saveRecording(capture, false, null, null);
+        int x = (int) Math.floor(state.x) >> 4, z = (int) Math.floor(state.z) >> 4;
+        capture.advance(time, state.world, x, z, checkpoint);
+        if (time % 5 == 0) capture.playerData(livePlayerData(player));
+        if (!pose.equals(capture.pose)) {
+            capture.pose = pose;
+            capture.event(visualEvent(player, "pose", "main", pose));
+        }
+        if (checkpoint) {
+            if (state.container != null) recordAction(player, "containerOpen", "main", containerSnapshot(state.container, null));
+            else recordAction(player, "containerClose", "main", Map.of("containerOpen", false, "containerId", state.containerId, "containerRevision", state.containerRevision));
+        }
+        capture.event(capture.scene.capture(player, tick, state.motionEpoch, state.x, state.y, state.z));
+        capture.landscape(state.world, x, z);
+    }
+
+    private void saveRecording(PlayerRecordingCapture capture, boolean last, Session session, TrackingRequest request) {
+        if (last && running) refreshEffects();
+        PlayerRecordingStore store = recordings;
+        PlayerRecordingCapture.Page page = capture.drain();
+        store.submit(true, () -> store.append(capture.id, page.duration(), last, page.world(), page.x(), page.z(), page.samples()),
+                (metadata, error) -> onServer(() -> {
+                    if (store != recordings) return;
+                    if (error != null) {
+                        Log.warn("Player Recording " + capture.id + " Stopped: " + error);
+                        if (captures.remove(capture.target, capture)) refreshEffects();
+                    }
+                    if (session != null) recordingResponse(session, request, metadata == null ? null : Map.of("recording", metadata), error);
+                }));
     }
 
     private void handlePlayerControl(Session session, TrackingRequest request) {
@@ -1434,7 +1726,14 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         data.put("slot", slot);
         data.put("tag", new LinkedHashMap<>(item.serialize()));
         data.put("maxStackSize", item.getMaxStackSize());
-        data.put("visual", ItemStackPreviewMetadata.fromStack(item));
+        Map<String, Object> visual = ItemStackPreviewMetadata.fromStack(item);
+        String action = visualUseAction(item);
+        if (!"ITEM".equals(action) && !("CROSSBOW_CHARGE".equals(action) && charged(item))) {
+            visual.put("useAction", action);
+            Consumable consumable = item.getData(DataComponentTypes.CONSUMABLE);
+            if (consumable != null) visual.put("useTicks", Math.max(1, Math.round(consumable.consumeSeconds() * 20)));
+        }
+        data.put("visual", visual);
         return data;
     }
 
@@ -1913,7 +2212,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         VisualState state = visualStates.computeIfAbsent(uuid, ignored -> new VisualState());
         Player player = Bukkit.getPlayer(uuid);
         if (player != null && player.isOnline()) refreshContainer(player, state);
-        watched.put(uuid, new VisualLease(++visualLeaseSequence, System.nanoTime()));
+        watched.put(uuid, new VisualLease());
         if (player != null && player.isOnline()) {
             sampleVisualPosition(player, state);
             Map<String, Object> pose = visualPose(player, state);
@@ -1921,6 +2220,10 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             if (state.pendingContainer == null && state.container != null) sendVisual(session, player, "containerOpen", "main", containerSnapshot(state.container, null));
             else sendVisual(session, player, "containerClose", "main", Map.of("containerOpen", false, "containerId", state.containerId, "containerRevision", state.containerRevision));
         }
+        ensureVisualTask();
+    }
+
+    private void ensureVisualTask() {
         if (visualTaskId < 0) {
             long generation = lifecycle;
             visualTaskId = Bukkit.getScheduler().scheduleSyncRepeatingTask(context.getPlugin(), () -> {
@@ -1929,11 +2232,65 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         }
     }
 
+    private void ensureChests() {
+        if (openChests == null) {
+            openChests = new HashMap<>();
+            for (Player online : Bukkit.getOnlinePlayers()) {
+                OpenChest chest = chest(online, online.getOpenInventory().getTopInventory());
+                if (chest != null) openChests.put(online.getUniqueId(), chest);
+            }
+        }
+    }
+
+    private void previewScene(Session session, TrackingRequest request) {
+        UUID uuid = parsePlayerId(request.playerId);
+        if (uuid == null || request.viewId == null || request.viewId.isBlank() || request.viewId.length() > 64) return;
+        Map<UUID, VisualLease> watched = visualWatches.get(session);
+        VisualLease lease = watched == null ? null : watched.get(uuid);
+        if (lease == null) return;
+        if (!request.enabled) {
+            if (lease.scenes.remove(request.viewId) != null) refreshEffects();
+            return;
+        }
+        if (!request.validCamera()) return;
+        PlayerPreviewScene view = lease.scenes.get(request.viewId);
+        if (view == null) {
+            if (lease.scenes.size() >= 2) return;
+            int count = 0;
+            for (VisualLease entry : watched.values()) {
+                count += entry.scenes.size();
+                if (count >= 4 || entry.scenes.containsKey(request.viewId)) return;
+            }
+            ensureChests();
+            view = new PlayerPreviewScene(request.viewId, request.compactCells, request.sampleLight, request.waterFaces, openChests.values(),
+                    request.actorLimit > 0 ? Math.min(request.actorLimit, PlayerSceneView.MAX_ACTORS) : 12, request.objects, request.displays);
+            lease.scenes.put(request.viewId, view);
+            if (request.actorLimit > 0) {
+                view.encoder().enableEffects(request.objects);
+                if (sceneEffects == null) sceneEffects = new PlayerSceneEffects();
+                refreshEffects();
+            }
+        }
+        request.applyCamera(view);
+    }
+
+    private void camera(Session session, TrackingRequest request) {
+        if (request.viewId == null || request.viewId.length() > 64 || !request.validCamera()) return;
+        Map<UUID, VisualLease> watched = visualWatches.get(session);
+        if (watched == null) return;
+        for (VisualLease lease : watched.values()) {
+            PlayerPreviewScene view = lease.scenes.get(request.viewId);
+            if (view == null) continue;
+            request.applyCamera(view);
+            return;
+        }
+    }
+
     private void unwatchVisuals(Session session, String playerId) {
         UUID uuid = parsePlayerId(playerId);
         Map<UUID, VisualLease> watched = visualWatches.get(session);
         if (watched != null && uuid != null) {
-            watched.remove(uuid);
+            if (watched.remove(uuid) != null) refreshEffects();
             LiveStream live = liveStreams.get(session);
             if (live != null) {
                 live.pending.remove(new LiveKey(uuid, "pose"));
@@ -1944,9 +2301,28 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         releaseVisuals();
     }
 
+    private void refreshEffects() {
+        if (sceneEffects == null) return;
+        Map<UUID, List<PlayerSceneEncoder>> routes = new HashMap<>();
+        for (var watched : visualWatches.values()) {
+            for (var entry : watched.entrySet()) {
+                for (PlayerPreviewScene scene : entry.getValue().scenes.values()) {
+                    if (scene.encoder().effectsEnabled()) routes.computeIfAbsent(entry.getKey(), ignored -> new ArrayList<>()).add(scene.encoder());
+                }
+            }
+        }
+        for (PlayerRecordingCapture capture : captures.values()) {
+            routes.computeIfAbsent(capture.target, ignored -> new ArrayList<>()).add(capture.scene.encoder());
+        }
+        sceneEffects.watch(context.getPlugin(), routes);
+        if (routes.isEmpty()) sceneEffects = null;
+    }
+
     private void releaseVisuals() {
         visualStates.keySet().removeIf(uuid -> !hasVisualWatch(uuid));
-        if (visualWatches.isEmpty() && visualTaskId >= 0) {
+        if (visualWatches.isEmpty() && captures.isEmpty() && visualTaskId >= 0) {
+            if (impersonation != null) impersonation.close();
+            openChests = null;
             Bukkit.getScheduler().cancelTask(visualTaskId);
             visualTaskId = -1;
         }
@@ -1954,30 +2330,118 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     private boolean hasVisualWatch(UUID uuid) {
         if (!running) return false;
+        if (captures.containsKey(uuid)) return true;
         for (Map.Entry<Session, Map<UUID, VisualLease>> entry : visualWatches.entrySet()) {
             if (entry.getKey().getConnection().isOpen() && entry.getValue().containsKey(uuid)) return true;
         }
         return false;
     }
 
-    private void captureVisuals() {
-        visualWatches.keySet().removeIf(session -> !session.getConnection().isOpen());
-        releaseVisuals();
+    private static OpenChest chest(Player player, Inventory inventory) {
+        InventoryType type = inventory.getType();
+        if (type != InventoryType.CHEST && type != InventoryType.ENDER_CHEST || player.getGameMode() == GameMode.SPECTATOR) return null;
+        Location first, second = null;
+        if (inventory instanceof DoubleChestInventory pair) {
+            first = pair.getLeftSide().getLocation();
+            second = pair.getRightSide().getLocation();
+        } else first = inventory.getLocation();
+        if (first == null || first.getWorld() == null) return null;
+        return new OpenChest(first.getWorld().getUID(), new Position(first.getBlockX(), first.getBlockY(), first.getBlockZ()),
+                second == null ? null : new Position(second.getBlockX(), second.getBlockY(), second.getBlockZ()));
+    }
+
+    private void chestChanged(Player player, OpenChest next) {
+        if (openChests == null) return;
+        UUID id = player.getUniqueId();
+        OpenChest previous = next == null ? openChests.remove(id) : openChests.put(id, next);
+        if (Objects.equals(previous, next)) return;
+        for (PlayerRecordingCapture capture : captures.values()) {
+            if (previous != null) capture.scene.lidChanged(previous);
+            if (next != null) capture.scene.lidChanged(next);
+        }
+        for (Map<UUID, VisualLease> watched : visualWatches.values()) {
+            for (VisualLease lease : watched.values()) {
+                for (PlayerPreviewScene scene : lease.scenes.values()) {
+                    if (previous != null) scene.lidChanged(previous);
+                    if (next != null) scene.lidChanged(next);
+                }
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void previewItem(ItemSpawnEvent event) {
+        previewSpawn(event.getEntity());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void previewProjectile(ProjectileLaunchEvent event) {
+        previewSpawn(event.getEntity());
+    }
+
+    private void previewSpawn(Entity entity) {
+        if (sceneEffects == null) return;
+        for (PlayerRecordingCapture capture : captures.values()) capture.scene.spawned(entity);
+        for (Map<UUID, VisualLease> watched : visualWatches.values()) {
+            for (VisualLease lease : watched.values()) {
+                for (PlayerPreviewScene scene : lease.scenes.values()) scene.spawned(entity);
+            }
+        }
+    }
+
+    private void previewChanged(Block block) {
+        for (PlayerRecordingCapture capture : captures.values()) capture.changed(block);
         if (visualWatches.isEmpty()) return;
+        for (Map<UUID, VisualLease> watched : visualWatches.values()) {
+            for (VisualLease lease : watched.values()) {
+                for (PlayerPreviewScene scene : lease.scenes.values()) scene.changed(block);
+            }
+        }
+    }
+
+    private void captureVisuals() {
+        if (impersonation != null) impersonation.tick();
+        if (visualWatches.keySet().removeIf(session -> !session.getConnection().isOpen())) refreshEffects();
+        releaseVisuals();
+        if (visualWatches.isEmpty() && captures.isEmpty()) return;
         int tick = Bukkit.getCurrentTick();
         for (Map.Entry<UUID, VisualState> entry : visualStates.entrySet()) {
             Player player = Bukkit.getPlayer(entry.getKey());
             if (player == null || !player.isOnline()) continue;
             VisualState state = entry.getValue();
             sampleVisualPosition(player, state);
-            if ((tick & 1) != 0) continue;
-            refreshContainer(player, state);
-            Map<String, Object> pose = visualPose(player, state);
-            boolean changed = !pose.equals(state.pose);
-            if (!changed && tick % 20 != 0) continue;
-            state.pose = pose;
+            boolean controlled = impersonation != null && impersonation.controlling(entry.getKey());
+            boolean periodic = (tick & 1) == 0 || controlled;
+            boolean changed = false;
+            if (periodic) {
+                if ((tick & 1) == 0) refreshContainer(player, state);
+                Map<String, Object> pose = visualPose(player, state);
+                changed = !pose.equals(state.pose);
+                state.pose = pose;
+            }
+            PlayerRecordingCapture capture = captures.get(entry.getKey());
+            if (capture != null && tick != capture.start) {
+                try {
+                    recordTick(capture, player, state, tick, periodic ? state.pose : visualPose(player, state));
+                } catch (RuntimeException failure) {
+                    Log.warn("Player Recording Stopped: " + failure.getMessage());
+                    captures.remove(entry.getKey());
+                    saveRecording(capture, true, null, null);
+                }
+            }
             for (Map.Entry<Session, Map<UUID, VisualLease>> watch : visualWatches.entrySet()) {
-                if ((changed || activeLive(watch.getKey()) != null) && watch.getValue().containsKey(entry.getKey())) sendVisual(watch.getKey(), player, "pose", "main", pose);
+                VisualLease lease = watch.getValue().get(entry.getKey());
+                if (lease == null) continue;
+                Session session = watch.getKey();
+                if (changed || tick % 20 == 0 && activeLive(session) != null) sendVisual(session, player, "pose", "main", state.pose);
+                for (PlayerPreviewScene scene : lease.scenes.values()) {
+                    if (!periodic && !scene.dirty()) continue;
+                    long started = diagnosticSessions.isEmpty() ? 0 : System.nanoTime();
+                    Map<String, Object> frame = scene.capture(player, tick, state.motionEpoch, state.x, state.y, state.z);
+                    if (started != 0) recordCapture(started);
+                    if (controlled && scene.firstPerson()) impersonation.sample(entry.getKey(), session, tick, scene);
+                    if (frame != null) sendPayload(session, frame);
+                }
             }
         }
     }
@@ -2045,7 +2509,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private boolean isContainer(InventoryView view) {
         InventoryType type = view.getType();
         int slots = view.countSlots();
-        return type != InventoryType.CRAFTING && type != InventoryType.CREATIVE && type != InventoryType.PLAYER && slots > 0 && slots <= 128;
+        return slots > 0 && slots <= 128 && (type != InventoryType.CRAFTING && type != InventoryType.CREATIVE && type != InventoryType.PLAYER
+                || impersonation != null && impersonation.inventory(view));
     }
 
     private void openContainer(Player player, VisualState state, InventoryView view, Component override) {
@@ -2108,14 +2573,15 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         LinkedHashMap<String, Object> data = new LinkedHashMap<>();
         InventoryView view = container.view;
         boolean horse = view.getTopInventory() instanceof AbstractHorseInventory;
-        MenuType menu = horse ? null : view.getMenuType();
+        boolean personal = impersonation != null && impersonation.inventory(view);
+        MenuType menu = horse || personal ? null : view.getMenuType();
         data.put("containerOpen", true);
         data.put("containerId", container.id);
-        data.put("containerType", horse ? "horse" : view.getType().name().toLowerCase(Locale.ROOT));
-        data.put("containerKey", horse ? "minecraft:horse" : menu == null ? "" : menu.getKey().toString());
+        data.put("containerType", personal ? "player" : horse ? "horse" : view.getType().name().toLowerCase(Locale.ROOT));
+        data.put("containerKey", personal ? "minecraft:player" : horse ? "minecraft:horse" : menu == null ? "" : menu.getKey().toString());
         if (horse && view.getTopInventory().getHolder() instanceof AbstractHorse entity) data.put("containerEntityType", entity.getType().getKey().toString());
         data.putAll(container.title);
-        data.put("containerTopSize", Math.clamp(view.getTopInventory().getSize(), 0, container.slots.length));
+        data.put("containerTopSize", personal ? 9 : Math.clamp(view.getTopInventory().getSize(), 0, container.slots.length));
         data.put("containerSlotCount", container.slots.length);
         data.put("containerRevision", container.revision);
         data.put("containerItems", changes == null ? container.items.stream().filter(item -> !item.isEmpty() && !"minecraft:air".equals(item.get("id"))).toList() : List.copyOf(changes));
@@ -2125,6 +2591,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     private void sendContainerState(Player player, String action, Map<String, Object> data) {
+        recordAction(player, action, "main", data);
         for (Map.Entry<Session, Map<UUID, VisualLease>> watch : visualWatches.entrySet()) {
             if (watch.getValue().containsKey(player.getUniqueId())) sendVisual(watch.getKey(), player, action, "main", data);
         }
@@ -2208,7 +2675,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             state.walkSpeed = 0;
             state.walkPosition = 0;
             state.breaking = null;
-            state.motionEpoch++;
+            state.motionEpoch = ++motionSequence;
             state.resetMotion = false;
         } else {
             float target = player.isGliding() ? 0 : (float) Math.min(1, distance * 4);
@@ -2358,13 +2825,13 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         int duration = haste != null ? 6 - 1 - haste.getAmplifier() : fatigue != null ? 6 + (1 + fatigue.getAmplifier()) * 2 : 6;
         if (swing && state.breaking != null && !offhand) action = "breakSwing";
         Map<String, Object> data = Map.of("durationTicks", Math.max(1, duration), "swing", swing);
+        recordAction(player, action, offhand ? "off" : "main", data);
         for (Map.Entry<Session, Map<UUID, VisualLease>> watch : visualWatches.entrySet()) {
             if (watch.getValue().containsKey(player.getUniqueId())) sendVisual(watch.getKey(), player, action, offhand ? "off" : "main", data);
         }
     }
 
-    private void sendVisual(Session session, Player player, String action, String hand, Map<String, Object> data) {
-        if (!running || !session.getConnection().isOpen()) return;
+    private Map<String, Object> visualEvent(Player player, String action, String hand, Map<String, Object> data) {
         LinkedHashMap<String, Object> value = new LinkedHashMap<>();
         value.put("type", "player_visual");
         value.put("version", 1);
@@ -2376,6 +2843,12 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         value.put("hand", hand);
         value.put("leftHanded", player.getMainHand() == MainHand.LEFT);
         value.putAll(data);
+        return value;
+    }
+
+    private void sendVisual(Session session, Player player, String action, String hand, Map<String, Object> data) {
+        if (!running || !session.getConnection().isOpen()) return;
+        Map<String, Object> value = visualEvent(player, action, hand, data);
         Map<UUID, VisualLease> watched = visualWatches.get(session);
         VisualLease lease = watched == null ? null : watched.get(player.getUniqueId());
         if ("pose".equals(action)) {
@@ -2988,7 +3461,10 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private record LiveAck(String streamId, String sequence, boolean applied) {}
     private record LiveCandidate(String sequence, Map<LiveKey, Long> selected, List<LiveReceipt> receipts,
                                  long baselineStamp, int limit, byte[] frame) {}
-    private record VisualLease(long sequence, long startedNanos) {}
+    private static final class VisualLease {
+        private final long startedNanos = System.nanoTime();
+        private final Map<String, PlayerPreviewScene> scenes = new LinkedHashMap<>();
+    }
     private record PendingFrame(Object payload, UUID visualPlayer, VisualLease visualLease) {}
     private record PendingLive(Player player, int tick) {}
     private record PendingContainer(Player player, InventoryView view, Component title, int tick) {}
@@ -3062,8 +3538,37 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         private String value;
         private int historyVersion;
         private String watchId;
+        private String recordingId;
+        private String order;
+        private long since;
+        private int page, part;
+        private boolean baseline, packedTerrain;
+        private String viewId;
+        private boolean compactCells;
+        private boolean sampleLight;
+        private boolean waterFaces;
+        private int actorLimit;
+        private boolean objects;
+        private boolean displays;
+        private float yaw;
+        private float pitch;
+        private float distance = -1;
+        private float aspect;
+        private float fov = PlayerSceneView.EYE_FOV;
+        private boolean enabled;
         private String scope;
         private Set<String> categories;
+
+        private boolean validCamera() {
+            return Float.isFinite(yaw) && Float.isFinite(pitch) && Float.isFinite(distance) && Float.isFinite(aspect) && Float.isFinite(fov) && distance >= 0 && aspect > 0;
+        }
+
+        private void applyCamera(PlayerPreviewScene view) {
+            view.camera(yaw % 360f, distance == 0 ? Math.clamp(pitch, -90, 90) : Math.clamp(pitch, PlayerSceneView.MIN_PITCH, PlayerSceneView.MAX_PITCH),
+                    distance == 0 ? 0 : Math.clamp(distance, PlayerSceneView.MIN_DISTANCE, PlayerSceneView.MAX_DISTANCE),
+                    Math.clamp(aspect, PlayerSceneView.MIN_ASPECT, PlayerSceneView.MAX_ASPECT),
+                    Math.clamp(fov, PlayerSceneView.MIN_EYE_FOV, PlayerSceneView.MAX_VIEW_FOV));
+        }
     }
 
     private static class InventoryEditRequest {

@@ -22,7 +22,7 @@ resources = ["src/main/resources"]
 jar = "build/libs/ReSync-{version}.jar"
 incremental = false
 projects = ["ReSync:ReSyncCore", "ReSync:ReSyncVelocity"]
-dependencies = []
+dependencies = ["org.tukaani:xz:1.10"]
 
 [profiles."rs.test"]
 root = "ReSync"

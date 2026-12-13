@@ -10,14 +10,21 @@ import com.nexomc.nexo.mechanics.furniture.FurnitureMechanic;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.entity.ItemDisplay;
+import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.Plugin;
+import org.bukkit.util.Transformation;
+import org.bukkit.util.Vector;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
 import restudio.flow.data.CustomContentDefinition;
 import restudio.resync.Log;
 
+import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -26,6 +33,10 @@ import java.util.Locale;
 import java.util.Set;
 
 public class NexoContentProvider implements CustomContentProvider, Listener {
+    private static final Method ITEM_OVERRIDE = itemOverride();
+    private static final Quaternionf IDENTITY = new Quaternionf();
+    private static final Vector3f ZERO = new Vector3f();
+    private static final Vector3f UNIT = new Vector3f(1);
     private final CustomContentStorage contentStorage;
     private final VanillaContentProvider vanillaProvider;
     private Object itemRegistry;
@@ -91,6 +102,44 @@ public class NexoContentProvider implements CustomContentProvider, Listener {
             }
             return item;
         } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Method itemOverride() {
+        try {
+            return NexoFurniture.class.getMethod("overrideItem", ItemDisplay.class, FurnitureMechanic.class, Player.class, ItemStack.class);
+        } catch (NoSuchMethodException | LinkageError unavailable) {
+            return null;
+        }
+    }
+
+    @Override
+    public FurnitureHit traceFurniture(Player viewer, Location eye, Vector direction, double blockRange, double entityRange) {
+        return NexoHitboxes.trace(viewer, eye, direction, blockRange, entityRange);
+    }
+
+    @Override
+    public Furniture furniture(ItemDisplay display, Player viewer) {
+        try {
+            ItemStack stack = NexoFurniture.furnitureItem(display);
+            if (stack == null) return null;
+            FurnitureMechanic mechanic = NexoFurniture.furnitureMechanic(display);
+            if (mechanic == null) return null;
+            if (ITEM_OVERRIDE != null) {
+                ItemStack override = (ItemStack) ITEM_OVERRIDE.invoke(null, display, mechanic, viewer, stack);
+                if (override != null) stack = override;
+            }
+            var properties = mechanic.getProperties();
+            Transformation transform = display.getTransformation();
+            if (ZERO.equals(transform.getTranslation())) transform.getTranslation().set(properties.getTranslation());
+            if (UNIT.equals(transform.getScale())) transform.getScale().set(properties.getScale());
+            if (IDENTITY.equals(transform.getLeftRotation())) transform.getLeftRotation().set(properties.getLeftRotation());
+            if (IDENTITY.equals(transform.getRightRotation())) transform.getRightRotation().set(properties.getRightRotation());
+            return new Furniture(stack, properties.getDisplayTransform(), transform,
+                    properties.getTrackingRotation() != null ? properties.getTrackingRotation() : display.getBillboard(),
+                    properties.getBrightness() != null ? properties.getBrightness() : display.getBrightness());
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
             return null;
         }
     }

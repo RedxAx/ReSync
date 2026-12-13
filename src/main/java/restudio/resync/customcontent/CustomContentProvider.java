@@ -1,7 +1,13 @@
 package restudio.resync.customcontent;
 
 import org.bukkit.Location;
+import org.bukkit.entity.Display;
+import org.bukkit.entity.ItemDisplay;
+import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.util.RayTraceResult;
+import org.bukkit.util.Transformation;
+import org.bukkit.util.Vector;
 import restudio.flow.data.CustomContentDefinition;
 
 import java.util.List;
@@ -23,6 +29,19 @@ public interface CustomContentProvider {
 
     default List<String> furnitureIds() {
         return List.of();
+    }
+
+    record Furniture(ItemStack stack, ItemDisplay.ItemDisplayTransform context, Transformation transform, Display.Billboard billboard, Display.Brightness brightness) {
+    }
+
+    record FurnitureHit(RayTraceResult hit, Integer packetId, Vector offset) {}
+
+    default FurnitureHit traceFurniture(Player viewer, Location eye, Vector direction, double blockRange, double entityRange) {
+        return null;
+    }
+
+    default Furniture furniture(ItemDisplay display, Player viewer) {
+        return null;
     }
 
     default List<String> armorIds() {

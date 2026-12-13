@@ -149,18 +149,16 @@ class ReSyncProtocolContractTest {
 
     @Test
     void preservesResourcePacketMappings() {
-        assertEquals(25, ReSyncProtocolContract.RESOURCE_CONTRACTS.length);
-        assertResource("flow", "Flow", "Blueprints/Flows", false, 0x01, 0x09, 0x02, 0x0A, 0x03, 0x08, 0x07);
-        assertResource("function", "Function", "Blueprints/Functions", false, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED);
-        assertResource("command", "Command", "Blueprints/Commands", false, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4);
-        assertResource("custom_content", "Custom Content", "Content/Items", false, 0x30, 0x36, 0x32, 0x31, 0x33, 0x34, 0x35);
-        var componentBuilder = ReSyncProtocolContract.resource("component_builder");
-        assertEquals("Component Builder", componentBuilder.displayName());
-        assertEquals("Content/Component Builders", componentBuilder.defaultFolder());
-        assertTrue(componentBuilder.jsonStorageSupported());
-        assertNull(componentBuilder.flowPackets());
-        assertResource("dialog", "Dialog", "Content/Dialogs", true, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA);
-        assertResource("loot_table", "Loot Table", "Content/Loot Tables", true, 0xCB, 0xCC, 0xCD, 0xCE, 0xCF, 0xD0, 0xD1);
+        assertEquals(27, ReSyncProtocolContract.RESOURCE_CONTRACTS.length);
+        assertResource("flow", "Flow", false, 0x01, 0x09, 0x02, 0x0A, 0x03, 0x08, 0x07);
+        assertResource("function", "Function", false, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED);
+        assertResource("command", "Command", false, 0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4);
+        assertResource("custom_content", "Custom Content", false, 0x30, 0x36, 0x32, 0x31, 0x33, 0x34, 0x35);
+        assertJsonResource("component_builder", "Component Builder");
+        assertJsonResource("nametag_definition", "Hologram Definition");
+        assertJsonResource("history_type_definition", "History Type");
+        assertResource("dialog", "Dialog", true, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA);
+        assertResource("loot_table", "Loot Table", true, 0xCB, 0xCC, 0xCD, 0xCE, 0xCF, 0xD0, 0xD1);
         assertEquals("WorldGen", ReSyncProtocolContract.resource("worldgen").displayName());
         assertEquals("Structure", ReSyncProtocolContract.resource("structure").displayName());
         assertNull(ReSyncProtocolContract.resource("missing"));
@@ -168,13 +166,22 @@ class ReSyncProtocolContractTest {
         assertNull(ReSyncProtocolContract.resource("structure").flowPackets());
     }
 
-    private static void assertResource(String typeId, String displayName, String defaultFolder, boolean jsonStorageSupported,
+    private static void assertJsonResource(String typeId, String displayName) {
+        var resource = ReSyncProtocolContract.resource(typeId);
+        assertEquals(typeId, resource.typeId());
+        assertEquals(displayName, resource.displayName());
+        assertEquals("", resource.defaultFolder());
+        assertTrue(resource.jsonStorageSupported());
+        assertNull(resource.flowPackets());
+    }
+
+    private static void assertResource(String typeId, String displayName, boolean jsonStorageSupported,
                                        int request, int listRequest, int data, int list, int save, int delete, int saveAck) {
         ReSyncProtocolContract.ResourceContract resource = ReSyncProtocolContract.resource(typeId);
         ReSyncProtocolContract.ResourceFlowPackets packets = resource.flowPackets();
         assertEquals(typeId, resource.typeId());
         assertEquals(displayName, resource.displayName());
-        assertEquals(defaultFolder, resource.defaultFolder());
+        assertEquals("", resource.defaultFolder());
         assertEquals(jsonStorageSupported, resource.jsonStorageSupported());
         assertEquals((byte) request, packets.request());
         assertEquals((byte) listRequest, packets.listRequest());

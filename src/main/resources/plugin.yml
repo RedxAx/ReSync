@@ -15,6 +15,9 @@ permissions:
   resync.api.access:
     description: Allows API access to ReSync from Remotely
     default: op
+  resync.impersonation.release:
+    description: Allows taking back control with F or /resync release
+    default: op
   resync.command:
     description: Allows use of /resync command
     default: op

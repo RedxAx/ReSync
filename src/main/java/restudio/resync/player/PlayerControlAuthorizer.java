@@ -1,6 +1,7 @@
 package restudio.resync.player;
 
 import restudio.resync.core.Session;
+import restudio.resync.protocol.PlayerControl;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -30,6 +31,9 @@ public final class PlayerControlAuthorizer {
         capabilities.put("gameRuleSet", "gameRules");
         capabilities.put("liveSettingsList", "liveSettings");
         capabilities.put("liveSettingSet", "liveSettings");
+        capabilities.put(PlayerControl.START, "impersonate");
+        capabilities.put(PlayerControl.INPUT, "impersonate");
+        capabilities.put(PlayerControl.STOP, "impersonate");
         return Collections.unmodifiableMap(capabilities);
     }
 }

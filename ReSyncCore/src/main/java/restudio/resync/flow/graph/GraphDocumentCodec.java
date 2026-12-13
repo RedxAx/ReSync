@@ -82,32 +82,29 @@ public final class GraphDocumentCodec implements CanonicalCodec<GraphDocument> {
 
     @Override
     public GraphDocument decode(JsonValue value) {
-        GraphDocument decoded = decodeDocument(requireObject(value, "Graph document"));
-        String expected = encode(decoded).canonicalText();
-        if (!expected.equals(value.canonicalText())) {
-            throw new IllegalArgumentException("Graph document is not in the exact canonical shape");
-        }
-        if (stableNumbers(value)) {
-            decoded.retainChecksum(ContentHash.of(CanonicalJson.sha256Canonical(CanonicalJson.GRAPH_HASH_DOMAIN,
-                expected.getBytes(StandardCharsets.UTF_8))));
-        }
-        return decoded;
+        String canonical = requireObject(value, "Graph document").canonicalText();
+        return decodeDetached(CanonicalCodec.decode(canonical), canonical);
     }
 
-    private static boolean stableNumbers(JsonValue value) {
-        if (value instanceof JsonNumber number) {
-            return number.value().getClass() == BigDecimal.class;
+    @Override
+    public GraphDocument decodeText(String input) {
+        return decodeDetached(CanonicalCodec.decode(input), input);
+    }
+
+    @Override
+    public GraphDocument decodeBytes(byte[] input) {
+        return decodeDetached(CanonicalCodec.decode(input), new String(input, StandardCharsets.UTF_8));
+    }
+
+    private GraphDocument decodeDetached(JsonValue value, String canonical) {
+        GraphDocument decoded = decodeDocument(requireObject(value, "Graph document"));
+        String expected = encode(decoded).canonicalText();
+        if (!expected.equals(canonical)) {
+            throw new IllegalArgumentException("Graph document is not in the exact canonical shape");
         }
-        if (value instanceof JsonObject object) {
-            for (JsonValue field : object.fields().values()) {
-                if (!stableNumbers(field)) return false;
-            }
-        } else if (value instanceof JsonArray array) {
-            for (JsonValue item : array.values()) {
-                if (!stableNumbers(item)) return false;
-            }
-        }
-        return true;
+        decoded.retainChecksum(ContentHash.of(CanonicalJson.sha256Canonical(CanonicalJson.GRAPH_HASH_DOMAIN,
+            expected.getBytes(StandardCharsets.UTF_8))));
+        return decoded;
     }
 
     private static void rejectLegacyInspectorValues(GraphDocument graph) {

@@ -35,6 +35,7 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -58,7 +59,12 @@ class GraphDocumentCodecTest {
         byte[] second = GraphDocumentCodec.INSTANCE.encodeBytes(decoded);
 
         assertArrayEquals(first, second);
-        assertEquals(original.checksum(), decoded.checksum());
+        ContentHash expected = original.checksum();
+        for (GraphDocument admitted : List.of(decoded, GraphDocumentCodec.INSTANCE.decodeText(original.canonicalJson()),
+            GraphDocumentCodec.INSTANCE.decode(GraphDocumentCodec.INSTANCE.encode(original)))) {
+            assertEquals(expected, admitted.checksum());
+            assertSame(admitted.checksum(), admitted.checksum());
+        }
         assertEquals(SOURCE_ID, decoded.nodes().getFirst().instanceId());
         assertEquals(CONNECTION_ID, decoded.connections().getFirst().connectionId());
         assertEquals(INPUT_ID, decoded.functions().getFirst().inputs().getFirst().parameterId());

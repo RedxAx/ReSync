@@ -58,7 +58,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
 public final class CatalogCanonicalizer {
@@ -66,7 +65,7 @@ public final class CatalogCanonicalizer {
     public static final String BINDING_DOMAIN = "catalog.binding";
     private static final CanonicalLimits CATALOG_LIMITS = CanonicalLimits.catalog();
 
-    private static final Map<TypeExpr, CanonicalJson.CanonicalFragment> SIMPLE_TYPES = new ConcurrentHashMap<>();
+    private static final Map<TypeExpr, CanonicalJson.CanonicalFragment> SIMPLE_TYPES = new HashMap<>();
 
     private CatalogCanonicalizer() {
     }
@@ -1067,11 +1066,13 @@ public final class CatalogCanonicalizer {
     private static Object json(TypeExpr type) {
         if (type.unknown().isEmpty() && (type instanceof TypeExpr.Named named && named.arguments().isEmpty() && named.reference().unknown().isEmpty()
             || type instanceof TypeExpr.ResourceType resource && resource.resourceType().unknown().isEmpty())) {
-            CanonicalJson.CanonicalFragment known = SIMPLE_TYPES.get(type);
-            if (known != null) return known;
             synchronized (SIMPLE_TYPES) {
+                CanonicalJson.CanonicalFragment known = SIMPLE_TYPES.get(type);
+                if (known != null) return known;
                 if (SIMPLE_TYPES.size() < 256) {
-                    return SIMPLE_TYPES.computeIfAbsent(type, value -> CanonicalJson.prepare(value.canonicalValue(), CATALOG_LIMITS));
+                    CanonicalJson.CanonicalFragment fragment = CanonicalJson.prepare(type.canonicalValue(), CATALOG_LIMITS);
+                    SIMPLE_TYPES.put(type, fragment);
+                    return fragment;
                 }
             }
         }

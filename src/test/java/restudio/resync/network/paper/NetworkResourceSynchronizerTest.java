@@ -153,7 +153,6 @@ class NetworkResourceSynchronizerTest {
         try (AssetTransactionCoordinator coordinator = AssetTransactionCoordinator.open(temporary.resolve("assets"), new Gson())) {
             FlowStorage storage = new FlowStorage(temporary.toFile(), LegacyRuntimeActivationGate.runtime(temporary),
                 new AssetPersistenceGate(temporary), server, coordinator);
-            storage.saveProjectMetadata("{\"serverId\":\"project\",\"resources\":[]}", UUID.randomUUID(), 0L);
             FlowResourceRegistry registry = new FlowResourceRegistry();
             new FlowResourcePacketRouter(storage, null, null, null, null, null, null, registry, ignored -> {
             });
@@ -162,6 +161,7 @@ class NetworkResourceSynchronizerTest {
             ResourcePolicy policy = new ResourcePolicy(true, SelectionMode.ALL, Set.of(), ResourceConflictPolicy.NETWORK_WINS);
             NetworkResourceSynchronizer synchronizer = new NetworkResourceSynchronizer(null, null, registry, policy, temporary, null);
             String retained = storage.getProjectMetadata("project");
+            assertTrue(retained != null && !retained.isBlank());
             assertTrue(synchronizer.scanLocalResources().isEmpty());
             String foreign = UUID.randomUUID().toString();
             byte[] payload = ("{\"serverId\":\"" + foreign + "\",\"resources\":[]}").getBytes(StandardCharsets.UTF_8);

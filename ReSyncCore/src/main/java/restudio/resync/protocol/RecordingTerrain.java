@@ -75,7 +75,8 @@ final class RecordingTerrain {
             for (int i = RAW; i < planes.length; i++) {
                 int size = source.getInt();
                 if (size < 0 || size > source.remaining()) throw invalid();
-                planes[i] = source.slice().limit(size);
+                planes[i] = source.slice();
+                planes[i].limit(size);
                 source.position(source.position() + size);
             }
             if (source.hasRemaining()) throw invalid();

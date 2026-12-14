@@ -341,8 +341,11 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
 
     @EventHandler
     public void onJoin(PlayerJoinEvent event) {
+        if (npcs.isEmpty()) {
+            return;
+        }
         Bukkit.getScheduler().runTaskLater(plugin, () -> {
-            if (event.getPlayer().isOnline()) {
+            if (event.getPlayer().isOnline() && !npcs.isEmpty()) {
                 showVisibleTo(event.getPlayer());
             }
         }, 20L);
@@ -350,8 +353,11 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
 
     @EventHandler
     public void onWorldChanged(PlayerChangedWorldEvent event) {
+        if (npcs.isEmpty()) {
+            return;
+        }
         Bukkit.getScheduler().runTask(plugin, () -> {
-            if (event.getPlayer().isOnline()) {
+            if (event.getPlayer().isOnline() && !npcs.isEmpty()) {
                 showVisibleTo(event.getPlayer());
             }
         });
@@ -359,6 +365,9 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
 
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
+        if (npcs.isEmpty() && interactionDebounce.isEmpty() && infoRemovalTasks.isEmpty()) {
+            return;
+        }
         UUID playerId = event.getPlayer().getUniqueId();
         for (PacketNpc npc : npcs.values()) {
             npc.viewers.remove(playerId);
@@ -403,6 +412,9 @@ public class PlayerNpcPacketRuntime implements PlayerNpcRuntime, Listener {
     }
 
     private void tickFollowPlayers() {
+        if (npcs.isEmpty()) {
+            return;
+        }
         for (PacketNpc npc : npcs.values()) {
             if (npc == null) {
                 continue;

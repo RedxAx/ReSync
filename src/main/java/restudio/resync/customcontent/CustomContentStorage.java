@@ -80,6 +80,8 @@ public class CustomContentStorage implements AutoCloseable {
     private volatile GraphAdmission graphAdmission;
     private long bindingGeneration;
     private ItemCatalogView itemCatalogView;
+    private volatile long definitionPresenceSequence = -1L;
+    private volatile boolean hasLiveDefinitions;
 
     @FunctionalInterface
     public interface GraphAdmission {
@@ -600,6 +602,28 @@ public class CustomContentStorage implements AutoCloseable {
 
     private List<String> listIdsUnderLease() {
         return assetStore.listIds().stream().sorted(String.CASE_INSENSITIVE_ORDER).toList();
+    }
+
+    public boolean hasDefinitions() {
+        JsonAssetStore<CustomContentDefinition> store = assetStore;
+        if (closed || closing || store == null) {
+            return false;
+        }
+        Snapshot snapshot = store.coordinatorSnapshot();
+        long sequence = snapshot.rootSequence();
+        if (sequence == definitionPresenceSequence) {
+            return hasLiveDefinitions;
+        }
+        boolean live = false;
+        for (Map.Entry<AssetKey, ExpectedState> entry : snapshot.states().entrySet()) {
+            if (ReSyncResourceCatalog.CUSTOM_CONTENT.equals(entry.getKey().type()) && entry.getValue() instanceof Live) {
+                live = true;
+                break;
+            }
+        }
+        hasLiveDefinitions = live;
+        definitionPresenceSequence = sequence;
+        return live;
     }
 
     public List<CustomContentDefinition> getAll() {

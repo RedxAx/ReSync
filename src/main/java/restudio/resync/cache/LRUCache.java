@@ -2,6 +2,7 @@ package restudio.resync.cache;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.Predicate;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class LRUCache<K, V> {
@@ -89,6 +90,22 @@ public class LRUCache<K, V> {
             CacheEntry<V> entry = map.remove(key);
             if (entry != null) {
                 totalSize -= entry.size;
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    public void removeIf(Predicate<K> matches) {
+        lock.writeLock().lock();
+        try {
+            var entries = map.entrySet().iterator();
+            while (entries.hasNext()) {
+                var entry = entries.next();
+                if (matches.test(entry.getKey())) {
+                    totalSize -= entry.getValue().size;
+                    entries.remove();
+                }
             }
         } finally {
             lock.writeLock().unlock();

@@ -22,11 +22,10 @@ import java.util.Set;
 
 public final class VanillaItemDataAdapter implements RuntimeDataAdapter<ItemStack> {
     public static final String ID = "minecraft:items";
-    private final Map<Material, Set<String>> materialTags = discoverMaterialTags();
-    private final List<RuntimeDataRecord> records = buildRecords();
-    private final String recordsRevision = ID + ":" + records.size() + ":" + records.hashCode();
+    private volatile List<RuntimeDataRecord> records;
+    private volatile String recordsRevision;
     private final RuntimeDataCategoryCatalog<Void> categoryCatalog = new RuntimeDataCategoryCatalog<>(this) {
-        private final Snapshot<Void> recordsSnapshot = snapshot(VanillaItemDataAdapter.this.revision(), records, null);
+        private volatile Snapshot<Void> recordsSnapshot;
 
         @Override
         public CaptureAffinity captureAffinity() {
@@ -35,9 +34,34 @@ public final class VanillaItemDataAdapter implements RuntimeDataAdapter<ItemStac
 
         @Override
         protected Snapshot<Void> captureSnapshot() {
-            return recordsSnapshot;
+            Snapshot<Void> current = recordsSnapshot;
+            if (current != null) {
+                return current;
+            }
+            synchronized (this) {
+                if (recordsSnapshot == null) {
+                    List<RuntimeDataRecord> items = ensureRecords();
+                    recordsSnapshot = snapshot(VanillaItemDataAdapter.this.revision(), items, null);
+                }
+                return recordsSnapshot;
+            }
         }
     };
+
+    private List<RuntimeDataRecord> ensureRecords() {
+        List<RuntimeDataRecord> current = records;
+        if (current != null) {
+            return current;
+        }
+        synchronized (this) {
+            if (records == null) {
+                List<RuntimeDataRecord> built = buildRecords();
+                recordsRevision = ID + ":" + built.size() + ":" + built.hashCode();
+                records = built;
+            }
+            return records;
+        }
+    }
 
     @Override
     public String id() {
@@ -66,6 +90,7 @@ public final class VanillaItemDataAdapter implements RuntimeDataAdapter<ItemStac
 
     @Override
     public String revision() {
+        ensureRecords();
         return recordsRevision;
     }
 
@@ -76,7 +101,7 @@ public final class VanillaItemDataAdapter implements RuntimeDataAdapter<ItemStac
 
     @Override
     public List<RuntimeDataRecord> records(RuntimeDataQuery query) {
-        return records;
+        return ensureRecords();
     }
 
     @Override
@@ -91,10 +116,11 @@ public final class VanillaItemDataAdapter implements RuntimeDataAdapter<ItemStac
             return null;
         }
         String id = value.getType().name().toLowerCase(Locale.ROOT);
-        return records.stream().filter(record -> record.id().equals(id)).findFirst().orElse(null);
+        return ensureRecords().stream().filter(record -> record.id().equals(id)).findFirst().orElse(null);
     }
 
     private List<RuntimeDataRecord> buildRecords() {
+        Map<Material, Set<String>> materialTags = discoverMaterialTags();
         List<RuntimeDataRecord> values = new ArrayList<>();
         for (Material material : Material.values()) {
             boolean item;
@@ -108,7 +134,7 @@ public final class VanillaItemDataAdapter implements RuntimeDataAdapter<ItemStac
             if (!item || air) {
                 continue;
             }
-            Set<String> categories = categories(material);
+            Set<String> categories = categories(material, materialTags);
             Set<String> tags = new LinkedHashSet<>(materialTags.getOrDefault(material, Set.of()));
             tags.add(material.getKey().getNamespace());
             tags.add(material.name().toLowerCase(Locale.ROOT));
@@ -126,7 +152,7 @@ public final class VanillaItemDataAdapter implements RuntimeDataAdapter<ItemStac
         return List.copyOf(values);
     }
 
-    private Set<String> categories(Material material) {
+    private Set<String> categories(Material material, Map<Material, Set<String>> materialTags) {
         Set<String> values = new LinkedHashSet<>();
         values.add("vanilla");
         values.add(material.isBlock() ? "blocks" : "items");

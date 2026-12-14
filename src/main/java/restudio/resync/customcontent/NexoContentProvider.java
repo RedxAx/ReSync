@@ -126,7 +126,7 @@ public class NexoContentProvider implements CustomContentProvider, Listener {
             if (stack == null) return null;
             FurnitureMechanic mechanic = NexoFurniture.furnitureMechanic(display);
             if (mechanic == null) return null;
-            if (ITEM_OVERRIDE != null) {
+            if (ITEM_OVERRIDE != null && viewer != null) {
                 ItemStack override = (ItemStack) ITEM_OVERRIDE.invoke(null, display, mechanic, viewer, stack);
                 if (override != null) stack = override;
             }
@@ -159,6 +159,28 @@ public class NexoContentProvider implements CustomContentProvider, Listener {
         } catch (Throwable ignored) {
             return null;
         }
+    }
+
+    @Override
+    public boolean carrier(Material type) {
+        return switch (type.name()) {
+            case "NOTE_BLOCK", "TRIPWIRE", "BARRIER", "CHORUS_PLANT", "MUSHROOM_STEM", "RED_MUSHROOM_BLOCK", "BROWN_MUSHROOM_BLOCK" -> true;
+            default -> false;
+        };
+    }
+
+    @Override
+    public Mapping historicalBlock(Location location) {
+        CustomBlockMechanic block = NexoBlocks.customBlockMechanic(location);
+        if (block != null) return new Mapping("block", block.getItemID());
+        FurnitureMechanic furniture = NexoFurniture.furnitureMechanic(location);
+        return furniture == null ? null : new Mapping("hitbox", furniture.getItemID());
+    }
+
+    @Override
+    public String historicalFurniture(ItemDisplay display) {
+        FurnitureMechanic mechanic = NexoFurniture.furnitureMechanic(display);
+        return mechanic == null ? null : mechanic.getItemID();
     }
 
     @Override

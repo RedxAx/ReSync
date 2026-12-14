@@ -180,10 +180,10 @@ final class PlayerImpersonation extends PacketListenerAbstract implements Listen
 
     private record Aim(int tick, Location eye, List<Actor> actors) {}
 
-    void sample(UUID id, Session session, int tick, PlayerPreviewScene scene) {
+    void sample(UUID id, Session session, int tick, PlayerPreviewScene scene, Location eye, List<Actor> actors) {
         Control control = active.get(id);
         if (control == null || control.owner != session || !control.view.equals(scene.id())) return;
-        control.history[Math.floorMod(tick, control.history.length)] = new Aim(tick, control.player.getEyeLocation(), scene.visibleActors());
+        control.history[Math.floorMod(tick, control.history.length)] = new Aim(tick, eye, actors);
     }
 
     void tick() {

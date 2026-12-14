@@ -111,7 +111,7 @@ class CustomContentItemReconciler {
     }
 
     private void reconcileChunkNow(Chunk chunk, String contentId, boolean clearDeleted) {
-        for (BlockState state : chunk.getTileEntities()) {
+        for (BlockState state : chunk.getTileEntities(block -> true, false)) {
             if (state instanceof Container container && reconcileInventoryNow(container.getInventory(), contentId, clearDeleted)) {
                 container.update(true, false);
             }
@@ -227,16 +227,24 @@ class CustomContentItemReconciler {
         if (item == null || item.getType().isAir()) {
             return item;
         }
-        String stampedId = service.getVanillaProvider().getStampedContentId(item);
-        if (stampedId.isBlank()) {
+        boolean hasMeta = item.hasItemMeta();
+        if (!hasMeta && !service.hasExternalProviders()) {
+            return item;
+        }
+        String stampedId = hasMeta ? service.getVanillaProvider().getStampedContentId(item) : "";
+        if (stampedId.isBlank() && (hasMeta || service.hasExternalProviders())) {
             String identifiedId = service.identifyItem(item);
             if (identifiedId != null && !identifiedId.isBlank()) {
                 stampedId = identifiedId;
             }
         }
         boolean matchesTarget = contentId == null || contentId.isBlank() || contentId.equalsIgnoreCase(stampedId);
+        boolean mayHaveNested = hasMeta && mayHaveNestedState(item);
+        if (!mayHaveNested && (!matchesTarget || stampedId.isBlank())) {
+            return item;
+        }
         ItemStack working = item.clone();
-        boolean nestedChanged = reconcileNestedItemState(working, contentId, clearDeleted);
+        boolean nestedChanged = mayHaveNested && reconcileNestedItemState(working, contentId, clearDeleted);
         if (!matchesTarget || stampedId.isBlank()) {
             return nestedChanged ? working : item;
         }
@@ -258,6 +266,11 @@ class CustomContentItemReconciler {
         replacement.setAmount(amount);
         transferNestedItemState(working, replacement);
         return service.getVanillaProvider().restampItem(replacement, definition, service.getVanillaProvider().getInstanceId(item));
+    }
+
+    private boolean mayHaveNestedState(ItemStack item) {
+        ItemMeta meta = item.getItemMeta();
+        return meta instanceof BlockStateMeta || meta instanceof BundleMeta || meta instanceof CrossbowMeta;
     }
 
     private boolean reconcileNestedItemState(ItemStack item, String contentId, boolean clearDeleted) {

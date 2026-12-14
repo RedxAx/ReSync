@@ -1,11 +1,13 @@
 package restudio.resync.protocol;
 
-import java.io.ByteArrayOutputStream;
+import restudio.resync.protocol.PlayerRecording.Buffer;
+
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.zip.Deflater;
 
 final class RecordingTerrain {
     private static final int RAW = 1, TOP = 2, FLOOR = 6, COLUMN = 11, RUNS = 12, GAP = 13, HEIGHT = 14, MATERIAL = 15, LIGHT = 16, LENGTH = 17;
@@ -14,14 +16,19 @@ final class RecordingTerrain {
     private static final int ARCHIVE_PLANES = PLANES + 2 * (GROUPS - 1);
     private static final int MIN_CHUNK = 8 + 2 + 256 * 4;
     private final byte[] block;
-    private final Plane[] output;
+    private final Buffer page;
+    private final int start, length;
+    private final Buffer[] output;
     private final ByteBuffer[] input;
     private final boolean grouped;
     private int pos;
 
     record Span(int start, int length) {}
 
-    private RecordingTerrain(byte[] block, Plane[] output, ByteBuffer[] input) {
+    private RecordingTerrain(Buffer page, byte[] block, int start, int length, Buffer[] output, ByteBuffer[] input) {
+        this.page = page;
+        this.start = start;
+        this.length = length;
         this.block = block;
         this.output = output;
         this.input = input;
@@ -32,41 +39,61 @@ final class RecordingTerrain {
         return size + ARCHIVE_PLANES * 4 + size / MIN_CHUNK * 8;
     }
 
-    private static final class Plane extends ByteArrayOutputStream {
-        void append(ByteBuffer data) {
-            data.putInt(count).put(buf, 0, count);
+    record Split(Buffer[] planes, int size) {
+        byte[] bytes() {
+            ByteBuffer data = ByteBuffer.allocate(size);
+            for (Buffer plane : planes) plane.append(data, 0, plane.size());
+            return data.array();
+        }
+
+        void feed(Deflater codec, byte[] scratch, Buffer result) {
+            for (Buffer plane : planes) plane.feed(codec, 0, plane.size(), scratch, result);
         }
     }
 
-    static byte[] split(byte[] block, int start, List<Span> spans, int first, boolean archive) {
+    static Split split(Buffer page, int start, int length, List<Span> spans, int first, boolean archive) {
         List<Span> chunks = new ArrayList<>();
         for (int i = first; i < spans.size(); i++) {
             Span span = spans.get(i);
             int offset = span.start - start;
-            if (offset + span.length > block.length) break;
+            if (offset + span.length > length) break;
             if (span.length >= MIN_CHUNK) chunks.add(new Span(offset, span.length));
         }
         if (chunks.isEmpty()) return null;
-        ByteBuffer raw = ByteBuffer.wrap(block);
-        chunks.sort(Comparator.comparingLong(span -> raw.getLong(span.start)));
-        Plane[] planes = new Plane[archive ? ARCHIVE_PLANES : PLANES];
-        for (int i = RAW; i < planes.length; i++) planes[i] = new Plane();
+        Buffer[] planes = new Buffer[archive ? ARCHIVE_PLANES : PLANES];
+        for (int i = 0; i < planes.length; i++) {
+            planes[i] = new Buffer();
+            planes[i].writeInt(0);
+        }
         try {
-            new RecordingTerrain(block, planes, null).transpose(chunks);
+            var codec = new RecordingTerrain(page, null, start, length, planes, null);
+            chunks.sort(Comparator.comparingLong(codec::coordinate));
+            codec.transpose(chunks);
         } catch (IllegalArgumentException | IndexOutOfBoundsException unsupported) {
             return null;
         }
-        int ranges = chunks.size() * 8;
-        ByteBuffer data = ByteBuffer.allocate(block.length + ranges + planes.length * 4);
-        data.putInt(ranges);
-        for (Span span : chunks) data.putInt(span.start).putInt(span.length);
-        for (int i = RAW; i < planes.length; i++) planes[i].append(data);
-        return data.array();
+        for (Span span : chunks) {
+            planes[0].writeInt(span.start);
+            planes[0].writeInt(span.length);
+        }
+        for (Buffer plane : planes) plane.prefix();
+        return new Split(planes, length + chunks.size() * 8 + planes.length * 4);
+    }
+
+    private long coordinate(Span span) {
+        long key = 0;
+        for (int i = 0; i < 8; i++) key = key << 8 | (page.get(start + span.start + i) & 255);
+        return key;
     }
 
     static byte[] join(byte[] data, int length, List<Span> spans, int start, boolean archive) {
+        byte[] block = new byte[length];
+        join(ByteBuffer.wrap(data), block, 0, length, spans, start, archive);
+        return block;
+    }
+
+    static void join(ByteBuffer source, byte[] block, int offset, int length, List<Span> spans, int start, boolean archive) {
         ByteBuffer[] planes = new ByteBuffer[archive ? ARCHIVE_PLANES : PLANES];
-        ByteBuffer source = ByteBuffer.wrap(data);
         try {
             int ranges = source.getInt();
             if (ranges <= 0 || ranges % 8 != 0 || ranges / 8 > length / MIN_CHUNK) throw invalid();
@@ -80,14 +107,13 @@ final class RecordingTerrain {
                 source.position(source.position() + size);
             }
             if (source.hasRemaining()) throw invalid();
-            RecordingTerrain codec = new RecordingTerrain(new byte[length], null, planes);
+            RecordingTerrain codec = new RecordingTerrain(null, block, offset, length, null, planes);
             codec.transpose(chunks);
             for (int i = RAW; i < planes.length; i++) if (planes[i].hasRemaining()) throw invalid();
             if (spans != null) {
                 chunks.sort(Comparator.comparingInt(Span::start));
                 for (Span span : chunks) spans.add(new Span(start + span.start, span.length));
             }
-            return codec.block;
         } catch (BufferUnderflowException | IndexOutOfBoundsException malformed) {
             throw invalid();
         }
@@ -97,11 +123,11 @@ final class RecordingTerrain {
         List<Span> ordered = new ArrayList<>(chunks);
         ordered.sort(Comparator.comparingInt(Span::start));
         for (Span span : ordered) {
-            if (span.start < pos || span.length < MIN_CHUNK || span.length > block.length - span.start) throw invalid();
+            if (span.start < pos || span.length < MIN_CHUNK || span.length > length - span.start) throw invalid();
             copy(span.start - pos);
             pos += span.length;
         }
-        copy(block.length - pos);
+        copy(length - pos);
         for (Span span : chunks) {
             pos = span.start;
             chunk(pos + span.length);
@@ -159,9 +185,9 @@ final class RecordingTerrain {
         if (input != null) return input[MATERIAL].get(input[MATERIAL].position()) & (GROUPS - 1);
         int start = pos;
         for (int field = 0; field < 2; field++) {
-            while (block[start++] < 0) if (start - pos >= 8) throw invalid();
+            while (page.get(this.start + start++) < 0) if (start - pos >= 8) throw invalid();
         }
-        return block[start] & (GROUPS - 1);
+        return page.get(this.start + start) & (GROUPS - 1);
     }
 
     private void columns(int plane, int count) {
@@ -193,17 +219,23 @@ final class RecordingTerrain {
     }
 
     private void copy(int count) {
-        if (count < 0 || count > block.length - pos) throw invalid();
-        if (output != null) output[RAW].write(block, pos, count);
-        else input[RAW].get(block, pos, count);
+        if (count < 0 || count > length - pos) throw invalid();
+        if (output != null) page.copy(start + pos, count, output[RAW]);
+        else input[RAW].get(block, start + pos, count);
         pos += count;
     }
 
     private int next(int plane) { return next(plane, 0); }
 
     private int next(int plane, int previous) {
-        if (output != null) output[plane].write(block[pos] - previous);
-        else block[pos] = (byte) (input[plane].get() + previous);
-        return block[pos++] & 255;
+        if (output != null) {
+            if (pos >= length) throw invalid();
+            int value = page.get(start + pos++) & 255;
+            output[plane].write(value - previous);
+            return value;
+        }
+        if (pos >= length) throw invalid();
+        block[start + pos] = (byte) (input[plane].get() + previous);
+        return block[start + pos++] & 255;
     }
 }

@@ -1,6 +1,7 @@
 package restudio.resync.compression;
 
 import java.io.ByteArrayOutputStream;
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.zip.DataFormatException;
@@ -12,6 +13,8 @@ public class CompressionPool {
     private final ConcurrentLinkedQueue<Inflater> decompressors;
     private final int compressionLevel;
     private final int maxPoolSize;
+    private Deflater base64;
+    private byte[] workspace;
 
     public CompressionPool(int compressionLevel, int maxPoolSize) {
         this.compressionLevel = compressionLevel;
@@ -45,6 +48,32 @@ public class CompressionPool {
             } else {
                 compressor.end();
             }
+        }
+    }
+
+    public synchronized byte[] compressBase64(byte[] data, int prefix) {
+        if (compressionLevel == Deflater.NO_COMPRESSION) return null;
+        if (base64 == null) {
+            base64 = new Deflater(compressionLevel);
+            base64.setStrategy(Deflater.HUFFMAN_ONLY);
+        }
+        int limit = Math.addExact(prefix, data.length);
+        byte[] buffer = workspace;
+        if (buffer == null || buffer.length < limit) {
+            buffer = new byte[limit];
+            if (limit <= 512 * 1024) workspace = buffer;
+        }
+        try {
+            base64.setInput(data);
+            base64.finish();
+            int offset = prefix;
+            while (!base64.finished()) {
+                offset += base64.deflate(buffer, offset, limit - offset);
+                if (offset >= limit) return null;
+            }
+            return Arrays.copyOf(buffer, offset);
+        } finally {
+            base64.reset();
         }
     }
 
@@ -106,7 +135,12 @@ public class CompressionPool {
         }
     }
 
-    public void close() {
+    public synchronized void close() {
+        if (base64 != null) {
+            base64.end();
+            base64 = null;
+            workspace = null;
+        }
         while (!compressors.isEmpty()) {
             Deflater compressor = compressors.poll();
             if (compressor != null) {

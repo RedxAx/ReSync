@@ -694,6 +694,7 @@ public class FlowModule implements Module {
             this.catalogRuntimeActivation = CatalogRuntimeActivation.bootstrap(
                 startupCatalog, startupRuntimePlan.replacement(), null);
             applyRuntimeReplacement(startupRuntimePlan);
+            releaseContributionStartupData(startupCatalog);
         } catch (RuntimeException exception) {
             if (startupRuntimePlan != null) {
                 startupRuntimePlan.replacement().close();
@@ -779,6 +780,15 @@ public class FlowModule implements Module {
                     && publication.key().canonicalText().equals(claim.catalogKey())).isPresent());
         this.nodeRegistryHandler.requireTypedCatalogPublicationAuthority();
         activateCoreMutationSubscribers();
+    }
+
+    private static void releaseContributionStartupData(CatalogSnapshot snapshot) {
+        if (snapshot == null) {
+            return;
+        }
+        for (CatalogContribution contribution : snapshot.contributions()) {
+            contribution.releaseStartupData();
+        }
     }
 
     private synchronized FlowNodeRegistryPacketHandler.ActiveCatalogMetadata activeFlowCatalogMetadata() {
@@ -970,6 +980,7 @@ public class FlowModule implements Module {
     @Override
     public void onSubscribe(Session session, SubscribeRequest req) {
         subscribedSessions.add(session);
+        catalogPublicationTransport.prewarmAuthoring();
         collaboration.subscribe(session);
         catalogPublicationHandler.resetSession(session);
         catalogPublicationPolicy.resetForReconnect(session);
@@ -1008,10 +1019,10 @@ public class FlowModule implements Module {
 
     @Override
     public void onTick() {
-        if (deferCatalogTickToPrimary()) {
+        if (subscribedSessions.isEmpty()) {
             return;
         }
-        if (subscribedSessions.isEmpty()) {
+        if (deferCatalogTickToPrimary()) {
             return;
         }
         publishAuthoringWhenReady();
@@ -1381,7 +1392,10 @@ public class FlowModule implements Module {
             }
             retainCatalogRuntimeCleanup(transaction, activation);
             applyRuntimeReplacement(runtimePlan);
-            catalogPublicationTransport.prewarmAuthoring();
+            releaseContributionStartupData(candidate);
+            if (!subscribedSessions.isEmpty()) {
+                catalogPublicationTransport.prewarmAuthoring();
+            }
             boolean publicationAccepted = catalogPublicationPolicy.admitRefresh();
             if (!publicationAccepted) {
                 lastCatalogRefreshPublicationFailureCode = catalogPublicationPolicy.lastFailureCode()
@@ -1500,7 +1514,10 @@ public class FlowModule implements Module {
         }
         retainCatalogRuntimeCleanup(pending.transaction(), result);
         applyRuntimeReplacement(pending.runtimePlan());
-        catalogPublicationTransport.prewarmAuthoring();
+        releaseContributionStartupData(catalogRuntimeActivation.active().catalog());
+        if (!subscribedSessions.isEmpty()) {
+            catalogPublicationTransport.prewarmAuthoring();
+        }
         boolean publicationAccepted = catalogPublicationPolicy.admitRefresh();
         if (!publicationAccepted) {
             lastCatalogRefreshPublicationFailureCode = catalogPublicationPolicy.lastFailureCode()
@@ -5681,7 +5698,10 @@ public class FlowModule implements Module {
                     throw new IllegalStateException("Flow catalog rollback activation was rejected: " + result.detail());
                 }
                 applyRuntimeReplacement(rollbackPlan);
-                catalogPublicationTransport.prewarmAuthoring();
+                releaseContributionStartupData(catalogRuntimeActivation.active().catalog());
+                if (!subscribedSessions.isEmpty()) {
+                    catalogPublicationTransport.prewarmAuthoring();
+                }
                 runtimeProviders.clear();
                 runtimeProviders.addAll(baselineRuntimeProviders);
                 pendingRuntimeRetirements.clear();
@@ -5771,7 +5791,10 @@ public class FlowModule implements Module {
                         staleActivation = true;
                         return false;
                     }
-                    catalogPublicationTransport.prewarmAuthoring();
+                    if (!subscribedSessions.isEmpty()) {
+                        catalogPublicationTransport.prewarmAuthoring();
+                    }
+                    releaseContributionStartupData(catalogRuntimeActivation.active().catalog());
                     committed = true;
                     return true;
                 } catch (RuntimeException | Error failure) {
@@ -5802,7 +5825,10 @@ public class FlowModule implements Module {
             try {
                 retainCatalogRuntimeCleanup(activation, result);
                 applyRuntimeReplacement(runtimePlan);
-                catalogPublicationTransport.prewarmAuthoring();
+                releaseContributionStartupData(catalogRuntimeActivation.active().catalog());
+                if (!subscribedSessions.isEmpty()) {
+                    catalogPublicationTransport.prewarmAuthoring();
+                }
                 committed = true;
                 return true;
             } catch (RuntimeException | Error failure) {

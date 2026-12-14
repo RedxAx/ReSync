@@ -20,6 +20,7 @@ import restudio.resync.api.ExtensionRegistryActivation;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -318,9 +319,16 @@ public class FlowEventRegistry {
     }
 
     Function<Event, Map<String, Object>> buildVariableExtractor(NodeDefinition def) {
-        List<NodeDefinition.PinMapping> mappings = def.getOutputMappings();
+        List<NodeDefinition.PinMapping> mappings = List.copyOf(def.getOutputMappings());
         if (mappings.isEmpty()) {
             return event -> Map.of();
+        }
+        Getter[][] chains = new Getter[mappings.size()][];
+        for (int i = 0; i < chains.length; i++) {
+            String source = mappings.get(i).source();
+            if (source.startsWith("event.")) {
+                chains[i] = Arrays.stream(source.substring(6).split("\\.")).map(Getter::new).toArray(Getter[]::new);
+            }
         }
         return event -> {
             Map<String, Object> commandVariables = Map.of();
@@ -330,16 +338,16 @@ public class FlowEventRegistry {
                 commandVariables = GlobalTriggers.commandEventVariables(command.getSender(), command.getCommand(), command.isCancelled());
             }
             Map<String, Object> vars = new LinkedHashMap<>(commandVariables);
-            for (NodeDefinition.PinMapping mapping : mappings) {
+            for (int i = 0; i < chains.length; i++) {
+                NodeDefinition.PinMapping mapping = mappings.get(i);
                 if (COMMAND_DERIVED_SOURCES.contains(mapping.source()) && mapping.source().equals(mapping.target())
                     && commandVariables.containsKey(mapping.source())) {
                     continue;
                 }
-                if (mapping.source().startsWith("event.")) {
-                    String getterChain = mapping.source().substring(6);
+                if (chains[i] != null) {
                     Object value;
                     try {
-                        value = resolveGetterChain(event, getterChain);
+                        value = resolveGetterChain(event, chains[i], 0);
                     } catch (IllegalStateException exception) {
                         String failure = def.getId() + "." + mapping.target() + " from " + mapping.source() + ": " + exception.getMessage();
                         if (reportedMappingFailures.add(failure)) {
@@ -384,11 +392,21 @@ public class FlowEventRegistry {
         return adapted;
     }
 
-    private Object resolveGetterChain(Object target, String chain) {
-        return resolveGetterChain(target, chain.split("\\."), 0);
+    private static final class Getter extends ClassValue<Method> {
+        private final String part;
+
+        Getter(String part) { this.part = part; }
+
+        @Override protected Method computeValue(Class<?> type) {
+            String property = camelCase(part);
+            Method method = findMethod(type, property);
+            if (method == null) method = findMethod(type, "get" + capitalize(property));
+            if (method == null && !property.startsWith("is")) method = findMethod(type, "is" + capitalize(property));
+            return method;
+        }
     }
 
-    private Object resolveGetterChain(Object current, String[] parts, int index) {
+    private Object resolveGetterChain(Object current, Getter[] parts, int index) {
         if (current == null || index >= parts.length) {
             return current;
         }
@@ -402,17 +420,10 @@ public class FlowEventRegistry {
             }
             return resolved;
         }
-        String part = parts[index];
-        String property = camelCase(part);
-        Method method = findMethod(current.getClass(), property);
+        Getter getter = parts[index];
+        Method method = getter.get(current.getClass());
         if (method == null) {
-            method = findMethod(current.getClass(), "get" + capitalize(property));
-        }
-        if (method == null && !property.startsWith("is")) {
-            method = findMethod(current.getClass(), "is" + capitalize(property));
-        }
-        if (method == null) {
-            throw new IllegalStateException("Event getter is unavailable: " + current.getClass().getName() + "." + part);
+            throw new IllegalStateException("Event getter is unavailable: " + current.getClass().getName() + "." + getter.part);
         }
         try {
             return resolveGetterChain(method.invoke(current), parts, index + 1);
@@ -421,7 +432,7 @@ public class FlowEventRegistry {
         }
     }
 
-    private Method findMethod(Class<?> clazz, String name) {
+    private static Method findMethod(Class<?> clazz, String name) {
         try {
             return clazz.getMethod(name);
         } catch (NoSuchMethodException e) {
@@ -429,14 +440,14 @@ public class FlowEventRegistry {
         }
     }
 
-    private String capitalize(String s) {
+    private static String capitalize(String s) {
         if (s == null || s.isEmpty()) {
             return s;
         }
         return Character.toUpperCase(s.charAt(0)) + s.substring(1);
     }
 
-    private String camelCase(String value) {
+    private static String camelCase(String value) {
         StringBuilder result = new StringBuilder(value.length());
         boolean capitalizeNext = false;
         for (int index = 0; index < value.length(); index++) {

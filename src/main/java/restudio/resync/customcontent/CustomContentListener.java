@@ -47,6 +47,7 @@ import org.bukkit.util.Vector;
 import restudio.resync.ReSync;
 import restudio.flow.data.CustomContentDefinition;
 import restudio.resync.flow.CompiledRuntimeValueCodec;
+import restudio.resync.modules.RetraceInspector;
 import restudio.resync.network.paper.PaperPlayerDataMutationAdmission;
 
 import java.util.ArrayList;
@@ -80,8 +81,15 @@ public class CustomContentListener implements Listener {
         this.service = service;
     }
 
+    private boolean isIdle() {
+        return !storage.hasDefinitions() && !service.hasExternalProviders() && service.placedBlocks().isEmpty();
+    }
+
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onInteract(PlayerInteractEvent event) {
+        if (RetraceInspector.consumes(event) || isIdle()) {
+            return;
+        }
         Player player = event.getPlayer();
         ItemStack item = event.getItem() != null ? event.getItem() : itemInHand(player, event.getHand());
         String itemId = service.identifyItem(item);
@@ -118,7 +126,7 @@ public class CustomContentListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onDamage(EntityDamageByEntityEvent event) {
-        if (isDamageAbilitySuppressed()) {
+        if (isDamageAbilitySuppressed() || isIdle()) {
             return;
         }
         Player player = event.getDamager() instanceof Player p ? p : null;
@@ -178,6 +186,9 @@ public class CustomContentListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onBlockPlace(BlockPlaceEvent event) {
+        if (isIdle()) {
+            return;
+        }
         ItemStack item = event.getItemInHand();
         String contentId = service.identifyItem(item);
         if (contentId != null) {
@@ -191,6 +202,9 @@ public class CustomContentListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onBlockBreak(BlockBreakEvent event) {
+        if (RetraceInspector.inspecting(event.getPlayer()) || isIdle()) {
+            return;
+        }
         Location location = event.getBlock().getLocation();
         String blockId = service.identifyBlock(location);
         if (blockId != null) {
@@ -244,6 +258,9 @@ public class CustomContentListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onMove(PlayerMoveEvent event) {
+        if (isIdle()) {
+            return;
+        }
         Location from = event.getFrom();
         Location to = event.getTo();
         if (to == null || from.getWorld() == to.getWorld() && from.getBlockX() == to.getBlockX() && from.getBlockZ() == to.getBlockZ()
@@ -425,6 +442,9 @@ public class CustomContentListener implements Listener {
     }
 
     public void tick() {
+        if (isIdle() && armorSnapshots.isEmpty() && fullSetSnapshots.isEmpty()) {
+            return;
+        }
         CompiledRuntimeValueCodec.beginHostCache();
         try {
             tickBlocks();

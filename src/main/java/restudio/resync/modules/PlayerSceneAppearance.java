@@ -50,6 +50,7 @@ import org.bukkit.entity.Slime;
 import org.bukkit.entity.Snowman;
 import org.bukkit.entity.Steerable;
 import org.bukkit.entity.Strider;
+import org.bukkit.entity.TNTPrimed;
 import org.bukkit.entity.ThrowableProjectile;
 import org.bukkit.entity.Trident;
 import org.bukkit.entity.TropicalFish;
@@ -67,6 +68,7 @@ import restudio.resync.customcontent.CustomContentAccess;
 import restudio.resync.customcontent.CustomContentProvider.Furniture;
 import restudio.resync.customcontent.ItemStackPreviewMetadata;
 import restudio.resync.protocol.PlayerSceneTrait;
+import restudio.resync.protocol.PlayerSceneView;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -83,7 +85,7 @@ import static restudio.resync.protocol.PlayerSceneTrait.*;
 
 final class PlayerSceneAppearance {
     private static final Gson JSON = new Gson();
-    private static final Set<String> VISUAL_COMPONENTS = Set.of("minecraft:item_model", "minecraft:custom_model_data", "minecraft:damage",
+    static final Set<String> VISUAL_COMPONENTS = Set.of("minecraft:item_model", "minecraft:custom_model_data", "minecraft:damage",
             "minecraft:max_damage", "minecraft:dyed_color", "minecraft:trim", "minecraft:banner_patterns", "minecraft:base_color",
             "minecraft:potion_contents", "minecraft:map_color", "minecraft:firework_explosion", "minecraft:enchantment_glint_override",
             "minecraft:profile", "minecraft:instrument", "minecraft:jukebox_playable", "minecraft:pot_decorations");
@@ -105,7 +107,7 @@ final class PlayerSceneAppearance {
     private final Map<UUID, ObjectState> objects = new HashMap<>();
 
     private static final class ObjectState {
-        int age, seen, flags, color;
+        int age, seen, flags, color, detonation;
         ItemStack stack;
         Furniture display;
         BlockData block;
@@ -154,7 +156,14 @@ final class PlayerSceneAppearance {
         int color = tint == null ? -1 : tint.asRGB();
         ItemStack stack = entity instanceof Item item ? item.getItemStack() : state.stack;
         boolean changed = false;
-        if (entity instanceof Display display) {
+        if (entity instanceof TNTPrimed tnt) {
+            int fuse = Math.max(0, tnt.getFuseTicks());
+            if (state.traits == null || state.detonation != tick + fuse) {
+                state.detonation = tick + fuse;
+                state.age = PlayerSceneView.DEFAULT_TNT_FUSE - fuse;
+                changed = true;
+            }
+        } else if (entity instanceof Display display) {
             Furniture model = display instanceof ItemDisplay item ? display(item, viewer, tick) : null;
             Transformation transform = model == null ? display.getTransformation() : model.transform();
             Display.Billboard billboard = model == null ? display.getBillboard() : model.billboard();

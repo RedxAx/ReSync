@@ -27,6 +27,7 @@ import restudio.resync.flow.automation.AutomationReferences;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.CorrelationId;
 import restudio.resync.flow.identity.NodeId;
+import restudio.resync.modules.RetraceInspector;
 import restudio.resync.server.TemporaryLifecycleDiagnostics;
 
 import java.lang.reflect.Method;
@@ -129,11 +130,53 @@ public class TriggerDispatcher implements Listener {
             }
             eventObservations.put(event, observation);
         }
+        ensureListenersForEvent(event.getClass());
         return observation;
     }
 
-    public synchronized void shutdown() {
+    private synchronized void ensureListenersForEvent(Class<? extends Event> eventClass) {
+        if (!definitionAdmissionOpen || plugin == null || !plugin.isEnabled()) {
+            return;
+        }
+        for (TriggerEntry entry : entries) {
+            if (entry.eventClass.isAssignableFrom(eventClass)) {
+                ensureBukkitListenerRegistered(entry);
+            }
+        }
+    }
+
+    private synchronized void ensureBukkitListenerRegistered(TriggerEntry entry) {
+        if (entry == null || entry.registered || !definitionAdmissionOpen || plugin == null || !plugin.isEnabled()) {
+            return;
+        }
+        EventExecutor bukkitExecutor = (listener, event) -> {
+            if (!entry.eventClass.isInstance(event)) return;
+            dispatch(entry, event);
+        };
+        plugin.getServer().getPluginManager().registerEvent(entry.eventClass, entry.bukkitListener, entry.priority, bukkitExecutor, plugin, entry.ignoreCancelled);
+        entry.registered = true;
+    }
+
+    private synchronized void unregisterBukkitListenerIfUnused(TriggerEntry entry) {
+        if (entry == null || !entry.registered || !entry.targets.isEmpty() || !eventObservations.isEmpty()) {
+            return;
+        }
+        HandlerList.unregisterAll(entry.bukkitListener);
+        entry.registered = false;
+    }
+
+    private synchronized void unregisterAllEntryListeners() {
+        for (TriggerEntry entry : entries) {
+            if (entry.registered) {
+                HandlerList.unregisterAll(entry.bukkitListener);
+                entry.registered = false;
+            }
+        }
         HandlerList.unregisterAll(this);
+    }
+
+    public synchronized void shutdown() {
+        unregisterAllEntryListeners();
         entriesByType.clear();
         entriesByLookup.clear();
         entriesByDefinition.clear();
@@ -171,12 +214,9 @@ public class TriggerDispatcher implements Listener {
                 getDefinitionId, getEventType, aliases);
         entries.add(entry);
         indexEntryLookups(entry, eventType, nodeType, aliases);
-
-        EventExecutor bukkitExecutor = (listener, event) -> {
-            if (!eventClass.isInstance(event)) return;
-            dispatch(entry, event);
-        };
-        plugin.getServer().getPluginManager().registerEvent(eventClass, this, priority, bukkitExecutor, plugin, ignoreCancelled);
+        if (!eventObservations.isEmpty()) {
+            ensureBukkitListenerRegistered(entry);
+        }
     }
 
     public synchronized void replaceManagedDefinitions(Set<String> managedNodeTypes, Collection<ManagedDefinition> replacements) {
@@ -192,7 +232,7 @@ public class TriggerDispatcher implements Listener {
             .map(TriggerEntry::definition)
             .toList();
         try {
-            HandlerList.unregisterAll(this);
+            unregisterAllEntryListeners();
             entriesByType.clear();
             entriesByLookup.clear();
             entriesByDefinition.clear();
@@ -202,7 +242,7 @@ public class TriggerDispatcher implements Listener {
             restoreBindings(bindings);
         } catch (RuntimeException | Error failure) {
             try {
-                HandlerList.unregisterAll(this);
+                unregisterAllEntryListeners();
                 entriesByType.clear();
                 entriesByLookup.clear();
                 entriesByDefinition.clear();
@@ -237,6 +277,9 @@ public class TriggerDispatcher implements Listener {
     }
 
     private void dispatch(TriggerEntry entry, Event event) {
+        if (entry.targets.isEmpty() && eventObservations.isEmpty()) {
+            return;
+        }
         long started = System.nanoTime();
         boolean measured = event instanceof BlockBreakEvent && !entry.targets.isEmpty();
         try {
@@ -268,7 +311,10 @@ public class TriggerDispatcher implements Listener {
     }
 
     private CompletableFuture<Void> dispatchEvent(TriggerEntry entry, Event event) {
-        if (event instanceof PlayerInteractEvent interaction && interaction.getHand() == EquipmentSlot.OFF_HAND) {
+        if (event instanceof PlayerInteractEvent interaction && (interaction.getHand() == EquipmentSlot.OFF_HAND || RetraceInspector.consumes(interaction))) {
+            return CompletableFuture.completedFuture(null);
+        }
+        if (event instanceof BlockBreakEvent broken && RetraceInspector.inspecting(broken.getPlayer())) {
             return CompletableFuture.completedFuture(null);
         }
         Map<String, Object> customVars;
@@ -544,6 +590,9 @@ public class TriggerDispatcher implements Listener {
         for (String start : starts) {
             entry.targets.add(new EventTarget(flowId, start));
         }
+        if (!entry.targets.isEmpty()) {
+            ensureBukkitListenerRegistered(entry);
+        }
     }
 
     public void refreshGraph(String flowId, BiFunction<GraphDocument, String, List<String>> resolveStarts) {
@@ -567,10 +616,16 @@ public class TriggerDispatcher implements Listener {
             if (starts.isEmpty()) {
                 entry.targets.removeIf(target -> flowId.equals(target.flowId())
                     && !sameDefinition(previous, snapshot, target.startNodeId()));
+                unregisterBukkitListenerIfUnused(entry);
                 continue;
             }
             entry.targets.removeIf(target -> flowId.equals(target.flowId()) && !starts.contains(target.startNodeId()));
             starts.forEach(start -> entry.targets.add(new EventTarget(flowId, start)));
+            if (entry.targets.isEmpty()) {
+                unregisterBukkitListenerIfUnused(entry);
+            } else {
+                ensureBukkitListenerRegistered(entry);
+            }
         }
     }
 
@@ -600,7 +655,9 @@ public class TriggerDispatcher implements Listener {
 
     public void unregisterBinding(String flowId) {
         for (TriggerEntry entry : entries) {
-            entry.targets.removeIf(target -> flowId.equals(target.flowId()));
+            if (entry.targets.removeIf(target -> flowId.equals(target.flowId()))) {
+                unregisterBukkitListenerIfUnused(entry);
+            }
         }
         graphSnapshots.remove(flowId);
         CompiledTriggerExecution execution = compiledExecution;
@@ -612,6 +669,7 @@ public class TriggerDispatcher implements Listener {
     public void clearBindings() {
         for (TriggerEntry entry : entries) {
             entry.targets.clear();
+            unregisterBukkitListenerIfUnused(entry);
         }
         graphSnapshots.clear();
     }
@@ -900,6 +958,8 @@ public class TriggerDispatcher implements Listener {
         final Method cachedDefinitionId;
         final Method cachedEventType;
         final String[] aliases;
+        final Listener bukkitListener = new Listener() {};
+        volatile boolean registered;
 
         TriggerEntry(String eventType, String nodeType, Class<? extends Event> eventClass,
                      EventPriority priority, boolean ignoreCancelled,
@@ -1013,6 +1073,13 @@ public class TriggerDispatcher implements Listener {
                 return;
             }
             eventObservations.remove(event, this);
+            if (eventObservations.isEmpty()) {
+                for (TriggerEntry entry : entries) {
+                    if (entry.registered && entry.targets.isEmpty()) {
+                        unregisterBukkitListenerIfUnused(entry);
+                    }
+                }
+            }
             List<CompletableFuture<Map<String, Object>>> executions = List.copyOf(invocations);
             List<CompletableFuture<Map<String, Object>>> observedDispatches = List.copyOf(dispatches);
             List<Map<String, Object>> rejected = List.copyOf(rejections);

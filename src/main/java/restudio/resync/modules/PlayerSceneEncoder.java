@@ -1,12 +1,12 @@
 package restudio.resync.modules;
 
-import org.bukkit.block.Biome;
-import org.bukkit.block.data.BlockData;
+import org.bukkit.entity.Player;
 import org.bukkit.util.BoundingBox;
 import restudio.resync.modules.PlayerPreviewScene.Actor;
 import restudio.resync.modules.PlayerPreviewScene.Position;
 import restudio.resync.modules.PlayerPreviewScene.State;
 import restudio.resync.modules.PlayerSceneEffects.Burst;
+import restudio.resync.modules.PlayerSceneEffects.Cue;
 import restudio.resync.protocol.PlayerSceneView;
 
 import java.util.ArrayList;
@@ -24,10 +24,10 @@ import static restudio.resync.protocol.PlayerSceneView.SCALE;
 
 final class PlayerSceneEncoder {
     private final Map<State, Integer> palette = new HashMap<>();
-    private final Map<BlockData, Integer> models = new HashMap<>();
-    private final Map<BlockData, Integer> openModels = new HashMap<>();
-    private final Map<Biome, Integer> biomes = new HashMap<>();
-    private final PlayerSceneView.Cells cells = new PlayerSceneView.Cells();
+    private final Map<String, Integer> models = new HashMap<>();
+    private final Map<String, Integer> openModels = new HashMap<>();
+    private final Map<String, Integer> biomes = new HashMap<>();
+    private PlayerSceneView.Cells cells;
     private final boolean compactCells;
     private final boolean sampleLight;
     private Map<Position, State> terrain = Map.of();
@@ -41,25 +41,51 @@ final class PlayerSceneEncoder {
     private String world;
     private int hits, deaths;
     private boolean particleScale;
-    private ArrayBlockingQueue<Burst> particles;
+    private boolean effectsEnabled;
+    private record Emission(Burst burst, UUID source) {}
+    private volatile ArrayBlockingQueue<Emission> particles;
+    private volatile ArrayBlockingQueue<Cue> sounds;
+    private List<Actor> candidates;
+    private final List<String> damage = new ArrayList<>(), killed = new ArrayList<>();
 
     PlayerSceneEncoder(boolean compactCells, boolean sampleLight) {
         this.compactCells = compactCells;
         this.sampleLight = sampleLight;
     }
 
-    void enableEffects(boolean particleScale) {
+    void enableEffects(boolean particleScale, boolean particles, boolean sounds) {
+        effectsEnabled = true;
         this.particleScale = particleScale;
-        particles = new ArrayBlockingQueue<>(PlayerSceneView.MAX_EMITTERS);
+        if (particles != particlesEnabled()) this.particles = particles ? new ArrayBlockingQueue<>(PlayerSceneView.MAX_EMITTERS) : null;
+        if (sounds != soundsEnabled()) this.sounds = sounds ? new ArrayBlockingQueue<>(PlayerSceneView.MAX_EMITTERS) : null;
     }
 
     void checkpoint() { epoch = -1; }
 
-    boolean effectsEnabled() { return particles != null; }
+    void resetCapture() {
+        world = null;
+        candidates = null;
+        hits = deaths = 0;
+        damage.clear();
+        killed.clear();
+        if (particles != null) particles.clear();
+        if (sounds != null) sounds.clear();
+    }
 
-    boolean pending() { return (hits | deaths) != 0 || particles != null && !particles.isEmpty(); }
+    boolean effectsEnabled() { return effectsEnabled; }
+    boolean particlesEnabled() { return particles != null; }
+    boolean soundsEnabled() { return sounds != null; }
+
+    boolean pending() {
+        return (hits | deaths) != 0 || !damage.isEmpty() || !killed.isEmpty()
+                || particles != null && !particles.isEmpty() || sounds != null && !sounds.isEmpty();
+    }
 
     int actor(UUID id) {
+        if (candidates != null) {
+            for (int i = 0; i < candidates.size(); i++) if (candidates.get(i).id().equals(id)) return i + 1;
+            return 0;
+        }
         for (int i = 0; i < slots.length; i++) {
             if (slots[i] != null && slots[i].id().equals(id)) return 1 << i;
         }
@@ -67,33 +93,95 @@ final class PlayerSceneEncoder {
     }
 
     void signal(int mask, boolean death) {
+        if (candidates != null) {
+            if (mask > 0) {
+                var ids = death ? killed : damage;
+                String source = candidates.get(mask - 1).id().toString();
+                if (!ids.contains(source)) ids.add(source);
+            }
+            return;
+        }
         if (death) deaths |= mask;
         else hits |= mask;
     }
 
     void particle(Burst burst) {
-        if (burst.near(x, y, z)) particles.offer(burst);
+        particle(burst, null);
+    }
+
+    void particle(Burst burst, UUID source) {
+        var queue = particles;
+        if (queue != null && burst.near(x, y, z)) queue.offer(new Emission(burst, source));
+    }
+
+    void sound(Cue cue) {
+        var queue = sounds;
+        if (queue != null) queue.offer(cue);
     }
 
     boolean inWorld(String name) { return name.equals(world); }
 
+    void origin(long px, long py, long pz) {
+        x = px;
+        y = py;
+        z = pz;
+    }
+
+    Map<String, Object> record(Player player, long px, long py, long pz, List<Actor> actors, boolean reset) {
+        world = player.getWorld().getName();
+        origin(px, py, pz);
+        Map<String, Object> events = Map.of();
+        if (pending()) {
+            events = new LinkedHashMap<>();
+            effects(events, reset);
+            if (sounds != null && !reset) sounds(events, player);
+        }
+        candidates = actors;
+        return events;
+    }
+
+    private void sounds(Map<String, Object> frame, Player player) {
+        List<Object[]> rows = null;
+        for (int i = 0; i < PlayerSceneView.MAX_EMITTERS; i++) {
+            Cue cue = sounds.poll();
+            if (cue == null) break;
+            Object[] row = cue.row(player, x, y, z);
+            if (row == null) continue;
+            if (rows == null) rows = new ArrayList<>();
+            rows.add(row);
+        }
+        if (rows != null) frame.put("sounds", rows);
+    }
+
     private void effects(Map<String, Object> frame, boolean reset) {
         if (reset) {
-            particles.clear();
+            if (particles != null) particles.clear();
+            if (sounds != null) sounds.clear();
         } else {
             if (hits != 0) frame.put("hit", hits);
             if (deaths != 0) frame.put("die", deaths);
+            if (!damage.isEmpty()) frame.put("hit", List.copyOf(damage));
+            if (!killed.isEmpty()) frame.put("die", List.copyOf(killed));
+            List<String> sources = null;
             List<Object[]> rows = null;
-            for (int i = 0; i < PlayerSceneView.MAX_EMITTERS; i++) {
-                Burst burst = particles.poll();
-                if (burst == null) break;
+            for (int i = 0; particles != null && i < PlayerSceneView.MAX_EMITTERS; i++) {
+                var emission = particles.poll();
+                if (emission == null) break;
+                Burst burst = emission.burst;
                 Object[] row = burst.row(x, y, z, world, particleScale);
                 if (row == null) continue;
                 if (rows == null) rows = new ArrayList<>();
                 rows.add(row);
+                if (candidates != null) {
+                    if (sources == null) sources = new ArrayList<>();
+                    sources.add(emission.source == null ? "" : emission.source.toString());
+                }
             }
             if (rows != null) frame.put("fx", rows);
+            if (sources != null) frame.put("sources", sources);
         }
+        damage.clear();
+        killed.clear();
         hits = deaths = 0;
     }
 
@@ -160,43 +248,8 @@ final class PlayerSceneEncoder {
             else if (!reset) frame.put("j", List.of());
         }
         if (changed) {
-            cells.clear();
-            for (Position pos : terrain.keySet()) {
-                if (!blocks.containsKey(pos)) cells.add(offset(pos.x(), x), offset(pos.y(), y), offset(pos.z(), z), 0);
-            }
-            List<Object> added = new ArrayList<>();
-            List<String> names = new ArrayList<>();
-            for (var entry : blocks.entrySet()) {
-                Position pos = entry.getKey();
-                State data = entry.getValue();
-                if (data.equals(terrain.get(pos))) continue;
-                Integer index = palette.get(data);
-                if (index == null) {
-                    index = palette.size() + 1;
-                    palette.put(data, index);
-                    Integer biome = biomes.get(data.biome());
-                    if (biome == null) {
-                        biome = biomes.size();
-                        biomes.put(data.biome(), biome);
-                        names.add(data.biome().getKey().toString());
-                    }
-                    Integer previous = (data.open() ? openModels : models).putIfAbsent(data.block(), index);
-                    Object model = previous == null ? modelName(data) : previous;
-                    if (sampleLight) {
-                        int surface = PlayerSceneView.surface(biome, data.faces(), data.light());
-                        added.add(surface == 0 ? model : new Object[]{model, surface});
-                    } else added.add(biome == 0 && data.faces() == 63 ? model : new Object[]{model, biome, data.faces()});
-                }
-                cells.add(offset(pos.x(), nx), offset(pos.y(), ny), offset(pos.z(), nz), index);
-            }
-            if (!names.isEmpty()) frame.put("i", names);
-            if (!added.isEmpty()) frame.put("s", added);
-            if (!blocks.isEmpty() || !terrain.isEmpty()) {
-                String compact = compactCells ? cells.compact() : null;
-                if (compact != null) frame.put("q", compact);
-                else frame.put("b", cells.encode());
-            }
-            terrain = blocks;
+            if (blocks.isEmpty() && terrain.isEmpty()) terrain = blocks;
+            else writeBlocks(frame, blocks, nx, ny, nz);
         }
         x = nx;
         y = ny;
@@ -206,8 +259,49 @@ final class PlayerSceneEncoder {
         return frame;
     }
 
+    private void writeBlocks(Map<String, Object> frame, Map<Position, State> blocks, long nx, long ny, long nz) {
+        if (cells == null) cells = new PlayerSceneView.Cells();
+        else cells.clear();
+        for (Position pos : terrain.keySet()) {
+            if (!blocks.containsKey(pos)) cells.add(offset(pos.x(), x), offset(pos.y(), y), offset(pos.z(), z), 0);
+        }
+        List<Object> added = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        for (var entry : blocks.entrySet()) {
+            Position pos = entry.getKey();
+            State data = entry.getValue();
+            if (data.equals(terrain.get(pos))) continue;
+            Integer index = palette.get(data);
+            if (index == null) {
+                index = palette.size() + 1;
+                palette.put(data, index);
+                Integer biome = biomes.get(data.biome());
+                if (biome == null) {
+                    biome = biomes.size();
+                    biomes.put(data.biome(), biome);
+                    names.add(data.biome());
+                }
+                Integer previous = (data.open() ? openModels : models).putIfAbsent(data.block(), index);
+                Object model = previous == null ? modelName(data) : previous;
+                if (sampleLight) {
+                    int surface = PlayerSceneView.surface(biome, data.faces(), data.light());
+                    added.add(surface == 0 ? model : new Object[]{model, surface});
+                } else added.add(biome == 0 && data.faces() == 63 ? model : new Object[]{model, biome, data.faces()});
+            }
+            cells.add(offset(pos.x(), nx), offset(pos.y(), ny), offset(pos.z(), nz), index);
+        }
+        if (!names.isEmpty()) frame.put("i", names);
+        if (!added.isEmpty()) frame.put("s", added);
+        if (!blocks.isEmpty() || !terrain.isEmpty()) {
+            String compact = compactCells ? cells.compact() : null;
+            if (compact != null) frame.put("q", compact);
+            else frame.put("b", cells.encode());
+        }
+        terrain = blocks;
+    }
+
     private static String modelName(State data) {
-        String state = data.block().getAsString();
+        String state = data.block();
         if (!data.open()) return state;
         return state.endsWith("]") ? state.substring(0, state.length() - 1) + ",open=true]" : state + "[open=true]";
     }

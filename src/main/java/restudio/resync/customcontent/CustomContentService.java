@@ -141,12 +141,35 @@ public class CustomContentService implements Listener {
         return providerId != null && providers.containsKey(providerId.toLowerCase(Locale.ROOT));
     }
 
+    public boolean hasExternalProviders() {
+        return providers.size() > 1;
+    }
+
     public synchronized void unregisterProvider(String providerId) {
         if (providerId != null) {
             CustomContentProvider removed = providers.remove(providerId.toLowerCase(Locale.ROOT));
             unbindProviderListener(removed);
             invalidateItemCatalog();
         }
+    }
+
+    public Map<String, String> placedBlocks() { return vanillaProvider.getPlacedBlocks(); }
+
+    public List<CustomContentProvider> historyProviders() {
+        return providers.values().stream().filter(provider -> provider != vanillaProvider && !(provider instanceof ExternalContentProvider))
+            .filter(CustomContentProvider::isAvailable).sorted(Comparator.comparing(CustomContentProvider::getId)).toList();
+    }
+
+    public record Placement(String provider, String id) {}
+
+    public Placement placement(Location location, String id) {
+        if (!vanillaProvider.matchesPlacement(location, id)) return null;
+        var definition = contentStorage.get(id);
+        if (definition == null) return new Placement("vanilla", id);
+        String provider = definition.getProvider();
+        String external = definition.getExternalId();
+        return new Placement(provider == null || provider.isBlank() ? "vanilla" : provider,
+            external == null || external.isBlank() ? id : external);
     }
 
     public List<String> getAvailableProviderIds() {

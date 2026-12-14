@@ -300,6 +300,7 @@ public class AdvancementModule implements Module, Listener, ReSyncJsonResourceSt
 
     @EventHandler
     public void onInteract(PlayerInteractEvent event) {
+        if (RetraceInspector.consumes(event)) return;
         if (event.getClickedBlock() != null) {
             dispatch(event.getPlayer(), "item_used_on_block", event, Map.of("event.block", event.getClickedBlock(), "event.item", event.getItem() != null ? event.getItem() : new ItemStack(Material.AIR)));
             dispatch(event.getPlayer(), "interact_furniture", event, Map.of("event.block", event.getClickedBlock(), "event.item", event.getItem() != null ? event.getItem() : new ItemStack(Material.AIR)));

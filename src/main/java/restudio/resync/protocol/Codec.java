@@ -4,7 +4,6 @@ import org.java_websocket.WebSocket;
 import restudio.resync.compression.CompressionPool;
 import restudio.resync.protocol.messages.*;
 
-import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.util.HashMap;
 import java.util.Map;
@@ -61,10 +60,22 @@ public class Codec {
     }
 
     public byte[] encodeFrame(Message message, int channel, boolean compress, boolean batch) {
+        return encodeFrame(message, channel, compress, batch, false);
+    }
+
+    public byte[] encodeBase64Frame(DataMessage message, int channel) {
+        return encodeFrame(message, channel, true, false, true);
+    }
+
+    private byte[] encodeFrame(Message message, int channel, boolean compress, boolean batch, boolean base64) {
         byte[] payload = message.serialize();
         boolean actuallyCompressed = false;
+        byte[] frame = null;
 
-        if (compress && payload.length > 1024) {
+        if (base64 && payload.length >= 16384) {
+            frame = compressionPool.compressBase64(payload, 12);
+            actuallyCompressed = frame != null;
+        } else if (compress && payload.length > 1024) {
             byte[] compressedPayload = compressionPool.compress(payload);
             if (compressedPayload.length < payload.length) {
                 payload = compressedPayload;
@@ -78,7 +89,7 @@ public class Codec {
         header.setHasAck(false);
         header.setMessageType(message.getType());
         header.setChannel(channel);
-        header.setPayloadLength(payload.length);
+        header.setPayloadLength(frame == null ? payload.length : frame.length - 12);
 
         if (header.getTotalLength() > maxEncodedFrameBytes) {
             throw new FrameTooLargeException("Encoded frame too large");
@@ -86,11 +97,12 @@ public class Codec {
         header.setSequence(sequenceCounter.getAndIncrement());
         byte[] headerBytes = header.toBytes();
 
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(headerBytes.length + payload.length);
-        baos.writeBytes(headerBytes);
-        baos.writeBytes(payload);
-
-        return baos.toByteArray();
+        if (frame == null) {
+            frame = new byte[headerBytes.length + payload.length];
+            System.arraycopy(payload, 0, frame, headerBytes.length, payload.length);
+        }
+        System.arraycopy(headerBytes, 0, frame, 0, headerBytes.length);
+        return frame;
     }
 
     public FrameHeader decodeHeader(byte[] data) {

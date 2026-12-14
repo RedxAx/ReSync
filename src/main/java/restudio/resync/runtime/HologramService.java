@@ -736,7 +736,17 @@ public final class HologramService implements Hologram, Listener {
             return;
         }
         tick++;
-        if (itemRevision == null || tick % 20 == 1) {
+        Catalog current = currentCatalog();
+        if (current == null && tick % 20 == 1) {
+            requestCapture();
+        }
+        if (bindings.isEmpty() && removals.isEmpty() && current != null
+            && current.definitions.isEmpty() && current.placements.isEmpty() && current.automatic.isEmpty()) {
+            selectedCatalog = current;
+            placedCatalog = current;
+            return;
+        }
+        if (!bindings.isEmpty() && (itemRevision == null || tick % 20 == 1)) {
             try {
                 CustomContentService.ItemRevision next = items.itemRevision();
                 if (!next.equals(itemRevision)) itemStacks.clear();
@@ -747,26 +757,28 @@ public final class HologramService implements Hologram, Listener {
                 report("capture hologram item revision", failure);
             }
         }
-        if (tick % 20 == 0) {
+        if (tick % 20 == 0 && !removals.isEmpty()) {
             removeDisplays();
         }
-        Catalog current = currentCatalog();
-        if (current == null && tick % 20 == 1) {
-            requestCapture();
+        if (current != null && (placedCatalog != current || placementCursor < current.placements.size())) {
+            selectPlacements(current);
         }
-        if (current != null) selectPlacements(current);
         if (current != null && (selectedCatalog != current || tick % 20 == 1)) {
             selectedCatalog = current;
-            for (PlayerChoice player : List.copyOf(players.values())) {
-                try {
-                    select(player, current);
-                } catch (RuntimeException exception) {
-                    report("select player nametag", exception);
+            if (!players.isEmpty() && (!current.automatic.isEmpty() || !current.definitions.isEmpty())) {
+                for (PlayerChoice player : List.copyOf(players.values())) {
+                    try {
+                        select(player, current);
+                    } catch (RuntimeException exception) {
+                        report("select player nametag", exception);
+                    }
                 }
             }
         }
-        for (Binding binding : List.copyOf(bindings.values())) {
-            update(binding, current, false);
+        if (!bindings.isEmpty()) {
+            for (Binding binding : List.copyOf(bindings.values())) {
+                update(binding, current, false);
+            }
         }
     }
 

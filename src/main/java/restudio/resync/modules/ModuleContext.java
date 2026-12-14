@@ -1,5 +1,7 @@
 package restudio.resync.modules;
 
+import org.bukkit.Bukkit;
+import org.bukkit.plugin.IllegalPluginAccessException;
 import restudio.resync.ReSync;
 import restudio.resync.compression.CompressionPool;
 import restudio.resync.core.ChannelMuxer;
@@ -49,6 +51,19 @@ public class ModuleContext {
         this.codec = codec;
         this.scheduler = scheduler;
         this.memoryMonitor = memoryMonitor;
+    }
+
+    boolean scheduleIfEnabled(Runnable work) {
+        if (!plugin.isEnabled()) return false;
+        try {
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                if (plugin.isEnabled()) work.run();
+            });
+            return true;
+        } catch (IllegalPluginAccessException disabled) {
+            if (plugin.isEnabled()) throw disabled;
+            return false;
+        }
     }
 
     public ReSync getPlugin() {

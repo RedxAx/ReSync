@@ -13,11 +13,16 @@ import com.github.retrooper.packetevents.protocol.particle.data.ParticleDustColo
 import com.github.retrooper.packetevents.protocol.particle.data.ParticleDustData;
 import com.github.retrooper.packetevents.protocol.particle.data.ParticleItemStackData;
 import com.github.retrooper.packetevents.protocol.particle.data.ParticleSpellData;
+import com.github.retrooper.packetevents.protocol.sound.Sound;
 import com.github.retrooper.packetevents.protocol.world.states.WrappedBlockState;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEffect;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntitySoundEffect;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerExplosion;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerParticle;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSoundEffect;
+import io.github.retrooper.packetevents.util.SpigotConversionUtil;
 import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
@@ -40,6 +45,7 @@ import org.bukkit.event.entity.ProjectileHitEvent;
 import org.bukkit.event.player.PlayerItemConsumeEvent;
 import org.bukkit.plugin.Plugin;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -50,7 +56,13 @@ import static restudio.resync.protocol.PlayerSceneView.SCALE;
 
 final class PlayerSceneEffects extends PacketListenerAbstract implements Listener {
     private static final int BREAK_BLOCK = 2001, SMASH_ATTACK = 2013;
-    private volatile Map<UUID, List<PlayerSceneEncoder>> routes = Map.of();
+    private record Route(List<PlayerSceneEncoder> views, boolean particles, boolean sounds) {
+        Route(List<PlayerSceneEncoder> views) {
+            this(views, views.stream().anyMatch(PlayerSceneEncoder::particlesEnabled), views.stream().anyMatch(PlayerSceneEncoder::soundsEnabled));
+        }
+    }
+
+    private volatile Map<UUID, Route> routes = Map.of();
     private PacketEventsAPI<?> packets;
 
     PlayerSceneEffects() {
@@ -59,7 +71,9 @@ final class PlayerSceneEffects extends PacketListenerAbstract implements Listene
 
     void watch(Plugin plugin, Map<UUID, List<PlayerSceneEncoder>> next) {
         boolean active = !routes.isEmpty();
-        routes = next;
+        var updated = new HashMap<UUID, Route>();
+        next.forEach((id, views) -> updated.put(id, new Route(views)));
+        routes = updated;
         if (next.isEmpty()) {
             if (active) HandlerList.unregisterAll(this);
             if (packets != null) packets.getEventManager().unregisterListener(this);
@@ -76,15 +90,40 @@ final class PlayerSceneEffects extends PacketListenerAbstract implements Listene
 
     @Override public void onPacketSend(PacketSendEvent event) {
         var type = event.getPacketType();
-        if (type != PacketType.Play.Server.PARTICLE && type != PacketType.Play.Server.EXPLOSION && type != PacketType.Play.Server.EFFECT) return;
+        if (type != PacketType.Play.Server.PARTICLE && type != PacketType.Play.Server.EXPLOSION && type != PacketType.Play.Server.EFFECT
+                && type != PacketType.Play.Server.SOUND_EFFECT && type != PacketType.Play.Server.ENTITY_SOUND_EFFECT) return;
         if (event.isCancelled() || event.getUser() == null) return;
         UUID viewer = event.getUser().getUUID();
         if (viewer == null) return;
-        List<PlayerSceneEncoder> views = routes.get(viewer);
-        if (views == null) return;
-        Burst burst = type == PacketType.Play.Server.EFFECT ? levelEvent(event)
-                : type == PacketType.Play.Server.EXPLOSION ? explosion(event) : particle(event);
-        if (burst != null) for (PlayerSceneEncoder view : views) view.particle(burst);
+        Route route = routes.get(viewer);
+        if (route == null) return;
+        Cue cue = null;
+        Burst burst = null;
+        if (type == PacketType.Play.Server.SOUND_EFFECT) {
+            if (!route.sounds) return;
+            var packet = new WrapperPlayServerSoundEffect(event);
+            var pos = packet.getPosition();
+            cue = Cue.of(packet.getSound(), pos.x, pos.y, pos.z, -1, packet.getVolume(), packet.getPitch());
+        } else if (type == PacketType.Play.Server.ENTITY_SOUND_EFFECT) {
+            if (!route.sounds) return;
+            var packet = new WrapperPlayServerEntitySoundEffect(event);
+            cue = Cue.of(packet.getSound(), 0, 0, 0, packet.getEntityId(), packet.getVolume(), packet.getPitch());
+        } else if (type == PacketType.Play.Server.EXPLOSION) {
+            if (!route.particles && !route.sounds) return;
+            var packet = new WrapperPlayServerExplosion(event);
+            if (route.particles) burst = explosion(packet);
+            if (route.sounds && packet.isPlaySound()) {
+                var pos = packet.getPosition();
+                cue = Cue.of(packet.getExplosionSoundOrNull(), pos.x, pos.y, pos.z, -1, 4, 1);
+            }
+        } else if (route.particles) {
+            burst = type == PacketType.Play.Server.EFFECT ? levelEvent(event) : particle(event);
+        }
+        if (burst == null && cue == null) return;
+        for (var view : route.views) {
+            if (burst != null) view.particle(burst);
+            if (cue != null) view.sound(cue);
+        }
     }
 
     private static Burst levelEvent(PacketSendEvent event) {
@@ -98,8 +137,7 @@ final class PlayerSceneEffects extends PacketListenerAbstract implements Listene
         };
     }
 
-    private static Burst explosion(PacketSendEvent event) {
-        var packet = new WrapperPlayServerExplosion(event);
+    private static Burst explosion(WrapperPlayServerExplosion packet) {
         var particle = packet.getParticleOrNull();
         if (particle == null) return null;
         var pos = packet.getPosition();
@@ -152,10 +190,11 @@ final class PlayerSceneEffects extends PacketListenerAbstract implements Listene
         boolean sampled = false;
         Burst critical = null, enchanted = null, indicators = null;
         for (var entry : routes.entrySet()) {
-            for (PlayerSceneEncoder view : entry.getValue()) {
+            for (PlayerSceneEncoder view : entry.getValue().views) {
                 int mask = view.actor(id);
                 if (mask == 0 && !id.equals(entry.getKey())) continue;
                 view.signal(mask, false);
+                if (!view.particlesEnabled()) continue;
                 if (!sampled) {
                     sampled = true;
                     Location location = entity.getLocation().add(0, entity.getHeight() * .5, 0);
@@ -169,9 +208,10 @@ final class PlayerSceneEffects extends PacketListenerAbstract implements Listene
                         indicators = burst("damage_indicator", location, count, .1f, 0, .2f, null);
                     }
                 }
-                if (critical != null) view.particle(critical);
-                if (enchanted != null) view.particle(enchanted);
-                if (indicators != null) view.particle(indicators);
+                UUID source = id.equals(entry.getKey()) ? null : id;
+                if (critical != null) view.particle(critical, source);
+                if (enchanted != null) view.particle(enchanted, source);
+                if (indicators != null) view.particle(indicators, source);
             }
         }
     }
@@ -179,7 +219,7 @@ final class PlayerSceneEffects extends PacketListenerAbstract implements Listene
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void death(EntityDeathEvent event) {
         UUID id = event.getEntity().getUniqueId();
-        for (var views : routes.values()) for (PlayerSceneEncoder view : views) view.signal(view.actor(id), true);
+        for (var route : routes.values()) for (var view : route.views) view.signal(view.actor(id), true);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -200,10 +240,10 @@ final class PlayerSceneEffects extends PacketListenerAbstract implements Listene
     public void broken(BlockBreakEvent event) {
         Block block = event.getBlock();
         var viewers = routes.get(event.getPlayer().getUniqueId());
-        if (packets != null && viewers == null) return;
+        if (packets != null && (viewers == null || !viewers.particles)) return;
         Burst burst = burst("block", block.getLocation().add(.5, .5, .5), MAX_PARTICLES, .28f, .28f, .12f, block.getBlockData().getAsString());
         if (packets == null) emit(block.getWorld(), burst);
-        else for (PlayerSceneEncoder view : viewers) view.particle(burst);
+        else for (var view : viewers.views) view.particle(burst);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -223,16 +263,18 @@ final class PlayerSceneEffects extends PacketListenerAbstract implements Listene
     }
 
     private void emit(World world, Burst burst) {
-        for (var views : routes.values()) {
-            for (PlayerSceneEncoder view : views) if (view.inWorld(world.getName())) view.particle(burst);
+        for (var route : routes.values()) {
+            if (!route.particles) continue;
+            for (var view : route.views) if (view.inWorld(world.getName())) view.particle(burst);
         }
     }
 
     private void emit(LivingEntity source, Burst burst) {
         UUID id = source.getUniqueId();
         for (var entry : routes.entrySet()) {
-            for (PlayerSceneEncoder view : entry.getValue()) {
-                if (id.equals(entry.getKey()) || view.actor(id) != 0) view.particle(burst);
+            if (!entry.getValue().particles) continue;
+            for (var view : entry.getValue().views) {
+                if (id.equals(entry.getKey()) || view.actor(id) != 0) view.particle(burst, id.equals(entry.getKey()) ? null : id);
             }
         }
     }
@@ -243,6 +285,38 @@ final class PlayerSceneEffects extends PacketListenerAbstract implements Listene
 
     private record Dust(int color, float scale) {}
 
+    private static boolean inRange(long dx, long dy, long dz) {
+        int range = PARTICLE_RANGE * SCALE;
+        return dx >= -range && dx <= range && dy >= -range && dy <= range && dz >= -range && dz <= range
+                && dx * dx + dy * dy + dz * dz <= range * range;
+    }
+
+    record Cue(String id, double x, double y, double z, int entity, float volume, float pitch) {
+        static Cue of(Sound sound, double x, double y, double z, int entity, float volume, float pitch) {
+            if (sound == null || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+                    || !Float.isFinite(volume) || volume <= 0 || !Float.isFinite(pitch)) return null;
+            String id = sound.getSoundId().toString();
+            if (id.length() > 256 || "minecraft:intentionally_empty".equals(id)) return null;
+            return new Cue(id, x, y, z, entity, Math.min(volume, 16), Math.clamp(pitch, .5f, 2f));
+        }
+
+        Object[] row(Player player, long px, long py, long pz) {
+            double sx = x, sy = y, sz = z;
+            if (entity >= 0) {
+                var source = entity == player.getEntityId() ? player : SpigotConversionUtil.getEntityById(player.getWorld(), entity);
+                if (source == null || source != player && !PlayerPreviewScene.shown(player, source)) return null;
+                Location at = source.getLocation();
+                sx = at.getX();
+                sy = at.getY();
+                sz = at.getZ();
+            }
+            long dx = Math.round(sx * SCALE) - px, dy = Math.round(sy * SCALE) - py, dz = Math.round(sz * SCALE) - pz;
+            if (!inRange(dx, dy, dz)) return null;
+            if (!player.isChunkSent(Chunk.getChunkKey((int) Math.floor(sx) >> 4, (int) Math.floor(sz) >> 4))) return null;
+            return new Object[]{id, dx, dy, dz, volume, pitch};
+        }
+    }
+
     record Burst(String path, double x, double y, double z, int count, float sx, float sy, float sz, float speed, Object data) {
         boolean near(long px, long py, long pz) {
             double dx = x * SCALE - px, dy = y * SCALE - py, dz = z * SCALE - pz;
@@ -252,8 +326,7 @@ final class PlayerSceneEffects extends PacketListenerAbstract implements Listene
 
         Object[] row(long px, long py, long pz, String worldName, boolean particleScale) {
             long dx = Math.round(x * SCALE) - px, dy = Math.round(y * SCALE) - py, dz = Math.round(z * SCALE) - pz;
-            int range = PARTICLE_RANGE * SCALE;
-            if (dx < -range || dx > range || dy < -range || dy > range || dz < -range || dz > range || dx * dx + dy * dy + dz * dz > range * range) return null;
+            if (!inRange(dx, dy, dz)) return null;
             Object value = data;
             if (data instanceof Dust dust) {
                 if (particleScale && dust.scale != 1 && Float.isFinite(dust.scale))

@@ -17,9 +17,11 @@ public final class PlayerSceneView {
     public static final int CAVE_RANGE = 25;
     public static final float MIN_ASPECT = 0.25f;
     public static final float MAX_ASPECT = 2f;
+    public static final int MAX_LIVE_ASPECT = 4;
     public static final int MAX_BLOCKS = 1024;
     public static final int LANDSCAPE_RANGE = 160;
     public static final int MAX_ACTORS = 32;
+    public static final int DEFAULT_TNT_FUSE = 80;
     public static final int MAX_EMITTERS = 32;
     public static final int MAX_PARTICLES = 64;
     public static final int PARTICLE_RANGE = 32;

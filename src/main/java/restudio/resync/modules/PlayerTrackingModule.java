@@ -6,6 +6,8 @@ import com.google.gson.JsonElement;
 import io.papermc.paper.datacomponent.DataComponentTypes;
 import io.papermc.paper.datacomponent.item.ChargedProjectiles;
 import io.papermc.paper.datacomponent.item.Consumable;
+import io.papermc.paper.event.packet.PlayerChunkLoadEvent;
+import io.papermc.paper.event.packet.PlayerChunkUnloadEvent;
 import io.papermc.paper.event.player.PlayerArmSwingEvent;
 import io.papermc.paper.event.player.AsyncChatEvent;
 import io.papermc.paper.chat.ChatRenderer;
@@ -18,6 +20,7 @@ import org.bukkit.Bukkit;
 import org.bukkit.block.Block;
 import org.bukkit.Difficulty;
 import org.bukkit.GameMode;
+import org.bukkit.HeightMap;
 import org.bukkit.Location;
 import org.bukkit.GameRule;
 import org.bukkit.attribute.Attribute;
@@ -29,9 +32,14 @@ import org.bukkit.entity.Pose;
 import org.bukkit.entity.AbstractHorse;
 import org.bukkit.entity.ChestedHorse;
 import org.bukkit.entity.Llama;
+import org.bukkit.entity.TNTPrimed;
 import org.bukkit.enchantments.Enchantment;
 import org.bukkit.enchantments.EnchantmentOffer;
+import com.destroystokyo.paper.event.server.ServerTickEndEvent;
+import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.world.WorldLoadEvent;
+import org.bukkit.event.world.WorldUnloadEvent;
 import org.bukkit.event.Event;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.HandlerList;
@@ -40,6 +48,7 @@ import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityPickupItemEvent;
 import org.bukkit.event.entity.EntityRegainHealthEvent;
+import org.bukkit.event.entity.EntitySpawnEvent;
 import org.bukkit.event.entity.FoodLevelChangeEvent;
 import org.bukkit.event.entity.ItemSpawnEvent;
 import org.bukkit.event.entity.ProjectileLaunchEvent;
@@ -82,6 +91,7 @@ import org.bukkit.inventory.view.LoomView;
 import org.bukkit.inventory.view.MerchantView;
 import org.bukkit.inventory.view.StonecutterView;
 import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.block.BlockMultiPlaceEvent;
 import org.bukkit.event.block.BlockDamageEvent;
 import org.bukkit.event.block.BlockDamageAbortEvent;
 import org.bukkit.event.block.BlockBreakEvent;
@@ -92,6 +102,7 @@ import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.data.type.Bed;
 import restudio.flow.data.FlowGraph;
+import restudio.resync.core.ConnectionState;
 import restudio.resync.core.Session;
 import restudio.resync.flow.FlowExecutor;
 import restudio.resync.flow.FlowExecutionListener;
@@ -108,9 +119,11 @@ import restudio.resync.player.PlayerTrackingUpdate;
 import restudio.resync.player.PlayerControlAuthorizer;
 import restudio.resync.protocol.Codec;
 import restudio.resync.protocol.FrameSender;
+import restudio.resync.protocol.MapObjects;
 import restudio.resync.protocol.PlayerControl;
 import restudio.resync.protocol.PlayerSceneView;
 import restudio.resync.protocol.PlayerRecording;
+import restudio.resync.protocol.Retrace;
 import restudio.resync.modules.PlayerPreviewScene.OpenChest;
 import restudio.resync.modules.PlayerPreviewScene.Position;
 import restudio.resync.protocol.messages.DataMessage;
@@ -135,7 +148,10 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class PlayerTrackingModule implements Module, Listener, PlayerTrackingListener, FlowExecutionListener {
     private static final ModuleMetadata METADATA = ModuleMetadata.of("playerTracking", "PlayerTracking", "player_tracking");
@@ -147,7 +163,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private final Set<Session> subscribedSessions = ConcurrentHashMap.newKeySet();
     private final Set<Session> legacyBroadSessions = ConcurrentHashMap.newKeySet();
     private final Set<Session> streamSessions = ConcurrentHashMap.newKeySet();
-    private final Set<Session> mapSessions = ConcurrentHashMap.newKeySet();
+    private final Map<Session, MapWatch> mapSessions = new ConcurrentHashMap<>();
     private final Set<Session> batchSessions = ConcurrentHashMap.newKeySet();
     private final Set<Session> diagnosticSessions = ConcurrentHashMap.newKeySet();
     private final Map<Session, List<PendingFrame>> pendingFrames = new HashMap<>();
@@ -166,16 +182,56 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private long sentFrames;
     private final Map<UUID, PlayerDossier> roster = new HashMap<>();
     private LiveSample encodedRoster;
-    private final Map<UUID, Map<String, Object>> mapLocations = new ConcurrentHashMap<>();
+    private static final class MapWatch {
+        private final Session session;
+        private int interval, tick;
+        private long revision;
+
+        private MapWatch(Session session, int interval) {
+            this.session = session;
+            this.interval = interval;
+            tick = Bukkit.getCurrentTick();
+        }
+    }
+
+    private record MapPosition(UUID world, double x, double y, double z, float yaw, float pitch, float bodyYaw, long revision) {
+        MapPosition(Location at, float body, long revision) {
+            this(at.getWorld().getUID(), at.getX(), at.getY(), at.getZ(), at.getYaw(), at.getPitch(), body, revision);
+        }
+
+        boolean matches(Location at, float body) {
+            return x == at.getX() && y == at.getY() && z == at.getZ() && yaw == at.getYaw() && pitch == at.getPitch()
+                    && bodyYaw == body && world.equals(at.getWorld().getUID());
+        }
+    }
+    private final Map<UUID, MapPosition> mapLocations = new HashMap<>();
+    private long mapRevision;
+    private final Location mapSample = new Location(null, 0, 0, 0);
     private long heartbeatAt;
     private final Map<Session, Set<UUID>> watchedPlayers = new ConcurrentHashMap<>();
     private final Map<Session, Map<String, HistoryWatch>> historyWatches = new ConcurrentHashMap<>();
     private final Map<UUID, HistoryCursor> historyCursors = new LinkedHashMap<>(16, 0.75f, true);
+    private ThreadPoolExecutor previews;
     private final Map<Session, Map<UUID, VisualLease>> visualWatches = new ConcurrentHashMap<>();
     private final Map<UUID, VisualState> visualStates = new ConcurrentHashMap<>();
     private PlayerSceneEffects sceneEffects;
+    private final Map<VisualLease, MapGesture> mapGestures = new LinkedHashMap<>();
+    private ChunkModule mapChunks;
     private PlayerRecordingStore recordings;
+    private PlayerRecordingPolicy recordingPolicy;
+    private RetraceRuntime history;
+    private RetraceInspector inspector;
+    private RetraceAccess access;
+    private record Grants(List<Retrace.Action> actions, boolean recordings, boolean playback, boolean manageRecordings, boolean liveContainers) {}
+    private final Map<Session, Grants> grants = new HashMap<>();
     private final Map<UUID, PlayerRecordingCapture> captures = new HashMap<>();
+    private static final long TERRAIN_QUEUE = Math.clamp(Runtime.getRuntime().maxMemory() / 24, 32L << 20, 96L << 20);
+    private final AtomicLong queuedTerrain = new AtomicLong();
+    private static final long TERRAIN_NANOS = 1_500_000L;
+    private static final int TERRAIN_ROUNDS = 4;
+    private final List<PlayerRecordingCapture> landscapeQueue = new ArrayList<>(PlayerRecordingStore.CAPTURES);
+    private int landscapeStart;
+    private Delivery delivery;
     private final Set<UUID> starting = new HashSet<>();
     private Map<UUID, OpenChest> openChests;
     private int visualTaskId = -1;
@@ -202,6 +258,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private int liveStateTaskId = -1;
     private volatile boolean running;
     private volatile long lifecycle;
+    private volatile CompletableFuture<Void> drained = CompletableFuture.completedFuture(null);
 
     @Override
     public ModuleMetadata getMetadata() {
@@ -220,14 +277,25 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     @Override
     public void start(ModuleContext context) {
+        if (!drained.isDone()) throw new IllegalStateException("Recording Storage Is Still Draining");
+        drained.join();
         lifecycle++;
         metricsAt = System.nanoTime();
         captureNanos = capturePeak = captureCount = encodeNanos = encodePeak = encodeCount = sentBytes = sentFrames = 0;
+        previews = LivePreview.workers();
         running = true;
+        access = new RetraceAccess(context);
+        history = new RetraceRuntime(context, access);
+        inspector = new RetraceInspector(context, history, id -> {
+            PlayerDossier player = roster.get(id);
+            return player == null ? null : player.getPlayerName();
+        });
         recordings = new PlayerRecordingStore(context.getPlugin().getDataFolder().toPath().resolve("recordings"),
-                Math.min(codec.getMaxEncodedFrameBytes(), codec.getMaxDecompressedPayloadBytes()));
+                Math.min(codec.getMaxEncodedFrameBytes(), codec.getMaxDecompressedPayloadBytes()), history);
+        recordingPolicy = new PlayerRecordingPolicy(recordings, this::automaticStart, this::automaticStop);
         ChunkModule chunks = context.getService(ChunkModule.class);
-        if (chunks != null) chunks.previewChanges(this::previewChanged);
+        mapChunks = chunks;
+        if (chunks != null) chunks.previewChanges(this::previewChanged, history.enabled() ? history : null);
         impersonation = new PlayerImpersonation(this, context.getPlugin());
         trackingService.addListener(this);
         Bukkit.getPluginManager().registerEvents(this, context.getPlugin());
@@ -245,25 +313,59 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     @Override
     public void stop(ModuleContext context) {
+        prepareStop(context);
+        drained.join();
+    }
+
+    @Override
+    public CompletionStage<Void> finishStopAsync(ModuleContext context) {
+        return drained;
+    }
+
+    @Override
+    public void prepareStop(ModuleContext context) {
+        if (!running) return;
         running = false;
+        mapGestures.clear();
+        mapChunks = null;
+        visualWatches.values().forEach(watched -> watched.values().forEach(VisualLease::cancel));
+        if (previews != null) previews.shutdownNow();
+        previews = null;
         if (impersonation != null) impersonation.close();
         lifecycle++;
+        if (recordingPolicy != null) recordingPolicy.close();
+        recordingPolicy = null;
         for (PlayerRecordingCapture capture : captures.values()) saveRecording(capture, true, null, null);
         captures.clear();
         starting.clear();
-        if (recordings != null) recordings.shutdown();
+        PlayerRecordingStore store = recordings;
+        RetraceRuntime runtime = history;
+        if (inspector != null) inspector.close();
+        inspector = null;
+        recordings = null;
+        history = null;
+        if (store != null) store.beginDrain();
+        if (runtime != null) runtime.detach();
+        drained = CompletableFuture.runAsync(() -> {
+            try {
+                if (store != null) store.shutdown();
+            } finally {
+                if (runtime != null) runtime.close();
+            }
+        }, task -> Thread.ofVirtual().name("ReSync-Recording-Drain").start(task));
         for (Player player : Bukkit.getOnlinePlayers()) {
             track(trackingService.markOfflineAsync(player.getUniqueId(), player.getName(), "shutdown"));
             sessionLinkService.unlinkPlayer(player.getUniqueId());
         }
         ChunkModule chunks = context.getService(ChunkModule.class);
-        if (chunks != null) chunks.previewChanges(null);
+        if (chunks != null) chunks.previewChanges(null, null);
         trackingService.removeListener(this);
         if (flowExecutor != null) {
             flowExecutor.removeExecutionListener(this);
             flowExecutor = null;
         }
         HandlerList.unregisterAll(this);
+        grants.clear();
         subscribedSessions.clear();
         legacyBroadSessions.clear();
         streamSessions.clear();
@@ -392,6 +494,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     private void removeSubscription(Session session) {
         if (impersonation != null) impersonation.release(session);
+        grants.remove(session);
         subscribedSessions.remove(session);
         legacyBroadSessions.remove(session);
         streamSessions.remove(session);
@@ -411,7 +514,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         watchedPlayers.remove(session);
         historyWatches.remove(session);
         if (historyWatches.isEmpty()) historyCursors.clear();
-        if (visualWatches.remove(session) != null) refreshEffects();
+        var removed = visualWatches.remove(session);
+        if (removed != null) {
+            removed.values().forEach(VisualLease::cancel);
+            refreshEffects();
+        }
         releaseVisuals();
     }
 
@@ -458,13 +565,24 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         if (req.getPayload() != null && req.getPayload().length > 0) {
             try {
                 JsonObject payload = gson.fromJson(new String(req.getPayload(), StandardCharsets.UTF_8), JsonObject.class);
+                if (payload != null && payload.has("type") && "retrace".equals(payload.get("type").getAsString())) {
+                    if (subscribedSessions.contains(session) && history != null) retrace(session, payload);
+                    return;
+                }
                 if (acceptLiveData(session, payload, receivedAt)) return;
                 if (payload != null && payload.has("type") && "player_control".equals(payload.get("type").getAsString())
-                        && payload.has("action") && payload.get("action").getAsString().startsWith("impersonate")) {
-                    if (subscribedSessions.contains(session) && req.getPayload().length <= 2048) {
-                        impersonate(session, gson.fromJson(payload, PlayerImpersonation.Request.class));
+                        && payload.has("action")) {
+                    String action = payload.get("action").getAsString();
+                    if ("inspectBlockContainer".equals(action)) {
+                        if (subscribedSessions.contains(session) && req.getPayload().length <= 2048) inspectBlockContainer(session, payload);
+                        return;
                     }
-                    return;
+                    if (action.startsWith("impersonate")) {
+                        if (subscribedSessions.contains(session) && req.getPayload().length <= 2048) {
+                            impersonate(session, gson.fromJson(payload, PlayerImpersonation.Request.class));
+                        }
+                        return;
+                    }
                 }
             } catch (RuntimeException ignored) {
             }
@@ -514,7 +632,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                         if (historyWatches.isEmpty()) historyCursors.clear();
                     }
                 }
-                case "watchMap" -> { mapSessions.add(session); sendLocations(session); }
+                case "watchMap" -> watchMap(session, Math.clamp(request.movementTicks, 1, 1200));
                 case "unwatchMap" -> {
                     mapSessions.remove(session);
                     LiveStream live = activeLive(session);
@@ -544,9 +662,9 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     private void onServer(Runnable action) {
         long ticket = lifecycle;
-        if (!running) return;
+        if (!running || !context.getPlugin().isEnabled()) return;
         if (Bukkit.isPrimaryThread()) action.run();
-        else Bukkit.getScheduler().runTask(context.getPlugin(), () -> {
+        else context.scheduleIfEnabled(() -> {
             if (running && ticket == lifecycle) action.run();
         });
     }
@@ -579,6 +697,10 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
+        for (var watched : visualWatches.values()) {
+            var lease = watched.get(player.getUniqueId());
+            if (lease != null) lease.cancel();
+        }
         chestChanged(player, null);
         PlayerRecordingCapture capture = captures.remove(player.getUniqueId());
         if (capture != null) saveRecording(capture, true, null, null);
@@ -587,6 +709,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         track(trackingService.markOfflineAsync(player.getUniqueId(), player.getName(), "bukkit"));
         sessionLinkService.unlinkPlayer(player.getUniqueId());
         visualStates.remove(player.getUniqueId());
+        mapLocations.remove(player.getUniqueId());
+        LiveKey location = new LiveKey(player.getUniqueId(), "location");
+        for (LiveStream live : liveStreams.values()) {
+            if (live.pending.remove(location) != null) live.prepared = null;
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -607,6 +734,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onVisualBlockBreak(BlockBreakEvent event) {
+        mapEdit(event.getPlayer(), event.getBlock());
         endBreaking(event.getPlayer(), event.getBlock());
     }
 
@@ -627,6 +755,9 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlayerPlace(BlockPlaceEvent event) {
+        if (event instanceof BlockMultiPlaceEvent multi) {
+            for (var replaced : multi.getReplacedBlockStates()) mapEdit(event.getPlayer(), replaced.getBlock());
+        } else mapEdit(event.getPlayer(), event.getBlockPlaced());
         sendVisualAction(event.getPlayer(), "place", event.getHand());
         scheduleLivePlayerDataBroadcast(event.getPlayer(), 1L);
     }
@@ -930,6 +1061,13 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     private PlayerDossier location(Player player) {
+        Location at = player.getLocation(mapSample);
+        float body = player.getBodyYaw();
+        if (!mapSessions.isEmpty()) observeMapPosition(player.getUniqueId(), at, body);
+        return location(player, at, body);
+    }
+
+    private PlayerDossier location(Player player, Location at, float bodyYaw) {
         PlayerDossier value = new PlayerDossier();
         value.setPlayerId(player.getUniqueId().toString());
         value.setPlayerName(player.getName());
@@ -938,19 +1076,32 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         facet.setFacetId("worldLocation");
         facet.setModuleId(getModuleId());
         facet.setUpdatedAt(System.currentTimeMillis());
-        facet.setData(locationData(player.getLocation()));
+        Map<String, Object> position = locationData(at);
+        position.put("bodyYaw", bodyYaw);
+        facet.setData(position);
         value.getFacets().put("worldLocation", facet);
         return value;
     }
 
-    private void sendLocations(Session session) {
-        if (activeLive(session) != null) {
-            for (Player player : Bukkit.getOnlinePlayers()) sendLocation(session, player);
+    private void watchMap(Session session, int interval) {
+        MapWatch watch = mapSessions.get(session);
+        if (watch != null) {
+            watch.interval = interval;
             return;
         }
-        PlayerTrackingUpdate update = PlayerTrackingUpdate.snapshot(Bukkit.getOnlinePlayers().stream().map(this::location).toList());
-        update.setType("locations");
-        send(session, update);
+        watch = new MapWatch(session, interval);
+        mapSessions.put(session, watch);
+        if (activeLive(session) != null) {
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                if (mapSessions.get(session) != watch) return;
+                sendLocation(session, player);
+            }
+        } else {
+            PlayerTrackingUpdate update = PlayerTrackingUpdate.snapshot(Bukkit.getOnlinePlayers().stream().map(this::location).toList());
+            update.setType("locations");
+            send(session, update);
+        }
+        watch.revision = mapRevision;
     }
 
     private void sendLocation(Session session, Player player) {
@@ -1006,7 +1157,23 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         return dossier;
     }
 
+    private Grants grants(Session session) {
+        boolean listed = recordings != null && access.recording(session, "list");
+        return new Grants(history == null ? List.of() : history.actions(session), listed, listed && access.recording(session, "page"),
+            listed && access.recording(session, "start"), access.liveContainers(session));
+    }
+
+    private void refreshGrants(Session session) {
+        if (!currentSession(session)) return;
+        Grants current = grants(session);
+        if (!current.equals(grants.get(session))) sendCapabilities(session, current);
+    }
+
     private void sendCapabilities(Session session) {
+        sendCapabilities(session, grants(session));
+    }
+
+    private void sendCapabilities(Session session, Grants current) {
         LinkedHashMap<String, Object> response = new LinkedHashMap<>();
         response.put("type", "player_control_capabilities");
         response.put("version", 2);
@@ -1018,9 +1185,13 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         response.put("inventoryDrops", true);
         response.put("playerVisuals", true);
         response.put("playerSceneVersion", PlayerSceneView.VERSION);
-        response.put("playerLandscapeVersion", 3);
+        response.put("playerSceneMaxAspect", PlayerSceneView.MAX_LIVE_ASPECT);
+        response.put("playerSceneLayers", 1);
+        response.put("playerMapCadence", 1);
+        response.put("playerLandscapeVersion", MapObjects.SLICE_VERSION);
         response.put("playerFirstPersonVersion", 2);
         response.put("playerContainers", true);
+        if (current.liveContainers()) response.put("blockContainerInspectionVersion", 1);
         if (control) {
             response.put("playerImpersonationVersion", PlayerControl.VERSION);
         }
@@ -1028,7 +1199,20 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         response.put("playerLiveVersion", 1);
         response.put("playerDiagnosticsVersion", 1);
         response.put("playerHistoryVersion", 1);
-        if (recordings != null && controlAuthorizer.allows(session, "playerDataSnapshot")) response.put("playerRecordingVersion", PlayerRecording.VERSION);
+        if (current.recordings()) {
+            response.put("playerRecordingVersion", PlayerRecording.VERSION);
+            response.put("playerRecordingServerListVersion", 1);
+            response.put("playerRecordingManage", current.manageRecordings());
+            response.put("playerRecordingPlayback", current.playback());
+            if (current.playback()) response.put("playerRecordingFindVersion", 1);
+            response.put("playerRecordingSparseVersion", 1);
+            response.put("recordingVisibilityVersion", 1);
+        }
+        grants.put(session, current);
+        if (!current.actions().isEmpty()) {
+            response.put("retraceVersion", Retrace.VERSION);
+            response.put("retraceActions", current.actions().stream().map(Enum::name).toList());
+        }
         response.put("playerHistoryScopes", List.of("Global", "Player"));
         sendRaw(session, response);
     }
@@ -1092,8 +1276,79 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         return state.container == null ? 0 : state.container.id;
     }
 
+    private void retrace(Session session, JsonObject payload) {
+        String requestId = payload.get("requestId").getAsString();
+        String action = payload.get("action").getAsString();
+        RetraceRuntime runtime = history;
+        try {
+            if (!UUID.fromString(requestId).toString().equalsIgnoreCase(requestId)) throw new IllegalArgumentException();
+            runtime.request(session, action, payload.get("data").getAsString(), recordings, data -> {
+                if (runtime != history || !currentSession(session) || !subscribedSessions.contains(session)) return;
+                refreshGrants(session);
+                if (data == null) sendPayload(session, Map.of("type", "retrace", "action", action, "requestId", requestId, "success", false, "error", "Invalid History Request"));
+                else sendPayload(session, Map.of("type", "retrace", "action", action, "requestId", requestId, "success", true, "data", data));
+            });
+        } catch (RuntimeException invalid) {
+            sendPayload(session, Map.of("type", "retrace", "action", action, "requestId", requestId, "success", false, "error", "History Request Unavailable"));
+        }
+    }
+
+    private void inspectBlockContainer(Session session, JsonObject request) {
+        JsonElement id = request.get("requestId");
+        if (id == null || !id.isJsonPrimitive() || !id.getAsJsonPrimitive().isString()) return;
+        String requestId = id.getAsString();
+        if (requestId.isBlank() || requestId.length() > 256) return;
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("type", "player_control_response");
+        response.put("version", 2);
+        response.put("requestId", requestId);
+        response.put("action", "inspectBlockContainer");
+        response.put("success", false);
+        response.put("status", "denied");
+        if (!access.liveContainers(session)) {
+            refreshGrants(session);
+            sendPayload(session, response);
+            return;
+        }
+        long started = System.nanoTime();
+        try {
+            LiveBlockContainer.Result result = LiveBlockContainer.read(request);
+            response.put("status", result.status());
+            LiveBlockContainer.Snapshot snapshot = result.snapshot();
+            if (snapshot != null) {
+                Map<String, Object> data = new LinkedHashMap<>(containerTitle(snapshot.title()));
+                data.put("containerKey", "minecraft:" + snapshot.menu());
+                data.put("containerType", snapshot.menu());
+                data.put("containerTopSize", snapshot.contents().length);
+                data.put("containerSlotCount", snapshot.contents().length);
+                data.put("containerRevision", 0);
+                data.put("containerItems", itemList(snapshot.contents(), 0));
+                if (!snapshot.properties().isEmpty()) data.put("containerProperties", snapshot.properties());
+                response.put("data", data);
+                response.put("success", true);
+                byte[] encoded = gson.toJson(response).getBytes(StandardCharsets.UTF_8);
+                if (encoded.length <= Math.min(256 * 1024, Math.min(codec.getMaxEncodedFrameBytes(), codec.getMaxDecompressedPayloadBytes()) - 128)) {
+                    sendBytes(session, encoded);
+                    return;
+                }
+                response.put("status", "too_large");
+            }
+        } catch (RuntimeException unavailable) {
+            response.put("status", "unavailable");
+        } finally {
+            recordEncoding(started);
+        }
+        response.remove("data");
+        response.put("success", false);
+        sendPayload(session, response);
+    }
+
     private void recordingResponse(Session session, TrackingRequest request, Map<String, Object> payload, String error) {
         if (session == null || !currentSession(session) || !subscribedSessions.contains(session)) return;
+        if (!access.recording(session, request.action)) {
+            refreshGrants(session);
+            error = "Unauthorized";
+        }
         sendPayload(session, recordingReply(request, payload, error));
     }
 
@@ -1111,13 +1366,19 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     private void handleRecording(Session session, TrackingRequest request) {
         if (request.requestId == null || request.requestId.isBlank() || request.requestId.length() > 128) return;
-        if (recordings == null || !controlAuthorizer.allows(session, "playerDataSnapshot")) {
+        if (recordings == null || !access.recording(session, request.action)) {
             recordingResponse(session, request, null, "Unauthorized");
             return;
         }
         UUID playerId = parsePlayerId(request.playerId);
         UUID id = parsePlayerId("start".equals(request.action) ? request.requestId : request.recordingId);
-        if (playerId == null || id == null && !"list".equals(request.action) || request.page < 0 || request.page > 720
+        boolean find = "find".equals(request.action);
+        boolean narrowed = request.recordingId != null && !request.recordingId.isBlank();
+        boolean serverList = "server_list".equals(request.action);
+        if ((serverList ? request.playerId != null || request.recordingId != null : playerId == null)
+                || id == null && !serverList && !"list".equals(request.action) && !find
+                || find && (request.since <= 0 || narrowed && (id == null || !id.toString().equalsIgnoreCase(request.recordingId)))
+                || request.page < 0 || request.page > 720
                 || request.part < 0 || request.part >= 128) {
             recordingResponse(session, request, null, "Invalid Recording Request");
             return;
@@ -1129,13 +1390,20 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         }
         PlayerRecordingStore store = recordings;
         PlayerRecordingCapture active = captures.get(playerId);
+        if ("status".equals(request.action) && active != null && id.equals(active.id)) {
+            var status = store.activeStatus(id, playerId);
+            if (status != null) {
+                recordingResponse(session, request, Map.of("recording", status), null);
+                return;
+            }
+        }
         if ("start".equals(request.action) && active == null) {
             Player player = Bukkit.getPlayer(playerId);
             if (player == null || !player.isOnline()) {
                 recordingResponse(session, request, null, "Player Offline");
                 return;
             }
-            if (captures.size() + starting.size() >= 4 || !starting.add(playerId)) {
+            if (captures.size() + starting.size() >= PlayerRecordingStore.CAPTURES || !starting.add(playerId)) {
                 recordingResponse(session, request, null, "Recording Server Busy");
                 return;
             }
@@ -1149,6 +1417,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                 }
                 if (start.created()) {
                     try {
+                        if (!access.recording(session, request.action) || !subscribedSessions.contains(session)) throw new IllegalStateException("Unauthorized");
                         if (!player.isOnline()) throw new IllegalStateException("Player Offline");
                         beginRecording(id, player);
                     } catch (RuntimeException failure) {
@@ -1171,15 +1440,21 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             return;
         }
         if ("page".equals(request.action)) {
+            boolean includeCuts = history != null && history.permitted(session, Retrace.Action.INSPECT);
+            int frameLimit = session.getConnection().getMaxEncodedFrameBytes();
             store.submit(false, () -> {
-                Map<String, Object> page = store.read(id, playerId, request.page, request.part, request.baseline, request.packedTerrain);
+                byte[] payload = store.readPagePayload(id, playerId, request.page, request.part, request.baseline, request.packedTerrain,
+                    includeCuts, request.recordingVisibilityVersion == 1, request.playerRecordingSparseVersion == 1, frameLimit,
+                    request.action, request.requestId, request.playerId);
                 DataMessage message = new DataMessage();
                 message.setChannel(channelId);
-                message.setPayload(gson.toJson(recordingReply(request, page, null)).getBytes(StandardCharsets.UTF_8));
-                return codec.encodeFrame(message, channelId, true);
+                message.setPayload(payload);
+                return codec.encodeBase64Frame(message, channelId);
             }, (frame, error) -> onServer(() -> {
                 if (store != recordings || !currentSession(session) || !subscribedSessions.contains(session)) return;
-                if (error != null) recordingResponse(session, request, null, error);
+                if (!access.recording(session, request.action) || includeCuts && (history == null || !history.permitted(session, Retrace.Action.INSPECT)))
+                    recordingResponse(session, request, null, "Unauthorized");
+                else if (error != null) recordingResponse(session, request, null, error);
                 else {
                     session.getConnection().getFrameSender().send(frame);
                     sentFrames++;
@@ -1189,10 +1464,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             return;
         }
         store.submit(false, () -> switch (request.action) {
-            case "list" -> store.list(playerId, request.page, request.since, request.order);
+            case "list", "server_list" -> store.list(playerId, request.page, request.since, request.order);
+            case "find" -> store.find(playerId, request.since, id);
             case "delete" -> store.delete(id, playerId, request.requestId);
             case "start", "stop", "open", "status" -> {
-                PlayerRecordingStore.Metadata metadata = store.info(id, playerId);
+                PlayerRecordingStore.Metadata metadata = store.info(id, playerId, "open".equals(request.action));
                 if ("open".equals(request.action) && (metadata.active() || metadata.pages() == 0)) throw new IllegalArgumentException("Recording Not Ready");
                 if ("stop".equals(request.action) && metadata.active()) throw new IllegalArgumentException("Recording Is Starting");
                 yield Map.<String, Object>of("recording", metadata);
@@ -1203,6 +1479,81 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         }));
     }
 
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void recordingTick(ServerTickEndEvent event) {
+        if (running && !mapGestures.isEmpty()) flushMapGestures();
+        if (running && !mapSessions.isEmpty()) broadcastMapMovement();
+        else if (!mapLocations.isEmpty()) mapLocations.clear();
+        if (running && recordingPolicy != null) recordingPolicy.tick(Bukkit.getOnlinePlayers(),
+                Math.max(0, PlayerRecordingStore.CAPTURES - captures.size() - starting.size()), id -> !captures.containsKey(id) && !starting.contains(id));
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void recordingDeath(PlayerDeathEvent event) {
+        if (running && recordingPolicy != null) recordingPolicy.death(event.getEntity().getUniqueId());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void recordingUnload(WorldUnloadEvent event) { resetTerrain(event.getWorld()); }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void recordingLoad(WorldLoadEvent event) { resetTerrain(event.getWorld()); }
+
+    private void resetTerrain(World world) {
+        if (!Bukkit.isPrimaryThread()) throw new IllegalStateException("World Reset Requires The Server Thread");
+        for (var capture : captures.values()) capture.reset(world.getName());
+        for (var watched : visualWatches.values()) for (var lease : watched.values()) {
+            for (var scene : lease.scenes.values()) if (scene.inWorld(world.getUID())) scene.preview().cancel();
+        }
+        var chunks = context.getService(ChunkModule.class);
+        if (chunks != null) chunks.resetHistory(world.getName());
+    }
+
+    public void resetHistory(World world) {
+        resetTerrain(world);
+        if (history != null && history.enabled()) history.reset(world);
+    }
+
+    private void automaticStart(UUID id, UUID target) {
+        Player player = Bukkit.getPlayer(target);
+        var store = recordings;
+        if (running && player != null && player.isOnline() && !captures.containsKey(target) && !starting.contains(target)
+                && captures.size() + starting.size() < PlayerRecordingStore.CAPTURES && PlayerRecordingPolicy.allowed(store.policy, target) && store.capturing(id, store.policy)) {
+            try {
+                beginRecording(id, player);
+                return;
+            } catch (RuntimeException error) {
+                captures.remove(target);
+                refreshEffects();
+                releaseVisuals();
+                Log.warn("Automatic Recording Could Not Start: " + error.getMessage());
+            }
+        }
+        store.gap("Player Unavailable Or Busy");
+        store.submit(true, () -> store.append(id, 0, true, "", 0, 0, List.of()), (v, error) -> {});
+    }
+
+    private void automaticStop(UUID id, UUID target) {
+        PlayerRecordingCapture active = captures.get(target);
+        if (active == null || !id.equals(active.id)) return;
+        captures.remove(target);
+        saveRecording(active, true, null, null);
+    }
+
+    private final class Delivery implements Listener {
+        @EventHandler(priority = EventPriority.MONITOR)
+        public void sent(PlayerChunkLoadEvent event) {
+            PlayerRecordingCapture capture = captures.get(event.getPlayer().getUniqueId());
+            if (capture != null) capture.delivered(event.getChunk(), true);
+        }
+
+        @EventHandler(priority = EventPriority.MONITOR)
+        public void forgotten(PlayerChunkUnloadEvent event) {
+            PlayerRecordingCapture capture = captures.get(event.getPlayer().getUniqueId());
+            if (capture != null) capture.delivered(event.getChunk(), false);
+        }
+    }
+
     private void beginRecording(UUID id, Player player) {
         UUID target = player.getUniqueId();
         VisualState state = visualStates.computeIfAbsent(target, ignored -> new VisualState());
@@ -1211,8 +1562,9 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         ensureChests();
         PlayerPreviewScene scene = new PlayerPreviewScene("1", true, true, true, openChests.values(), PlayerSceneView.MAX_ACTORS, true, true);
         scene.camera(0, 0, 0, PlayerSceneView.MAX_ASPECT, PlayerSceneView.EYE_FOV);
-        scene.encoder().enableEffects(true);
+        scene.encoder().enableEffects(true, true, false);
         PlayerRecordingCapture capture = new PlayerRecordingCapture(id, target, scene, context.getService(ChunkModule.class), Bukkit.getCurrentTick());
+        capture.radius(recordings.radius(id));
         captures.put(target, capture);
         if (sceneEffects == null) sceneEffects = new PlayerSceneEffects();
         refreshEffects();
@@ -1233,7 +1585,16 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             return;
         }
         boolean checkpoint = time % PlayerRecording.PAGE_TICKS == 0;
-        if (checkpoint && time != 0) saveRecording(capture, false, null, null);
+        if (checkpoint && time != 0) {
+            boolean terrainFull = queuedTerrain.get() >= TERRAIN_QUEUE;
+            if (recordings.full() || terrainFull) {
+                recordings.gap(terrainFull ? "Recording Terrain Queue Full" : "Recording Queue Full");
+                captures.remove(capture.target);
+                saveRecording(capture, true, null, null);
+                return;
+            }
+            saveRecording(capture, false, null, null);
+        }
         int x = (int) Math.floor(state.x) >> 4, z = (int) Math.floor(state.z) >> 4;
         capture.advance(time, state.world, x, z, checkpoint);
         if (time % 5 == 0) capture.playerData(livePlayerData(player));
@@ -1245,23 +1606,29 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             if (state.container != null) recordAction(player, "containerOpen", "main", containerSnapshot(state.container, null));
             else recordAction(player, "containerClose", "main", Map.of("containerOpen", false, "containerId", state.containerId, "containerRevision", state.containerRevision));
         }
-        capture.event(capture.scene.capture(player, tick, state.motionEpoch, state.x, state.y, state.z));
-        capture.landscape(state.world, x, z);
+        capture.frame(capture.scene.record(player, tick, state.motionEpoch, state.x, state.y, state.z));
+        capture.landscape(player, state.world, x, z);
     }
 
     private void saveRecording(PlayerRecordingCapture capture, boolean last, Session session, TrackingRequest request) {
         if (last && running) refreshEffects();
         PlayerRecordingStore store = recordings;
         PlayerRecordingCapture.Page page = capture.drain();
-        store.submit(true, () -> store.append(capture.id, page.duration(), last, page.world(), page.x(), page.z(), page.samples()),
-                (metadata, error) -> onServer(() -> {
-                    if (store != recordings) return;
-                    if (error != null) {
-                        Log.warn("Player Recording " + capture.id + " Stopped: " + error);
-                        if (captures.remove(capture.target, capture)) refreshEffects();
-                    }
-                    if (session != null) recordingResponse(session, request, metadata == null ? null : Map.of("recording", metadata), error);
-                }));
+        long retained = page.retained();
+        queuedTerrain.addAndGet(retained);
+        store.save(last, () -> store.append(capture.id, page.duration(), last, page.world(), page.x(), page.z(), page.samples()), (metadata, error) -> {
+            queuedTerrain.addAndGet(-retained);
+            if (error != null) {
+                store.gap(error);
+                Log.warn("Player Recording " + capture.id + " Stopped: " + error);
+            }
+            if (session == null && (last || error == null)) return;
+            onServer(() -> {
+                if (store != recordings) return;
+                if (error != null && captures.remove(capture.target, capture)) refreshEffects();
+                if (session != null) recordingResponse(session, request, metadata == null ? null : Map.of("recording", metadata), error);
+            });
+        });
     }
 
     private void handlePlayerControl(Session session, TrackingRequest request) {
@@ -1297,7 +1664,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             return;
         }
         long generation = lifecycle;
-        Bukkit.getScheduler().runTask(context.getPlugin(), () -> {
+        context.scheduleIfEnabled(() -> {
             if (!running || lifecycle != generation || !onlinePlayer.isOnline() || Bukkit.getPlayer(uuid) != onlinePlayer) {
                 sendControlResponse(session, request, false, "PlayerOffline", Map.of());
                 return;
@@ -1514,7 +1881,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     private void sendPlayerDataSnapshot(Session session, TrackingRequest request) {
         UUID uuid = parsePlayerId(request.playerId);
-        Bukkit.getScheduler().runTask(context.getPlugin(), () -> {
+        context.scheduleIfEnabled(() -> {
             Player player = uuid != null ? Bukkit.getPlayer(uuid) : null;
             if (player == null || !player.isOnline()) {
                 sendControlResponse(session, request, false, "PlayerOffline", Map.of());
@@ -1526,7 +1893,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     private void sendInventorySnapshot(Session session, TrackingRequest request, boolean ender) {
         UUID uuid = parsePlayerId(request.playerId);
-        Bukkit.getScheduler().runTask(context.getPlugin(), () -> {
+        context.scheduleIfEnabled(() -> {
             Player player = uuid != null ? Bukkit.getPlayer(uuid) : null;
             if (player == null || !player.isOnline()) {
                 sendControlResponse(session, request, false, "PlayerOffline", Map.of());
@@ -1561,7 +1928,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             sendControlResponse(session, request, false, "InvalidGameRule", Map.of());
             return;
         }
-        Bukkit.getScheduler().runTask(context.getPlugin(), () -> {
+        context.scheduleIfEnabled(() -> {
             boolean success = world.setGameRuleValue(request.key, request.value);
             sendControlResponse(session, request, success, success ? "GameRuleUpdated" : "InvalidGameRule", Map.of());
         });
@@ -1588,7 +1955,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             sendControlResponse(session, request, false, "InvalidLiveSetting", Map.of());
             return;
         }
-        Bukkit.getScheduler().runTask(context.getPlugin(), () -> {
+        context.scheduleIfEnabled(() -> {
             boolean success = true;
             try {
                 switch (request.key) {
@@ -1975,7 +2342,53 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         }
     }
 
+    private MapPosition observeMapPosition(UUID id, Location at, float bodyYaw) {
+        MapPosition position = mapLocations.get(id);
+        if (position == null || !position.matches(at, bodyYaw)) {
+            position = new MapPosition(at, bodyYaw, ++mapRevision);
+            mapLocations.put(id, position);
+        }
+        return position;
+    }
+
+    private void broadcastMapMovement() {
+        int tick = Bukkit.getCurrentTick();
+        List<MapWatch> due = null;
+        long oldest = Long.MAX_VALUE;
+        for (var watch : mapSessions.values()) {
+            if (tick - watch.tick < watch.interval || !watch.session.getConnection().isOpen()) continue;
+            if (due == null) due = new ArrayList<>();
+            due.add(watch);
+            oldest = Math.min(oldest, watch.revision);
+        }
+        if (due == null) return;
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            UUID id = player.getUniqueId();
+            Location at = player.getLocation(mapSample);
+            float bodyYaw = player.getBodyYaw();
+            MapPosition position = observeMapPosition(id, at, bodyYaw);
+            if (position.revision <= oldest) continue;
+            long sampledAt = System.currentTimeMillis();
+            PlayerTrackingUpdate change = PlayerTrackingUpdate.delta("location", location(player, at, bodyYaw));
+            change.setType("location");
+            LiveSample sample = null;
+            for (MapWatch watch : due) {
+                if (position.revision <= watch.revision || mapSessions.get(watch.session) != watch) continue;
+                if (activeLive(watch.session) == null) sendRaw(watch.session, change);
+                else {
+                    if (sample == null) sample = liveSample(change, sampledAt, null);
+                    putLive(watch.session, new LiveKey(id, "location"), sample);
+                }
+            }
+        }
+        for (MapWatch watch : due) {
+            watch.revision = mapRevision;
+            watch.tick = tick;
+        }
+    }
+
     private void broadcastLivePlayerData() {
+        if (history != null) for (Session session : subscribedSessions) refreshGrants(session);
         if (subscribedSessions.isEmpty()) {
             return;
         }
@@ -1990,28 +2403,14 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             for (Session session : streamSessions) sendReplaceable(session, null, "heartbeat", heartbeat, now, null);
             publishMetrics();
         }
-        Set<Session> locationSessions = ConcurrentHashMap.newKeySet();
-        locationSessions.addAll(mapSessions);
-        for (Session session : watchedPlayers.keySet()) if (activeLive(session) != null) locationSessions.add(session);
-        if (!locationSessions.isEmpty()) {
-            Set<UUID> online = ConcurrentHashMap.newKeySet();
-            for (Player player : Bukkit.getOnlinePlayers()) {
-                UUID id = player.getUniqueId();
-                online.add(id);
-                PlayerDossier value = location(player);
-                Map<String, Object> data = value.getFacets().get("worldLocation").getData();
-                boolean changed = !Objects.equals(mapLocations.put(id, data), data);
-                PlayerTrackingUpdate change = PlayerTrackingUpdate.delta("location", value);
-                change.setType("location");
-                for (Session session : locationSessions) {
-                    Set<UUID> watched = watchedPlayers.get(session);
-                    if ((changed || activeLive(session) != null) && (mapSessions.contains(session) || watched != null && watched.contains(id))) {
-                        sendReplaceable(session, id, "location", change, now, null);
-                    }
-                }
+        for (var entry : watchedPlayers.entrySet()) {
+            Session session = entry.getKey();
+            if (mapSessions.containsKey(session) || activeLive(session) == null) continue;
+            for (UUID id : entry.getValue()) {
+                Player player = Bukkit.getPlayer(id);
+                if (player != null && player.isOnline()) sendLocation(session, player);
             }
-            mapLocations.keySet().retainAll(online);
-        } else mapLocations.clear();
+        }
         Set<UUID> legacyTargets = ConcurrentHashMap.newKeySet();
         if (!legacyBroadSessions.isEmpty()) Bukkit.getOnlinePlayers().forEach(player -> legacyTargets.add(player.getUniqueId()));
         for (UUID playerId : legacyTargets) {
@@ -2249,29 +2648,48 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         VisualLease lease = watched == null ? null : watched.get(uuid);
         if (lease == null) return;
         if (!request.enabled) {
-            if (lease.scenes.remove(request.viewId) != null) refreshEffects();
+            var removed = lease.scenes.remove(request.viewId);
+            if (removed != null) {
+                removed.preview().cancel();
+                refreshEffects();
+            }
             return;
         }
-        if (!request.validCamera()) return;
+        if (!previewAllowed(session) || !request.mapView && !request.validCamera()) return;
         PlayerPreviewScene view = lease.scenes.get(request.viewId);
         if (view == null) {
-            if (lease.scenes.size() >= 2) return;
-            int count = 0;
+            int count = 0, playerCount = 0;
             for (VisualLease entry : watched.values()) {
-                count += entry.scenes.size();
-                if (count >= 4 || entry.scenes.containsKey(request.viewId)) return;
+                if (entry.scenes.containsKey(request.viewId)) return;
+                for (var scene : entry.scenes.values()) {
+                    if (scene.mapView() != request.mapView) continue;
+                    if (++count >= 4 || entry == lease && ++playerCount >= (request.mapView ? 1 : 3)) return;
+                }
             }
-            ensureChests();
-            view = new PlayerPreviewScene(request.viewId, request.compactCells, request.sampleLight, request.waterFaces, openChests.values(),
-                    request.actorLimit > 0 ? Math.min(request.actorLimit, PlayerSceneView.MAX_ACTORS) : 12, request.objects, request.displays);
+            var chunks = request.mapView ? null : context.getService(ChunkModule.class);
+            if (!request.mapView) {
+                if (chunks == null) return;
+                ensureChests();
+            }
+            int limit = request.actorLimit > 0 ? Math.min(request.actorLimit, PlayerSceneView.MAX_ACTORS) : 12;
+            boolean particles = request.particles != null ? request.particles : request.actorLimit > 0;
+            view = new PlayerPreviewScene(request.viewId, request.compactCells, request.sampleLight, request.waterFaces,
+                    request.mapView ? List.of() : openChests.values(), request.entities ? limit : 0, request.objects, request.displays);
+            view.live(chunks, request.mapView);
             lease.scenes.put(request.viewId, view);
-            if (request.actorLimit > 0) {
-                view.encoder().enableEffects(request.objects);
+            if (request.actorLimit > 0 || particles || request.sounds) {
+                view.encoder().enableEffects(request.objects, particles, request.sounds);
                 if (sceneEffects == null) sceneEffects = new PlayerSceneEffects();
                 refreshEffects();
             }
+        } else if (view.mapView() == request.mapView && request.particles != null
+                && (view.encoder().particlesEnabled() != request.particles || view.encoder().soundsEnabled() != request.sounds)) {
+            view.encoder().enableEffects(request.objects, request.particles, request.sounds);
+            if (sceneEffects == null) sceneEffects = new PlayerSceneEffects();
+            refreshEffects();
         }
-        request.applyCamera(view);
+        if (view.mapView() && request.mapView) view.entityTicks(Math.clamp(request.entityTicks, 1, 1200));
+        if (!view.mapView() && !request.mapView) request.applyCamera(view);
     }
 
     private void camera(Session session, TrackingRequest request) {
@@ -2280,7 +2698,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         if (watched == null) return;
         for (VisualLease lease : watched.values()) {
             PlayerPreviewScene view = lease.scenes.get(request.viewId);
-            if (view == null) continue;
+            if (view == null || view.mapView()) continue;
             request.applyCamera(view);
             return;
         }
@@ -2290,7 +2708,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         UUID uuid = parsePlayerId(playerId);
         Map<UUID, VisualLease> watched = visualWatches.get(session);
         if (watched != null && uuid != null) {
-            if (watched.remove(uuid) != null) refreshEffects();
+            var removed = watched.remove(uuid);
+            if (removed != null) {
+                removed.cancel();
+                refreshEffects();
+            }
             LiveStream live = liveStreams.get(session);
             if (live != null) {
                 live.pending.remove(new LiveKey(uuid, "pose"));
@@ -2302,6 +2724,13 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     private void refreshEffects() {
+        if (delivery == null && !captures.isEmpty()) {
+            delivery = new Delivery();
+            Bukkit.getPluginManager().registerEvents(delivery, context.getPlugin());
+        } else if (delivery != null && captures.isEmpty()) {
+            HandlerList.unregisterAll(delivery);
+            delivery = null;
+        }
         if (sceneEffects == null) return;
         Map<UUID, List<PlayerSceneEncoder>> routes = new HashMap<>();
         for (var watched : visualWatches.values()) {
@@ -2379,6 +2808,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         previewSpawn(event.getEntity());
     }
 
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void previewTnt(EntitySpawnEvent event) {
+        if (event.getEntity() instanceof TNTPrimed tnt) previewSpawn(tnt);
+    }
+
     private void previewSpawn(Entity entity) {
         if (sceneEffects == null) return;
         for (PlayerRecordingCapture capture : captures.values()) capture.scene.spawned(entity);
@@ -2390,6 +2824,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     private void previewChanged(Block block) {
+        if (history != null) history.dirty(block);
         for (PlayerRecordingCapture capture : captures.values()) capture.changed(block);
         if (visualWatches.isEmpty()) return;
         for (Map<UUID, VisualLease> watched : visualWatches.values()) {
@@ -2399,9 +2834,27 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         }
     }
 
+    private boolean previewAllowed(Session session) {
+        if (!running || !currentSession(session) || !subscribedSessions.contains(session)
+            || !session.getSubscribedChannels().contains(getChannelId()) || session.getIdentity() == null) return false;
+        var connection = session.getConnection();
+        if (connection.getState() != ConnectionState.AUTHENTICATED || !connection.hasProtocolResourceAccess()) return false;
+        if (connection.getWebSocket() != null) return true;
+        var identity = session.getCollaborationIdentity();
+        if (identity == null || !"minecraft".equals(identity.source())) return false;
+        UUID id = parsePlayerId(identity.subjectId());
+        if (id == null || context.getSessionManager().getSessionByPlayer(id) != session) return false;
+        Player viewer = Bukkit.getPlayer(id);
+        return viewer != null && viewer.isOnline() && (viewer.isOp() || viewer.hasPermission("resync.api.access"));
+    }
+
     private void captureVisuals() {
         if (impersonation != null) impersonation.tick();
-        if (visualWatches.keySet().removeIf(session -> !session.getConnection().isOpen())) refreshEffects();
+        if (visualWatches.entrySet().removeIf(entry -> {
+            if (currentSession(entry.getKey())) return false;
+            entry.getValue().values().forEach(VisualLease::cancel);
+            return true;
+        })) refreshEffects();
         releaseVisuals();
         if (visualWatches.isEmpty() && captures.isEmpty()) return;
         int tick = Bukkit.getCurrentTick();
@@ -2425,6 +2878,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                     recordTick(capture, player, state, tick, periodic ? state.pose : visualPose(player, state));
                 } catch (RuntimeException failure) {
                     Log.warn("Player Recording Stopped: " + failure.getMessage());
+                    capture.discard(tick);
+                    recordings.gap("Recording Frame Unavailable");
                     captures.remove(entry.getKey());
                     saveRecording(capture, true, null, null);
                 }
@@ -2434,15 +2889,70 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                 if (lease == null) continue;
                 Session session = watch.getKey();
                 if (changed || tick % 20 == 0 && activeLive(session) != null) sendVisual(session, player, "pose", "main", state.pose);
+                if (lease.scenes.isEmpty()) continue;
+                if (!previewAllowed(session)) {
+                    lease.cancel();
+                    lease.scenes.clear();
+                    refreshEffects();
+                    continue;
+                }
                 for (PlayerPreviewScene scene : lease.scenes.values()) {
-                    if (!periodic && !scene.dirty()) continue;
-                    long started = diagnosticSessions.isEmpty() ? 0 : System.nanoTime();
-                    Map<String, Object> frame = scene.capture(player, tick, state.motionEpoch, state.x, state.y, state.z);
-                    if (started != 0) recordCapture(started);
-                    if (controlled && scene.firstPerson()) impersonation.sample(entry.getKey(), session, tick, scene);
-                    if (frame != null) sendPayload(session, frame);
+                    LivePreview preview = scene.preview();
+                    try {
+                        var delivery = preview.poll(player, tick, state.motionEpoch);
+                        if (delivery != null) {
+                            if (delivery.payload() != null && !sendBytes(session, delivery.payload())) {
+                                preview.cancel();
+                                continue;
+                            }
+                            if (controlled && delivery.eye() != null) {
+                                impersonation.sample(entry.getKey(), session, delivery.tick(), scene, delivery.eye(), delivery.actors());
+                            }
+                        }
+                        if (!scene.due(tick, periodic, state.motionEpoch, state.x, state.y, state.z)) continue;
+                        long started = diagnosticSessions.isEmpty() ? 0 : System.nanoTime();
+                        preview.submit(previews, player, tick, state.motionEpoch, state.x, state.y, state.z, controlled);
+                        if (started != 0) recordCapture(started);
+                    } catch (RuntimeException | LinkageError failure) {
+                        preview.cancel();
+                        Log.warn("Player Preview Failed: " + failure.getMessage());
+                    }
                 }
             }
+        }
+        if (!captures.isEmpty()) captureLandscapes(tick);
+    }
+
+    private void captureLandscapes(int tick) {
+        for (var capture : captures.values()) if (capture.waiting(tick)) landscapeQueue.add(capture);
+        int size = landscapeQueue.size();
+        if (size == 0) return;
+        int first = Math.floorMod(landscapeStart++, size);
+        long started = System.nanoTime();
+        try {
+            for (int round = 0; round < TERRAIN_ROUNDS; round++) {
+                boolean progressed = false;
+                for (int i = 0; i < size; i++) {
+                    var capture = landscapeQueue.get((first + i) % size);
+                    if (!capture.waiting(tick) || captures.get(capture.target) != capture) continue;
+                    Player player = Bukkit.getPlayer(capture.target);
+                    if (player == null || !player.isOnline()) continue;
+                    try {
+                        capture.captureNext(player);
+                        progressed = true;
+                    } catch (RuntimeException failure) {
+                        Log.warn("Player Recording Terrain Unavailable: " + failure.getMessage());
+                        capture.discard(tick);
+                        captures.remove(capture.target);
+                        recordings.gap("Terrain Unavailable");
+                        saveRecording(capture, true, null, null);
+                    }
+                    if (System.nanoTime() - started >= TERRAIN_NANOS) return;
+                }
+                if (!progressed) break;
+            }
+        } finally {
+            landscapeQueue.clear();
         }
     }
 
@@ -2827,8 +3337,88 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         Map<String, Object> data = Map.of("durationTicks", Math.max(1, duration), "swing", swing);
         recordAction(player, action, offhand ? "off" : "main", data);
         for (Map.Entry<Session, Map<UUID, VisualLease>> watch : visualWatches.entrySet()) {
-            if (watch.getValue().containsKey(player.getUniqueId())) sendVisual(watch.getKey(), player, action, offhand ? "off" : "main", data);
+            VisualLease lease = watch.getValue().get(player.getUniqueId());
+            if (lease == null) continue;
+            Session session = watch.getKey();
+            String side = offhand ? "off" : "main";
+            if ((swing || "place".equals(action) || "interact".equals(action)) && mapChunks != null && mapChunks.watchingLandscape(session, null)) {
+                mapGestures.computeIfAbsent(lease, ignored -> new MapGesture(session, player)).actions.add(new HandAction(action, side, data));
+            } else sendVisual(session, player, action, side, data);
         }
+    }
+
+    private record HandAction(String action, String side, Map<String, Object> data) {}
+
+    private record MapGesture(Session session, Player player, List<HandAction> actions, Set<Block> edits) {
+        MapGesture(Session session, Player player) { this(session, player, new ArrayList<>(2), new LinkedHashSet<>()); }
+    }
+
+    private void mapEdit(Player player, Block block) {
+        if (mapChunks == null || visualWatches.isEmpty()) return;
+        for (var watch : visualWatches.entrySet()) {
+            VisualLease lease = watch.getValue().get(player.getUniqueId());
+            if (lease == null || !mapChunks.watchingLandscape(watch.getKey(), block)) continue;
+            MapGesture gesture = mapGestures.computeIfAbsent(lease, ignored -> new MapGesture(watch.getKey(), player));
+            if (gesture.edits.size() < 32) gesture.edits.add(block);
+        }
+    }
+
+    private void flushMapGestures() {
+        var pending = new LinkedHashMap<>(mapGestures);
+        mapGestures.clear();
+        Map<Block, Map<String, Object>> sampled = new HashMap<>();
+        for (var entry : pending.entrySet()) {
+            MapGesture gesture = entry.getValue();
+            Session session = gesture.session;
+            Player player = gesture.player;
+            UUID id = player.getUniqueId();
+            if (!player.isOnline() || !session.getConnection().isOpen() || visualWatches.getOrDefault(session, Map.of()).get(id) != entry.getKey()) continue;
+            var changes = new ArrayList<Map<String, Object>>(gesture.edits.size());
+            for (Block block : gesture.edits) {
+                if (!mapChunks.watchingLandscape(session, block)) continue;
+                Map<String, Object> change = sampled.computeIfAbsent(block, this::mapEditState);
+                if (change != null) changes.add(change);
+            }
+            if (gesture.actions.isEmpty() && !changes.isEmpty()) gesture.actions.add(new HandAction("blockChange", "main", Map.of()));
+            if (gesture.actions.isEmpty()) continue;
+            LiveStream live = activeLive(session);
+            if (live != null) live.pending.remove(new LiveKey(id, "pose"));
+            for (int i = 0; i < gesture.actions.size(); i++) {
+                HandAction action = gesture.actions.get(i);
+                var value = visualEvent(player, action.action, action.side, action.data);
+                if (!changes.isEmpty() && i == gesture.actions.size() - 1) value.put("mapBlocks", changes);
+                sendFrame(session, value, id, entry.getKey());
+            }
+            flushFrames(session);
+            if (live != null) {
+                VisualState state = visualStates.get(id);
+                if (state != null) {
+                    sampleVisualPosition(player, state);
+                    sendVisual(session, player, "pose", "main", visualPose(player, state));
+                }
+            }
+        }
+    }
+
+    private Map<String, Object> mapEditState(Block block) {
+        World world = block.getWorld();
+        int x = block.getX(), y = block.getY(), z = block.getZ();
+        int min = world.getMinHeight(), max = world.getMaxHeight();
+        if (y < min || y >= max || !world.isChunkLoaded(x >> 4, z >> 4)) return null;
+        int top = Math.clamp(world.getHighestBlockYAt(x, z, HeightMap.WORLD_SURFACE), min, max - 1);
+        var state = block.getBlockData();
+        var surface = y == top ? state : world.getBlockData(x, top, z);
+        Map<String, Object> change = new LinkedHashMap<>();
+        change.put("world", world.getName());
+        change.put("x", x);
+        change.put("y", y);
+        change.put("z", z);
+        change.put("state", state.getAsString());
+        change.put("top", top);
+        change.put("surface", surface.getAsString());
+        change.put("light", mapChunks.landscapeLight(world, x, y, z, state, y == top));
+        if (y != top) change.put("surfaceLight", mapChunks.landscapeLight(world, x, top, z, surface, true));
+        return change;
     }
 
     private Map<String, Object> visualEvent(Player player, String action, String hand, Map<String, Object> data) {
@@ -2900,7 +3490,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                     live.baselineStamp++;
                     live.prepared = null;
                     live.pending.keySet().removeIf(key -> uuid.equals(key.playerId()) && !"pose".equals(key.category())
-                        && (!"location".equals(key.category()) || !mapSessions.contains(session)));
+                        && (!"location".equals(key.category()) || !mapSessions.containsKey(session)));
                 }
             }
         }
@@ -2919,7 +3509,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         Player player = Bukkit.getPlayer(playerId);
         if (player == null || !player.isOnline()) return;
         boolean watched = watchedPlayers.getOrDefault(session, Set.of()).contains(playerId) || live.oneShots.containsKey(playerId);
-        if (watched || mapSessions.contains(session)) sendLocation(session, player);
+        if (watched || mapSessions.containsKey(session)) sendLocation(session, player);
         if (watched) queueCurrentPlayerData(session, playerId);
         VisualState state = visualStates.get(playerId);
         if (state != null && visualWatches.getOrDefault(session, Map.of()).containsKey(playerId)) {
@@ -3003,6 +3593,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         if (!ack.applied()) {
             invalidateBaselines(live);
             if (active) {
+                MapWatch watch = mapSessions.get(session);
+                if (watch != null) {
+                    watch.revision = 0;
+                    watch.tick = Bukkit.getCurrentTick() - watch.interval;
+                }
                 Set<UUID> targets = ConcurrentHashMap.newKeySet();
                 targets.addAll(watchedPlayers.getOrDefault(session, Set.of()));
                 targets.addAll(live.oneShots.keySet());
@@ -3089,10 +3684,13 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             else sendFrame(session, payload, playerId, lease);
             return;
         }
+        putLive(session, new LiveKey(playerId, category), liveSample(payload, sampledAt, lease));
+    }
+
+    private LiveSample liveSample(Object payload, long sampledAt, VisualLease lease) {
         JsonObject isolated = gson.toJsonTree(payload).getAsJsonObject();
         isolated.addProperty("sampledAt", sampledAt);
-        putLive(session, new LiveKey(playerId, category), new LiveSample(++liveSampleVersion, sampledAt,
-            gson.toJson(isolated).getBytes(StandardCharsets.UTF_8), lease, null, 0));
+        return new LiveSample(++liveSampleVersion, sampledAt, gson.toJson(isolated).getBytes(StandardCharsets.UTF_8), lease, null, 0);
     }
 
     private void putLive(Session session, LiveKey key, LiveSample sample) {
@@ -3133,7 +3731,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         }
         if ("location".equals(key.category())) {
             LiveStream live = activeLive(session);
-            return mapSessions.contains(session) || watchedPlayers.getOrDefault(session, Set.of()).contains(key.playerId())
+            return mapSessions.containsKey(session) || watchedPlayers.getOrDefault(session, Set.of()).contains(key.playerId())
                 || live != null && live.oneShots.containsKey(key.playerId());
         }
         if ("status".equals(key.category())) return diagnosticSessions.contains(session);
@@ -3464,6 +4062,10 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private static final class VisualLease {
         private final long startedNanos = System.nanoTime();
         private final Map<String, PlayerPreviewScene> scenes = new LinkedHashMap<>();
+
+        void cancel() {
+            for (var scene : scenes.values()) scene.preview().cancel();
+        }
     }
     private record PendingFrame(Object payload, UUID visualPlayer, VisualLease visualLease) {}
     private record PendingLive(Player player, int tick) {}
@@ -3543,11 +4145,18 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         private long since;
         private int page, part;
         private boolean baseline, packedTerrain;
+        private int recordingVisibilityVersion, playerRecordingSparseVersion;
         private String viewId;
         private boolean compactCells;
         private boolean sampleLight;
         private boolean waterFaces;
         private int actorLimit;
+        private int movementTicks = 1;
+        private int entityTicks = 2;
+        private boolean mapView;
+        private boolean entities = true;
+        private Boolean particles;
+        private boolean sounds;
         private boolean objects;
         private boolean displays;
         private float yaw;
@@ -3566,7 +4175,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         private void applyCamera(PlayerPreviewScene view) {
             view.camera(yaw % 360f, distance == 0 ? Math.clamp(pitch, -90, 90) : Math.clamp(pitch, PlayerSceneView.MIN_PITCH, PlayerSceneView.MAX_PITCH),
                     distance == 0 ? 0 : Math.clamp(distance, PlayerSceneView.MIN_DISTANCE, PlayerSceneView.MAX_DISTANCE),
-                    Math.clamp(aspect, PlayerSceneView.MIN_ASPECT, PlayerSceneView.MAX_ASPECT),
+                    Math.clamp(aspect, PlayerSceneView.MIN_ASPECT, PlayerSceneView.MAX_LIVE_ASPECT),
                     Math.clamp(fov, PlayerSceneView.MIN_EYE_FOV, PlayerSceneView.MAX_VIEW_FOV));
         }
     }

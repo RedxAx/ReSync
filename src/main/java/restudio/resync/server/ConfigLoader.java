@@ -38,6 +38,12 @@ public class ConfigLoader {
         ensureDefault(props, "bind-host", "127.0.0.1");
         ensureDefault(props, "public-bind-enabled", "false");
         config.setEnabled(Boolean.parseBoolean(props.getProperty("enabled", "true")));
+        ensureDefault(props, "history.enabled", "false");
+        ensureDefault(props, "history.maxBytes", "2147483648");
+        ensureDefault(props, "history.maxAgeSeconds", "604800");
+        config.setHistoryMaxBytes(Long.parseLong(System.getProperty("resync.history.maxBytes", props.getProperty("history.maxBytes"))));
+        config.setHistoryMaxAgeSeconds(Long.parseLong(System.getProperty("resync.history.maxAgeSeconds", props.getProperty("history.maxAgeSeconds"))));
+        config.setHistoryEnabled(Boolean.parseBoolean(System.getProperty("resync.history.enabled", props.getProperty("history.enabled"))));
         config.setPort(Integer.parseInt(props.getProperty("port", "12441")));
 
         String apiKey = System.getenv("RESYNC_API_KEY");

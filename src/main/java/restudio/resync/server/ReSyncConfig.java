@@ -5,6 +5,19 @@ import java.util.List;
 public class ReSyncConfig {
     private transient ConfigurationPersistenceParticipant persistenceParticipant;
     private boolean enabled;
+    private boolean historyEnabled;
+    private long historyMaxBytes = 2L << 30;
+    private long historyMaxAgeSeconds = 604800;
+
+    public long getHistoryMaxBytes() { return historyMaxBytes; }
+    public long getHistoryMaxAgeSeconds() { return historyMaxAgeSeconds; }
+    public void setHistoryMaxBytes(long value) { historyMaxBytes = Math.max(1L << 20, value); }
+    public void setHistoryMaxAgeSeconds(long value) { historyMaxAgeSeconds = Math.clamp(value, 1, 315360000L); }
+
+    public boolean isHistoryEnabled() { return historyEnabled; }
+
+    public void setHistoryEnabled(boolean enabled) { historyEnabled = enabled; }
+
     private int port;
     private String apiKey;
     private int maxConnections;

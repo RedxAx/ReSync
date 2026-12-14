@@ -1,6 +1,7 @@
 package restudio.resync.customcontent;
 
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.entity.Display;
 import org.bukkit.entity.ItemDisplay;
 import org.bukkit.entity.Player;
@@ -67,6 +68,17 @@ public interface CustomContentProvider {
     String identifyItem(ItemStack item);
 
     String identifyBlock(Location location);
+
+    record Mapping(String kind, String id) {}
+
+    default boolean carrier(Material type) { return !type.isAir(); }
+
+    default Mapping historicalBlock(Location location) {
+        String id = identifyBlock(location);
+        return id == null ? null : new Mapping("block", id);
+    }
+
+    default String historicalFurniture(ItemDisplay display) { return null; }
 
     void markPlacedBlock(Location location, CustomContentDefinition definition);
 

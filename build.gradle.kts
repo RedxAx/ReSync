@@ -23,6 +23,7 @@ repositories {
 
 dependencies {
     implementation(project(":ReSyncCore"))
+    implementation("dev.restudio:rescreen-core:1.0")
     implementation(project(":ReSyncVelocity"))
     compileOnly("io.papermc.paper:paper-api:1.21.10-R0.1-SNAPSHOT")
     compileOnly("com.github.MilkBowl:VaultAPI:1.7.1")

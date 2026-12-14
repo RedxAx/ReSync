@@ -212,6 +212,9 @@ public final class MigrationPaths {
     private static void requireNoSymlinkAncestors(Path path, PathAttributeReader reader) throws IOException {
         Path absolute = path.toAbsolutePath().normalize();
         ResidentScope scope = RESIDENT_SCOPE.get();
+        if (scope != null && scope.directories.contains(absolute)) {
+            return;
+        }
         Path current = absolute.getRoot();
         for (Path part : absolute) {
             current = current == null ? part : current.resolve(part);
@@ -270,6 +273,12 @@ public final class MigrationPaths {
     private static boolean hasSymlinkAncestor(Path path) {
         Path absolute = path.toAbsolutePath().normalize();
         ResidentScope scope = RESIDENT_SCOPE.get();
+        if (scope != null) {
+            Path parent = absolute.getParent();
+            if (parent != null && scope.directories.contains(parent)) {
+                return Files.isSymbolicLink(absolute);
+            }
+        }
         Path current = absolute.getRoot();
         for (Path part : absolute) {
             current = current == null ? part : current.resolve(part);

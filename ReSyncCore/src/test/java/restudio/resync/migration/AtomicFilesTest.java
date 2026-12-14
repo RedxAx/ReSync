@@ -6,12 +6,14 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.OpenOption;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.DosFileAttributeView;
 import java.util.Arrays;
@@ -74,6 +76,28 @@ class AtomicFilesTest {
         AtomicFiles.write(target, "new".getBytes(StandardCharsets.UTF_8));
 
         assertEquals("new", Files.readString(target));
+    }
+
+    @Test
+    void retriesADeniedReplacementWithTheSameCompleteTemporaryFile(@TempDir Path temporary) throws Exception {
+        Path target = temporary.resolve("root");
+        Files.writeString(target, "old");
+        byte[] next = "next".getBytes(StandardCharsets.UTF_8);
+        var attempts = new AtomicInteger();
+        var prepared = new AtomicReference<Path>();
+
+        AtomicFiles.writeRetryingReplace(target, next, (source, destination, options) -> {
+            assertEquals(source, prepared.updateAndGet(previous -> previous == null ? source : previous));
+            assertEquals("old", Files.readString(destination));
+            assertArrayEquals(next, Files.readAllBytes(source));
+            assertTrue(Arrays.asList(options).contains(StandardCopyOption.ATOMIC_MOVE));
+            if (attempts.incrementAndGet() <= 2) throw new AccessDeniedException(source.toString(), destination.toString(), null);
+            return Files.move(source, destination, options);
+        });
+
+        assertEquals(3, attempts.get());
+        assertArrayEquals(next, Files.readAllBytes(target));
+        assertFalse(Files.exists(prepared.get()));
     }
 
     @Test

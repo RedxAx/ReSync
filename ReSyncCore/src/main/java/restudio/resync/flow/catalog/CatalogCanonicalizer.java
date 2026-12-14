@@ -41,6 +41,7 @@ import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
 import restudio.resync.flow.type.TypedValue;
 
+import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
 import java.util.AbstractList;
 import java.util.AbstractMap;
@@ -59,6 +60,9 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.zip.DataFormatException;
+import java.util.zip.Deflater;
+import java.util.zip.Inflater;
 
 public final class CatalogCanonicalizer {
     public static final String CATALOG_DOMAIN = CanonicalJson.CATALOG_HASH_DOMAIN;
@@ -1294,21 +1298,23 @@ public final class CatalogCanonicalizer {
     }
 
     static final class DerivedSnapshot {
+        private static final int BUFFER_BYTES = 16_384;
         private final ContentHash contentChecksum;
         private final ContentHash bindingManifestHash;
-        private volatile String canonicalContent;
-        private volatile byte[] encoded;
+        private final byte[] compressed;
+        private final int rawLength;
 
         private DerivedSnapshot(ContentHash contentChecksum, ContentHash bindingManifestHash, byte[] encoded) {
-            this.contentChecksum = contentChecksum;
-            this.bindingManifestHash = bindingManifestHash;
-            this.encoded = encoded;
+            this.contentChecksum = Objects.requireNonNull(contentChecksum, "contentChecksum");
+            this.bindingManifestHash = Objects.requireNonNull(bindingManifestHash, "bindingManifestHash");
+            Objects.requireNonNull(encoded, "encoded");
+            this.rawLength = encoded.length;
+            this.compressed = compressSnapshot(encoded);
         }
 
         private DerivedSnapshot(ContentHash contentChecksum, ContentHash bindingManifestHash, String canonicalContent) {
-            this.contentChecksum = Objects.requireNonNull(contentChecksum, "contentChecksum");
-            this.bindingManifestHash = Objects.requireNonNull(bindingManifestHash, "bindingManifestHash");
-            this.canonicalContent = Objects.requireNonNull(canonicalContent, "canonicalContent");
+            this(contentChecksum, bindingManifestHash,
+                Objects.requireNonNull(canonicalContent, "canonicalContent").getBytes(StandardCharsets.UTF_8));
         }
 
         ContentHash contentChecksum() {
@@ -1320,28 +1326,69 @@ public final class CatalogCanonicalizer {
         }
 
         String canonicalContent() {
-            String content = canonicalContent;
-            if (content != null) return content;
-            synchronized (this) {
-                if (canonicalContent == null) canonicalContent = new String(encoded, StandardCharsets.UTF_8);
-                return canonicalContent;
-            }
+            return new String(canonicalBytes(), StandardCharsets.UTF_8);
         }
 
         byte[] canonicalBytes() {
-            byte[] content = encoded;
-            if (content == null) {
-                synchronized (this) {
-                    if (encoded == null) encoded = canonicalContent.getBytes(StandardCharsets.UTF_8);
-                    content = encoded;
-                }
+            if (rawLength == 0) {
+                return new byte[0];
             }
-            return content.clone();
+            Inflater inflater = new Inflater();
+            try {
+                inflater.setInput(compressed);
+                byte[] output = new byte[rawLength];
+                int offset = 0;
+                while (!inflater.finished() && offset < rawLength) {
+                    int count = inflater.inflate(output, offset, rawLength - offset);
+                    if (count == 0) {
+                        if (inflater.needsInput() || inflater.needsDictionary()) {
+                            throw new IllegalStateException("Catalog snapshot decompression is incomplete");
+                        }
+                    }
+                    offset += count;
+                }
+                if (offset == rawLength && !inflater.finished()) {
+                    byte[] trailing = new byte[1];
+                    if (inflater.inflate(trailing) != 0) {
+                        throw new IllegalStateException("Catalog snapshot decompressed length mismatch");
+                    }
+                }
+                if (offset != rawLength || !inflater.finished()) {
+                    throw new IllegalStateException("Catalog snapshot decompressed length mismatch");
+                }
+                return output;
+            } catch (DataFormatException exception) {
+                throw new IllegalStateException("Catalog snapshot decompression failed", exception);
+            } finally {
+                inflater.end();
+            }
         }
 
         long residentBytes() {
-            byte[] bytes = encoded;
-            return 4L * (bytes != null ? bytes.length : canonicalContent.length());
+            return compressed.length + 64L;
+        }
+
+        private static byte[] compressSnapshot(byte[] source) {
+            if (source.length == 0) {
+                return new byte[0];
+            }
+            Deflater deflater = new Deflater(Deflater.BEST_SPEED);
+            try {
+                deflater.setInput(source);
+                deflater.finish();
+                ByteArrayOutputStream output = new ByteArrayOutputStream(Math.max(256, source.length >>> 4));
+                byte[] buffer = new byte[BUFFER_BYTES];
+                while (!deflater.finished()) {
+                    int count = deflater.deflate(buffer);
+                    if (count == 0) {
+                        throw new IllegalStateException("Catalog snapshot compression made no progress");
+                    }
+                    output.write(buffer, 0, count);
+                }
+                return output.toByteArray();
+            } finally {
+                deflater.end();
+            }
         }
     }
 }

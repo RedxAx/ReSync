@@ -360,7 +360,7 @@ public final class CatalogStartupIndex {
 
     private static void write(Path directory, Record record) {
         try {
-            byte[] canonicalBytes = record.snapshot().canonicalContent().getBytes(StandardCharsets.UTF_8);
+            byte[] canonicalBytes = record.snapshot().canonicalBytes();
             String header = FORMAT + "\n" + record.fingerprint() + "\n" + record.generation() + "\n"
                 + record.snapshot().contentChecksum().canonicalText() + "\n" + record.snapshot().bindingManifestHash().canonicalText() + "\n"
                 + CanonicalJson.genericCanonicalContentHash(canonicalBytes) + "\n";

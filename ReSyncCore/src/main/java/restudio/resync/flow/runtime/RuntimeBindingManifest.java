@@ -35,7 +35,6 @@ public final class RuntimeBindingManifest {
     private final List<Map<String, Object>> diagnosticCanonicalValues;
     private final Map<String, Object> unknown;
     private final ContentHash bindingManifestHash;
-    private final String canonicalForm;
 
     private RuntimeBindingManifest(
         Collection<RuntimeProviderDescriptor> providers,
@@ -96,8 +95,8 @@ public final class RuntimeBindingManifest {
                 throw new IllegalArgumentException("Execution Fingerprint Does Not Match Binding: " + binding.key().canonical());
             }
         });
-        this.canonicalForm = CanonicalJson.canonicalize(canonicalContentValue(true));
-        this.bindingManifestHash = ContentHash.of(CanonicalJson.sha256Canonical("runtime-manifest", canonicalForm.getBytes(StandardCharsets.UTF_8)));
+        String encoded = CanonicalJson.canonicalize(canonicalContentValue(true));
+        this.bindingManifestHash = ContentHash.of(CanonicalJson.sha256Canonical("runtime-manifest", encoded.getBytes(StandardCharsets.UTF_8)));
     }
 
     public static RuntimeBindingManifest create(
@@ -328,7 +327,7 @@ public final class RuntimeBindingManifest {
     }
 
     public String canonicalForm() {
-        return canonicalForm;
+        return CanonicalJson.canonicalize(canonicalContentValue(true));
     }
 
     public boolean matches(ContentHash expectedBindingManifestHash) {

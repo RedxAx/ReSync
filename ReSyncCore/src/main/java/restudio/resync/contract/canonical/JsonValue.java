@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -28,16 +29,21 @@ import java.util.Spliterators;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
 public sealed interface JsonValue permits JsonValue.JsonNull, JsonValue.JsonBoolean, JsonValue.JsonNumber, JsonValue.JsonString, JsonValue.JsonArray, JsonValue.JsonObject {
     JsonNull NULL = new JsonNull();
+    JsonBoolean TRUE = new JsonBoolean(true);
+    JsonBoolean FALSE = new JsonBoolean(false);
 
     static JsonNull nullValue() {
         return NULL;
     }
 
     static JsonBoolean of(boolean value) {
-        return new JsonBoolean(value);
+        return value ? TRUE : FALSE;
     }
 
     static JsonNumber of(BigDecimal value) {
@@ -344,12 +350,17 @@ public sealed interface JsonValue permits JsonValue.JsonNull, JsonValue.JsonBool
     }
 
     record JsonArray(List<JsonValue> values) implements JsonValue {
+        private static final Elements EMPTY = new Elements(new JsonValue[0]);
+
         public JsonArray {
             Objects.requireNonNull(values, "Array values are required");
-            values = Collections.unmodifiableList(values instanceof Elements ? values : copy(values));
+            values = values instanceof Elements ? values : copy(values);
         }
 
         private static Elements copy(List<? extends JsonValue> values) {
+            if (values.isEmpty()) {
+                return EMPTY;
+            }
             Builder builder = new Builder(values.size());
             for (JsonValue value : values) {
                 builder.add(value);
@@ -391,6 +402,10 @@ public sealed interface JsonValue permits JsonValue.JsonNull, JsonValue.JsonBool
 
             private Elements finish() {
                 requireOpen();
+                if (size == 0) {
+                    elements = null;
+                    return EMPTY;
+                }
                 JsonValue[] owned = size == elements.length ? elements : Arrays.copyOf(elements, size);
                 elements = null;
                 return new Elements(owned);
@@ -419,6 +434,16 @@ public sealed interface JsonValue permits JsonValue.JsonNull, JsonValue.JsonBool
             public int size() {
                 return elements.length;
             }
+
+            @Override
+            public void replaceAll(UnaryOperator<JsonValue> operator) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void sort(Comparator<? super JsonValue> comparator) {
+                throw new UnsupportedOperationException();
+            }
         }
 
         @Override
@@ -433,12 +458,17 @@ public sealed interface JsonValue permits JsonValue.JsonNull, JsonValue.JsonBool
     }
 
     record JsonObject(Map<String, JsonValue> values) implements JsonValue {
+        private static final Members EMPTY = new Members(new Object[0], null);
+
         public JsonObject {
             Objects.requireNonNull(values, "Object values are required");
-            values = Collections.unmodifiableMap(values instanceof Members ? values : copy(values));
+            values = values instanceof Members ? values : copy(values);
         }
 
         private static Members copy(Map<String, ? extends JsonValue> values) {
+            if (values.isEmpty()) {
+                return EMPTY;
+            }
             Builder builder = new Builder(values.size());
             for (Map.Entry<String, ? extends JsonValue> entry : values.entrySet()) {
                 builder.put(entry.getKey(), entry.getValue());
@@ -510,6 +540,11 @@ public sealed interface JsonValue permits JsonValue.JsonNull, JsonValue.JsonBool
 
             private Members finish() {
                 requireOpen();
+                if (size == 0) {
+                    entries = null;
+                    index = null;
+                    return EMPTY;
+                }
                 Object[] owned = size * 2 == entries.length ? entries : Arrays.copyOf(entries, size * 2);
                 int[] lookup = null;
                 if (index != null) {
@@ -587,6 +622,71 @@ public sealed interface JsonValue permits JsonValue.JsonNull, JsonValue.JsonBool
                 for (int offset = 0; offset < entries.length; offset += 2) {
                     action.accept((String) entries[offset], (JsonValue) entries[offset + 1]);
                 }
+            }
+
+            @Override
+            public JsonValue put(String key, JsonValue value) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public JsonValue remove(Object key) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void putAll(Map<? extends String, ? extends JsonValue> map) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void clear() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void replaceAll(BiFunction<? super String, ? super JsonValue, ? extends JsonValue> function) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public JsonValue putIfAbsent(String key, JsonValue value) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public boolean remove(Object key, Object value) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public boolean replace(String key, JsonValue oldValue, JsonValue newValue) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public JsonValue replace(String key, JsonValue value) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public JsonValue computeIfAbsent(String key, Function<? super String, ? extends JsonValue> mappingFunction) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public JsonValue computeIfPresent(String key, BiFunction<? super String, ? super JsonValue, ? extends JsonValue> remappingFunction) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public JsonValue compute(String key, BiFunction<? super String, ? super JsonValue, ? extends JsonValue> remappingFunction) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public JsonValue merge(String key, JsonValue value, BiFunction<? super JsonValue, ? super JsonValue, ? extends JsonValue> remappingFunction) {
+                throw new UnsupportedOperationException();
             }
 
             @Override

@@ -40,6 +40,7 @@ public final class CatalogContribution {
     private final CatalogProvenance provenance;
     private final Map<String, CatalogProvenance.SourceEntry> definitionProvenance;
     private final List<String> provenanceErrors;
+    private volatile String startupIdentity;
     private volatile CatalogCanonicalizer.StartupContracts startupContracts;
 
     public CatalogContribution(OwnerId ownerId, String version, CatalogContractRange contractRange, List<CatalogDependency> dependencies, List<CatalogNodeDescriptor> definitions, List<TypeDescriptor> types, List<ConversionGraph.ConversionEdge> conversions, List<CatalogCategoryDescriptor> categories, List<InspectorDescriptor> inspectors, List<CatalogCapabilityDescriptor> capabilities, List<RuntimeOperationDescriptor> runtimeRequirements, List<CatalogMigrationEdge> migrations, CatalogProvenance provenance) {
@@ -83,6 +84,10 @@ public final class CatalogContribution {
     public OwnerId ownerId() { return ownerId; }
 
     String startupContracts() {
+        String identity = startupIdentity;
+        if (identity != null) {
+            return identity;
+        }
         return startupData().identity();
     }
 
@@ -94,8 +99,19 @@ public final class CatalogContribution {
         synchronized (this) {
             if (startupContracts == null) {
                 startupContracts = CatalogCanonicalizer.startupContracts(this);
+                startupIdentity = startupContracts.identity();
             }
             return startupContracts;
+        }
+    }
+
+    public void releaseStartupData() {
+        synchronized (this) {
+            CatalogCanonicalizer.StartupContracts current = startupContracts;
+            if (current != null && startupIdentity == null) {
+                startupIdentity = current.identity();
+            }
+            startupContracts = null;
         }
     }
     public String version() { return version; }

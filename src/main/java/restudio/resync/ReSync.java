@@ -89,7 +89,7 @@ public class ReSync extends JavaPlugin {
     @Override
     public void onLoad() {
         JvmCanonicalDigests.install();
-        startupWarmup.start(getClassLoader(), getDataFolder().toPath());
+        startupWarmup.start(getDataFolder().toPath());
         PlayerNpcPacketModule.warmup(this);
     }
 

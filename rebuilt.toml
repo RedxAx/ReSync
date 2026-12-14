@@ -20,8 +20,8 @@ root = "."
 sources = ["src/main/java"]
 resources = ["src/main/resources"]
 jar = "build/libs/ReSync-{version}.jar"
-incremental = false
-projects = ["ReSync:ReSyncCore", "ReSync:ReSyncVelocity"]
+incremental = true
+projects = ["ReScreen:core", "ReSync:ReSyncCore", "ReSync:ReSyncVelocity"]
 dependencies = ["org.tukaani:xz:1.10"]
 
 [profiles."rs.test"]
@@ -39,3 +39,8 @@ selectors = [
     "restudio.resync.protocol.ReSyncFrameCodecTest",
     "restudio.resync.protocol.ReSyncProtocolContractTest",
 ]
+
+[tests.atomic-files]
+profile = "rs.test"
+module = "ReSync:ReSyncCore"
+selectors = ["restudio.resync.migration.AtomicFilesTest"]

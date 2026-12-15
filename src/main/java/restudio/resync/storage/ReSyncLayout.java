@@ -6,8 +6,10 @@ import restudio.resync.contract.canonical.CanonicalHash;
 import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.migration.AtomicFiles;
 import restudio.resync.migration.MigrationPaths;
+import restudio.resync.server.ConfigurationPersistenceParticipant;
 import restudio.resync.server.ServerIdentityStore;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -21,6 +23,7 @@ import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 
 public final class ReSyncLayout {
@@ -118,12 +121,20 @@ public final class ReSyncLayout {
             if (!DISCARDED.contains(name) && !exists(target.resolve(name))) {
                 throw new IOException("Moved ReSync Layout Entry Is Missing: " + name);
             }
+            if (ConfigurationPersistenceParticipant.FILE_NAME.equals(name)) {
+                requireConfigFile(target.resolve(name));
+            }
         }
         if (exists(source)) {
             MigrationPaths.requireDirectory(source, "legacy active root");
             requireKnownEntries(source, move.entries());
             for (String name : names(source)) {
-                removeSource(source.resolve(name), DISCARDED.contains(name) ? null : target.resolve(name));
+                if (ConfigurationPersistenceParticipant.FILE_NAME.equals(name)) {
+                    requireMatchingConfig(source.resolve(name), target.resolve(name));
+                    Files.delete(source.resolve(name));
+                } else {
+                    removeSource(source.resolve(name), DISCARDED.contains(name) ? null : target.resolve(name));
+                }
             }
             Files.delete(source);
             forceDirectory(source.getParent());
@@ -183,10 +194,41 @@ public final class ReSyncLayout {
             Path from = source.resolve(name);
             Path to = target.resolve(name);
             MigrationPaths.requireNoSymlinkTraversal(target, to);
-            if (exists(from) && exists(to) && !emptyNetworkTarget(from, to) && !identical(from, to)) {
+            if (!exists(from)) {
+                continue;
+            }
+            if (ConfigurationPersistenceParticipant.FILE_NAME.equals(name)) {
+                if (exists(to)) {
+                    requireMatchingConfig(from, to);
+                } else {
+                    requireConfigFile(from);
+                }
+            } else if (exists(to) && !emptyNetworkTarget(from, to) && !identical(from, to)) {
                 throw new IOException("ReSync Layout Move Conflicts At " + to + ". Both Copies Were Preserved");
             }
         }
+    }
+
+    private static void requireConfigFile(Path path) throws IOException {
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("ReSync Configuration Must Be A Regular File: " + path);
+        }
+    }
+
+    private static void requireMatchingConfig(Path source, Path target) throws IOException {
+        if (!readConfig(source).equals(readConfig(target))) {
+            throw new IOException("ReSync Layout Move Conflicts At " + target + ". Both Copies Were Preserved");
+        }
+    }
+
+    private static Properties readConfig(Path path) throws IOException {
+        Properties properties = new Properties();
+        try {
+            properties.load(new ByteArrayInputStream(readControl(path)));
+        } catch (IllegalArgumentException exception) {
+            throw new IOException("ReSync Configuration Contains Invalid Properties: " + path, exception);
+        }
+        return properties;
     }
 
     private static boolean emptyNetworkTarget(Path source, Path target) throws IOException {

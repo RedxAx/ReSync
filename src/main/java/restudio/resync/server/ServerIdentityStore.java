@@ -1,8 +1,10 @@
 package restudio.resync.server;
 
+import restudio.resync.Log;
 import restudio.resync.contract.canonical.CanonicalCodec;
 import restudio.resync.contract.canonical.CanonicalHash;
 import restudio.resync.contract.canonical.JsonValue;
+import restudio.resync.contract.install.LegacyStarterProject;
 import restudio.resync.contract.install.ReSyncInstallationStatus;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.migration.AtomicFiles;
@@ -19,13 +21,16 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 public final class ServerIdentityStore implements RebindablePersistenceParticipant {
     public static final String OWNER = "resync.install-identity";
@@ -127,7 +132,7 @@ public final class ServerIdentityStore implements RebindablePersistenceParticipa
             record = new InstallRecord(id, State.COMMITTED, legacyHash);
             writeRecord(root, record, true, injector);
         } else {
-            requireFreshIdentity(root);
+            prepareFreshIdentity(originalRoot);
             ServerId id = configuredServerId == null ? ServerId.random() : configuredServerId;
             record = new InstallRecord(id, State.PENDING, "");
             writeRecord(root, record, true, injector);
@@ -155,17 +160,8 @@ public final class ServerIdentityStore implements RebindablePersistenceParticipa
         return new ServerIdentityStore(root, record, fresh);
     }
 
-    private static void requireFreshIdentity(Path root) throws IOException {
-        Path assets = root.resolve("assets");
-        MigrationPaths.requireNoSymlinkTraversal(root, assets);
-        if (exists(assets)) {
-            MigrationPaths.requireDirectory(assets, "assets");
-            try (var children = Files.list(assets)) {
-                if (children.findAny().isPresent()) {
-                    throw new IOException("Existing ReSync Assets Have No Install Identity: " + assets);
-                }
-            }
-        }
+    private static void prepareFreshIdentity(ValidatedRoot dataRoot) throws IOException {
+        Path root = dataRoot.path();
         for (String name : ReSyncInstallationStatus.INSTALL_ARTIFACTS) {
             Path path = root.resolve(name);
             MigrationPaths.requireNoSymlinkTraversal(root, path);
@@ -183,6 +179,41 @@ public final class ServerIdentityStore implements RebindablePersistenceParticipa
                 }
             }
         }
+        Path assets = root.resolve("assets");
+        MigrationPaths.requireNoSymlinkTraversal(root, assets);
+        if (!exists(assets)) return;
+        ValidatedRoot assetRoot = MigrationPaths.requireValidatedRoot(assets, "assets");
+        try (var children = Files.list(assets)) {
+            if (children.findAny().isEmpty()) return;
+        }
+        if (!isLegacyStarter(assets)) {
+            throw new IOException("Existing ReSync Assets Have No Install Identity: " + assets);
+        }
+        dataRoot.requireRootIdentity();
+        assetRoot.requireRootIdentity();
+        Path archive = assets.resolveSibling("assets-starter-" + UUID.randomUUID());
+        Files.move(assets, archive, StandardCopyOption.ATOMIC_MOVE);
+        Log.info("Archived Empty ReSync Starter Project At " + archive);
+    }
+
+    private static boolean isLegacyStarter(Path assets) throws IOException {
+        Set<String> directories = new HashSet<>();
+        byte[] project = null;
+        try (var entries = Files.walk(assets)) {
+            var iterator = entries.skip(1).iterator();
+            while (iterator.hasNext()) {
+                Path entry = iterator.next();
+                String name = assets.relativize(entry).toString().replace(entry.getFileSystem().getSeparator(), "/");
+                if (name.equals("project.json")) {
+                    if (!Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS) || Files.size(entry) != LegacyStarterProject.PROJECT_BYTES) return false;
+                    project = readFile(assets, entry).bytes();
+                } else if (!LegacyStarterProject.DIRECTORIES.contains(name) || !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)
+                    || !directories.add(name)) {
+                    return false;
+                }
+            }
+        }
+        return LegacyStarterProject.matches(project, directories);
     }
 
     private static void requireConfiguredIdentity(ServerId configured, ServerId durable) throws IOException {

@@ -1,10 +1,12 @@
 package restudio.resync.modules;
 
+import io.papermc.paper.event.player.PlayerArmSwingEvent;
 import org.bukkit.Location;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
+import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.util.Vector;
 
 import java.lang.reflect.Constructor;
@@ -66,14 +68,16 @@ final class PaperPlayerInput {
     private final Method groundedState = player.getMethod("setOnGround", boolean.class);
     private final Method restore = player.getMethod("absSnapTo", double.class, double.class, double.class, float.class, float.class);
     private final Method statistics = player.getMethod("checkMovementStatistics", double.class, double.class, double.class);
-    private final Method fall = player.getMethod("doCheckFallDamage", double.class, double.class, double.class, boolean.class);
+    private final Method fall = fallMethod();
+    private final boolean legacyFall = fall.getParameterCount() == 4;
     private final Method level = player.getMethod("level");
     private final Method source = level.getReturnType().getMethod("getChunkSource");
     private final Method follow = source.getReturnType().getMethod("move", player);
     private final Packet use = packet("UseItem", hand, int.class, float.class, float.class);
     private final Packet place = packet("UseItemOn", hand, blockHit, int.class);
     private final Packet dig = packet("PlayerAction", action, position, direction, int.class);
-    private final Packet swing = packet("Swing", hand);
+    private final Packet swing;
+    private final Packet punch;
     private final Packet carried = packet("SetCarriedItem", int.class);
     private final Packet move = packet("PlayerInput", input);
     private final Packet sprint = packet("PlayerCommand", entity, command);
@@ -85,6 +89,18 @@ final class PaperPlayerInput {
     private final Packet attack, interaction;
 
     PaperPlayerInput(Player sample) throws ReflectiveOperationException {
+        Class<?> swingPacket = null;
+        try {
+            swingPacket = Class.forName(GAME + "ServerboundSwingPacket");
+        } catch (ClassNotFoundException ignored) {
+        }
+        if (swingPacket == null) {
+            swing = null;
+            punch = packet("Punch");
+        } else {
+            swing = new Packet(swingPacket.getConstructor(hand), listener.getMethod("handleAnimate", swingPacket), null);
+            punch = null;
+        }
         playerHandle = sample.getClass().getMethod("getHandle");
         Class<?> craft = sample.getClass();
         while (craft.getSuperclass() != null && Entity.class.isAssignableFrom(craft.getSuperclass())) craft = craft.getSuperclass();
@@ -106,6 +122,14 @@ final class PaperPlayerInput {
         }
     }
 
+    private Method fallMethod() throws NoSuchMethodException {
+        try {
+            return player.getMethod("updateFallDistanceAndCheckFallDamageForClientControlledEntity", vector, boolean.class);
+        } catch (NoSuchMethodException ignored) {
+            return player.getMethod("doCheckFallDamage", double.class, double.class, double.class, boolean.class);
+        }
+    }
+
     private Packet packet(String name, Class<?>... args) throws ReflectiveOperationException {
         Class<?> type = Class.forName(GAME + "Serverbound" + name + "Packet");
         Field timestamp = null;
@@ -115,8 +139,7 @@ final class PaperPlayerInput {
             } catch (NoSuchFieldException ignored) {
             }
         }
-        String handler = name.equals("Swing") ? "handleAnimate" : "handle" + name;
-        return new Packet(type.getConstructor(args), listener.getMethod(handler, type), timestamp);
+        return new Packet(type.getConstructor(args), listener.getMethod("handle" + name, type), timestamp);
     }
 
     private record Packet(Constructor<?> create, Method handle, Field timestamp) {
@@ -173,9 +196,11 @@ final class PaperPlayerInput {
 
     void moved(Object handle, Location from, Location to, boolean grounded) throws ReflectiveOperationException {
         double dx = to.getX() - from.getX(), dy = to.getY() - from.getY(), dz = to.getZ() - from.getZ();
-        known.invoke(handle, vec.newInstance(dx, dy, dz));
+        Object delta = vec.newInstance(dx, dy, dz);
+        known.invoke(handle, delta);
         follow.invoke(source.invoke(level.invoke(handle)), handle);
-        fall.invoke(handle, dx, dy, dz, grounded);
+        if (legacyFall) fall.invoke(handle, dx, dy, dz, grounded);
+        else fall.invoke(handle, delta, grounded);
         statistics.invoke(handle, dx, dy, dz);
     }
 
@@ -199,8 +224,18 @@ final class PaperPlayerInput {
         send.invoke(connection.get(handle), held.newInstance(slot));
     }
 
-    void swing(Object handle, boolean offhand) throws ReflectiveOperationException {
-        swing.apply(connection.get(handle), value(hand, offhand ? "OFF_HAND" : "MAIN_HAND"));
+    void punch(Object handle) throws ReflectiveOperationException {
+        if (punch != null) punch.apply(connection.get(handle));
+        else swing.apply(connection.get(handle), value(hand, "MAIN_HAND"));
+    }
+
+    void swing(Object handle, Player target, boolean offhand) throws ReflectiveOperationException {
+        if (swing != null) {
+            swing.apply(connection.get(handle), value(hand, offhand ? "OFF_HAND" : "MAIN_HAND"));
+        } else if (new PlayerArmSwingEvent(target, offhand ? EquipmentSlot.OFF_HAND : EquipmentSlot.HAND).callEvent()) {
+            if (offhand) target.swingOffHand();
+            else target.swingMainHand();
+        }
     }
 
     void click(Object handle, String mode, int slot, int button) throws ReflectiveOperationException {

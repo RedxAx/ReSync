@@ -305,7 +305,7 @@ final class PlayerImpersonation extends PacketListenerAbstract implements Listen
                 event.setCancelled(true);
             }
             case PLAYER_POSITION, PLAYER_ROTATION, PLAYER_POSITION_AND_ROTATION, PLAYER_FLYING, PLAYER_INPUT, PLAYER_ABILITIES,
-                 ENTITY_ACTION, VEHICLE_MOVE, STEER_BOAT, STEER_VEHICLE, ATTACK, INTERACT_ENTITY, ANIMATION, USE_ITEM, PLAYER_BLOCK_PLACEMENT,
+                 ENTITY_ACTION, VEHICLE_MOVE, STEER_BOAT, STEER_VEHICLE, ATTACK, INTERACT_ENTITY, ANIMATION, PUNCH, USE_ITEM, PLAYER_BLOCK_PLACEMENT,
                  HELD_ITEM_CHANGE, CLICK_WINDOW, CLOSE_WINDOW, CLICK_WINDOW_BUTTON, CREATIVE_INVENTORY_ACTION, PICK_ITEM_FROM_BLOCK,
                  PICK_ITEM_FROM_ENTITY, SELECT_TRADE, CRAFT_RECIPE_REQUEST, NAME_ITEM, SET_BEACON_EFFECT, SPECTATE -> event.setCancelled(true);
             default -> { }
@@ -667,21 +667,21 @@ final class PlayerImpersonation extends PacketListenerAbstract implements Listen
                 } else {
                     new PlayerUseUnknownEntityEvent(player, target.furniture().packetId(), true, EquipmentSlot.HAND, null).callEvent();
                 }
-                input.swing(handle, false);
+                input.punch(handle);
                 return initial ? new Result("", Map.of("breakSpeed", 0)) : Result.OK;
             }
             if (block == null) {
                 if (!initial) return Result.OK;
                 Entity entity = hit == null ? null : hit.getHitEntity();
                 if (entity != null) input.entity(handle, entity, hit.getHitPosition(), true, player.isSneaking(), false);
-                input.swing(handle, false);
+                input.punch(handle);
                 return new Result("", entity == null ? Map.of("breakSpeed", 0) : Map.of("breakSpeed", 0, "hitEntity", entity.getUniqueId().toString()));
             }
             if (player.getGameMode() == GameMode.CREATIVE) {
                 abort();
                 input.action(handle, "START_DESTROY_BLOCK", block, hit.getHitBlockFace());
                 hitDelay = block.isEmpty() ? 2 : 5;
-                input.swing(handle, false);
+                input.punch(handle);
                 return initial ? new Result("", Map.of("breakSpeed", 0)) : Result.OK;
             }
             float speed = block.getBreakSpeed(player);
@@ -703,7 +703,7 @@ final class PlayerImpersonation extends PacketListenerAbstract implements Listen
                     hitDelay = 5;
                 }
             }
-            input.swing(handle, false);
+            input.punch(handle);
             return initial ? new Result("", Map.of("breakSpeed", Math.clamp(speed, 0f, 1f))) : Result.OK;
         }
 
@@ -736,7 +736,7 @@ final class PlayerImpersonation extends PacketListenerAbstract implements Listen
                 }
             }
             using = player.hasActiveItem();
-            if (!using) input.swing(handle, offhand);
+            if (!using) input.swing(handle, player, offhand);
         }
 
         private void action(String name) throws ReflectiveOperationException {

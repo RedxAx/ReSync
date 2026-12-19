@@ -25,6 +25,7 @@ import java.lang.invoke.MethodType;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -123,7 +124,7 @@ final class TerrainCapture {
     }
 
     private interface Getter {
-        Object get(Object instance);
+        Object get(Object instance) throws Throwable;
     }
 
     private interface Flag {
@@ -137,6 +138,12 @@ final class TerrainCapture {
         final Flag lit, missing, empty;
 
         private static Getter getter(Method method) throws Throwable {
+            Class<?> owner = method.getDeclaringClass();
+            if (!Modifier.isPublic(owner.getModifiers())) {
+                var lookup = MethodHandles.privateLookupIn(owner, MethodHandles.lookup());
+                var handle = lookup.unreflect(method).asType(MethodType.methodType(Object.class, Object.class));
+                return handle::invokeExact;
+            }
             var read = MethodHandles.publicLookup().unreflect(method);
             return (Getter) LambdaMetafactory.metafactory(MethodHandles.lookup(), "get", MethodType.methodType(Getter.class),
                 MethodType.methodType(Object.class, Object.class), read, read.type()).getTarget().invokeExact();
@@ -171,7 +178,7 @@ final class TerrainCapture {
             Method blocks = section.getMethod("getStates");
             states = getter(blocks);
             biomes = getter(section.getMethod("getBiomes"));
-            convert = getter(section.getMethod("getBlockState", int.class, int.class, int.class).getReturnType().getMethod("asBlockData"));
+            convert = getter(PaperTerrain.blockDataMethod(section));
             Field data = blocks.getReturnType().getField("data");
             contents = lookup.unreflectGetter(data).asType(MethodType.methodType(Object.class, Object.class));
             Method packed = data.getType().getMethod("storage");

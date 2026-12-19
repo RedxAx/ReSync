@@ -8,9 +8,19 @@ import java.lang.invoke.LambdaMetafactory;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.reflect.Method;
 import java.util.IdentityHashMap;
 
 final class PaperTerrain {
+    static Method blockDataMethod(Class<?> section) throws NoSuchMethodException {
+        Class<?> state = section.getMethod("getBlockState", int.class, int.class, int.class).getReturnType();
+        try {
+            return state.getMethod("asBlockData");
+        } catch (NoSuchMethodException missing) {
+            return state.getMethod("createCraftBlockData");
+        }
+    }
+
     private interface State {
         Object get(Object palette, int index);
     }
@@ -24,7 +34,6 @@ final class PaperTerrain {
             var all = chunk.getReturnType().getMethod("getSections");
             var section = all.getReturnType().getComponentType();
             var contents = section.getMethod("getStates");
-            var block = section.getMethod("getBlockState", int.class, int.class, int.class);
             var lookup = MethodHandles.publicLookup();
             var level = lookup.unreflect(handle).asType(MethodType.methodType(Object.class, World.class));
             var flag = MethodType.methodType(boolean.class, Object.class);
@@ -36,7 +45,7 @@ final class PaperTerrain {
             var read = lookup.unreflect(contents.getReturnType().getMethod("get", int.class));
             State state = (State) LambdaMetafactory.metafactory(MethodHandles.lookup(), "get", MethodType.methodType(State.class),
                 MethodType.methodType(Object.class, Object.class, int.class), read, read.type()).getTarget().invokeExact();
-            var data = lookup.unreflect(block.getReturnType().getMethod("asBlockData")).asType(MethodType.methodType(BlockData.class, Object.class));
+            var data = lookup.unreflect(blockDataMethod(section)).asType(MethodType.methodType(BlockData.class, Object.class));
             return new Access(level, capturing, loaded, sections, empty, states, state, data);
         }
     }

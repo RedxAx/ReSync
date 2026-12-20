@@ -10,6 +10,7 @@ import restudio.resync.jobs.JobRecord;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
 import restudio.resync.player.PlayerTrackingService;
 import restudio.resync.protocol.Codec;
+import restudio.resync.protocol.MapNotes;
 import restudio.resync.protocol.messages.DataMessage;
 import restudio.resync.protocol.messages.SubscribeRequest;
 import restudio.resync.protocol.messages.UnsubscribeRequest;
@@ -54,6 +55,7 @@ public class WorldManagementModule implements Module, WorldManagementListener {
     private final Set<Session> subscribedSessions = ConcurrentHashMap.newKeySet();
     private final Gson gson = new Gson();
     private Codec codec;
+    private MapNoteHub notes;
     private int channelId;
     private WorldManagementService worldManagementService;
     private WorldOperationSafetyService safetyService;
@@ -79,6 +81,8 @@ public class WorldManagementModule implements Module, WorldManagementListener {
         } catch (IOException exception) {
             throw new IllegalStateException("World management active data root could not be read", exception);
         }
+        notes = new MapNoteHub(context, activeRoot, this::sendPayload);
+        context.registerService(MapNoteHub.class, notes);
         this.safetyService = new WorldOperationSafetyService(activeRoot.resolve(WorldAuditPersistenceParticipant.FILE_NAME));
         WorldExternalPersistenceCapability externalPersistenceCapability = WorldExternalPersistenceCapability.unavailable();
         this.safetyService.bindExternalPersistence(externalPersistenceCapability);
@@ -110,6 +114,7 @@ public class WorldManagementModule implements Module, WorldManagementListener {
             worldManagementService.removeListener(this);
             worldManagementService.stop();
         }
+        if (notes != null) notes.close();
         subscribedSessions.clear();
     }
 
@@ -128,16 +133,22 @@ public class WorldManagementModule implements Module, WorldManagementListener {
 
     @Override
     public void onUnsubscribe(Session session, UnsubscribeRequest req) {
+        if (notes != null) notes.disconnect(session);
         subscribedSessions.remove(session);
     }
 
     @Override
     public void cleanup(Session session) {
+        if (notes != null) notes.disconnect(session);
         subscribedSessions.remove(session);
     }
 
     @Override
     public void onData(Session session, DataMessage req) {
+        if (MapNotes.matches(req.getPayload())) {
+            notes.receive(session, req.getPayload());
+            return;
+        }
         if (req.getPayload() == null || req.getPayload().length == 0) {
             send(session, WorldChannelMessage.response("snapshot", true, "Snapshot", worldManagementService.createSnapshot()));
             return;
@@ -372,9 +383,14 @@ public class WorldManagementModule implements Module, WorldManagementListener {
         if (session == null || message == null || session.getConnection() == null || !session.getConnection().isOpen()) {
             return;
         }
+        sendPayload(session, gson.toJson(message).getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void sendPayload(Session session, byte[] payload) {
+        if (!session.getConnection().isOpen()) return;
         DataMessage output = new DataMessage();
         output.setChannel(channelId);
-        output.setPayload(gson.toJson(message).getBytes(StandardCharsets.UTF_8));
+        output.setPayload(payload);
         codec.sendMessage(session.getConnection().getFrameSender(), output, channelId, true);
     }
 

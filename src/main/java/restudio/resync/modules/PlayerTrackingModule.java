@@ -124,6 +124,7 @@ import restudio.resync.protocol.PlayerControl;
 import restudio.resync.protocol.PlayerSceneView;
 import restudio.resync.protocol.PlayerRecording;
 import restudio.resync.protocol.Retrace;
+import restudio.resync.protocol.MapNotes;
 import restudio.resync.modules.PlayerPreviewScene.OpenChest;
 import restudio.resync.modules.PlayerPreviewScene.Position;
 import restudio.resync.protocol.messages.DataMessage;
@@ -222,7 +223,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private RetraceRuntime history;
     private RetraceInspector inspector;
     private RetraceAccess access;
-    private record Grants(List<Retrace.Action> actions, boolean recordings, boolean playback, boolean manageRecordings, boolean liveContainers) {}
+    private record Grants(List<Retrace.Action> actions, boolean recordings, boolean playback, boolean manageRecordings, boolean liveContainers, boolean mapNotes) {}
     private final Map<Session, Grants> grants = new HashMap<>();
     private final Map<UUID, PlayerRecordingCapture> captures = new HashMap<>();
     private static final long TERRAIN_QUEUE = Math.clamp(Runtime.getRuntime().maxMemory() / 24, 32L << 20, 96L << 20);
@@ -1160,7 +1161,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private Grants grants(Session session) {
         boolean listed = recordings != null && access.recording(session, "list");
         return new Grants(history == null ? List.of() : history.actions(session), listed, listed && access.recording(session, "page"),
-            listed && access.recording(session, "start"), access.liveContainers(session));
+            listed && access.recording(session, "start"), access.liveContainers(session), context.getService(MapNoteHub.class) != null && access.allows(session, "inspect"));
     }
 
     private void refreshGrants(Session session) {
@@ -1191,6 +1192,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         response.put("playerLandscapeVersion", MapObjects.SLICE_VERSION);
         response.put("playerFirstPersonVersion", 2);
         response.put("playerContainers", true);
+        if (current.mapNotes()) response.put("mapNotesVersion", MapNotes.VERSION);
         if (current.liveContainers()) response.put("blockContainerInspectionVersion", 1);
         if (control) {
             response.put("playerImpersonationVersion", PlayerControl.VERSION);
@@ -1208,7 +1210,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             response.put("playerRecordingSparseVersion", 1);
             response.put("recordingVisibilityVersion", 1);
         }
-        grants.put(session, current);
+        Grants previous = grants.put(session, current);
+        if (previous != null && previous.mapNotes() && !current.mapNotes()) {
+            var notes = context.getService(MapNoteHub.class);
+            if (notes != null) notes.disconnect(session);
+        }
         if (!current.actions().isEmpty()) {
             response.put("retraceVersion", Retrace.VERSION);
             response.put("retraceActions", current.actions().stream().map(Enum::name).toList());

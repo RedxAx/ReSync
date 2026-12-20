@@ -30,6 +30,9 @@ permissions:
   resync.retrace.repair:
     description: Allows previewing and applying world repairs
     default: op
+  resync.retrace.force:
+    description: Allows overriding reviewed world history conflicts
+    default: op
   resync.retrace.manage:
     description: Allows managing recordings and history retention
     default: op

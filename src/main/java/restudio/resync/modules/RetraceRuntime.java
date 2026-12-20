@@ -84,7 +84,8 @@ final class RetraceRuntime implements Listener, AutoCloseable {
     private static final int RECENT_LIMIT = 16;
     private static final int RECENT_TICKS = 100;
     private static final List<Action> SUPPORTED = List.of(Action.DISCOVER, Action.CAPABILITIES, Action.INSPECT,
-        Action.PREVIEW, Action.EXECUTE, Action.UNDO, Action.REDO, Action.RECEIPT, Action.TRANSFERS, Action.COMPARE, Action.RESOLVE, Action.SECTION, Action.SURFACE, Action.EXPORT, Action.RESTORE, Action.PIN, Action.POLICY, Action.GET_POLICY, Action.MARK, Action.ACTIVITY, Action.HEATMAP, Action.HEATMAP_FINE, Action.PLAYER_ACTIVITY, Action.PLAYER_HEATMAP, Action.SURFACES);
+        Action.PREVIEW, Action.EXECUTE, Action.UNDO, Action.REDO, Action.RECEIPT, Action.TRANSFERS, Action.COMPARE, Action.RESOLVE, Action.SECTION, Action.SURFACE, Action.EXPORT, Action.RESTORE, Action.PIN, Action.POLICY, Action.GET_POLICY, Action.MARK, Action.ACTIVITY, Action.HEATMAP, Action.HEATMAP_FINE, Action.PLAYER_ACTIVITY, Action.PLAYER_HEATMAP, Action.SURFACES, Action.SURFACE_PATCH, Action.SURFACE_SEEK, Action.SECTIONS, Action.SLICES, Action.TIMELINE, Action.PLAYER_TIMELINE, Action.TICKS, Action.PLAYER_TICKS,
+        Action.REPAIR_TIMELINE, Action.REPAIR_SELECTION, Action.REPAIR_JOBS, Action.REPAIR_JOB, Action.REPAIR_APPLY, Action.REPAIR_FORCE_APPLY, Action.REPAIR_UNDO, Action.REPAIR_REDO, Action.REPAIR_PAUSE, Action.REPAIR_RESUME, Action.REPAIR_CANCEL);
     private final ModuleContext context;
     private final RetraceAccess access;
     private final ServerIdentityStore identity;
@@ -111,6 +112,7 @@ final class RetraceRuntime implements Listener, AutoCloseable {
     private int spare;
     private final Map<Cell, Long> lighting = new LinkedHashMap<>();
     private boolean reconciling;
+    private int reservedChanges;
     private final Set<Cell> reserved = new LinkedHashSet<>();
     private final List<Runnable> settlements = new ArrayList<>();
     private final Cell[] cellCache = new Cell[512];
@@ -193,6 +195,10 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         writer.execute(() -> {
             try {
                 var opened = new RetraceHistory(path, identity.serverId().value());
+                opened.repairs(task -> {
+                    if (writer.getQueue().remainingCapacity() <= 8) throw new RejectedExecutionException();
+                    writer.execute(task);
+                });
                 try { configuration.initialize(); }
                 catch (IOException error) { Log.error("Cannot Publish Initial Capture Settings", error); }
                 names.open();
@@ -441,22 +447,48 @@ final class RetraceRuntime implements Listener, AutoCloseable {
 
     long publication() { return published; }
 
+    boolean canRepair(Cut cut, boolean inventory) {
+        return enabled() && !changing && !detached && settings.includes(cut.dimension())
+            && (inventory ? settings.containers() && settings.transfers() : settings.blocks());
+    }
+
     boolean reserve(Set<Block> blocks, boolean preview) {
-        var cells = new LinkedHashSet<>(reserved);
-        for (Block block : blocks) cells.add(cell(block));
-        if (cells.size() > 3 || history.pressured() || writer.getQueue().remainingCapacity() <= 4) return false;
-        if (!preview) reserved.addAll(cells);
+        if (reservedChanges + blocks.size() > RetraceRepairs.STEPS_PER_TICK || history.pressured() || writer.getQueue().remainingCapacity() <= 4) return false;
+        if (!preview) {
+            for (Block block : blocks) reserved.add(cell(block));
+            reservedChanges += blocks.size();
+        }
         return true;
     }
 
-    boolean clean(Block block, long validated) {
+    boolean clean(Block block, long validated, Set<Cell> checked) {
+        return clean(block, validated, checked, false);
+    }
+
+    boolean clean(Block block, long validated, Set<Cell> checked, boolean planned) {
+        return clean(block, validated, checked, planned, false);
+    }
+
+    boolean clean(Block block, long validated, Set<Cell> checked, boolean planned, boolean custom) {
         Cell cell = cell(block);
         Seen seen = sampled.get(cell);
-        if (missed || seen == null || pending.containsKey(cell) || seen.tick > validated) return false;
-        if (seen.catalog != providers.refresh(context.getService(CustomContentService.class)) || providers.custom(block)) return false;
+        if (missed || pending.containsKey(cell)) return false;
+        if (seen == null) {
+            if (!planned) return false;
+            if (checked.add(cell)) {
+                providers.refresh(context.getService(CustomContentService.class));
+                if (nativeSections.read(block.getWorld(), cell.x(), cell.y(), cell.z(), null) == null) return false;
+            }
+            return custom || !providers.custom(block);
+        }
+        if (seen.tick > validated) return false;
+        if (checked.add(cell) && (seen.catalog != providers.refresh(context.getService(CustomContentService.class))
+                || seen.stamp == null || nativeSections.read(block.getWorld(), cell.x(), cell.y(), cell.z(), seen.stamp) != seen.stamp)) return false;
+        if (custom) return true;
+        if (providers.custom(block)) return false;
         int local = (block.getY() & 15) << 8 | (block.getZ() & 15) << 4 | block.getX() & 15;
         for (Provider mapping : seen.mappings) if (mapping.index() == local) return false;
-        return seen.stamp != null && nativeSections.read(block.getWorld(), cell.x(), cell.y(), cell.z(), seen.stamp) == seen.stamp;
+        return true;
     }
 
     boolean reverse(Block block, Change change, UUID actor, UUID mutation, long validated) {
@@ -464,10 +496,11 @@ final class RetraceRuntime implements Listener, AutoCloseable {
                 && containers.reverse(block, change.item(), change.after(), actor, mutation, mutation == null);
     }
 
-    void repaired(Block block, String before, String after, UUID actor, UUID mutation) {
+    void repaired(Block block, RepairBlock before, String after, UUID actor, UUID mutation) {
+        spread.replace(block);
         Cell cell = cell(block);
         int index = (block.getY() & 15) << 8 | (block.getZ() & 15) << 4 | block.getX() & 15;
-        pending.computeIfAbsent(cell, key -> new ArrayList<>()).add(new Evidence(index, before, after, actor, 10, mutation, 0, ""));
+        pending.computeIfAbsent(cell, key -> new ArrayList<>()).add(new Evidence(index, before.data(), after, actor, 10, mutation, 0, "", before.tile(), before.provider()));
     }
 
     void afterPublication(Runnable callback) { settlements.add(callback); }
@@ -479,8 +512,8 @@ final class RetraceRuntime implements Listener, AutoCloseable {
     List<Action> actions(Session session) {
         if (!current()) return List.of();
         return SUPPORTED.stream().filter(action -> enabled() || switch (action) {
-            case DISCOVER, CAPABILITIES, EXPORT, RESTORE, PIN, POLICY, GET_POLICY, MARK -> true;
-            default -> false;
+            case PREVIEW, EXECUTE, UNDO, REDO, REPAIR_TIMELINE, REPAIR_SELECTION, REPAIR_APPLY, REPAIR_FORCE_APPLY, REPAIR_UNDO, REPAIR_REDO, REPAIR_RESUME -> false;
+            default -> true;
         }).filter(action -> access.allows(session, action)).toList();
     }
 
@@ -642,7 +675,9 @@ final class RetraceRuntime implements Listener, AutoCloseable {
                 try {
                     if (!permitted.contains(operation)) reply = refuse(request, SUPPORTED.contains(operation) ? Status.DENIED : Status.UNSUPPORTED, "Action Unavailable");
                     else if (history == null || !current()) reply = refuse(request, Status.BUSY, "History Unavailable");
-                    else if (operation == Action.PREVIEW || request.params() instanceof Repair) {
+                    else if (operation.repairJob()) {
+                        reply = repairs.jobs.request(session, request, worlds, containers, permitted.contains(Action.REPAIR_FORCE_APPLY));
+                    } else if (operation == Action.PREVIEW || request.params() instanceof Repair) {
                         if (!history.valid(request.cut(), worlds)) reply = refuse(request, Status.STALE, "Unknown Committed Cut");
                         else {
                             Reply selection = operation == Action.PREVIEW ? history.read(request, worlds, permitted, containers) : null;
@@ -755,7 +790,10 @@ final class RetraceRuntime implements Listener, AutoCloseable {
             return;
         }
         int index = (block.getY() & 15) << 8 | (block.getZ() & 15) << 4 | block.getX() & 15;
-        items.add(new Evidence(index, before, after, actor, cause, null, group, restriction));
+        String tile = previous == null ? "" : RepairBlock.capture(previous, settings.containers());
+        var content = cause == 2 ? context.getService(CustomContentService.class) : null;
+        String provider = content == null ? "" : content.historyBlock(block);
+        items.add(new Evidence(index, before, after, actor, cause, null, group, restriction, tile, provider));
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -787,8 +825,32 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         Block block = event.getBlock();
         spread.replace(block);
         boolean drops = event.getExpToDrop() != 0 || event.isDropItems() && event.getPlayer().getGameMode() != GameMode.CREATIVE;
-        changed(block, block.getBlockData().getAsString(), "minecraft:air", event.getPlayer().getUniqueId(), 2, 0,
-            drops ? "Drops Or Experience Are Not Accounted For" : "");
+        if (!settings.blocks() || !settings.includes(block.getWorld().getName())) return;
+        var data = block.getBlockData();
+        var face = RepairBlock.partner(data);
+        Block partner = null;
+        if (face != null && block.getY() + face.getModY() >= block.getWorld().getMinHeight()
+                && block.getY() + face.getModY() < block.getWorld().getMaxHeight()
+                && block.getWorld().isChunkLoaded((block.getX() + face.getModX()) >> 4, (block.getZ() + face.getModZ()) >> 4)) {
+            var other = block.getRelative(face);
+            if (RepairBlock.pair(data, other.getBlockData())) partner = other;
+        }
+        long group = partner == null ? 0 : UUID.randomUUID().getLeastSignificantBits() & Long.MAX_VALUE;
+        String restriction = drops ? "Drops Or Experience Are Not Accounted For" : "";
+        broken(block, event.getPlayer().getUniqueId(), group, restriction);
+        if (partner != null) {
+            if (partner.getBlockData() instanceof Chest chest) {
+                String original = chest.getAsString();
+                chest.setType(Chest.Type.SINGLE);
+                changed(partner, original, chest.getAsString(), event.getPlayer().getUniqueId(), 2, group, restriction, partner.getState());
+            } else broken(partner, event.getPlayer().getUniqueId(), group, restriction);
+        }
+    }
+
+    private void broken(Block block, UUID actor, long group, String restriction) {
+        var data = block.getBlockData();
+        String after = data instanceof Waterlogged water && water.isWaterlogged() ? "minecraft:water[level=0]" : "minecraft:air";
+        changed(block, data.getAsString(), after, actor, 2, group, restriction, RepairBlock.tile(data) ? block.getState() : null);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)

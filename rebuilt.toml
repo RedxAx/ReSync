@@ -44,3 +44,9 @@ selectors = [
 profile = "rs.test"
 module = "ReSync:ReSyncCore"
 selectors = ["restudio.resync.migration.AtomicFilesTest"]
+
+[tests.history-repair]
+profile = "rs.test"
+module = "ReSync"
+dependencies = ["com.google.guava:guava:33.5.0-jre", "io.papermc.paper:paper-api:1.21.10-R0.1-SNAPSHOT"]
+selectors = ["restudio.resync.modules.HistoryRepairTest"]

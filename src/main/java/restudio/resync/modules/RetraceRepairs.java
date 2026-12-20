@@ -1,19 +1,29 @@
 package restudio.resync.modules;
 
 import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
-import org.bukkit.block.TileState;
-import org.bukkit.block.data.Bisected;
 import org.bukkit.block.data.BlockData;
-import org.bukkit.block.data.type.Door;
+import org.bukkit.block.data.FaceAttachable;
+import org.bukkit.block.data.MultipleFacing;
+import org.bukkit.block.data.type.Bed;
+import org.bukkit.inventory.InventoryHolder;
+import org.bukkit.block.data.type.Wall;
+import org.bukkit.block.data.type.TNT;
+import org.bukkit.persistence.PersistentDataType;
 import restudio.rescreen.rebit.ReBit;
 import restudio.resync.Log;
 import restudio.resync.core.Session;
+import restudio.resync.customcontent.CustomContentService;
 import restudio.resync.migration.AtomicFiles;
 import restudio.resync.migration.MigrationPaths;
+import restudio.resync.modules.RetraceHistory.Cell;
 import restudio.resync.protocol.Retrace;
+import restudio.resync.protocol.TransferSlots;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -21,6 +31,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,23 +41,34 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 
 import static restudio.resync.protocol.Retrace.*;
 
 final class RetraceRepairs {
-    private static final int LIMIT = 1 << 20;
-    private static final int GROUP = 64;
+    private static final int LIMIT = 2 << 20;
+    private static final int CHUNK_UNLOADED = -2;
+    private static final int UNVERIFIED = -3;
+    private static final int AMBIGUOUS = -4;
+    private static final NamespacedKey APPLIED = new NamespacedKey("resync", "retrace_repair");
+    static final String UNCHANGED = "Already At The Requested State";
+    static final String PROVIDER = "Custom Content Requires Its Provider";
+    static final String UNLOADED = "Chunk Unloaded. Load The Area And Its Neighbors";
+    static final int STEPS_PER_TICK = 64;
+    final RepairJobs jobs;
     private final Path folder;
     private final ModuleContext context;
     private final RetraceRuntime runtime;
     private final Executor writer;
     private final Set<UUID> busy = ConcurrentHashMap.newKeySet();
 
-    private record Point(int x, int y, int z) {}
-    private record Step(Point position, String before, String after, long sequence) {}
+    record Point(int x, int y, int z) {}
+    record Step(Point position, String before, String after, long sequence) {}
     private record Outcome(Action action, Receipt receipt) {}
     private record Plan(UUID id, String owner, Request selection, List<Step> steps, List<Outcome> outcomes, Request pending) {
+        boolean force() { return selection.params() instanceof RepairScope scope && scope.force(); }
         boolean inventory() { return steps.size() == 1 && steps.getFirst().before.startsWith("slots:"); }
+        boolean groupedBlocks() { return owner.startsWith("group:") && !inventory(); }
         long revision() { return outcomes.size() + 1L; }
         boolean permits(Action action) {
             if (outcomes.isEmpty()) return action == Action.EXECUTE;
@@ -59,6 +81,7 @@ final class RetraceRepairs {
         this.context = context;
         this.runtime = runtime;
         this.writer = writer;
+        jobs = new RepairJobs(this.folder, context, runtime, writer, this);
     }
 
     private void protect(Plan plan, boolean pending) throws IOException {
@@ -80,6 +103,7 @@ final class RetraceRepairs {
     }
 
     void recover() {
+        jobs.recover();
         for (UUID id : runtime.history().repairs()) {
             try {
                 Plan plan = Files.exists(file(id)) ? load(id) : null;
@@ -144,7 +168,7 @@ final class RetraceRepairs {
         String owner = string(in);
         Request selection = Retrace.decodeRequest(string(in));
         var steps = new ArrayList<Step>();
-        for (int i = in.size(GROUP); i > 0; i--) {
+        for (int i = in.size(STEPS_PER_TICK); i > 0; i--) {
             Point point = new Point(Math.toIntExact(in.signed()), Math.toIntExact(in.signed()), Math.toIntExact(in.signed()));
             if (!selection.bounds().contains(point.x, point.y, point.z)) throw new IOException("Invalid Repair Scope");
             steps.add(new Step(point, string(in), string(in), in.number()));
@@ -160,16 +184,21 @@ final class RetraceRepairs {
         return new Plan(id, owner, selection, steps, outcomes, pending.isEmpty() ? null : Retrace.decodeRequest(pending));
     }
 
-    private boolean current(Cut cut, Iterable<Step> steps) throws IOException {
-        for (Step step : steps) {
-            Point p = step.position;
-            var latest = runtime.history().latest(cut, p.x, p.y, p.z);
-            if (latest == null || latest.seq() != step.sequence) return false;
+    private boolean current(Cut cut, Plan plan, boolean planned) throws IOException {
+        var stamps = new HashMap<Long, RetraceReader.Stamp>();
+        try (var view = runtime.history().snapshot()) {
+            for (Step step : plan.steps) {
+                Point p = step.position;
+                var latest = plan.force() && !plan.inventory() ? RetraceHistory.latest(view, stamps, cut, p.x, p.y, p.z, step.sequence, true)
+                        : planned ? runtime.history().planned(view, stamps, cut, p.x, p.y, p.z, step.sequence)
+                        : RetraceHistory.latest(view, stamps, cut, p.x, p.y, p.z, step.sequence, false);
+                if (latest == null || latest.seq() != step.sequence) return false;
+            }
         }
         return true;
     }
 
-    private static String owner(Session session) {
+    static String owner(Session session) {
         return session.getConnection().getWebSocket() == null ? "player:" + session.getCollaborationIdentity().subjectId() : "operator";
     }
 
@@ -180,63 +209,111 @@ final class RetraceRepairs {
     void request(Session session, Request request, Reply selection, boolean containers, Consumer<Reply> done) throws IOException {
         if (request.action() == Action.PREVIEW) {
             if (selection.status() != Status.OK || selection.coverage() != Coverage.COMPLETE || selection.next() != 0
-                || request.after() != 0 || request.limit() <= selection.entries().size() || selection.entries().isEmpty() || selection.entries().size() > GROUP) {
+                || request.after() != 0 || request.limit() <= selection.entries().size() || selection.entries().isEmpty() || selection.entries().size() > STEPS_PER_TICK) {
                 done.accept(refuse(request, Status.CONFLICT, "Select A Complete Repair Group"));
                 return;
             }
-            var steps = new LinkedHashMap<Point, Step>();
-            var chain = new HashMap<Point, Long>();
-            var linked = new HashMap<Long, List<Change>>();
-            for (Entry entry : selection.entries().reversed()) {
-                Change change = (Change) entry;
-                Point point = new Point(change.x(), change.y(), change.z());
-                Step later = steps.get(point);
-                if (change.action() == ITEM_TRANSFER && change.cause() == 9 && change.item() != null && change.actorId() != null
-                        && containers && change.coverage() == Coverage.COMPLETE && selection.entries().size() == 1 && change.after().startsWith("slots:")
-                        && (change.item().source().equals("player:" + change.actorId()) || change.item().destination().equals("player:" + change.actorId()))) {
-                    steps.put(point, new Step(point, change.after(), change.before(), change.sequence()));
-                    continue;
-                }
-                if (change.impact() != null && !change.impact().supported()) {
-                    done.accept(refuse(request, Status.CONFLICT, change.impact().reason() + ". Selected Changes " + selection.entries().size()));
-                    return;
-                }
-                if (change.action() != BLOCK_CHANGE || change.coverage() != Coverage.COMPLETE || change.cause() != 1 && change.cause() != 2
-                    || change.actorId() == null || later != null && (!later.after.equals(change.after())
-                    || !runtime.history().consecutive(request.cut(), change, chain.get(point)))) {
-                    done.accept(refuse(request, Status.CONFLICT, change.action() == ITEM_TRANSFER ? "Select One Linked Player Transfer"
-                        : "Unsupported Or Incomplete Change"));
-                    return;
-                }
-                if (change.transfer() != 0) linked.computeIfAbsent(change.transfer(), ignored -> new ArrayList<>()).add(change);
-                chain.put(point, change.sequence());
-                steps.put(point, new Step(point, later == null ? change.after() : later.before, change.before(), later == null ? change.sequence() : later.sequence));
-            }
-            for (var pair : linked.values()) {
-                Change a = pair.getFirst(), b = pair.getLast();
-                if (pair.size() != 2 || a.x() != b.x() || a.z() != b.z() || Math.abs(a.y() - b.y()) != 1 || a.tick() != b.tick()
-                        || !a.actorId().equals(b.actorId()) || a.cause() != 1 || b.cause() != 1) {
-                    done.accept(refuse(request, Status.CONFLICT, "Select Both Door Halves. Selected " + pair.size() + " Of 2"));
-                    return;
-                }
-            }
-            steps.values().removeIf(step -> step.before.equals(step.after));
-            if (steps.isEmpty()) {
-                done.accept(refuse(request, Status.CONFLICT, "No Changes To Apply"));
-                return;
-            }
-            if (!current(request.cut(), steps.values())) {
-                done.accept(refuse(request, Status.CONFLICT, "A Later Change Affects This Selection"));
-                return;
-            }
-            Plan plan = new Plan(UUID.randomUUID(), owner(session), request, List.copyOf(steps.values()), List.of(), null);
-            dispatch(session, request, plan, selection, done);
+            prepare(session, request, UUID.randomUUID(), owner(session), selection.entries(), containers, false, ignored -> false, done);
             return;
         }
+        execute(session, request, owner(session), containers, done);
+    }
 
+    void prepare(Session session, Request request, UUID id, String principal, List<? extends Entry> entries,
+                 boolean containers, boolean force, LongPredicate previous, Consumer<Reply> done) throws IOException {
+        Preview preview = preview(runtime.history(), request, entries, containers, force, previous);
+        if (preview.status != Status.OK) {
+            done.accept(refuse(request, preview.status, preview.detail));
+            return;
+        }
+        Request scope = force ? new Request(Action.REPAIR_SELECTION, request.cut(), request.bounds(), 0, 1,
+            new RepairScope((Filter) request.params(), List.of(), false, "", true)) : request;
+        Plan plan = new Plan(id, principal, scope, preview.steps, List.of(), null);
+        dispatch(session, request, plan, entries, false, true, done);
+    }
+
+    record Preview(Status status, String detail, List<Step> steps) {
+        Preview(Status status, String detail) { this(status, detail, List.of()); }
+    }
+
+    static Preview preview(RetraceHistory history, Request request, List<? extends Entry> entries,
+                           boolean containers, boolean force, LongPredicate previous) throws IOException {
+        var steps = new LinkedHashMap<Point, Step>();
+        var chain = new HashMap<Point, Long>();
+        var linked = new HashMap<Long, List<Change>>();
+        for (Entry entry : entries.reversed()) {
+            Change change = (Change) entry;
+            Point point = new Point(change.x(), change.y(), change.z());
+            Step later = steps.get(point);
+            if (change.action() == ITEM_TRANSFER && change.cause() == 9 && change.item() != null && change.actorId() != null
+                    && containers && change.coverage() == Coverage.COMPLETE && entries.size() == 1 && change.after().startsWith("slots:")
+                    && (change.item().source().equals("player:" + change.actorId()) || change.item().destination().equals("player:" + change.actorId()))) {
+                steps.put(point, new Step(point, change.after(), TransferSlots.quantities(change.before()), change.sequence()));
+                continue;
+            }
+            String reason = RepairGroups.restriction(change, force, previous.test(change.sequence()));
+            if (!reason.isEmpty() || change.action() != BLOCK_CHANGE || change.coverage() != Coverage.COMPLETE) {
+                return new Preview(Status.CONFLICT, reason.isEmpty() ? "Select One Linked Player Transfer" : reason);
+            }
+            if (!force && later != null && (!later.after.equals(change.after()) || !history.consecutive(request.cut(), change, chain.get(point), previous))) {
+                return new Preview(Status.CONFLICT, "An Intervening Edit Is Outside The Filter");
+            }
+            if (change.cause() != 10 && change.transfer() != 0) linked.computeIfAbsent(change.transfer(), ignored -> new ArrayList<>()).add(change);
+            chain.put(point, change.sequence());
+            steps.put(point, new Step(point, later == null ? change.after() : later.before, change.before(), later == null ? change.sequence() : later.sequence));
+        }
+        for (var pair : linked.values()) {
+            Change a = pair.getFirst();
+            if (pair.size() < 2 || pair.stream().anyMatch(b -> a.tick() != b.tick() || a.cause() != b.cause() || !a.actorId().equals(b.actorId()))) {
+                return new Preview(Status.CONFLICT, "Select The Whole Structure");
+            }
+        }
+        if (steps.size() > STEPS_PER_TICK) {
+            return new Preview(Status.CONFLICT, "Linked Structure Exceeds One Tick");
+        }
+        var stamps = new HashMap<Long, RetraceReader.Stamp>();
+        try (var view = history.snapshot()) {
+            for (var entry : steps.entrySet()) {
+                Step step = entry.getValue();
+                Point point = step.position;
+                boolean override = force && !step.before.startsWith("slots:");
+                var last = RetraceHistory.latest(view, stamps, request.cut(), point.x, point.y, point.z, step.sequence, override, previous);
+                if (last == null || !override && last.seq() != step.sequence) {
+                    return new Preview(Status.CONFLICT, "A Later Change Affects This Selection");
+                }
+                if (!chain.containsKey(point)) continue;
+                var original = view.at(chain.get(point));
+                if (original == null || original.action() != BLOCK_CHANGE || original.world() != request.cut().incarnation()) {
+                    return new Preview(Status.CONFLICT, "Original Block Evidence Expired");
+                }
+                var target = RetraceHistory.target(original);
+                var event = RetraceHistory.change(original);
+                String placed = last.action() == BLOCK_CHANGE ? RetraceHistory.placedProvider(last) : "";
+                if (event.impact() != null && event.impact().reason().equals(PROVIDER) && target.provider().isEmpty()
+                        && RetraceHistory.placedProvider(original).isEmpty()) {
+                    if (target.data().equals("minecraft:air") && last.seq() == original.seq()) placed = "required";
+                    else {
+                        target = history.customTarget(view, original, target);
+                        if (target == null) {
+                            return new Preview(Status.UNSUPPORTED, PROVIDER);
+                        }
+                    }
+                }
+                String expected = placed.isEmpty() ? step.before : new RepairBlock(step.before, "", placed).packed();
+                entry.setValue(new Step(point, expected, target.packed(), last.seq()));
+            }
+        }
+        steps.values().removeIf(step -> step.before.equals(step.after));
+        if (steps.isEmpty()) {
+            return new Preview(Status.CONFLICT, UNCHANGED);
+        }
+        return new Preview(Status.OK, "", List.copyOf(steps.values()));
+    }
+
+    void execute(Session session, Request request, String principal, boolean containers, Consumer<Reply> done) throws IOException {
         Repair repair = (Repair) request.params();
         Plan plan = load(repair.operation());
-        if (plan.inventory() && !containers || !plan.owner.equals(owner(session)) || !plan.selection.cut().equals(request.cut()) || !plan.selection.bounds().equals(request.bounds())) {
+        if (plan.inventory() && !containers || !plan.owner.equals(principal) || !plan.selection.cut().equals(request.cut()) || !plan.selection.bounds().equals(request.bounds())) {
             done.accept(refuse(request, Status.DENIED, "Repair Scope Changed"));
             return;
         }
@@ -248,16 +325,16 @@ final class RetraceRepairs {
             if (!outcome.receipt.mutationId().equals(repair.mutationId())) continue;
             if (request.action() != Action.RECEIPT && (request.action() != outcome.action || repair.revision() + 1 != outcome.receipt.revision())) {
                 done.accept(refuse(request, Status.CONFLICT, "Mutation Already Used"));
-            } else if (outcome == plan.outcomes.getLast() && plan.pending == null && request.action() != Action.RECEIPT) {
+            } else if (!plan.owner.startsWith("group:") && outcome == plan.outcomes.getLast() && plan.pending == null && request.action() != Action.RECEIPT) {
                 verify(session, plan, request, outcome.receipt, done);
             } else done.accept(reply(request, outcome.receipt));
             return;
         }
         if (plan.pending != null && repair.mutationId().equals(((Repair) plan.pending.params()).mutationId())
                 && (request.action() == Action.RECEIPT || request.equals(plan.pending))) {
-            if (request.equals(plan.pending) && current(request.cut(), plan.steps)) {
+            if (request.equals(plan.pending) && current(request.cut(), plan, plan.groupedBlocks())) {
                 protect(plan, true);
-                start(session, request, plan, done);
+                start(session, request, plan, true, done);
             } else verify(session, plan, request, null, done);
             return;
         }
@@ -270,7 +347,7 @@ final class RetraceRepairs {
             done.accept(refuse(request, Status.CONFLICT, "Repair Revision Changed"));
             return;
         }
-        if (!current(request.cut(), plan.steps)) {
+        if (!current(request.cut(), plan, plan.groupedBlocks())) {
             done.accept(refuse(request, Status.CONFLICT, "Repair Target Revision Changed"));
             return;
         }
@@ -282,13 +359,13 @@ final class RetraceRepairs {
             release(plan.id);
             throw failure;
         }
-        start(session, request, intent, done);
+        start(session, request, intent, false, done);
     }
 
-    private void start(Session session, Request request, Plan plan, Consumer<Reply> done) throws IOException {
+    private void start(Session session, Request request, Plan plan, boolean recovering, Consumer<Reply> done) throws IOException {
         busy.add(plan.id);
         try {
-            dispatch(session, request, plan, null, done);
+            dispatch(session, request, plan, null, recovering, true, done);
         } catch (IOException | RuntimeException failure) {
             busy.remove(plan.id);
             throw failure;
@@ -297,15 +374,18 @@ final class RetraceRepairs {
 
     private boolean verify(Session session, Plan plan, Request request, Receipt completed, Consumer<Reply> done) throws IOException {
         var observed = new ArrayList<Change>();
-        for (Step step : plan.steps) {
-            Point p = step.position;
-            var edit = runtime.history().latest(request.cut(), p.x, p.y, p.z, true);
-            if (!RetraceHistory.matches(edit, ((Repair) request.params()).mutationId())) {
-                if (completed == null) protect(plan, false);
-                done.accept(refuse(request, Status.CONFLICT, "Repair Audit No Longer Matches. Inspect The Area Again"));
-                return false;
+        var stamps = new HashMap<Long, RetraceReader.Stamp>();
+        try (var view = runtime.history().snapshot()) {
+            for (Step step : plan.steps) {
+                Point p = step.position;
+                var edit = RetraceHistory.latest(view, stamps, request.cut(), p.x, p.y, p.z, step.sequence, true);
+                if (!RetraceHistory.matches(edit, ((Repair) request.params()).mutationId())) {
+                    if (completed == null) protect(plan, false);
+                    done.accept(refuse(request, Status.CONFLICT, "Repair Audit No Longer Matches. Inspect The Area Again"));
+                    return false;
+                }
+                observed.add(RetraceHistory.change(edit));
             }
-            observed.add(RetraceHistory.change(edit));
         }
         if (completed == null) protect(plan, false);
         long validated = runtime.publication();
@@ -364,16 +444,19 @@ final class RetraceRepairs {
         Repair repair = (Repair) request.params();
         List<Step> confirmed = new ArrayList<>();
         long tick = 0;
-        for (Step step : plan.steps) {
-            Point p = step.position;
-            var edit = runtime.history().latest(request.cut(), p.x, p.y, p.z, true);
-            if (!RetraceHistory.matches(edit, repair.mutationId())) {
-                protect(plan, false);
-                done.accept(refuse(request, Status.CONFLICT, "Interrupted Repair Has No Verified Audit. Inspect The Area Again"));
-                return;
+        var stamps = new HashMap<Long, RetraceReader.Stamp>();
+        try (var view = runtime.history().snapshot()) {
+            for (Step step : plan.steps) {
+                Point p = step.position;
+                var edit = RetraceHistory.latest(view, stamps, request.cut(), p.x, p.y, p.z, step.sequence, true);
+                if (!RetraceHistory.matches(edit, repair.mutationId())) {
+                    protect(plan, false);
+                    done.accept(refuse(request, Status.CONFLICT, "Interrupted Repair Has No Verified Audit. Inspect The Area Again"));
+                    return;
+                }
+                tick = Math.max(tick, RetraceHistory.change(edit).tick());
+                confirmed.add(new Step(p, step.before, step.after, edit.seq()));
             }
-            tick = Math.max(tick, RetraceHistory.change(edit).tick());
-            confirmed.add(new Step(p, step.before, step.after, edit.seq()));
         }
         Receipt receipt = new Receipt(tick, plan.id, plan.revision() + 1, repair.mutationId(), plan.steps.size(), 0, true);
         List<Outcome> outcomes = new ArrayList<>(plan.outcomes);
@@ -383,53 +466,80 @@ final class RetraceRepairs {
         done.accept(reply(request, receipt));
     }
 
-    private void dispatch(Session session, Request request, Plan plan, Reply selection, Consumer<Reply> done) throws IOException {
+    private void dispatch(Session session, Request request, Plan plan, List<? extends Entry> selection, boolean recovering, boolean retry, Consumer<Reply> done) throws IOException {
         Change transfer = null;
         if (plan.inventory()) {
             Step step = plan.steps.getFirst();
             Point p = step.position;
-            var latest = runtime.history().latest(request.cut(), p.x, p.y, p.z);
-            if (latest == null || latest.action() != ITEM_TRANSFER || latest.seq() != step.sequence) {
-                busy.remove(plan.id);
-                done.accept(refuse(request, Status.CONFLICT, "Transfer Changed"));
-                return;
+            try (var view = runtime.history().snapshot()) {
+                var latest = RetraceHistory.latest(view, null, request.cut(), p.x, p.y, p.z, step.sequence, false);
+                if (latest == null || latest.action() != ITEM_TRANSFER || latest.seq() != step.sequence) {
+                    busy.remove(plan.id);
+                    done.accept(refuse(request, Status.CONFLICT, "Transfer Changed"));
+                    return;
+                }
+                transfer = RetraceHistory.change(latest);
             }
-            transfer = RetraceHistory.change(latest);
         }
         Change inventory = transfer;
         long validated = runtime.publication();
         if (!context.scheduleIfEnabled(() -> {
-            boolean allowed = runtime.permitted(session, request.action()) && (!plan.inventory() || runtime.permitted(session, Action.TRANSFERS));
-            int conflicts;
+            boolean allowed = (!plan.force() || runtime.permitted(session, Action.REPAIR_FORCE_APPLY)) && runtime.canRepair(request.cut(), plan.inventory()) && runtime.permitted(session, request.action()) && (!plan.inventory() || runtime.permitted(session, Action.TRANSFERS));
+            Check check;
             try {
-                conflicts = allowed ? apply(request, plan, validated, inventory) : plan.steps.size();
+                check = allowed ? apply(request, plan, validated, inventory, recovering, runtime.permitted(session, Action.TRANSFERS)) : new Check(plan.steps.size());
             } catch (RuntimeException unavailable) {
-                conflicts = -1;
+                check = new Check(-1);
             }
-            int result = conflicts;
+            List<Step> reviewed = check.reviewed;
+            int result = check.result;
+            String issue = check.issue;
             Runnable settle = () -> {
                 boolean verifying = false;
                 try {
-                    if (result < 0) {
+                    if (result == UNVERIFIED && retry && runtime.publication() > validated
+                            && current(request.cut(), plan, selection == null && plan.groupedBlocks())) {
+                        dispatch(session, request, plan, selection, recovering, false, done);
+                        verifying = true;
+                        return;
+                    }
+                    if (result == CHUNK_UNLOADED || result == UNVERIFIED || result == AMBIGUOUS || !allowed) {
+                        if (plan.pending != null) {
+                            save(new Plan(plan.id, plan.owner, plan.selection, plan.steps, plan.outcomes, null));
+                            release(plan.id);
+                        }
+                        String detail = switch (result) {
+                            case CHUNK_UNLOADED -> UNLOADED;
+                            case AMBIGUOUS -> "Interrupted Group Has Mixed Or Unverified Changes. Inspect It Before Repairing";
+                            default -> "Live Block Evidence Is Missing Or Changed";
+                        };
+                        done.accept(allowed ? refuse(request, Status.CONFLICT, detail) : refuse(request, Status.DENIED, "Capture Settings Or Repair Access Changed"));
+                    } else if (result < 0) {
                         if (plan.pending != null) protect(plan, false);
                         done.accept(refuse(request, Status.BUSY, "Repair Requires Reconciliation"));
                     } else if (selection != null) {
-                        if (result == 0) save(plan);
-                        var receipt = new Receipt(request.cut().tick(), plan.id, 1, null, plan.steps.size(), result, false);
+                        if (result > 0 && PROVIDER.equals(issue)) {
+                            done.accept(refuse(request, Status.UNSUPPORTED, PROVIDER));
+                            return;
+                        }
+                        if (result == 0) save(reviewed == null ? plan : new Plan(plan.id, plan.owner, plan.selection, reviewed, plan.outcomes, null));
+                        var receipt = new Receipt(request.cut().tick(), plan.id, 1, null, reviewed == null ? plan.steps.size() : reviewed.size(), result, false);
                         List<Entry> entries = new ArrayList<>();
                         entries.add(receipt);
-                        for (Entry entry : selection.entries()) {
+                        for (Entry entry : selection) {
                             if (entries.size() == request.limit()) break;
                             Change c = (Change) entry;
                             entries.add(new Change(c.tick(), c.sequence(), c.time(), c.x(), c.y(), c.z(), c.actor(), c.action(), c.cause(),
                                 c.transfer(), c.before(), c.after(), c.confidence(), c.coverage(), c.actorId(), c.item(),
                                 new Impact(c.transfer() == 0 ? c.sequence() : c.transfer(), c.item() == null ? 1 : c.item().amount(), result == 0, result == 0 ? "" : "World Changed")));
                         }
-                        done.accept(RetraceHistory.success(request, Coverage.COMPLETE, 0, entries));
+                        done.accept(new Reply(request.action(), request.cut(), Status.OK, Coverage.COMPLETE, 0, issue, entries).checked(request));
                     } else if (result > 0) {
                         save(new Plan(plan.id, plan.owner, plan.selection, plan.steps, plan.outcomes, null));
                         release(plan.id);
-                        done.accept(refuse(request, allowed ? Status.CONFLICT : Status.DENIED, "World Or Access Changed"));
+                        done.accept(refuse(request, Status.CONFLICT, issue.isBlank() ? "Live State Changed" : issue));
+                    } else if (plan.owner.startsWith("group:")) {
+                        settle(reviewed == null ? plan : new Plan(plan.id, plan.owner, plan.selection, reviewed, plan.outcomes, plan.pending), request, done);
                     } else {
                         verifying = verify(session, plan, request, null, done);
                     }
@@ -449,99 +559,243 @@ final class RetraceRepairs {
         })) busy.remove(plan.id);
     }
 
-    private static boolean supported(BlockData data) {
-        var material = data.getMaterial();
-        return material.isAir() || data instanceof Door door && !door.isOpen() && !door.isPowered() || material.isOccluding() && !material.hasGravity() && data.getAsString().indexOf('[') < 0
-            && !(data.createBlockState() instanceof TileState);
-    }
-
     private static final List<BlockFace> FACES = List.of(BlockFace.NORTH, BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST, BlockFace.UP, BlockFace.DOWN);
 
-    private boolean independent(Block block, BlockData target, Map<Block, BlockData> writes) {
-        World world = block.getWorld();
-        BlockData current = block.getBlockData();
-        if (target instanceof Door || current instanceof Door) {
-            boolean removing = current instanceof Door;
-            if (!(removing ? target : current).getMaterial().isAir()) return false;
-            Door door = (Door) (removing ? current : target);
-            BlockFace direction = door.getHalf() == Bisected.Half.TOP ? BlockFace.DOWN : BlockFace.UP;
-            Block other = block.getRelative(direction);
-            if (!writes.containsKey(other)) return false;
-            BlockData paired = removing ? other.getBlockData() : writes.get(other);
-            if (!(paired instanceof Door second) || door.getHalf() == second.getHalf() || door.getMaterial() != second.getMaterial()
-                    || door.getFacing() != second.getFacing() || door.getHinge() != second.getHinge()) return false;
-            if (!removing && direction == BlockFace.UP) {
-                if (block.getY() == world.getMinHeight()) return false;
-                Block support = block.getRelative(BlockFace.DOWN);
-                if (!writes.getOrDefault(support, support.getBlockData()).getMaterial().isOccluding()) return false;
-            }
+    private record Write(RepairBlock original, BlockData current, RepairBlock replacement, BlockData target) {}
+
+    private static boolean paired(Block block, BlockData data, Map<Block, Write> writes, boolean restoring) {
+        BlockFace direction = RepairBlock.partner(data);
+        if (direction == null) return true;
+        int y = block.getY() + direction.getModY();
+        if (y < block.getWorld().getMinHeight() || y >= block.getWorld().getMaxHeight()) return false;
+        Block neighbor = block.getRelative(direction);
+        Write change = writes.get(neighbor);
+        if (change == null) {
+            BlockData unchanged = restoring ? block.getBlockData() : writes.get(block).target;
+            return RepairBlock.pair(data, neighbor.getBlockData()) && RepairBlock.pair(unchanged, neighbor.getBlockData());
         }
-        for (BlockFace face : FACES) {
-            int y = block.getY() + face.getModY();
-            if (y < world.getMinHeight() || y >= world.getMaxHeight()) continue;
-            if (!world.isChunkLoaded((block.getX() + face.getModX()) >> 4, (block.getZ() + face.getModZ()) >> 4)) return false;
-            Block adjacent = block.getRelative(face);
-            if (writes.containsKey(adjacent)) continue;
-            var material = adjacent.getType();
-            if (material.isAir()) continue;
-            if (material.hasGravity() && face == BlockFace.UP || !material.isOccluding() || adjacent.isBlockPowered()) return false;
-        }
-        return true;
+        return RepairBlock.pair(data, restoring ? change.target : change.current);
     }
 
-    private int apply(Request request, Plan plan, long validated, Change inventory) {
-        World world = Bukkit.getWorld(request.cut().dimension());
-        if (world == null || RetraceRuntime.space(world).id() != request.cut().incarnation()) return plan.steps.size();
-        UUID actor = plan.owner.equals("operator") ? runtime.authority() : UUID.fromString(plan.owner.substring(7));
-        if (inventory != null) {
-            Point p = plan.steps.getFirst().position;
-            if (!world.isChunkLoaded(p.x >> 4, p.z >> 4)) return 1;
-            Block block = world.getBlockAt(p.x, p.y, p.z);
-            UUID mutation = request.params() instanceof Repair repair ? repair.mutationId() : null;
-            return runtime.clean(block, validated) && runtime.reverse(block, inventory, actor, mutation, validated) ? 0 : 1;
+    private static String dependency(Block block, Write write, Map<Block, Write> writes) {
+        BlockData current = write.current, target = write.target;
+        if (current instanceof TNT old && old.isUnstable() || target instanceof TNT next && next.isUnstable()) return "Unstable TNT";
+        if ((target instanceof TNT || current instanceof TNT) && (block.isBlockPowered() || block.isBlockIndirectlyPowered())) return "Powered TNT";
+        if (current instanceof Bed bed && bed.isOccupied()) return "Occupied Bed";
+        if (target.getMaterial().hasGravity()) {
+            if (block.getY() == block.getWorld().getMinHeight()) return "Falling Block Without Support";
+            Block below = block.getRelative(BlockFace.DOWN);
+            if (!(writes.containsKey(below) ? writes.get(below).target.getMaterial() : below.getType()).isSolid()) return "Falling Block Without Support";
         }
-        var writes = new LinkedHashMap<Block, BlockData>();
-        int conflicts = 0;
-        for (Step step : plan.steps) {
-            Point p = step.position;
-            if (!world.isChunkLoaded(p.x >> 4, p.z >> 4)) {
-                conflicts++;
+        boolean newSupport = false;
+        for (BlockFace face : FACES) {
+            int y = block.getY() + face.getModY();
+            if (y < block.getWorld().getMinHeight() || y >= block.getWorld().getMaxHeight()) continue;
+            Block adjacent = block.getRelative(face);
+            if (writes.containsKey(adjacent)) {
+                if (!writes.get(adjacent).target.getMaterial().isAir()) newSupport = true;
                 continue;
             }
-            Block block = world.getBlockAt(p.x, p.y, p.z);
-            boolean undo = request.action() == Action.UNDO;
-            String before = undo ? step.after : step.before;
-            String after = undo ? step.before : step.after;
-            BlockData current = block.getBlockData();
-            BlockData target = Bukkit.createBlockData(after);
-            if (!runtime.clean(block, validated) || !current.getAsString().equals(before) || !supported(current) || !supported(target)) conflicts++;
-            else writes.put(block, target);
+            var material = adjacent.getType();
+            if (material.isAir()) continue;
+            if (face == BlockFace.UP && material.hasGravity() && !target.getMaterial().isSolid()) return "A Falling Block Depends On This Block";
+            if (current.getMaterial().isOccluding() == target.getMaterial().isOccluding() && current.getMaterial().isSolid() == target.getMaterial().isSolid()) continue;
+            if (!material.isOccluding()) {
+                var other = adjacent.getBlockData();
+                if (other instanceof MultipleFacing || other instanceof Wall || other instanceof FaceAttachable || adjacent.isBlockPowered())
+                    return "A Neighbor May Depend On This Block";
+            }
         }
-        if (conflicts > 0) return conflicts;
-        for (var entry : writes.entrySet()) if (!independent(entry.getKey(), entry.getValue(), writes)) conflicts++;
-        if (conflicts > 0) return conflicts;
+        if (!newSupport && !target.getMaterial().isAir() && !target.isSupported(block)) return "Missing Block Support";
+        return "";
+    }
+
+    private record Check(int result, String issue, List<Step> reviewed) {
+        Check(int result, String issue) { this(result, issue, null); }
+        Check(int result) { this(result, ""); }
+    }
+
+    private static String coordinate(Block block) {
+        return block.getX() + ", " + block.getY() + ", " + block.getZ();
+    }
+
+    private Check apply(Request request, Plan plan, long validated, Change inventory, boolean recovering, boolean containers) {
+        World world = Bukkit.getWorld(request.cut().dimension());
+        if (world == null || RetraceRuntime.space(world).id() != request.cut().incarnation()) return new Check(plan.steps.size());
+        String principal = plan.owner.startsWith("group:") ? plan.owner.substring(6) : plan.owner;
+        UUID actor = principal.equals("operator") ? runtime.authority() : UUID.fromString(principal.substring(7));
+        for (Step step : plan.steps) {
+            Point p = step.position;
+            if (!world.isChunkLoaded(p.x >> 4, p.z >> 4)) return new Check(CHUNK_UNLOADED);
+            for (int x = (p.x - 2) >> 4; x <= (p.x + 2) >> 4; x++) {
+                for (int z = (p.z - 2) >> 4; z <= (p.z + 2) >> 4; z++) if (!world.isChunkLoaded(x, z)) return new Check(CHUNK_UNLOADED);
+            }
+        }
+        var checked = new HashSet<Cell>();
+        if (inventory != null) {
+            Point p = plan.steps.getFirst().position;
+            Block block = world.getBlockAt(p.x, p.y, p.z);
+            UUID mutation = request.params() instanceof Repair repair ? repair.mutationId() : null;
+            if (!runtime.clean(block, validated, checked)) return new Check(UNVERIFIED);
+            return new Check(runtime.reverse(block, inventory, actor, mutation, validated) ? 0 : 1);
+        }
         boolean preview = request.action() == Action.PREVIEW;
-        if (!runtime.reserve(writes.keySet(), preview)) return plan.steps.size();
-        if (preview) return 0;
-        var originals = new LinkedHashMap<Block, BlockData>();
+        boolean grouped = !preview && plan.groupedBlocks();
+        UUID mutation = preview ? null : ((Repair) request.params()).mutationId();
+        var chunks = new HashSet<Chunk>();
+        var writes = new LinkedHashMap<Block, Write>();
+        var reviewed = new ArrayList<Step>();
+        var content = context.getService(CustomContentService.class);
+        boolean force = plan.force();
+        boolean undo = request.action() == Action.UNDO;
+        int conflicts = 0, completed = 0, overrides = 0, missing = 0, restoredInventories = 0;
+        String issue = "", example = "";
+        for (Step step : plan.steps) {
+            Point p = step.position;
+            Block block = world.getBlockAt(p.x, p.y, p.z);
+            RepairBlock expected = RepairBlock.read(undo ? step.after : step.before);
+            RepairBlock replacement = RepairBlock.read(undo ? step.before : step.after);
+            BlockData current = block.getBlockData();
+            BlockData target;
+            try {
+                target = Bukkit.createBlockData(replacement.data());
+            } catch (IllegalArgumentException unknown) {
+                if (conflicts++ == 0) issue = "This Server Cannot Read The Recorded Block State";
+                continue;
+            }
+            String provider = content == null ? "" : content.historyBlock(block);
+            if (!runtime.clean(block, validated, checked, plan.groupedBlocks(), !provider.isEmpty())) return new Check(UNVERIFIED);
+            if (grouped) chunks.add(block.getChunk());
+            var state = RepairBlock.tile(current) ? block.getState() : null;
+            boolean storage = state instanceof InventoryHolder;
+            boolean targetTile = RepairBlock.tile(target);
+            boolean targetStorage = targetTile && target.createBlockState() instanceof InventoryHolder;
+            boolean authorized = containers && runtime.settings().containers();
+            if ((storage || targetStorage) && !authorized) {
+                if (conflicts++ == 0) issue = "Container Capture And Access Required";
+                continue;
+            }
+            if (storage && (RepairBlock.pendingLoot(state) || !RepairBlock.inventory(state).getViewers().isEmpty())) {
+                if (conflicts++ == 0) issue = "Container Is Open Or Has Unopened Loot";
+                continue;
+            }
+            var live = new RepairBlock(current.getAsString(), state == null ? "" : RepairBlock.capture(state, authorized), provider);
+            if (state != null && live.tile().isEmpty()) {
+                if (conflicts++ == 0) issue = "Cannot Back Up The Live Block Entity";
+                continue;
+            }
+            boolean missingProvider = expected.provider().equals("required") ? provider.isEmpty() : !expected.provider().equals(provider);
+            if (missingProvider || !replacement.available(content, target) || !live.available(content, current)) {
+                if (conflicts++ == 0) issue = PROVIDER;
+                continue;
+            }
+            if (recovering && grouped && live.equals(replacement)) {
+                completed++;
+                continue;
+            }
+            boolean mismatch = preview ? !live.data().equals(expected.data()) : !live.equals(expected);
+            if (mismatch && !(preview && force)) {
+                if (conflicts++ == 0) issue = preview ? "The Block Has Changed Since This Edit" : "The Block Or Its Contents Changed Since Review";
+                continue;
+            }
+            boolean noTile = targetTile && replacement.tile().isEmpty();
+            boolean full = storage && !RepairBlock.inventory(state).isEmpty() && !live.tile().equals(replacement.tile());
+            if (preview && !force && (noTile || full)) {
+                if (conflicts++ == 0) issue = full ? "Container Still Holds Items"
+                    : targetStorage ? "Missing Inventory Snapshot" : "Missing Block Entity Snapshot";
+                continue;
+            }
+            if (preview && live.equals(replacement)) continue;
+            if (noTile) missing++;
+            if (targetStorage && !noTile) restoredInventories++;
+            if (preview && force && (mismatch || full || noTile)) {
+                overrides++;
+                if (example.isEmpty()) example = coordinate(block) + " • " + current.getMaterial().getKey().getKey() + " → " + target.getMaterial().getKey().getKey();
+            }
+            writes.put(block, new Write(live, current, replacement, target));
+            if (preview) reviewed.add(new Step(p, live.packed(), replacement.packed(), step.sequence));
+        }
+        if (grouped && recovering) {
+            int marked = 0;
+            for (var chunk : chunks) if (mutation.toString().equals(chunk.getPersistentDataContainer().get(APPLIED, PersistentDataType.STRING))) marked++;
+            if (marked != 0 || completed != 0 || conflicts != 0) {
+                if (completed != plan.steps.size() || marked != chunks.size()) return new Check(AMBIGUOUS);
+                var restored = new LinkedHashMap<Block, Step>();
+                for (Step step : plan.steps) {
+                    Point p = step.position;
+                    restored.put(world.getBlockAt(p.x, p.y, p.z), step);
+                }
+                if (!runtime.reserve(restored.keySet(), false)) return new Check(-1);
+                restored.forEach((block, step) -> runtime.repaired(block, RepairBlock.read(undo ? step.after : step.before), RepairBlock.read(undo ? step.before : step.after).data(), actor, mutation));
+                return new Check(0);
+            }
+        }
+        if (conflicts > 0) return new Check(conflicts, issue);
+        if (writes.isEmpty()) return new Check(plan.steps.size(), UNCHANGED);
+        for (var entry : writes.entrySet()) {
+            Block block = entry.getKey();
+            Write write = entry.getValue();
+            if (!paired(block, write.current, writes, false) || !paired(block, write.target, writes, true))
+                return new Check(1, "Select The Whole Structure");
+            String reason = dependency(block, write, writes);
+            if (!reason.isEmpty()) {
+                if (!force) return new Check(1, reason);
+                if (example.isEmpty()) example = reason + " At " + coordinate(block);
+            }
+        }
+        if (!runtime.reserve(writes.keySet(), preview)) return new Check(plan.steps.size(), "History Storage Or Capture Is Busy");
+        if (preview) {
+            var notes = new ArrayList<String>();
+            if (overrides > 0) notes.add("Overwriting " + overrides + (overrides == 1 ? " Location" : " Locations"));
+            if (!example.isEmpty()) notes.add(example);
+            if (missing > 0) notes.add("Missing Inventory Or Block Entity Data At " + missing + " Locations. Only The Block Will Be Restored");
+            if (restoredInventories > 0) notes.add("Recorded Inventories To Restore • " + restoredInventories);
+            return new Check(0, String.join(" • ", notes), List.copyOf(reviewed));
+        }
+        var started = new ArrayList<Block>();
+        var defaults = new HashMap<Point, String>();
         try {
             for (var entry : writes.entrySet()) {
                 Block block = entry.getKey();
-                originals.put(block, block.getBlockData());
-                block.setBlockData(entry.getValue(), false);
+                Write write = entry.getValue();
+                started.add(block);
+                write.replacement.write(block, write.target, content, write.original.provider());
             }
             for (var entry : writes.entrySet()) {
-                if (!entry.getKey().getBlockData().getAsString().equals(entry.getValue().getAsString()))
+                Block block = entry.getKey();
+                Write write = entry.getValue();
+                if (!block.getBlockData().getAsString().equals(write.target.getAsString()))
                     throw new IllegalStateException("Repair Result Changed");
+                if (RepairBlock.tile(write.target)) {
+                    String saved = RepairBlock.capture(block.getState(), containers);
+                    if (saved.isEmpty() || !write.replacement.tile().isEmpty() && !saved.equals(write.replacement.tile()))
+                        throw new IllegalStateException("Block Entity Did Not Settle");
+                    if (write.replacement.tile().isEmpty()) {
+                        var point = new Point(block.getX(), block.getY(), block.getZ());
+                        defaults.put(point, new RepairBlock(write.replacement.data(), saved, write.replacement.provider()).packed());
+                    }
+                }
             }
+            for (var chunk : chunks) chunk.getPersistentDataContainer().set(APPLIED, PersistentDataType.STRING, mutation.toString());
         } catch (RuntimeException failed) {
-            for (var original : originals.reversed().entrySet()) original.getKey().setBlockData(original.getValue(), false);
-            throw failed;
+            for (Block block : started.reversed()) {
+                Write write = writes.get(block);
+                try {
+                    write.original.write(block, write.current, content, content == null ? "" : content.historyBlock(block));
+                } catch (RuntimeException rollback) {
+                    failed.addSuppressed(rollback);
+                }
+            }
+            Log.error("Repair Could Not Settle", failed);
+            if (failed.getSuppressed().length != 0) throw failed;
+            return new Check(plan.steps.size(), "Block Data Could Not Be Restored");
         }
-        for (var entry : writes.entrySet()) {
-            Block block = entry.getKey();
-            runtime.repaired(block, originals.get(block).getAsString(), entry.getValue().getAsString(), actor, ((Repair) request.params()).mutationId());
+        writes.forEach((block, write) -> runtime.repaired(block, write.original, write.replacement.data(), actor, mutation));
+        if (defaults.isEmpty()) return new Check(0);
+        for (Step step : plan.steps) {
+            String actual = defaults.get(step.position);
+            reviewed.add(actual == null ? step : new Step(step.position, undo ? actual : step.before, undo ? step.after : actual, step.sequence));
         }
-        return 0;
+        return new Check(0, "", List.copyOf(reviewed));
     }
 }

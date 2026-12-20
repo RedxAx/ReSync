@@ -5,6 +5,7 @@ import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Animals;
 import org.bukkit.entity.ItemDisplay;
@@ -68,6 +69,7 @@ public class CustomContentService implements Listener {
     private final FlowExecutor executor;
     private volatile CustomContentExecution compiledExecution;
     private final Map<String, CustomContentProvider> providers = new ConcurrentHashMap<>();
+    private volatile List<CustomContentProvider> historyCandidates = List.of();
     private final Set<Listener> providerListeners = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<String, Long> cooldowns = new ConcurrentHashMap<>();
     private final Map<String, Integer> tickActivations = new ConcurrentHashMap<>();
@@ -112,6 +114,7 @@ public class CustomContentService implements Listener {
             if (previous != provider) {
                 bindProviderListener(provider);
                 providers.put(id, provider);
+                refreshHistoryProviders();
                 unbindProviderListener(previous);
             }
             invalidateItemCatalog();
@@ -148,6 +151,7 @@ public class CustomContentService implements Listener {
     public synchronized void unregisterProvider(String providerId) {
         if (providerId != null) {
             CustomContentProvider removed = providers.remove(providerId.toLowerCase(Locale.ROOT));
+            if (removed != null) refreshHistoryProviders();
             unbindProviderListener(removed);
             invalidateItemCatalog();
         }
@@ -155,9 +159,23 @@ public class CustomContentService implements Listener {
 
     public Map<String, String> placedBlocks() { return vanillaProvider.getPlacedBlocks(); }
 
+    private void refreshHistoryProviders() {
+        historyCandidates = providers.values().stream().filter(provider -> provider != vanillaProvider && !(provider instanceof ExternalContentProvider))
+            .sorted(Comparator.comparing(CustomContentProvider::getId)).toList();
+    }
+
     public List<CustomContentProvider> historyProviders() {
-        return providers.values().stream().filter(provider -> provider != vanillaProvider && !(provider instanceof ExternalContentProvider))
-            .filter(CustomContentProvider::isAvailable).sorted(Comparator.comparing(CustomContentProvider::getId)).toList();
+        var candidates = historyCandidates;
+        for (int i = 0; i < candidates.size(); i++) {
+            if (candidates.get(i).isAvailable()) continue;
+            var active = new ArrayList<>(candidates.subList(0, i));
+            for (int j = i + 1; j < candidates.size(); j++) {
+                var provider = candidates.get(j);
+                if (provider.isAvailable()) active.add(provider);
+            }
+            return List.copyOf(active);
+        }
+        return candidates;
     }
 
     public record Placement(String provider, String id) {}
@@ -681,6 +699,55 @@ public class CustomContentService implements Listener {
             }
         }
         return null;
+    }
+
+    public String historyBlock(Block block) {
+        if (vanillaProvider.getPlacedBlocks().isEmpty() && historyCandidates.isEmpty()) return "";
+        Location location = block.getLocation();
+        String id = vanillaProvider.identifyBlock(location);
+        if (id != null) {
+            var placement = placement(location, id);
+            if (placement != null) return placement.provider() + ":" + placement.id();
+        }
+        for (var provider : historyProviders()) {
+            if (!provider.carrier(block.getType())) continue;
+            var mapping = provider.historicalBlock(location);
+            if (mapping != null) return mapping.kind().equals("block") ? provider.getId() + ":" + mapping.id() : "unsupported";
+        }
+        return "";
+    }
+
+    public boolean canRestoreBlock(String reference, BlockData data) {
+        int split = reference.indexOf(':');
+        if (split < 1) return false;
+        String id = reference.substring(split + 1);
+        var provider = providers.get(reference.substring(0, split));
+        if (provider == null || !provider.isAvailable()) return false;
+        if (provider == vanillaProvider) {
+            Material expected = blockMaterial(id);
+            return expected != null && (data.getMaterial() == expected || data.getPlacementMaterial() == expected);
+        }
+        return provider.canRestoreBlock(id, data);
+    }
+
+    public void restoreHistoryBlock(Location location, String reference, BlockData data) {
+        if (!canRestoreBlock(reference, data)) throw new IllegalStateException("Block Provider Changed");
+        int split = reference.indexOf(':');
+        var provider = providers.get(reference.substring(0, split));
+        String id = reference.substring(split + 1);
+        if (provider == vanillaProvider) {
+            location.getBlock().setBlockData(data, false);
+            vanillaProvider.markPlacedBlock(location, contentStorage.get(id));
+        } else provider.restoreBlock(location, id, data);
+        if (!reference.equals(historyBlock(location.getBlock()))) throw new IllegalStateException("Custom Block Did Not Settle");
+    }
+
+    public void removeHistoryBlock(Location location, String reference) {
+        if (!reference.equals(historyBlock(location.getBlock()))) throw new IllegalStateException("Block Provider Changed");
+        int split = reference.indexOf(':');
+        var provider = providers.get(reference.substring(0, split));
+        if (provider != vanillaProvider) provider.removeBlock(location, reference.substring(split + 1));
+        vanillaProvider.clearPlacedBlock(location);
     }
 
     public void markPlacedBlock(Location location, CustomContentDefinition definition) {

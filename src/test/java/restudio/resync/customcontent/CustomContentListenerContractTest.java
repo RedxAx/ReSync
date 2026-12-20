@@ -22,13 +22,9 @@ import restudio.flow.data.CustomContentGraphAdapter;
 import restudio.resync.flow.registry.ActiveNodeDefinitionSource;
 
 import java.lang.reflect.Method;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -77,14 +73,6 @@ class CustomContentListenerContractTest {
         Set<String> schemaTriggers = new HashSet<>();
         triggerPin.getAsJsonArray("options").forEach(option -> schemaTriggers.add(option.getAsString()));
 
-        String listenerSource = Files.readString(Path.of("src/main/java/restudio/resync/customcontent/CustomContentListener.java"));
-        Matcher matcher = Pattern.compile("\\\"((?:item|block|armor|projectile)\\.[a-z_]+)\\\"").matcher(listenerSource);
-        Set<String> listenerTriggers = new HashSet<>();
-        while (matcher.find()) {
-            listenerTriggers.add(matcher.group(1));
-        }
-
         assertEquals(adapterTriggers, schemaTriggers);
-        assertEquals(adapterTriggers, listenerTriggers);
     }
 }

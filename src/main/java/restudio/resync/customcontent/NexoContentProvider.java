@@ -10,6 +10,7 @@ import com.nexomc.nexo.mechanics.furniture.FurnitureMechanic;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.entity.ItemDisplay;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -175,6 +176,25 @@ public class NexoContentProvider implements CustomContentProvider, Listener {
         if (block != null) return new Mapping("block", block.getItemID());
         FurnitureMechanic furniture = NexoFurniture.furnitureMechanic(location);
         return furniture == null ? null : new Mapping("hitbox", furniture.getItemID());
+    }
+
+    @Override
+    public boolean canRestoreBlock(String id, BlockData data) {
+        var mechanic = NexoBlocks.customBlockMechanic(data);
+        return mechanic != null && id.equals(mechanic.getItemID());
+    }
+
+    @Override
+    public void restoreBlock(Location location, String id, BlockData data) {
+        NexoBlocks.place(id, location);
+        if (!matchesExternalBlock(location, id)) throw new IllegalStateException("Nexo Block Placement Failed");
+        location.getBlock().setBlockData(data, false);
+    }
+
+    @Override
+    public void removeBlock(Location location, String id) {
+        if (!matchesExternalBlock(location, id) || !NexoBlocks.remove(location, null, false))
+            throw new IllegalStateException("Nexo Block Removal Failed");
     }
 
     @Override

@@ -2,6 +2,7 @@ package restudio.resync.customcontent;
 
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.entity.Display;
 import org.bukkit.entity.ItemDisplay;
 import org.bukkit.entity.Player;
@@ -77,6 +78,12 @@ public interface CustomContentProvider {
         String id = identifyBlock(location);
         return id == null ? null : new Mapping("block", id);
     }
+
+    default boolean canRestoreBlock(String id, BlockData data) { return false; }
+
+    default void restoreBlock(Location location, String id, BlockData data) { throw new UnsupportedOperationException(); }
+
+    default void removeBlock(Location location, String id) { throw new UnsupportedOperationException(); }
 
     default String historicalFurniture(ItemDisplay display) { return null; }
 

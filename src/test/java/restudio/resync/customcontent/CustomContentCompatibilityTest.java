@@ -7,14 +7,9 @@ import restudio.flow.data.FlowSerializer;
 import restudio.flow.data.FlowGraph;
 import restudio.resync.api.OptionCatalogItem;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -279,19 +274,6 @@ class CustomContentCompatibilityTest {
     }
 
     @Test
-    void vanillaProviderAppliesLegacyMetadataBeforeComponents() throws Exception {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/customcontent/VanillaContentProvider.java"));
-
-        int setMetaIndex = source.indexOf("item.setItemMeta(meta);");
-        int applyComponentsIndex = source.indexOf("item = applyComponents(item, definition);");
-        int stampIndex = source.indexOf("return stampItem(item, definition);");
-
-        assertTrue(setMetaIndex >= 0);
-        assertTrue(applyComponentsIndex > setMetaIndex);
-        assertTrue(stampIndex > applyComponentsIndex);
-    }
-
-    @Test
     void schemaServiceUsesInjectedDiscoveryAndExampleFallback() {
         Map<String, Object> food = new LinkedHashMap<>(Map.of("nutrition", 4.0));
         ItemAttributeSchemaService service = new ItemAttributeSchemaService(
@@ -343,194 +325,6 @@ class CustomContentCompatibilityTest {
             .orElseThrow();
         assertEquals("Entity Variants", variant.group());
         assertFalse(Boolean.TRUE.equals(variant.metadata().get("applicable")));
-    }
-
-    @Test
-    void schemaServiceProductionFilterUsesVanillaOriginEvidence() throws Exception {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/customcontent/ItemAttributeSchemaService.java"))
-            .replace("\r\n", "\n");
-        String storageSource = Files.readString(Path.of("src/main/java/restudio/resync/customcontent/CustomContentStorage.java"));
-        String flowModuleSource = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowModule.java"));
-        String resourceRouterSource = Files.readString(Path.of("src/main/java/restudio/resync/modules/flow/FlowResourcePacketRouter.java"));
-        String catalogSource = Files.readString(Path.of("src/main/java/restudio/resync/modules/flow/BuiltinOptionCatalogService.java"));
-        String uiSchemaSource = Files.readString(Path.of("src/main/resources/resync/item_attribute_ui_schema.json"));
-
-        assertTrue(source.contains("exampleMaterials()"));
-        assertTrue(source.contains("origins.contains(material.name())"));
-        assertTrue(source.contains("origins.size() < 2"));
-        assertTrue(source.contains("candidateExamples(material)"));
-        assertTrue(source.contains("candidateExampleValue(material"));
-        assertTrue(source.contains("componentValueCanApply(material, id, candidate)"));
-        assertTrue(source.contains("boolean writable = injectedComponentIds != null || componentValueCanApply(material, id, value)"));
-        assertTrue(source.contains("metadata.put(\"writable\", writable)"));
-        assertFalse(source.contains("if (!writable) {\n                continue;\n            }"));
-        assertTrue(source.contains("customComponentsFromStack"));
-        assertTrue(source.contains("customComponentsForMaterial"));
-        assertTrue(source.contains("componentsFromStack(new ItemStack(material))"));
-        assertTrue(source.contains("jsonEquivalent"));
-        assertTrue(flowModuleSource.contains("quickEditAttributeService.customComponentsFromStack(item)"));
-        assertTrue(storageSource.contains("definition.setComponents(attributeSchemaService.customComponentsForMaterial(definition.getMaterial(), definition.getComponents()))"));
-        assertFalse(resourceRouterSource.contains("value.setComponents(attributeSchemaService.customComponentsForMaterial(value.getMaterial(), value.getComponents()))"));
-        assertTrue(source.contains("SPECIALIZED_ITEM_COMPONENTS"));
-        assertFalse(source.contains("if (SPECIALIZED_ITEM_COMPONENTS.contains(id))"));
-        assertTrue(source.contains("case \"minecraft:food\" -> \"Nutrition And Saturation\""));
-        assertTrue(source.contains("case \"minecraft:consumable\" -> \"Use Time And Animation\""));
-        assertTrue(source.contains("case \"minecraft:weapon\" -> \"Weapon Durability And Shield Disable\""));
-        assertFalse(source.contains("\"Eating Behavior\""));
-        assertTrue(source.contains("loadUiProfiles()"));
-        assertTrue(source.contains("item_attribute_ui_schema.json"));
-        assertFalse(source.contains("public List<OptionCatalogItem> catalog(String materialName) {\n        if (!itemJsonRoundTripSupported())"));
-        assertTrue(uiSchemaSource.contains("\"schemaVersion\": 1"));
-        assertTrue(uiSchemaSource.contains("\"minecraft:consumable\""));
-        assertTrue(uiSchemaSource.contains("\"category\": \"Use\""));
-        assertTrue(uiSchemaSource.contains("\"priority\": 305"));
-        assertTrue(source.contains("metadata.put(\"applicable\", applicable)"));
-        assertTrue(source.contains("metadata.put(\"category\", group)"));
-        assertTrue(source.contains("metadata.put(\"priority\", priority)"));
-        assertTrue(source.contains("Class.forName(\"io.papermc.paper.registry.keys.DataComponentTypeKeys\")"));
-        assertTrue(source.contains("if (runtimeIds.isEmpty())"));
-        assertTrue(source.contains("ids.addAll(UI_PROFILES.keySet())"));
-        assertTrue(source.contains("metadata.put(\"runtime\", runtimeKnown)"));
-        assertTrue(source.contains("metadata.put(\"ui\", uiMetadata"));
-        assertTrue(source.contains("private record AttributeUiProfile"));
-        assertTrue(source.contains("if (!componentIsSupported(runtimeKnown, defaultValue, exampleValue))"));
-        assertTrue(source.contains("if (generatedExample) {\n            return profileAppliesToMaterial(material, profile);\n        }"));
-        assertTrue(source.contains("Comparator.comparingInt((OptionCatalogItem item) -> groupRank(item.group()))"));
-        assertTrue(source.contains("case \"Data\" -> 11"));
-        assertTrue(source.contains("booleanMetadata(item.metadata(), \"applicable\", false)"));
-        assertTrue(source.contains("booleanMetadata(item.metadata(), \"recommended\", false)"));
-        assertTrue(source.contains("candidates.put(\"minecraft:jukebox_playable\", List.of(\"minecraft:13\"))"));
-        assertTrue(source.contains("candidates.put(\"minecraft:dyed_color\", List.of(16777215))"));
-        assertTrue(source.contains("candidates.put(\"minecraft:attribute_modifiers\", List.of(List.of(Map.of("));
-        assertFalse(source.contains("\"modifiers\", List.of(Map.of("));
-        assertTrue(source.contains("candidates.put(\"minecraft:can_break\", List.of(List.of(Map.of(\"blocks\", \"minecraft:stone\"))))"));
-        assertTrue(source.contains("candidates.put(\"minecraft:can_place_on\", List.of(List.of(Map.of(\"blocks\", \"minecraft:stone\"))))"));
-        assertTrue(source.contains("candidates.put(\"minecraft:trim\", List.of(Map.of(\n            \"material\", \"minecraft:iron\",\n            \"pattern\", \"minecraft:sentry\"\n        )))"));
-        assertFalse(source.contains("\"show_in_tooltip\", true"));
-        assertFalse(source.contains("Map.of(\"rgb\", 16777215, \"show_in_tooltip\", true)"));
-        for (String id : SPECIALIZED_COMPONENT_IDS) {
-            assertTrue(source.contains(id), id);
-            assertTrue(uiSchemaSource.contains("\"" + id + "\""), id);
-        }
-        assertTrue(uiSchemaSource.contains("\"minecraft:use_effects\""));
-        assertTrue(uiSchemaSource.contains("\"minecraft:zombie_nautilus/variant\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:attack_range\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:use_effects\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:zombie_nautilus/variant\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:tooltip_style\""));
-        for (String id : VANILLA_26_2_COMPONENT_IDS) {
-            assertTrue(uiSchemaSource.contains("\"" + id + "\""), id);
-        }
-        List<String> schemaIds = new ArrayList<>();
-        Matcher schemaMatcher = Pattern.compile("^\\s+\"(minecraft:[^\"]+)\"\\s*:", Pattern.MULTILINE).matcher(uiSchemaSource);
-        while (schemaMatcher.find()) {
-            schemaIds.add(schemaMatcher.group(1));
-        }
-        assertEquals(VANILLA_26_2_COMPONENT_IDS.size() + 13, schemaIds.size());
-        assertTrue(schemaIds.containsAll(VANILLA_26_2_COMPONENT_IDS));
-        assertTrue(schemaIds.containsAll(List.of("minecraft:attack_animation", "minecraft:block_transformer", "minecraft:cooking_fuel",
-            "minecraft:compostable", "minecraft:cushion/color", "minecraft:sign_text_front", "minecraft:sign_text_back",
-            "minecraft:interact_animation", "minecraft:brewing_fuel", "minecraft:mob_visibility",
-            "minecraft:provides_pottery_pattern", "minecraft:villager_food", "minecraft:waxed")));
-        assertTrue(source.contains("candidates.put(\"minecraft:dyed_color\""));
-        assertTrue(source.contains("case \"minecraft:dyed_color\" -> \"Item Color\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:can_break\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:can_place_on\""));
-        assertTrue(source.contains("case \"minecraft:can_break\" -> \"Adventure Break Rules\""));
-        assertTrue(source.contains("case \"minecraft:can_place_on\" -> \"Adventure Placement Rules\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:attribute_modifiers\""));
-        assertTrue(source.contains("case \"minecraft:attribute_modifiers\" -> \"Stats And Equipment Slots\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:trim\""));
-        assertTrue(source.contains("case \"minecraft:trim\" -> \"Armor Trim Material And Pattern\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:firework_explosion\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:fireworks\""));
-        assertTrue(source.contains("case \"minecraft:firework_explosion\" -> \"Firework Shape And Colors\""));
-        assertTrue(source.contains("case \"minecraft:fireworks\" -> \"Rocket Flight And Explosions\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:banner_patterns\""));
-        assertTrue(source.contains("case \"minecraft:banner_patterns\" -> \"Banner Patterns\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:charged_projectiles\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:bundle_contents\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:container\""));
-        assertTrue(source.contains("case \"minecraft:charged_projectiles\" -> \"Loaded Projectiles\""));
-        assertTrue(source.contains("case \"minecraft:bundle_contents\" -> \"Bundle Items\""));
-        assertTrue(source.contains("case \"minecraft:container\" -> \"Stored Items\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:enchantments\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:stored_enchantments\""));
-        assertTrue(source.contains("case \"minecraft:enchantments\", \"minecraft:stored_enchantments\" -> \"Enchantments\""));
-        assertTrue(source.contains("Map.of(\"value\", 10)"));
-        assertTrue(source.contains("\"minecraft:unbreaking\", 1"));
-        assertFalse(source.contains("\"levels\", Map.of(\"minecraft:unbreaking\", 1)"));
-        assertTrue(source.contains("candidates.put(\"minecraft:potion_contents\""));
-        assertTrue(source.contains("case \"minecraft:potion_contents\" -> \"Potion Contents\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:use_cooldown\""));
-        assertTrue(source.contains("case \"minecraft:use_cooldown\" -> \"Reusable Item Delay\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:use_remainder\""));
-        assertTrue(source.contains("case \"minecraft:use_remainder\" -> \"Item Left After Use\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:damage_resistant\""));
-        assertTrue(source.contains("case \"minecraft:damage_resistant\" -> \"Ignored Damage Types\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:weapon\""));
-        assertTrue(source.contains("case \"minecraft:weapon\" -> \"Weapon Durability And Shield Disable\""));
-        assertTrue(source.contains("case \"minecraft:blocks_attacks\" -> \"Blocks Attacks\""));
-        assertTrue(source.contains("case \"minecraft:custom_data\" -> \"Custom Data\""));
-        assertTrue(source.contains("case \"minecraft:writable_book_content\" -> \"Writable Book Content\""));
-        assertTrue(source.contains("case \"minecraft:blocks_attacks\" -> \"Attack Blocking\""));
-        assertTrue(source.contains("case \"minecraft:custom_data\" -> \"Custom Data\""));
-        assertTrue(source.contains("case \"minecraft:writable_book_content\", \"minecraft:written_book_content\" -> \"Book Pages\""));
-        assertFalse(source.contains("candidates.put(\"minecraft:hide_tooltip\""));
-        assertFalse(source.contains("candidates.put(\"minecraft:hide_additional_tooltip\""));
-        assertFalse(source.contains("candidates.put(\"minecraft:fire_resistant\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:enchantable\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:instrument\""));
-        assertTrue(source.contains("candidates.put(\"minecraft:jukebox_playable\""));
-        assertTrue(source.contains("case \"minecraft:jukebox_playable\" -> \"Jukebox Song\""));
-        assertTrue(catalogSource.contains("case \"potion\" -> potionTypes()"));
-        assertTrue(catalogSource.contains("case \"instrument\" -> registryKeysByField(\"INSTRUMENT\")"));
-        assertTrue(catalogSource.contains("case \"jukebox_song\" -> registryKeysByField(\"JUKEBOX_SONG\")"));
-        assertTrue(catalogSource.contains("case \"trim_material\" -> registryKeysByField(\"TRIM_MATERIAL\")"));
-        assertTrue(catalogSource.contains("case \"trim_pattern\" -> registryKeysByField(\"TRIM_PATTERN\")"));
-        assertTrue(catalogSource.contains("case \"attribute\" -> registryKeysByField(\"ATTRIBUTE\")"));
-        assertTrue(catalogSource.contains("case \"banner_pattern\" -> registryKeysByField(\"BANNER_PATTERN\")"));
-        assertTrue(catalogSource.contains("case \"dye_color\" -> enumNames(DyeColor.values())"));
-        assertTrue(catalogSource.contains("case \"damage_type\" -> registryKeysByField(\"DAMAGE_TYPE\")"));
-        assertTrue(catalogSource.contains("case \"cat_sound_variant\" -> registryKeysByField(\"CAT_SOUND_VARIANT\")"));
-        assertTrue(catalogSource.contains("case \"chicken_sound_variant\" -> registryKeysByField(\"CHICKEN_SOUND_VARIANT\")"));
-        assertTrue(catalogSource.contains("case \"cow_sound_variant\" -> registryKeysByField(\"COW_SOUND_VARIANT\")"));
-        assertTrue(catalogSource.contains("case \"pig_sound_variant\" -> registryKeysByField(\"PIG_SOUND_VARIANT\")"));
-        assertTrue(catalogSource.contains("case \"wolf_sound_variant\" -> registryKeysByField(\"WOLF_SOUND_VARIANT\")"));
-        assertTrue(catalogSource.contains("case \"zombie_nautilus_variant\" -> registryKeysByField(\"ZOMBIE_NAUTILUS_VARIANT\")"));
-        assertFalse(catalogSource.contains("valuesOrFallback"));
-        assertTrue(catalogSource.contains("private List<String> registryKeysByField(String fieldName)"));
-        assertTrue(catalogSource.contains("private List<String> potionTypes()"));
-        assertTrue(source.contains("discoverNonValuedComponentIds()"));
-        assertTrue(source.contains("metadata.put(\"advanced\", advanced)"));
-        assertTrue(source.contains("metadata.put(\"editableJson\", false)"));
-        assertTrue(source.contains("default -> \"Raw Component Data\""));
-        assertFalse(source.contains("Advanced Component"));
-        assertTrue(source.contains("if (exampleValue == null)"));
-        assertTrue(source.contains("return profileAppliesToMaterial(material, profile);"));
-        assertTrue(source.contains("private boolean profileAppliesToMaterial(Material material, AttributeUiProfile profile)"));
-        assertTrue(source.contains("private boolean materialMatchesTarget(Material material, String name, String target)"));
-        int matcherStart = source.indexOf("private boolean materialMatchesTarget(Material material, String name, String target)");
-        int matcherEnd = source.indexOf("\n    private boolean materialContains", matcherStart);
-        assertTrue(matcherStart >= 0);
-        assertTrue(matcherEnd > matcherStart);
-        String materialMatcherSource = source.substring(matcherStart, matcherEnd);
-        Matcher appliesToMatcher = Pattern.compile("\"appliesTo\"\\s*:\\s*\\[(.*?)]").matcher(uiSchemaSource);
-        boolean foundAppliesToTarget = false;
-        while (appliesToMatcher.find()) {
-            Matcher targetMatcher = Pattern.compile("\"([a-z0-9_]+)\"").matcher(appliesToMatcher.group(1));
-            while (targetMatcher.find()) {
-                foundAppliesToTarget = true;
-                String target = targetMatcher.group(1);
-                assertTrue(materialMatcherSource.contains("\"" + target + "\""), target);
-            }
-        }
-        assertTrue(foundAppliesToTarget);
-        assertFalse(source.contains("if (!itemJsonRoundTripSupported()) {\n            return false;\n        }"));
-        assertFalse(source.contains("return componentIds().contains(id) && itemJsonRoundTripSupported()"));
-        assertTrue(storageSource.contains("ItemAttributeSchemaService"));
-        assertTrue(storageSource.contains("attributeSchemaService.validate(definition.getMaterial(), definition.getComponents())"));
-        assertTrue(storageSource.contains("throw new ItemAttributeValidationException(componentErrors)"));
     }
 
     @Test

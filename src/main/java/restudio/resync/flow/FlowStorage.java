@@ -2146,8 +2146,10 @@ public class FlowStorage {
                 }
             }
         }
-        addCoreGraphCandidate(candidates, root,
-            safeAssetFolder(defaultFolderForType(type)).resolve(AssetFileFormat.idOnlyFileName(id)), type, id);
+        Path preferred = safeAssetFolder(defaultFolderForType(type)).resolve(AssetFileFormat.idOnlyFileName(id));
+        if (!preferred.equals(root.resolve("project.json")) && !snapshot.occupiedByOther(preferred, new AssetTransactionCoordinator.AssetKey(type, id))) {
+            addCoreGraphCandidate(candidates, root, preferred, type, id);
+        }
         return List.copyOf(candidates);
     }
 
@@ -6282,12 +6284,11 @@ public class FlowStorage {
     }
 
     private Path collisionSafeWriteFile(String type, String id, Path file) throws IOException {
-        if (file == null || !Files.exists(file)) {
-            return file;
-        }
-        String existingType = AssetFileFormat.readResourceType(file);
-        if (existingType.isBlank() || type.equals(existingType)) {
-            return file;
+        if (file == null) return null;
+        if (!file.equals(assetsDir.toPath().toAbsolutePath().normalize().resolve("project.json"))) {
+            if (!Files.exists(file)) return file;
+            String existingType = AssetFileFormat.readResourceType(file);
+            if (existingType.isBlank() || type.equals(existingType)) return file;
         }
         String folder = conflictFolderForType(type, id, 1);
         Path target = safeAssetFolder(folder).resolve(AssetFileFormat.idOnlyFileName(id));
@@ -6590,6 +6591,8 @@ public class FlowStorage {
             .filter(Objects::nonNull)
             .toList();
         if (states.size() > 1) {
+            List<StoredGraphState> live = states.stream().filter(state -> !state.identity().deleted()).toList();
+            if (live.size() == 1) return live.getFirst().identity().type();
             throw new IllegalArgumentException("Untyped graph ID is ambiguous: " + safeId);
         }
         if (!states.isEmpty()) {

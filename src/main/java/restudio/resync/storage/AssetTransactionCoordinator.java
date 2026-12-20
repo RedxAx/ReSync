@@ -1499,13 +1499,16 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
         private void publish() {
             Map<AssetKey, ExpectedState> states = new LinkedHashMap<>();
             Map<AssetKey, Path> paths = new LinkedHashMap<>();
+            Map<Path, AssetKey> owners = new LinkedHashMap<>();
             Map<AssetKey, AssetMutationId> lineages = new LinkedHashMap<>();
             resources.forEach((key, entry) -> {
                 states.put(key, entry.state());
-                paths.put(key, root.resolve(entry.path()).normalize());
+                Path path = root.resolve(entry.path()).normalize();
+                paths.put(key, path);
+                if (entry.state() instanceof Live) owners.put(path, key);
                 lineages.put(key, entry.mutationId());
             });
-            snapshot = new Snapshot(sequence, states, paths, lineages, project, projectLineage, metadata);
+            snapshot = new Snapshot(sequence, states, paths, owners, lineages, project, projectLineage, metadata);
         }
 
         private TransactionResult transact(TransactionRequest request, JsonObject intentScope, Long expectedSequence) throws IOException {
@@ -1530,9 +1533,7 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
             Map<Path, byte[]> writes = new LinkedHashMap<>();
             Set<Path> deletes = new LinkedHashSet<>();
             Map<AssetKey, ResourceEntry> nextResources = new LinkedHashMap<>(resources);
-            Map<Path, AssetKey> pathOwners = new LinkedHashMap<>();
-            resources.values().stream().filter(entry -> entry.state() instanceof Live)
-                .forEach(entry -> pathOwners.put(root.resolve(entry.path()).normalize(), entry.key()));
+            Map<Path, AssetKey> pathOwners = new LinkedHashMap<>(snapshot.owners());
             Map<AssetKey, ExpectedState> conflicts = new LinkedHashMap<>();
             for (NormalizedAssetDelta delta : normalized.assets()) {
                 ResourceEntry tracked = resources.get(delta.key());
@@ -2678,18 +2679,24 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
     }
 
     public record Snapshot(long rootSequence, Map<AssetKey, ExpectedState> states, Map<AssetKey, Path> paths,
-                           Map<AssetKey, AssetMutationId> lineages, ExpectedProject project,
+                           Map<Path, AssetKey> owners, Map<AssetKey, AssetMutationId> lineages, ExpectedProject project,
                            AssetMutationId projectLineage,
                            AssetProjectMetadata metadata) {
         public Snapshot {
             states = Map.copyOf(Objects.requireNonNull(states, "states"));
             paths = Map.copyOf(Objects.requireNonNull(paths, "paths"));
+            owners = Map.copyOf(owners);
             lineages = Map.copyOf(Objects.requireNonNull(lineages, "lineages"));
             if (!states.keySet().equals(paths.keySet()) || !states.keySet().equals(lineages.keySet())) {
                 throw new IllegalArgumentException("Asset snapshot paths and lineage do not match its states");
             }
             Objects.requireNonNull(project, "project");
             Objects.requireNonNull(metadata, "metadata");
+        }
+
+        public boolean occupiedByOther(Path path, AssetKey key) {
+            AssetKey owner = owners.get(path);
+            return owner != null && !owner.equals(key);
         }
 
         public Optional<ExpectedState> state(AssetKey key) {

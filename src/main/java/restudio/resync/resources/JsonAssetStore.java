@@ -1299,7 +1299,7 @@ public class JsonAssetStore<T> implements AutoCloseable {
             }
             Path target = requestedEdit != null && !(current instanceof Live)
                 ? presentationAssetPath(safeId, requestedEdit.path())
-                : snapshot.path(key).orElseGet(() -> defaultAssetPath(safeId, value));
+                : current instanceof Live ? snapshot.path(key).orElseThrow() : availableAssetPath(snapshot, safeId, value);
             if (requestedEdit != null && !target.equals(presentationAssetPath(safeId, requestedEdit.path()))) {
                 throw new IllegalStateException("Aggregate create path differs from existing coordinated state: " + typeId + ':' + safeId);
             }
@@ -1350,7 +1350,7 @@ public class JsonAssetStore<T> implements AutoCloseable {
             long nextRevision = Math.addExact(current.revision(), 1L);
             String payloadHash = current instanceof Live ? livePayloadHash(snapshot, key, safeId)
                 : current instanceof Deleted ? requireDeletedEvidence(snapshot, key, safeId).payloadHash() : EMPTY_PAYLOAD_HASH;
-            Path target = snapshot.path(key).orElseGet(() -> defaultAssetPath(safeId, null));
+            Path target = current instanceof Live ? snapshot.path(key).orElseThrow() : availableAssetPath(snapshot, safeId, null);
             AssetKey tombstoneKey = tombstoneKey(safeId);
             ExpectedState tombstoneState = snapshot.state(tombstoneKey).orElse(Missing.INSTANCE);
             byte[] tombstoneBytes = GSON.toJson(tombstone(safeId, nextRevision, mutationId, payloadHash)).getBytes(StandardCharsets.UTF_8);
@@ -1833,6 +1833,17 @@ public class JsonAssetStore<T> implements AutoCloseable {
 
     private Path tombstonePath(String safeId) {
         return assetsRoot.resolve(".tombstones").resolve(typeId).resolve(AssetFileFormat.idOnlyFileName(safeId)).normalize();
+    }
+
+    private Path availableAssetPath(Snapshot snapshot, String safeId, T value) {
+        Path preferred = defaultAssetPath(safeId, value);
+        AssetKey key = assetKey(safeId);
+        if (!preferred.equals(assetsRoot.resolve("project.json")) && !snapshot.occupiedByOther(preferred, key)) return preferred;
+        for (int index = 1; ; index++) {
+            String suffix = index == 1 ? typeId : typeId + "_" + index;
+            Path candidate = safeAssetFolder(AssetFileFormat.typedConflictFolder(defaultFolder, suffix)).resolve(preferred.getFileName());
+            if (!snapshot.occupiedByOther(candidate, key) && !Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) return candidate;
+        }
     }
 
     private Path defaultAssetPath(String safeId, T value) {

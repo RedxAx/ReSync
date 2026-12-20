@@ -1028,6 +1028,10 @@ public final class AssetTransactionCoordinator implements AutoCloseable {
                 AssetKey key = candidate.getKey();
                 StartupFile file = candidate.getValue();
                 ResourceEntry previous = resources.get(key);
+                if (previous != null && previous.state() instanceof Deleted deleted && file.payload().has(AssetFileFormat.ASSET_ID)
+                    && AssetFileFormat.revisionOf(file.payload()) <= deleted.revision()) {
+                    throw new IllegalStateException("Stale Asset Conflicts With A Committed Deletion: " + key.canonical());
+                }
                 boolean sameBytes = previous != null && previous.state() instanceof Live live && live.hash().equals(file.hash());
                 boolean stamped = AssetFileFormat.hasIdentity(file.payload(), key.id())
                     && (!file.payload().has(CoreGraphAssetCodec.CORE_PAYLOAD_KIND)

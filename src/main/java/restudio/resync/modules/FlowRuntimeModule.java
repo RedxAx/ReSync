@@ -3653,7 +3653,7 @@ public class FlowRuntimeModule implements Module {
                     return current.capture();
                 }
                 FlowStorage.CommittedGraphIds source = storage.readCommittedGraphIds(ReSyncResourceCatalog.FUNCTION);
-                ResourceNames names = storage.resourceNames();
+                ResourceNames names = source.names();
                 OptionCatalogCapture capture = new OptionCatalogCapture(resourceCatalogRevision(ReSyncResourceCatalog.FUNCTION, source.ids()) + ':' + names.stamp(),
                     resourceCatalogItems(ReSyncResourceCatalog.FUNCTION, source.ids(), names), "available", "");
                 PreparedFunctionCatalog candidate = new PreparedFunctionCatalog(source, capture);

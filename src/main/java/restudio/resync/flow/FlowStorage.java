@@ -128,7 +128,7 @@ public class FlowStorage {
     private final CoreGraphStorageBoundary coreGraphStorage = new CoreGraphStorageBoundary();
     private final Map<AssetTransactionCoordinator.AssetKey, ResidentCoreGraph> coreGraphs = new LinkedHashMap<>(16, 0.75f, true);
     private long coreGraphBytes;
-    private ResidentCoreMetadata coreMetadata;
+    private volatile ResidentCoreMetadata coreMetadata;
     private volatile AssetIndex assetIndex;
 
     private record AssetIndex(AssetTransactionCoordinator coordinator, long generation, long sequence, Map<String, Path> paths) {
@@ -5168,10 +5168,15 @@ public class FlowStorage {
         if (!isRuntimeObservationCurrent(observation)) {
             throw new IllegalStateException("Flow committed graph inventory authority changed");
         }
-        return new CommittedGraphIds(observation, ids);
+        try {
+            ResourceNames names = readCoreProjectMetadata(observation.coordinator(), snapshot).names();
+            return new CommittedGraphIds(observation, ids, names);
+        } catch (IOException failure) {
+            throw new IllegalStateException("Cannot Read Committed Graph Names", failure);
+        }
     }
 
-    public record CommittedGraphIds(RuntimeObservation observation, List<String> ids) {
+    public record CommittedGraphIds(RuntimeObservation observation, List<String> ids, ResourceNames names) {
         public CommittedGraphIds {
             Objects.requireNonNull(observation, "Committed graph inventory observation is required");
             ids = List.copyOf(Objects.requireNonNull(ids, "Committed graph IDs are required"));

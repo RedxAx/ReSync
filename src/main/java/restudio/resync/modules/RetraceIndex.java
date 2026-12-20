@@ -58,6 +58,17 @@ final class RetraceIndex {
 
         long until() { return until; }
 
+        void learn(List<Entry> directory) {
+            if (actions != -1L) return;
+            long combined = 0;
+            for (Entry entry : directory) {
+                long mask = entry.summary().actions;
+                if (mask == -1L) return;
+                combined |= mask;
+            }
+            actions = combined;
+        }
+
         boolean contains(Digest digest) { return test(digests, digest.a(), false); }
 
         private static boolean test(long[] bloom, long actor, boolean add) {
@@ -96,7 +107,8 @@ final class RetraceIndex {
             return bytes;
         }
 
-        void write(ReBit.Writer out) {
+        void write(ReBit.Writer out, boolean mask) {
+            if (mask) out.fixed64(actions);
             out.signed(from);
             out.signed(until);
             out.number(bloom.length);
@@ -115,9 +127,9 @@ final class RetraceIndex {
             });
         }
 
-        static Summary readFrom(ReBit.Reader in, int count) {
+        static Summary readFrom(ReBit.Reader in, int count, boolean mask) {
             Summary summary = new Summary(count);
-            summary.actions = -1L;
+            summary.actions = mask ? in.fixed64() : -1L;
             summary.from = in.signed();
             summary.until = in.signed();
             require(summary.from <= summary.until && in.number() == summary.bloom.length);
@@ -381,10 +393,10 @@ final class RetraceIndex {
     record Built(byte[] bytes, Summary summary) {}
 
     static Built build(List<Batch> batches) {
-        return build(batches, false);
+        return build(batches, false, true);
     }
 
-    static Built build(List<Batch> batches, boolean legacy) {
+    static Built build(List<Batch> batches, boolean legacy, boolean mask) {
         int count = batches.stream().mapToInt(b -> b.rows().size()).sum();
         Summary summary = new Summary(count);
         var directory = new ReBit.Writer(MAX_DIRECTORY);
@@ -405,21 +417,23 @@ final class RetraceIndex {
             directory.number(block.length());
             directory.number(data.length);
             Digest.of(data).write(directory);
-            page.write(directory);
+            page.write(directory, mask);
             pages.bytes(data);
         }
         byte[] header = directory.toByteArray();
         int length = HEADER_SIZE + header.length + pages.size();
         require(length <= LIMIT);
         ByteBuffer out = ByteBuffer.allocate(length);
-        out.putInt(MAGIC).putShort((short) VERSION).putShort((short) 2).putInt(batches.size()).putInt(header.length).putInt(crc(header));
+        out.putInt(MAGIC).putShort((short) VERSION).putShort((short) (mask ? 3 : 2)).putInt(batches.size()).putInt(header.length).putInt(crc(header));
         out.put(header).put(pages.toByteArray());
         return new Built(out.array(), summary);
     }
 
     static List<Entry> directory(byte[] header, byte[] data, List<Block> blocks, int fileLength) {
         ByteBuffer prefix = ByteBuffer.wrap(header);
-        require(prefix.getInt() == MAGIC && prefix.getShort() == VERSION && prefix.getShort() == 2);
+        require(prefix.getInt() == MAGIC && prefix.getShort() == VERSION);
+        int format = prefix.getShort();
+        require(format == 2 || format == 3);
         require(prefix.getInt() == blocks.size() && prefix.getInt() == data.length && prefix.getInt() == crc(data));
         var in = new ReBit.Reader(data, MAX_DIRECTORY);
         var entries = new ArrayList<Entry>(blocks.size());
@@ -429,7 +443,7 @@ final class RetraceIndex {
             require(in.number() == block.offset() && in.number() == block.length());
             int length = in.size(MAX_RAW);
             require(length > 0 && length <= fileLength - offset);
-            entries.add(new Entry(offset, length, Digest.read(in), Summary.readFrom(in, block.count())));
+            entries.add(new Entry(offset, length, Digest.read(in), Summary.readFrom(in, block.count(), format == 3)));
             offset += length;
         }
         require(offset == fileLength && in.remaining() == 0);

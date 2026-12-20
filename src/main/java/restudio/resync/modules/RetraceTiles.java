@@ -44,21 +44,21 @@ final class RetraceTiles {
         return path.matches() ? path.group(1).toLowerCase(Locale.ROOT) : "";
     }
 
-    static List<Tile> capture(Chunk chunk, int section) {
+    static List<Tile> capture(Chunk chunk, int section, boolean containers) {
         List<Tile> tiles = new ArrayList<>();
         int bytes = 0;
         for (var state : chunk.getTileEntities(block -> block.getY() >> 4 == section, false)) {
             int index = (state.getY() & 15) << 8 | (state.getZ() & 15) << 4 | state.getX() & 15;
             Tile tile = switch (state) {
                 case Sign sign -> new Tile(index, "sign", JSON.toJson(new Faces(face(sign.getSide(Side.FRONT)), face(sign.getSide(Side.BACK)))));
-                case Chest chest -> new Tile(index, "chest", JSON.toJson(Map.of("open", chest.isOpen())));
+                case Chest chest when containers -> new Tile(index, "chest", JSON.toJson(Map.of("open", chest.isOpen())));
                 case Skull skull -> new Tile(index, "skull", JSON.toJson(Map.of("texture", texture(skull))));
                 case Banner banner -> {
                     var patterns = banner.getPatterns().stream().map(pattern -> new Layer(pattern.getPattern().getKey().toString(),
                         pattern.getColor().name().toLowerCase(Locale.ROOT))).toList();
                     yield new Tile(index, "banner", JSON.toJson(new Flag(banner.getBaseColor().name().toLowerCase(Locale.ROOT), patterns)));
                 }
-                case Furnace furnace -> new Tile(index, "furnace", JSON.toJson(Map.of("lit", furnace.getBlockData() instanceof Lightable light && light.isLit())));
+                case Furnace furnace when containers -> new Tile(index, "furnace", JSON.toJson(Map.of("lit", furnace.getBlockData() instanceof Lightable light && light.isLit())));
                 default -> null;
             };
             if (tile != null) {

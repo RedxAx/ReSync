@@ -225,6 +225,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private RetraceInspector inspector;
     private RetraceAccess access;
     private record Grants(List<Retrace.Action> actions, boolean recordings, boolean playback, boolean manageRecordings, boolean liveContainers, boolean mapNotes) {}
+    private static final class RetraceWatch {
+        long revision = -1;
+        int offset;
+    }
+    private final Map<Session, RetraceWatch> retraceWatches = new HashMap<>();
     private final Map<Session, Grants> grants = new HashMap<>();
     private final Map<UUID, PlayerRecordingCapture> captures = new HashMap<>();
     private static final long TERRAIN_QUEUE = Math.clamp(Runtime.getRuntime().maxMemory() / 24, 32L << 20, 96L << 20);
@@ -290,7 +295,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         history = new RetraceRuntime(context, access);
         inspector = new RetraceInspector(context, history, id -> {
             PlayerDossier player = roster.get(id);
-            return player == null ? null : player.getPlayerName();
+            return player == null ? history.names.current(id) : player.getPlayerName();
         });
         recordings = new PlayerRecordingStore(context.getPlugin().getDataFolder().toPath().resolve("recordings"),
                 Math.min(codec.getMaxEncodedFrameBytes(), codec.getMaxDecompressedPayloadBytes()), history);
@@ -307,6 +312,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             if (id != null) roster.put(id, presence(id, dossier.getPlayerName(), false, dossier.getFirstSeenAt(), dossier.getLastSeenAt()));
         }
         for (Player player : Bukkit.getOnlinePlayers()) {
+            history.observe(player);
             observePresence(player, true);
             track(trackingService.markOnlineAsync(player, "bootstrap"));
         }
@@ -367,6 +373,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             flowExecutor = null;
         }
         HandlerList.unregisterAll(this);
+        retraceWatches.clear();
         grants.clear();
         subscribedSessions.clear();
         legacyBroadSessions.clear();
@@ -496,6 +503,8 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     private void removeSubscription(Session session) {
         if (impersonation != null) impersonation.release(session);
+        retraceWatches.remove(session);
+        if (history != null) history.cancel(session);
         grants.remove(session);
         subscribedSessions.remove(session);
         legacyBroadSessions.remove(session);
@@ -690,6 +699,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
+        history.observe(player);
         observePresence(player, true);
         track(trackingService.markOnlineAsync(player, "bukkit"));
         track(trackingService.recordEventAsync(player.getUniqueId(), player.getName(), getModuleId(), "state", "join", Map.of()));
@@ -1217,8 +1227,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             var notes = context.getService(MapNoteHub.class);
             if (notes != null) notes.disconnect(session);
         }
+        if (previous != null && !previous.actions().equals(current.actions())) retraceWatches.remove(session);
         if (!current.actions().isEmpty()) {
             response.put("retraceVersion", Retrace.VERSION);
+            response.put("retraceSearch", Retrace.SEARCH_VERSION);
+            response.put("retraceHideSpread", true);
             response.put("retraceActions", current.actions().stream().map(Enum::name).toList());
         }
         response.put("playerHistoryScopes", List.of("Global", "Player"));
@@ -1284,13 +1297,42 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         return state.container == null ? 0 : state.container.id;
     }
 
+    private void pushHistory(Session session) {
+        RetraceWatch watch = retraceWatches.get(session);
+        if (watch == null) return;
+        if (!history.permitted(session, Retrace.Action.INSPECT)) {
+            retraceWatches.remove(session);
+            history.cancel(session);
+            return;
+        }
+        history.heartbeat(session, id -> sendPayload(session, Map.of("type", "retrace_progress", "requestId", id)));
+        RetraceHistory archive = history.history();
+        if (archive == null) return;
+        long revision = archive.revision();
+        var names = history.names.page(watch.offset);
+        if (revision == watch.revision && names.isEmpty()) return;
+        sendPayload(session, Map.of("type", "retrace_changed", "revision", Long.toString(revision), "names", names, "offset", watch.offset));
+        watch.offset += names.size();
+        watch.revision = revision;
+    }
+
     private void retrace(Session session, JsonObject payload) {
         String requestId = payload.get("requestId").getAsString();
         String action = payload.get("action").getAsString();
         RetraceRuntime runtime = history;
         try {
             if (!UUID.fromString(requestId).toString().equalsIgnoreCase(requestId)) throw new IllegalArgumentException();
-            runtime.request(session, action, payload.get("data").getAsString(), recordings, data -> {
+            if ("cancel".equals(action)) {
+                runtime.cancel(session, requestId);
+                return;
+            }
+            boolean jobs = payload.has("search") && payload.get("search").getAsInt() == Retrace.SEARCH_VERSION;
+            if (jobs && runtime.permitted(session, Retrace.Action.INSPECT) && !retraceWatches.containsKey(session)) {
+                retraceWatches.put(session, new RetraceWatch());
+                pushHistory(session);
+            }
+            String text = payload.has("query") ? payload.get("query").getAsString() : "";
+            runtime.request(session, requestId, action, payload.get("data").getAsString(), text, jobs, recordings, data -> {
                 if (runtime != history || !currentSession(session) || !subscribedSessions.contains(session)) return;
                 refreshGrants(session);
                 if (data == null) sendPayload(session, Map.of("type", "retrace", "action", action, "requestId", requestId, "success", false, "error", "Invalid History Request"));
@@ -2468,7 +2510,10 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     private void broadcastLivePlayerData() {
-        if (history != null) for (Session session : subscribedSessions) refreshGrants(session);
+        if (history != null) for (Session session : subscribedSessions) {
+            refreshGrants(session);
+            pushHistory(session);
+        }
         if (subscribedSessions.isEmpty()) {
             return;
         }

@@ -336,8 +336,8 @@ record RetraceManifest(long generation, long tail, long next, long sealed, long 
             core.number(pack.indexLength());
             pack.indexDigest().write(core);
             writeBlocks(core, pack.blocks());
-            summaries.octet(pack.summary() == null ? 0 : 1);
-            if (pack.summary() != null) pack.summary().write(summaries);
+            summaries.octet(pack.summary() == null ? 0 : 2);
+            if (pack.summary() != null) pack.summary().write(summaries, true);
         }
         int digestOffset = core.size();
         for (int i = 0; i < 4; i++) core.fixed64(0);
@@ -475,8 +475,8 @@ record RetraceManifest(long generation, long tail, long next, long sealed, long 
             List<Pack> verified = new ArrayList<>(count);
             try {
                 for (Pack pack : packs) {
-                    int present = hints.size(1);
-                    verified.add(present == 0 ? pack : pack.summarized(Summary.readFrom(hints, pack.count())));
+                    int present = hints.size(2);
+                    verified.add(present == 0 ? pack : pack.summarized(Summary.readFrom(hints, pack.count(), present == 2)));
                 }
                 require(hints.remaining() == 0);
                 packs = verified;

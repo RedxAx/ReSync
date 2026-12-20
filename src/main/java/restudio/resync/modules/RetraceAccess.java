@@ -38,9 +38,10 @@ final class RetraceAccess {
     boolean allows(Session session, Action action) {
         return switch (action) {
             case DISCOVER, CAPABILITIES -> allows(session, "inspect") || allows(session, "manage") || allows(session, "replay");
-            case INSPECT, COMPARE, SECTION, SURFACE, SURFACES, RESOLVE, ACTIVITY, HEATMAP, HEATMAP_FINE, PLAYER_ACTIVITY, PLAYER_HEATMAP -> allows(session, "inspect");
+            case INSPECT, COMPARE, SECTION, SURFACE, SURFACES, SURFACE_PATCH, SURFACE_SEEK, SECTIONS, SLICES, RESOLVE, ACTIVITY, HEATMAP, HEATMAP_FINE, PLAYER_ACTIVITY, PLAYER_HEATMAP, TIMELINE, PLAYER_TIMELINE, TICKS, PLAYER_TICKS -> allows(session, "inspect");
             case TRANSFERS -> allows(session, "inspect") && allows(session, "containers");
-            case PREVIEW, EXECUTE, UNDO, REDO, RECEIPT -> allows(session, "repair") && allows(session, "inspect");
+            case PREVIEW, EXECUTE, UNDO, REDO, RECEIPT, REPAIR_TIMELINE, REPAIR_SELECTION, REPAIR_JOBS, REPAIR_JOB, REPAIR_APPLY, REPAIR_UNDO, REPAIR_REDO, REPAIR_PAUSE, REPAIR_RESUME, REPAIR_CANCEL -> allows(session, "repair") && allows(session, "inspect");
+            case REPAIR_FORCE_APPLY -> allows(session, "force") && allows(session, Action.REPAIR_APPLY);
             case EXPORT -> allows(session, "export") && allows(session, "replay") && allows(session, "containers");
             case RESTORE -> allows(session, "manage") && allows(session, "export") && allows(session, "replay") && allows(session, "containers");
             case POLICY, MARK, PIN -> allows(session, "manage") && allows(session, "replay") && allows(session, "containers");
@@ -49,6 +50,8 @@ final class RetraceAccess {
     }
 
     boolean recording(Session session, String action) {
+        if ("capture_settings".equals(action)) return allows(session, Action.GET_POLICY);
+        if ("save_capture_settings".equals(action)) return allows(session, Action.POLICY);
         if (action == null || !allows(session, "replay")) return false;
         return switch (action) {
             case "delete", "start", "stop" -> allows(session, "manage") && allows(session, "containers");

@@ -35,6 +35,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import static restudio.resync.modules.RetraceBlocks.*;
@@ -56,7 +57,12 @@ final class RetraceReader {
     private final Cache<ActivityKey, ActivityFrame> activities = new Cache<>((int) Math.clamp(Runtime.getRuntime().maxMemory() / 128, 2L << 20, 16L << 20));
     private final Cache<ActivityMiss, Boolean> activityMisses = new Cache<>(768 << 10);
 
-    RetraceReader(Path folder) { this.folder = folder; }
+    private final Consumer<Pack> repairs;
+
+    RetraceReader(Path folder, Consumer<Pack> repairs) {
+        this.folder = folder;
+        this.repairs = repairs;
+    }
 
     private record PackPaths(Path file, Path index) {}
 
@@ -215,7 +221,7 @@ final class RetraceReader {
         return Digest.of(index, 0, HEADER_SIZE + ByteBuffer.wrap(index).getInt(12));
     }
 
-    private synchronized void rebuild(List<Pack> packs, Pack pack) throws IOException {
+    void rebuild(List<Pack> packs, Pack pack) throws IOException {
         Path path = folder.resolve(pack.index());
         List<Batch> batches = new ArrayList<>();
         try (FileChannel file = open(folder.resolve(pack.file()))) {
@@ -229,7 +235,9 @@ final class RetraceReader {
         }
         byte[] replacement = RetraceIndex.build(batches).bytes();
         if (replacement.length != pack.indexLength() || !directoryDigest(replacement).equals(pack.indexDigest())) {
-            replacement = RetraceIndex.build(batches, true).bytes();
+            replacement = RetraceIndex.build(batches, false, false).bytes();
+            if (replacement.length != pack.indexLength() || !directoryDigest(replacement).equals(pack.indexDigest()))
+                replacement = RetraceIndex.build(batches, true, false).bytes();
             require(replacement.length == pack.indexLength() && directoryDigest(replacement).equals(pack.indexDigest()));
         }
         AtomicFiles.write(path, replacement);
@@ -397,7 +405,7 @@ final class RetraceReader {
         }
     }
 
-    private static int findPack(List<Pack> packs, long seq) {
+    static int findPack(List<Pack> packs, long seq) {
         int lo = 0, hi = packs.size();
         while (lo < hi) {
             int mid = (lo + hi) >>> 1;
@@ -704,12 +712,12 @@ final class RetraceReader {
 
     Result aggregate(Cut cut, List<Query> queries, Meter meter) throws IOException {
         meter.activityScope = queries.stream().map(Query::allSequences).toList();
-        return recent(cut, queries, meter);
+        return browse(cut, queries, meter, true);
     }
 
-    Result recent(Cut cut, List<Query> queries, Meter meter) throws IOException {
+    Result browse(Cut cut, List<Query> queries, Meter meter, boolean reverse) throws IOException {
         var additional = queries.subList(1, queries.size()).stream().map(Region::new).toList();
-        return query(cut, queries.getFirst(), meter, true, additional.isEmpty() ? null : new Selection(additional));
+        return query(cut, queries.getFirst(), meter, reverse, additional.isEmpty() ? null : new Selection(additional));
     }
 
     private Result query(Cut cut, Query query, Meter meter, boolean reverse) throws IOException {
@@ -722,7 +730,7 @@ final class RetraceReader {
             for (Range gap : cut.manifest().gaps()) {
                 if (gap.overlaps(query.first(), query.last())) meter.gap = true;
             }
-            Map<Long, Stamp> stamps = meter.collecting() ? new HashMap<>() : null;
+            Map<Long, Stamp> stamps = meter.collecting() || meter.browsing ? new HashMap<>() : null;
             if (reverse) scanTail(cut, query, meter, stamps, true, additional);
             List<Pack> packs = cut.manifest().packs();
             int low = findPack(packs, query.first());
@@ -734,7 +742,7 @@ final class RetraceReader {
                 long resume = Math.min(query.last(), pack.last());
                 if (meter.collecting()) {
                     if (!meter.visitActivity(resume)) break;
-                } else if (reverse && (possible || !meter.repairIndexes) && !meter.probeReverse(resume)) break;
+                } else if ((reverse || meter.browsing) && !meter.visit(reverse, resume, pack.first(), query.first())) break;
                 if (!possible) continue;
                 try (Lookup lookup = new Lookup(packs, pack, meter, stamps)) {
                     lookup.scan(query, scope, reverse ? Scan.REVERSE : Scan.FORWARD, additional);
@@ -742,7 +750,7 @@ final class RetraceReader {
             }
             if (!reverse) scanTail(cut, query, meter, stamps, false, additional);
         }
-        return new Result(List.copyOf(meter.hits), meter.gap, meter.indexes, meter.bytes, meter.next);
+        return new Result(List.copyOf(meter.hits), meter.gap, meter.indexes, meter.bytes, meter.next, meter.gapAt);
     }
 
     private void scanTail(Cut cut, Query query, Meter meter, Map<Long, Stamp> stamps, boolean reverse, Selection additional) throws IOException {
@@ -755,7 +763,7 @@ final class RetraceReader {
                 if (!meter.visitActivity(resume)) return;
                 ActivityFrame resident = activities.get(new ActivityKey(block));
                 if (resident != null && collectSummary(resident, block, query, additional, meter, cut.manifest().packs(), cut.tail(), stamps)) continue;
-            } else if (!meter.repairIndexes && !meter.probeReverse(resume)) return;
+            } else if (meter.browsing && !meter.visit(reverse, resume, block.first(), query.first())) return;
             var index = batch.index();
             BitSet slots = index.select(query, block);
             if (additional != null) additional.include(slots, q -> index.select(q, block));
@@ -772,7 +780,7 @@ final class RetraceReader {
                 if (!matches(row, query, additional)) continue;
                 if (available(cut, batch, row, stamps)) meter.accept(row);
                 else meter.gap = true;
-                if (reverse && meter.next != 0) return;
+                if (meter.next != 0) return;
             }
         }
     }
@@ -790,7 +798,7 @@ final class RetraceReader {
         for (int n = summary.runs().size() - 1; n >= 0; n--) {
             var run = summary.runs().get(n);
             var site = run.site();
-            for (int i = run.start(); i < end; i += 3) {
+            for (int i = end - 3; i >= run.start(); i -= 3) {
                 int x = positions[i], y = positions[i + 1], z = positions[i + 2];
                 if (!query.matches(site, x, y, z) && (additional == null || !additional.matches(site, x, y, z))) continue;
                 if (!whole) return false;
@@ -803,7 +811,12 @@ final class RetraceReader {
                     }
                     verify = false;
                 }
-                meter.collector.accept(site, x, z, summary.tick());
+                long sequence = summary.sequences()[i / 3];
+                if (meter.collector.full()) {
+                    meter.next = sequence + 1;
+                    return true;
+                }
+                meter.collector.accept(site, x, z, summary.tick(), summary.times()[i / 3], sequence);
             }
             end = run.start();
         }
@@ -819,8 +832,12 @@ final class RetraceReader {
             if (!matches(edit, query, additional)) continue;
             RetraceActivity fact = RetraceActivity.read(edit);
             if (fact == null) continue;
+            if (meter.collector.full()) {
+                meter.next = edit.seq() + 1;
+                return;
+            }
             if (tail == null || available(tail.manifest().packs(), tail.tail(), references.get(edit.digest()), meter, stamps))
-                meter.collector.accept(fact.site(), edit.x(), edit.z(), fact.tick());
+                meter.collector.accept(fact.site(), edit.x(), edit.z(), fact.tick(), edit.time(), edit.seq());
             else meter.gap = true;
         }
     }
@@ -951,7 +968,7 @@ final class RetraceReader {
             try {
                 return directory();
             } catch (IllegalArgumentException | ArithmeticException | EOFException | NoSuchFileException damaged) {
-                if (meter.repairIndexes) repair();
+                repair();
                 return null;
             }
         }
@@ -962,7 +979,7 @@ final class RetraceReader {
                 index = null;
             }
             if (stamps != null) stamps.remove(-pack.id());
-            rebuild(packs, pack);
+            repairs.accept(pack);
         }
 
         private Edit origin(int i, Digest digest) throws IOException {
@@ -1054,8 +1071,8 @@ final class RetraceReader {
                 }
                 Entry entry = entries == null ? null : entries.get(i);
                 boolean possible = entry == null || possible(entry.summary(), query, scope, additional);
-                if (scan == Scan.REVERSE && !collecting && (possible || !meter.repairIndexes)
-                        && !meter.probeReverse(resume)) return;
+                if (!collecting && (scan == Scan.REVERSE || meter.browsing)
+                        && !meter.visit(reverse, resume, block.first(), query.first())) return;
                 if (!possible) {
                     if (miss != null) activityMisses.put(miss, true, 144);
                     continue;
@@ -1078,10 +1095,12 @@ final class RetraceReader {
                             continue;
                         }
                     } catch (IllegalArgumentException | ArithmeticException | EOFException | NoSuchFileException damaged) {
-                        if (meter.repairIndexes) repair();
+                        repair();
                         entries = null;
                     }
                 }
+                if (!collecting && (scan == Scan.REVERSE || meter.browsing)
+                        && !meter.probe(reverse, resume, block.first(), query.first())) return;
                 Decoded decoded;
                 try {
                     if (collecting && !meter.readActivity(resume)) return;
@@ -1111,6 +1130,7 @@ final class RetraceReader {
                     if (scan == Scan.LATEST) return;
                 }
             }
+            if (entries != null && pack.summary() != null) pack.summary().learn(entries);
         }
 
         private boolean collectResident(Block block, Query query, Selection additional) throws IOException {

@@ -2,30 +2,40 @@ package restudio.resync.modules;
 
 import com.destroystokyo.paper.event.server.ServerTickEndEvent;
 import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
 import org.bukkit.ChunkSnapshot;
 import org.bukkit.GameMode;
+import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.block.BlockState;
 import org.bukkit.block.data.BlockData;
-import org.bukkit.block.data.type.Door;
+import org.bukkit.block.data.Waterlogged;
+import org.bukkit.block.data.type.Chest;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockBurnEvent;
+import org.bukkit.event.block.BlockFadeEvent;
+import org.bukkit.event.block.BlockFromToEvent;
+import org.bukkit.event.block.BlockIgniteEvent;
 import org.bukkit.event.block.BlockMultiPlaceEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.block.BlockRedstoneEvent;
+import org.bukkit.event.block.BlockSpreadEvent;
 import org.bukkit.event.block.CauldronLevelChangeEvent;
 import org.bukkit.event.block.FluidLevelChangeEvent;
 import org.bukkit.event.block.MoistureChangeEvent;
 import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryOpenEvent;
-import org.bukkit.event.world.WorldLoadEvent;
-import org.bukkit.event.world.WorldUnloadEvent;
+import org.bukkit.event.player.PlayerBucketEmptyEvent;
+import org.bukkit.event.player.PlayerBucketFillEvent;
+import org.bukkit.event.world.ChunkUnloadEvent;
 import org.bukkit.inventory.Inventory;
 import restudio.resync.Log;
 import restudio.resync.core.Session;
@@ -69,6 +79,10 @@ import java.util.function.Consumer;
 import static restudio.resync.protocol.Retrace.*;
 
 final class RetraceRuntime implements Listener, AutoCloseable {
+    private static final int CAPTURES_PER_TICK = 3;
+    private static final int MAX_BURST = 8;
+    private static final int RECENT_LIMIT = 16;
+    private static final int RECENT_TICKS = 100;
     private static final List<Action> SUPPORTED = List.of(Action.DISCOVER, Action.CAPABILITIES, Action.INSPECT,
         Action.PREVIEW, Action.EXECUTE, Action.UNDO, Action.REDO, Action.RECEIPT, Action.TRANSFERS, Action.COMPARE, Action.RESOLVE, Action.SECTION, Action.SURFACE, Action.EXPORT, Action.RESTORE, Action.PIN, Action.POLICY, Action.GET_POLICY, Action.MARK, Action.ACTIVITY, Action.HEATMAP, Action.HEATMAP_FINE, Action.PLAYER_ACTIVITY, Action.PLAYER_HEATMAP, Action.SURFACES);
     private final ModuleContext context;
@@ -78,7 +92,13 @@ final class RetraceRuntime implements Listener, AutoCloseable {
     private final Path directory;
     private final ThreadPoolExecutor writer = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(32),
         Thread.ofPlatform().daemon().name("ReSync-History").factory());
+    private final ThreadPoolExecutor reader = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(64),
+        Thread.ofPlatform().daemon().name("ReSync-History-Reader").factory());
+    private record SearchId(Session session, String id) {}
+    private final Map<SearchId, RetraceSearch> searches = new HashMap<>();
+    final RetraceNames names;
     private final LinkedHashMap<Cell, List<Evidence>> pending = new LinkedHashMap<>();
+    private final RetraceSpread spread = new RetraceSpread(this);
     private final RetraceProviders providers = new RetraceProviders();
     private long catalog;
     private final RetraceSnapshot snapshots = new RetraceSnapshot();
@@ -87,6 +107,8 @@ final class RetraceRuntime implements Listener, AutoCloseable {
     private final Map<Column, Surface> surfaces = new LinkedHashMap<>();
     private final LinkedHashMap<Column, WeakReference<TerrainRevision>> admitted = new LinkedHashMap<>(128, 0.75f, true);
     private int surfaceBytes;
+    private final LinkedHashMap<Cell, Long> recent = new LinkedHashMap<>();
+    private int spare;
     private final Map<Cell, Long> lighting = new LinkedHashMap<>();
     private boolean reconciling;
     private final Set<Cell> reserved = new LinkedHashSet<>();
@@ -94,6 +116,7 @@ final class RetraceRuntime implements Listener, AutoCloseable {
     private final Cell[] cellCache = new Cell[512];
     private final HashMap<Cell, PaperSectionStamp.Stamp> scanStamps = new HashMap<>(256);
     private final LinkedHashSet<Cell> scanSelected = new LinkedHashSet<>(16);
+    private final Location scanLocation = new Location(null, 0, 0, 0);
     private final ArrayList<Player> scanPlayers = new ArrayList<>(16);
     private volatile long published;
     private long inventoryTick;
@@ -143,6 +166,7 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         identity = context.getRequiredService(ServerIdentityStore.class);
         var path = context.getPlugin().getDataFolder().toPath().resolve("history");
         directory = path.resolve(identity.serverId().value().toString());
+        names = new RetraceNames(directory);
         repairs = new RetraceRepairs(directory, context, this, writer);
         configuration = new CaptureConfiguration(path.getParent(), authority());
         try {
@@ -171,6 +195,7 @@ final class RetraceRuntime implements Listener, AutoCloseable {
                 var opened = new RetraceHistory(path, identity.serverId().value());
                 try { configuration.initialize(); }
                 catch (IOException error) { Log.error("Cannot Publish Initial Capture Settings", error); }
+                names.open();
                 history = opened;
                 for (Space space : initial) history.switchWorld(space, 0, true);
                 repairs.recover();
@@ -266,7 +291,7 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         }
     }
 
-    boolean enabled() { return detached ? archive && !closed && !failed : context.getConfig().isHistoryEnabled() && current(); }
+    CompletableFuture<Long> historyBytes() { return submit(() -> history.storageBytes()); }
 
     private synchronized CompletableFuture<Void> boundary(long elapsed) {
         if (detached || settings == null || !settings.history() || elapsed <= admittedTick) return CompletableFuture.completedFuture(null);
@@ -296,10 +321,20 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         CompletableFuture<Void> ready = cut == null ? boundary(Integer.toUnsignedLong(Bukkit.getCurrentTick() - started))
             : CompletableFuture.completedFuture(null);
         return ready.thenCompose(ignored -> {
-            if (detached || !enabled() || writer.getQueue().remainingCapacity() <= 6) {
+            if (detached || !enabled()) {
                 return CompletableFuture.failedFuture(new RejectedExecutionException("History Unavailable"));
             }
-            return submit(() -> history.inspectBlock(site, cut, cursor, limit, transfers, containers));
+            return inspectPage(site, cut, cursor, limit, transfers, containers, Coverage.EMPTY);
+        });
+    }
+
+    private CompletableFuture<Reply> inspectPage(RetraceContainers.Site site, Cut cut, long cursor, int limit, boolean transfers, boolean containers, Coverage prior) {
+        return query(() -> history.inspectBlock(site, cut, cursor, limit, transfers, containers)).thenCompose(page -> {
+            Coverage coverage = prior == Coverage.GAP ? prior : page.coverage();
+            if (page.next() != 0 && page.entries().isEmpty() && !detached)
+                return inspectPage(site, page.cut(), page.next(), limit, transfers, containers, coverage);
+            return CompletableFuture.completedFuture(coverage == page.coverage() ? page
+                : new Reply(page.action(), page.cut(), page.status(), coverage, page.next(), page.message(), page.entries()));
         });
     }
 
@@ -327,10 +362,14 @@ final class RetraceRuntime implements Listener, AutoCloseable {
 
     record Admission(UUID authority, long tick, long sequence, List<byte[]> digests) {}
 
-    private <T> CompletableFuture<T> submit(Callable<T> work) {
+    <T> CompletableFuture<T> query(Callable<T> work) { return submit(reader, work); }
+
+    private <T> CompletableFuture<T> submit(Callable<T> work) { return submit(writer, work); }
+
+    private <T> CompletableFuture<T> submit(ThreadPoolExecutor executor, Callable<T> work) {
         var result = new CompletableFuture<T>();
         try {
-            writer.execute(() -> {
+            executor.execute(() -> {
                 try {
                     if (failed || history == null) throw new IOException("Retrace Unavailable");
                     result.complete(work.call());
@@ -368,7 +407,7 @@ final class RetraceRuntime implements Listener, AutoCloseable {
 
     CompletableFuture<List<RetraceTerrain.Root>> readTerrain(RetraceTerrain source, List<byte[]> digests) {
         var ids = digests.stream().map(byte[]::clone).toList();
-        return submit(() -> history.readTerrain(source, ids));
+        return query(() -> history.readTerrain(source, ids));
     }
 
     CompletableFuture<List<byte[]>> read(List<byte[]> digests) {
@@ -377,7 +416,7 @@ final class RetraceRuntime implements Listener, AutoCloseable {
 
     CompletableFuture<List<Content>> readContent(List<byte[]> digests) {
         var ids = digests.stream().map(byte[]::clone).toList();
-        return submit(() -> history.readContent(ids));
+        return query(() -> history.readContent(ids));
     }
 
     CompletableFuture<byte[]> read(byte[] digest) {
@@ -477,7 +516,9 @@ final class RetraceRuntime implements Listener, AutoCloseable {
 
     private void switchWorld(Space space, boolean loaded) {
         containers.reset(space.name());
+        spread.reset(space.name());
         sampled.keySet().removeIf(cell -> cell.space().name().equals(space.name()));
+        recent.keySet().removeIf(cell -> cell.space().name().equals(space.name()));
         lighting.keySet().removeIf(cell -> cell.space().name().equals(space.name()));
         surfaces.keySet().removeIf(column -> column.space().name().equals(space.name()));
         admitted.keySet().removeIf(column -> column.space().name().equals(space.name()));
@@ -520,13 +561,80 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         });
     }
 
-    void request(Session session, String action, String encoded, PlayerRecordingStore recordings, Consumer<String> response) {
-        if (detached || writer.getQueue().remainingCapacity() <= 6) throw new RejectedExecutionException("History Queue Full");
+    void observe(Player player) {
+        if (detached || !enabled() && (settings == null || !settings.replay().enabled())) return;
+        UUID id = player.getUniqueId();
+        String name = player.getName();
+        long time = System.currentTimeMillis();
+        submit(() -> {
+            names.observe(id, name, time);
+            return null;
+        });
+    }
+
+    void cancel(Session session, String id) {
+        var search = searches.remove(new SearchId(session, id));
+        if (search != null) search.cancel();
+    }
+
+    void cancel(Session session) {
+        searches.entrySet().removeIf(entry -> {
+            if (entry.getKey().session != session) return false;
+            entry.getValue().cancel();
+            return true;
+        });
+    }
+
+    void heartbeat(Session session, Consumer<String> progress) {
+        for (var entry : List.copyOf(searches.entrySet())) {
+            SearchId id = entry.getKey();
+            if (id.session != session) continue;
+            var search = entry.getValue();
+            if (!permitted(session, search.current().action()) || search.containers() && !access.allows(session, "containers")) cancel(session, id.id);
+            else progress.accept(id.id);
+        }
+    }
+
+    void request(Session session, String id, String action, String encoded, String text, boolean jobs, PlayerRecordingStore recordings, Consumer<String> response) {
+        if (detached) throw new RejectedExecutionException("History Unavailable");
         Action operation = Action.valueOf(action);
         List<Action> permitted = actions(session);
         List<Space> worlds = Bukkit.getWorlds().stream().map(RetraceRuntime::space).toList();
         boolean containers = access.allows(session, "containers");
-        writer.execute(() -> {
+        if (jobs && operation.search()) {
+            if (encoded.length() > 16384) throw new IllegalArgumentException("Invalid History Search");
+            Request request = Retrace.decodeRequest(encoded);
+            if (request.action() != operation || text.length() > MAX_SEARCH_TEXT || !text.isBlank() && !(request.params() instanceof Filter))
+                throw new IllegalArgumentException("Invalid History Search");
+            if (!permitted.contains(operation)) {
+                response.accept(Retrace.encode(refuse(request, Status.DENIED, "History Access Changed")));
+                return;
+            }
+            SearchId key = new SearchId(session, id);
+            if (history == null || searches.size() >= 48 || searches.containsKey(key)
+                    || searches.keySet().stream().filter(k -> k.session == session).count() >= 12) {
+                response.accept(Retrace.encode(refuse(request, Status.BUSY, "History Is Busy")));
+                return;
+            }
+            var job = new RetraceSearch(reader, history, worlds, permitted, containers, request, names, text, reply ->
+                deliver(session, request, data -> {
+                    if (searches.get(key) != null && searches.get(key).original() == request) {
+                        searches.remove(key);
+                        response.accept(data);
+                    }
+                }, reply, containers));
+            searches.put(key, job);
+            try {
+                reader.execute(job);
+            } catch (RejectedExecutionException full) {
+                searches.remove(key);
+                response.accept(Retrace.encode(refuse(request, Status.BUSY, "History Is Busy")));
+            }
+            return;
+        }
+        var executor = operation.readOnly() ? reader : writer;
+        if (executor == writer && writer.getQueue().remainingCapacity() <= 6) throw new RejectedExecutionException("History Queue Full");
+        executor.execute(() -> {
             try {
                 Request request = Retrace.decodeRequest(encoded);
                 if (request.action() != operation) throw new IllegalArgumentException("Invalid Action");
@@ -598,7 +706,7 @@ final class RetraceRuntime implements Listener, AutoCloseable {
     }
 
     void surface(World world, int x, int z, TerrainRevision revision, boolean replay) {
-        if (reconciling || !enabled() || !Bukkit.isPrimaryThread()) return;
+        if (reconciling || !enabled() || !Bukkit.isPrimaryThread() || !settings.terrain() || !settings.includes(world.getName())) return;
         Column column = new Column(space(world), x, z);
         Surface previous = surfaces.get(column);
         if (previous != null && previous.revision() == revision && (replay || !previous.replay())) return;
@@ -614,12 +722,14 @@ final class RetraceRuntime implements Listener, AutoCloseable {
     }
 
     private void admit(Column column, TerrainRevision revision) {
+        var previous = admitted.get(column);
+        if (previous != null && previous.refersTo(revision)) return;
         admitted.put(column, new WeakReference<>(revision));
         if (admitted.size() > 1024) admitted.pollFirstEntry();
     }
 
     void dirty(Block block) {
-        if (!enabled() || reconciling) return;
+        if (!enabled() || reconciling || !settings.blocks() || !settings.includes(block.getWorld().getName())) return;
         Cell cell = cell(block);
         if (!sampled.containsKey(cell)) return;
         enqueue(cell);
@@ -633,7 +743,12 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         return pending.computeIfAbsent(cell, key -> new ArrayList<>());
     }
 
-    private void changed(Block block, String before, String after, UUID actor, int cause, long group, String restriction) {
+    void changed(Block block, String before, String after, UUID actor, int cause, long group, String restriction) {
+        changed(block, before, after, actor, cause, group, restriction, null);
+    }
+
+    private void changed(Block block, String before, String after, UUID actor, int cause, long group, String restriction, BlockState previous) {
+        if (!settings.blocks() || !settings.includes(block.getWorld().getName())) return;
         List<Evidence> items = enqueue(cell(block));
         if (items == null || items.size() >= 256) {
             missed = true;
@@ -652,29 +767,34 @@ final class RetraceRuntime implements Listener, AutoCloseable {
                 missed = true;
                 return;
             }
-            boolean door = replaced.size() == 2 && replaced.stream().allMatch(old -> old.getBlock().getBlockData() instanceof Door);
             long group = UUID.randomUUID().getLeastSignificantBits() & Long.MAX_VALUE;
             for (var old : replaced) {
                 Block block = old.getBlock();
+                spread.replace(block);
                 changed(block, old.getBlockData().getAsString(), block.getBlockData().getAsString(), actor, 1, group,
-                        door ? "" : "Unsupported Linked Placement");
+                        "", old);
             }
             return;
         }
         Block block = event.getBlockPlaced();
-        changed(block, event.getBlockReplacedState().getBlockData().getAsString(), block.getBlockData().getAsString(), actor, 1, 0, "");
+        BlockData before = event.getBlockReplacedState().getBlockData();
+        if (!spread.placed(block, event.getPlayer(), before))
+            changed(block, before.getAsString(), block.getBlockData().getAsString(), actor, 1, 0, "", event.getBlockReplacedState());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void breakBlock(BlockBreakEvent event) {
         Block block = event.getBlock();
+        spread.replace(block);
         boolean drops = event.getExpToDrop() != 0 || event.isDropItems() && event.getPlayer().getGameMode() != GameMode.CREATIVE;
         changed(block, block.getBlockData().getAsString(), "minecraft:air", event.getPlayer().getUniqueId(), 2, 0,
             drops ? "Drops Or Experience Are Not Accounted For" : "");
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public void signed(SignChangeEvent event) { enqueue(cell(event.getBlock())); }
+    public void signed(SignChangeEvent event) {
+        if (settings.blocks() && settings.includes(event.getBlock().getWorld().getName())) enqueue(cell(event.getBlock()));
+    }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void opened(InventoryOpenEvent event) { lid(event.getInventory()); }
@@ -691,7 +811,40 @@ final class RetraceRuntime implements Listener, AutoCloseable {
     public void level(CauldronLevelChangeEvent event) { dirty(event.getBlock()); }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public void fluid(FluidLevelChangeEvent event) { dirty(event.getBlock()); }
+    public void fluid(FluidLevelChangeEvent event) {
+        dirty(event.getBlock());
+        spread.level(event.getBlock(), event.getNewData());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void emptied(PlayerBucketEmptyEvent event) { spread.empty(event); }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void filled(PlayerBucketFillEvent event) { spread.fill(event.getBlock(), event.getPlayer()); }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void flowed(BlockFromToEvent event) { spread.flow(event.getBlock(), event.getToBlock()); }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void ignited(BlockIgniteEvent event) { spread.ignite(event); }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void burned(BlockBurnEvent event) { spread.fire(event.getIgnitingBlock(), event.getBlock(), true); }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void spread(BlockSpreadEvent event) {
+        Material type = event.getNewState().getType();
+        if (type == Material.FIRE || type == Material.SOUL_FIRE) spread.fire(event.getSource(), event.getBlock(), false);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void faded(BlockFadeEvent event) { spread.fade(event.getBlock()); }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void unload(ChunkUnloadEvent event) {
+        Chunk chunk = event.getChunk();
+        spread.unload(event.getWorld(), chunk.getX(), chunk.getZ());
+    }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void moisture(MoistureChangeEvent event) { dirty(event.getBlock()); }
@@ -711,7 +864,7 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         return cached;
     }
 
-    private void scan(LinkedHashSet<Cell> selected, Map<Cell, PaperSectionStamp.Stamp> scannedStamps) {
+    private Cell scan(LinkedHashSet<Cell> selected, Map<Cell, PaperSectionStamp.Stamp> scannedStamps) {
         Cell refresh = null;
         long oldest = Long.MAX_VALUE;
         scanPlayers.clear();
@@ -719,10 +872,13 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         int scanned = 0;
         int playerCount = scanPlayers.size();
         int start = playerCount == 0 ? 0 : Math.floorMod(observer++, playerCount);
+        Cell lastCenter = null;
+        int lastNeighbor = 0;
         outer: for (int i = 0; i < playerCount; i++) {
             var player = scanPlayers.get((start + i) % playerCount);
-            var location = player.getLocation();
+            var location = player.getLocation(scanLocation);
             World world = player.getWorld();
+            if (!settings.includes(world.getName())) continue;
             Space space = space(world);
             int minY = world.getMinHeight();
             int maxY = world.getMaxHeight();
@@ -732,6 +888,10 @@ final class RetraceRuntime implements Listener, AutoCloseable {
             int base = location.getBlockY() >> 4;
             int local = location.getBlockY() & 15;
             int neighbor = local < 3 ? -1 : local > 12 ? 1 : 0;
+            Cell center = internCell(space, baseX, base, baseZ);
+            if (center.equals(lastCenter) && neighbor == lastNeighbor) continue;
+            lastCenter = center;
+            lastNeighbor = neighbor;
             boolean hasNeighbor = neighbor != 0 && (base + neighbor) * 16 >= minY && (base + neighbor) * 16 < maxY;
             boolean baseValid = base * 16 >= minY && base * 16 < maxY;
             for (int dx = -2; dx <= 2; dx++) {
@@ -747,7 +907,7 @@ final class RetraceRuntime implements Listener, AutoCloseable {
                             nmsChunk = nativeSections.chunk(world, x, z);
                             checkedChunk = true;
                             if (nmsChunk != null || !nativeSections.supported() && world.isChunkLoaded(x, z)) {
-                                long age = scanAge(world, nmsChunk, base - minSection, cell, previous, selected, scannedStamps, -100 + dx * dx + dz * dz);
+                                long age = scanAge(nmsChunk, base - minSection, cell, previous, selected, scannedStamps, -100 + dx * dx + dz * dz);
                                 if (age < oldest) {
                                     oldest = age;
                                     refresh = cell;
@@ -766,7 +926,7 @@ final class RetraceRuntime implements Listener, AutoCloseable {
                                 checkedChunk = true;
                             }
                             if (nmsChunk != null || !nativeSections.supported() && world.isChunkLoaded(x, z)) {
-                                long age = scanAge(world, nmsChunk, y - minSection, cell, previous, selected, scannedStamps, -100 + dx * dx + dz * dz + 4);
+                                long age = scanAge(nmsChunk, y - minSection, cell, previous, selected, scannedStamps, -100 + dx * dx + dz * dz + 4);
                                 if (age < oldest) {
                                     oldest = age;
                                     refresh = cell;
@@ -778,23 +938,30 @@ final class RetraceRuntime implements Listener, AutoCloseable {
             }
         }
         scanPlayers.clear();
-        if (selected.size() < 3) {
-            for (var entry : lighting.entrySet()) {
-                if (entry.getValue() <= tick) selected.add(entry.getKey());
-                if (selected.size() >= 3) break;
+        for (var it = recent.entrySet().iterator(); it.hasNext();) {
+            var entry = it.next();
+            Cell cell = entry.getKey();
+            Seen previous = sampled.get(cell);
+            if (tick - entry.getValue() > RECENT_TICKS || previous == null || !nativeSections.supported()) {
+                it.remove();
+                continue;
             }
+            if (previous.scannedTick == tick || selected.contains(cell)) continue;
+            World world = Bukkit.getWorld(cell.space().name());
+            Object chunk = world == null || !cell.space().equals(space(world)) ? null : nativeSections.chunk(world, cell.x(), cell.z());
+            if (chunk == null) {
+                it.remove();
+                continue;
+            }
+            scanAge(chunk, cell.y() - (world.getMinHeight() >> 4), cell, previous, selected, scannedStamps, 0);
         }
-        if (refresh != null && selected.size() < 3) selected.add(refresh);
+        return refresh;
     }
 
-    private long scanAge(World world, Object nmsChunk, int sectionIndex, Cell cell, Seen previous, Set<Cell> selected,
+    private long scanAge(Object nmsChunk, int sectionIndex, Cell cell, Seen previous, Set<Cell> selected,
                          Map<Cell, PaperSectionStamp.Stamp> stamps, int priority) {
         if (selected.contains(cell)) return Long.MAX_VALUE;
-        if (previous == null) {
-            if (stamps.containsKey(cell)) return Long.MAX_VALUE;
-            stamps.put(cell, null);
-            return priority;
-        }
+        if (previous == null) return priority;
         previous.scannedTick = tick;
         var current = nmsChunk != null ? nativeSections.readSection(nmsChunk, sectionIndex, previous.stamp) : null;
         if (current != null && previous.stamp != current) {
@@ -807,22 +974,38 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         return previous.tick;
     }
 
-    private Capture capture(Cell cell, List<Evidence> evidence, PaperSectionStamp.Stamp scanned) {
+    private record Selection(Cell cell, Chunk chunk, Seen previous, PaperSectionStamp.Stamp stamp, List<Evidence> evidence,
+                             boolean changed, boolean checkLight) {}
+
+    private Selection prepare(Cell cell, List<Evidence> evidence, PaperSectionStamp.Stamp scanned, ChunkModule chunks) {
         World world = Bukkit.getWorld(cell.space().name());
         if (world == null || !space(world).equals(cell.space()) || !world.isChunkLoaded(cell.x(), cell.z())
             || cell.y() * 16 < world.getMinHeight() || cell.y() * 16 >= world.getMaxHeight()) return null;
         Seen previous = sampled.get(cell);
         var stamp = scanned != null ? scanned : nativeSections.read(world, cell.x(), cell.y(), cell.z(), previous == null ? null : previous.stamp);
-        var chunk = world.getChunkAt(cell.x(), cell.z());
-        ChunkModule chunks = context.getService(ChunkModule.class);
-        TerrainRevision surface;
         boolean changed = previous == null || stamp == null || previous.stamp != stamp || !evidence.isEmpty();
         Long due = lighting.get(cell);
         boolean checkLight = due != null && due <= tick;
+        if (checkLight) lighting.remove(cell);
+        if (chunks != null && (changed || checkLight)) chunks.invalidateHistory(world, cell.x(), cell.z(), changed);
+        return new Selection(cell, world.getChunkAt(cell.x(), cell.z()), previous, stamp, evidence, changed, checkLight);
+    }
+
+    private Capture capture(Selection selection, ChunkModule chunks) {
+        Cell cell = selection.cell;
+        Chunk chunk = selection.chunk;
+        World world = chunk.getWorld();
+        Seen previous = selection.previous;
+        var stamp = selection.stamp;
+        var evidence = selection.evidence;
+        boolean changed = selection.changed, checkLight = selection.checkLight && !lighting.containsKey(cell);
         boolean refresh = changed || checkLight;
+        var known = changed ? null : admitted.get(new Column(cell));
+        TerrainRevision prior = known == null ? null : known.get();
+        TerrainRevision surface;
         reconciling = true;
         try {
-            surface = chunks == null ? null : refresh ? chunks.historyChunk(world, cell.x(), cell.y(), cell.z(), previous != null, previous != null && changed)
+            surface = chunks == null ? null : refresh ? chunks.historyChunk(world, cell.x(), cell.y(), cell.z(), previous != null, prior)
                 : chunks.nearChunk(world, cell.x(), cell.z());
         } finally {
             reconciling = false;
@@ -833,14 +1016,16 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         List<Tile> tiles;
         try {
             mappings = providers.capture(world, cell, snapshot);
-            tiles = RetraceTiles.capture(chunk, cell.y());
+            tiles = RetraceTiles.capture(chunk, cell.y(), settings.containers());
         } catch (RuntimeException | LinkageError unavailable) {
             return null;
         }
-        if (checkLight) lighting.remove(cell);
+        if (stamp != null && (previous != null && previous.stamp != stamp || !evidence.isEmpty())) {
+            recent.putLast(cell, tick);
+            if (recent.size() > RECENT_LIMIT) recent.pollFirstEntry();
+        }
         if (previous != null && (stamp != previous.stamp || !evidence.isEmpty() || stamp == null && !checkLight)) {
-            long ready = tick + 3;
-            lighting.put(cell, ready);
+            Long ready = tick + 3;
             for (Cell neighbor : sampled.keySet()) {
                 if (neighbor.space().equals(cell.space()) && Math.abs(neighbor.x() - cell.x()) <= 1
                         && Math.abs(neighbor.z() - cell.z()) <= 1 && neighbor.y() <= cell.y() + 1)
@@ -849,11 +1034,12 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         }
         boolean reuse = !changed && (snapshot.slice() != null ? previous.slice == snapshot.slice() : checkLight && tick - previous.verified < 100);
         sampled.put(cell, new Seen(tick, reuse ? previous.verified : tick, stamp, catalog, mappings, snapshot.slice(), tick));
-        if (!refresh && surface != null) {
-            var known = admitted.get(new Column(cell));
-            if (known != null && known.refersTo(surface)) surface = null;
+        if (!refresh && prior == surface) surface = null;
+        if (sampled.size() > 256) {
+            Cell evicted = sampled.pollFirstEntry().getKey();
+            lighting.remove(evicted);
+            recent.remove(evicted);
         }
-        if (sampled.size() > 256) lighting.remove(sampled.pollFirstEntry().getKey());
         return new Capture(cell, snapshot, surface, evidence, mappings, tiles, checkLight, reuse);
     }
 
@@ -865,6 +1051,7 @@ final class RetraceRuntime implements Listener, AutoCloseable {
     private void captureTick(boolean last) {
         tick = Integer.toUnsignedLong(Bukkit.getCurrentTick() - started);
         try {
+            spread.drain();
             if (enabled() && history != null && publishWorlds()) publishTick(last);
         } catch (RuntimeException failure) {
             missed = true;
@@ -881,6 +1068,13 @@ final class RetraceRuntime implements Listener, AutoCloseable {
             }
             advance();
         }
+    }
+
+    private void lose(Cell cell, List<Observation> lost) {
+        sampled.remove(cell);
+        recent.remove(cell);
+        lighting.remove(cell);
+        lost.add(new Observation(cell, null, null, List.of(), true));
     }
 
     private void publishTick(boolean last) {
@@ -913,35 +1107,54 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         pending.forEach((cell, evidence) -> { if (!evidence.isEmpty()) selected.add(cell); });
         var scannedStamps = scanStamps;
         scannedStamps.clear();
-        if (!last) scan(selected, scannedStamps);
+        boolean scanning = !last && settings.blocks();
+        Cell refresh = scanning ? scan(selected, scannedStamps) : null;
         selected.addAll(pending.keySet());
+        int normal = CAPTURES_PER_TICK + reserved.size();
+        int limit = normal + spare;
+        int background = spare == 0 ? normal - 1 : normal;
+        if (scanning && selected.size() < background) {
+            for (var entry : lighting.entrySet()) {
+                if (entry.getValue() <= tick) selected.add(entry.getKey());
+                if (selected.size() >= background) break;
+            }
+            if (refresh != null && selected.size() < background) selected.add(refresh);
+        }
+        spare = Math.clamp(limit - selected.size(), 0, MAX_BURST - CAPTURES_PER_TICK);
         if (selected.isEmpty() && surfaces.isEmpty() && transfers.isEmpty() && unknown.isEmpty() && !missed && settlements.isEmpty()) {
             scannedStamps.clear();
             return;
         }
         var ready = List.copyOf(settlements);
-        var detached = new ArrayList<Capture>();
         var lost = new ArrayList<Observation>();
         long elapsed = tick, now = System.currentTimeMillis();
+        ChunkModule chunks = settings.terrain() && !selected.isEmpty() ? context.getService(ChunkModule.class) : null;
+        var prepared = new ArrayList<Selection>(Math.min(limit, selected.size()));
         for (Cell cell : selected) {
             List<Evidence> evidence = pending.remove(cell);
-            Capture capture = detached.size() < 3 ? capture(cell, evidence == null ? List.of() : List.of(evidence.toArray(Evidence[]::new)), scannedStamps.get(cell)) : null;
-            if (capture == null) {
-                sampled.remove(cell);
-                lighting.remove(cell);
-                lost.add(new Observation(cell, null, null, List.of(), true));
-            } else detached.add(capture);
+            Selection selection = prepared.size() >= limit ? null
+                : prepare(cell, evidence == null ? List.of() : List.copyOf(evidence), scannedStamps.get(cell), chunks);
+            if (selection == null) lose(cell, lost);
+            else prepared.add(selection);
+        }
+        var detached = new ArrayList<Capture>(prepared.size());
+        for (Selection selection : prepared) {
+            Capture capture = capture(selection, chunks);
+            if (capture == null) lose(selection.cell, lost);
+            else detached.add(capture);
         }
         selected.clear();
         scannedStamps.clear();
         for (Capture frame : detached) surfaces.remove(new Column(frame.cell));
-        var distant = new LinkedHashMap<>(surfaces);
+        Map<Column, Surface> distant = surfaces.isEmpty() ? Map.of() : new LinkedHashMap<>(surfaces);
         surfaces.clear();
         surfaceBytes = 0;
         boolean gap = missed;
         missed = false;
         if (gap) {
             sampled.clear();
+            recent.clear();
+            spare = 0;
             lighting.clear();
             admitted.clear();
         }
@@ -974,6 +1187,7 @@ final class RetraceRuntime implements Listener, AutoCloseable {
             blind = false;
             settlements.clear();
             reserved.clear();
+            reservedChanges = 0;
         } catch (RejectedExecutionException full) {
             missed = true;
         }
@@ -1139,8 +1353,11 @@ final class RetraceRuntime implements Listener, AutoCloseable {
     void detach() {
         archive = enabled();
         if (archive) captureTick(true);
+        searches.values().forEach(RetraceSearch::cancel);
+        searches.clear();
         detached = true;
         advance();
+        spread.reset();
         spaces.clear();
         Arrays.fill(cellCache, null);
         scanStamps.clear();
@@ -1152,11 +1369,13 @@ final class RetraceRuntime implements Listener, AutoCloseable {
 
     @Override public void close() {
         closed = true;
+        reader.shutdown();
         writer.shutdown();
         boolean interrupted = false;
         try {
-            while (!writer.isTerminated()) {
+            while (!reader.isTerminated() || !writer.isTerminated()) {
                 try {
+                    if (!reader.awaitTermination(10, TimeUnit.SECONDS)) Log.warn("History Reader Is Still Draining");
                     if (!writer.awaitTermination(10, TimeUnit.SECONDS)) Log.warn("History Writer Is Still Draining");
                 } catch (InterruptedException stopped) {
                     interrupted = true;

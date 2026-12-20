@@ -13,6 +13,9 @@ import restudio.resync.protocol.RetraceSection;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -26,6 +29,10 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.IntPredicate;
+import java.util.function.LongPredicate;
+import java.util.function.Predicate;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static restudio.resync.modules.RetraceActivity.UNKNOWN_CONTAINER;
 import static restudio.resync.protocol.Retrace.*;
@@ -34,6 +41,7 @@ final class RetraceHistory implements AutoCloseable {
     private static final int SECTION = -1, SURFACE = -2, FENCE = -3, LIGHT = -5, LIGHT_PENDING = -7, LIGHT_CHECK = -8;
     private static final Content EMPTY = new Content(new byte[0]);
     private static final byte[] NO_SURFACE = new byte[0];
+    private static final DateTimeFormatter GAP_TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss 'UTC'").withZone(ZoneOffset.UTC);
     private final UUID authority;
     private final RetraceStore store;
     private final Content.Pool payloads = new Content.Pool();
@@ -42,19 +50,28 @@ final class RetraceHistory implements AutoCloseable {
     private record Sample(RetraceSection current, Anchor blocks, Anchor light) {}
     private final LinkedHashMap<Cell, Sample> resident = new LinkedHashMap<>(128, 0.75f, true);
     private long sequence;
+    private final AtomicLong revision = new AtomicLong();
+
+    void repairs(Executor writer) { store.repairs(writer); }
+    long revision() { return revision.get(); }
+    View snapshot() { return store.view(); }
     private long floor;
     private volatile Thread maintenance;
     private volatile boolean pressure;
     private volatile boolean online, backlog;
     private final Map<String, TreeMap<Long, Cut>> clocks = new HashMap<>();
     private final Map<Long, TreeMap<Long, Cut>> incarnations = new HashMap<>();
-    private record ProjectionKey(boolean surface, Digest block, Digest light) {}
+    private record ProjectionKey(boolean surface, Digest block, Digest light, int ceiling) {}
     private record Encoded(byte[] bytes, long generation, Map<Long, RetraceReader.Stamp> proof) {
         int weight() { return bytes.length + proof.size() * 96; }
     }
     private final LinkedHashMap<ProjectionKey, Encoded> encoded = new LinkedHashMap<>(32, 0.75f, true);
     private int encodedBytes;
+    private record Volume(TerrainRevision terrain, long generation, Map<Long, RetraceReader.Stamp> proof, long weight) {}
+    private final LinkedHashMap<Digest, Volume> volumes = new LinkedHashMap<>(32, .75f, true);
+    private long volumeBytes;
     private final Map<String, Space> active = new HashMap<>();
+    private final LinkedHashMap<Cell, Long> repairBoundaries = new LinkedHashMap<>();
     private long epoch;
     private long lastTick;
 
@@ -80,7 +97,8 @@ final class RetraceHistory implements AutoCloseable {
     record Column(Space space, int x, int z) {
         Column(Cell cell) { this(cell.space, cell.x, cell.z); }
     }
-    record Evidence(int index, String before, String after, UUID actor, int cause, UUID operation, long group, String restriction) {}
+    record Evidence(int index, String before, String after, UUID actor, int cause, UUID operation, long group, String restriction,
+                    String tile, String provider) {}
 
     RetraceHistory(Path path, UUID authority) throws IOException {
         this.authority = authority;
@@ -88,6 +106,7 @@ final class RetraceHistory implements AutoCloseable {
         try (View view = store.view()) {
             directory = new RetraceWorlds(path.resolve(authority.toString()));
             sequence = view.sequence();
+            revision.set(sequence);
             floor = view.threshold();
             Edit last = view.at(sequence);
             epoch = Math.max(System.currentTimeMillis() / 50, last == null ? 0 : last.transfer() + 1);
@@ -118,6 +137,7 @@ final class RetraceHistory implements AutoCloseable {
         else active.remove(space.name, space);
         if (loaded) remember(elapsed, new Cut(authority, space.id, space.name, 0, 0));
         else clocks.computeIfAbsent(space.name, ignored -> new TreeMap<>()).put(elapsed, new Cut(authority, 0, space.name, 0, 0));
+        revision.incrementAndGet();
     }
 
     private void remember(long elapsed, Cut cut) {
@@ -138,6 +158,7 @@ final class RetraceHistory implements AutoCloseable {
         if (batch.isEmpty()) return;
         store.append(batch);
         sequence += batch.size();
+        revision.incrementAndGet();
         for (Edit edit : batch) {
             if (edit.action() != FENCE) continue;
             lastTick = edit.transfer();
@@ -159,6 +180,8 @@ final class RetraceHistory implements AutoCloseable {
         else if (online) LockSupport.parkNanos(1_000_000L);
     }
 
+    long storageBytes() throws IOException { return store.usage(0, Long.MAX_VALUE).bytes(); }
+
     void maintain(long bytes, long seconds) throws IOException {
         long cutoff = System.currentTimeMillis() - seconds * 1000;
         var usage = store.usage(cutoff, bytes);
@@ -170,7 +193,10 @@ final class RetraceHistory implements AutoCloseable {
         var task = Thread.ofPlatform().daemon().name("ReSync-History-Cold").unstarted(() -> {
             try {
                 long budget = Math.min(bytes, Math.max(8L << 20, usage.bytes() + usage.bytes() / 2));
-                if (store.cool(budget, usage.first(), this::cooperate)) pressure = store.usage(cutoff, bytes).bytes() >= bytes;
+                if (store.cool(budget, usage.first(), this::cooperate)) {
+                    pressure = store.usage(cutoff, bytes).bytes() >= bytes;
+                    revision.incrementAndGet();
+                }
             } catch (Exception failure) {
                 if (!Thread.currentThread().isInterrupted()) Log.error("Retrace Maintenance Interrupted", failure);
             } finally {
@@ -379,6 +405,44 @@ final class RetraceHistory implements AutoCloseable {
         return mutation.equals(new UUID(in.fixed64(), in.fixed64()));
     }
 
+    private static String publicState(String data) {
+        int end = data.indexOf('\t');
+        return end < 0 ? data : data.substring(0, end);
+    }
+
+    static RepairBlock target(Edit edit) {
+        var in = new ReBit.Reader(edit.data(), 17000);
+        in.number();
+        return RepairBlock.read(text(in));
+    }
+
+    static String placedProvider(Edit edit) {
+        var in = new ReBit.Reader(edit.data(), 17000);
+        in.number();
+        in.skip(in.size(8192));
+        return RepairBlock.read(text(in)).provider();
+    }
+
+    private static String provider(RetraceSection section, int index) {
+        if (section != null) for (var entry : section.providers()) {
+            if (entry.index() == index) return entry.kind().equals("block") ? entry.provider() + ":" + entry.externalId() : "unsupported";
+        }
+        return "";
+    }
+
+    RepairBlock customTarget(View view, Edit edit, RepairBlock target) throws IOException {
+        Space world = active.get(edit.dimension());
+        if (world == null || world.id != edit.world() || edit.seq() <= 1) return null;
+        Cell cell = new Cell(world, edit.x() >> 4, edit.y() >> 4, edit.z() >> 4);
+        var previous = view.latest(position(cell, SECTION, edit.seq() - 1));
+        if (previous == null) return null;
+        var section = RetraceSection.decode(expand(view, previous).data());
+        int index = (edit.y() & 15) << 8 | (edit.z() & 15) << 4 | edit.x() & 15;
+        if (!section.block(index).equals(target.data())) return null;
+        String id = provider(section, index);
+        return id.isEmpty() ? null : new RepairBlock(target.data(), target.tile(), id);
+    }
+
     static Change change(Edit edit) {
         var in = new ReBit.Reader(edit.data(), 17000);
         long tick = in.number();
@@ -387,7 +451,12 @@ final class RetraceHistory implements AutoCloseable {
         if (edit.action() == ITEM_TRANSFER) {
             item = new ItemTransfer(text(in), Math.toIntExact(in.signed()), text(in), Math.toIntExact(in.signed()), text(in), text(in), in.size(Integer.MAX_VALUE));
         }
-        UUID id = in.remaining() == 0 ? null : new UUID(in.fixed64(), in.fixed64());
+        if (edit.action() == BLOCK_CHANGE) {
+            before = publicState(before);
+            after = publicState(after);
+        }
+        boolean mutationOnly = edit.cause() == 10 && in.remaining() == 16 && edit.actor() == 0;
+        UUID id = in.remaining() == 0 || mutationOnly ? null : new UUID(in.fixed64(), in.fixed64());
         boolean gap = edit.action() == COVERAGE_GAP;
         Impact impact = null;
         if (edit.action() == BLOCK_CHANGE && edit.cause() != 10 && id != null) {
@@ -559,13 +628,8 @@ final class RetraceHistory implements AutoCloseable {
         try (View view = store.view()) {
             if (view.latest(point(space, COVERAGE_GAP, 0, 0, 0, since + 1, sequence, Long.MAX_VALUE)) != null) return true;
             return view.latest(new Query(since + 1, sequence, Long.MIN_VALUE, Long.MAX_VALUE, space.id, space.name, x, y, z, x, y, z,
-                0, COVERAGE_GAP, null, null, null)) != null;
+                0, COVERAGE_GAP, 0, null, null)) != null;
         }
-    }
-
-    private static boolean custom(RetraceSection section, int index) {
-        for (var entry : section.providers()) if (entry.index() == index) return true;
-        return false;
     }
 
     private static Map<Integer, String> appearance(RetraceSection section) {
@@ -620,8 +684,12 @@ final class RetraceHistory implements AutoCloseable {
                 continue;
             }
             String restriction = item.restriction;
-            if (custom(section, i) || prior != null && custom(prior, i)) restriction = "Custom Content Requires Its Provider";
-            Content content = audit(tick, item.before, item.after, item.actor, item.operation, restriction);
+            String identity = item.provider.isEmpty() ? provider(prior, i) : item.provider;
+            String placed = provider(section, i);
+            if (item.operation == null && (!placed.isEmpty() || !identity.isEmpty()) && restriction.isEmpty()) restriction = "Custom Content Requires Its Provider";
+            String before = item.tile.isEmpty() && identity.isEmpty() ? item.before : new RepairBlock(item.before, item.tile, identity).packed();
+            String after = placed.isEmpty() ? item.after : new RepairBlock(item.after, "", placed).packed();
+            Content content = audit(tick, before, after, item.actor, item.operation, restriction);
             long key = item.actor == null ? 0 : item.actor.getMostSignificantBits() ^ item.actor.getLeastSignificantBits();
             batch.add(new Edit(sequence + batch.size() + 1, time, world.id, world.name, x + (i & 15), y + (i >> 8), z + (i >> 4 & 15),
                 key, BLOCK_CHANGE, item.cause, item.operation == null ? item.group : item.operation.getLeastSignificantBits(), content));
@@ -654,7 +722,11 @@ final class RetraceHistory implements AutoCloseable {
                     different = true;
                     if (trace == Trace.EMPTY || !trace.verified.contains(i)) {
                         if (changes == null) changes = new HashMap<>();
-                        Content payload = changes.computeIfAbsent(new Transition(before, after), change -> audit(tick, change.before(), change.after(), null));
+                        String identity = provider(previous, i);
+                        String recorded = identity.isEmpty() ? before : new RepairBlock(before, "", identity).packed();
+                        String placed = provider(section, i);
+                        String result = placed.isEmpty() ? after : new RepairBlock(after, "", placed).packed();
+                        Content payload = changes.computeIfAbsent(new Transition(recorded, result), change -> audit(tick, change.before(), change.after(), null));
                         batch.add(new Edit(sequence + batch.size() + 1, time, world.id, world.name, x + (i & 15), y + (i >> 8), z + (i >> 4 & 15),
                             0, BLOCK_CHANGE, 0, 0, payload));
                     }
@@ -732,6 +804,7 @@ final class RetraceHistory implements AutoCloseable {
         RetraceSection prior = previousSample == null ? null : previousSample.current;
         Anchor blocks = previousSample == null ? null : previousSample.blocks;
         Anchor lightBase = previousSample == null ? null : previousSample.light;
+        boolean restart = false;
         try {
             if (prior == null) {
                 Edit old = revision(cell, SECTION);
@@ -740,7 +813,10 @@ final class RetraceHistory implements AutoCloseable {
                     try (View view = store.view()) {
                         prior = section(expand(view, old), expand(view, light));
                     }
-                    missed |= old.transfer() < epoch || light != null && light.seq() < floor || lost(cell, old.seq());
+                    boolean priorGap = light != null && light.seq() < floor || lost(cell, old.seq());
+                    restart = !missed && !priorGap && old.transfer() < epoch && !frame.evidence.isEmpty()
+                        && frame.evidence.stream().allMatch(item -> item.operation != null);
+                    missed |= old.transfer() < epoch || priorGap;
                 } else if (floor > 1) missed = true;
             }
         } catch (IOException damaged) {
@@ -752,6 +828,7 @@ final class RetraceHistory implements AutoCloseable {
         boolean relit = prior == null;
         int x = cell.x << 4, y = cell.y << 4, z = cell.z << 4;
         if (missed) batch.add(new Edit(sequence + batch.size() + 1, time, world.id, world.name, x, y, z, 0, COVERAGE_GAP, 0, 0, audit(tick, "", "", null)));
+        long boundary = restart ? batch.getLast().seq() : 0;
         Trace trace = evidence(batch, frame, prior, time, tick, missed);
         if (prior != null && prior != section) {
             var diff = compare(batch, frame, prior, trace, time, tick);
@@ -760,13 +837,24 @@ final class RetraceHistory implements AutoCloseable {
             different = diff.different;
             relit = diff.relit;
         }
+        if (restart && consistent && !trace.invalid && batch.getLast().seq() == boundary + frame.evidence.size()
+                && frame.evidence.stream().allMatch(item -> item.operation.equals(frame.evidence.getFirst().operation))
+                && prior.sameBiomes(section) && prior.providers().equals(section.providers()) && prior.tiles().equals(section.tiles())) {
+            int index = batch.size() - frame.evidence.size() - 1;
+            var marker = batch.get(index);
+            batch.set(index, new Edit(boundary, time, world.id, world.name, x, y, z, 0, COVERAGE_GAP, 0, boundary + 1, marker.content()));
+        }
         if (changed && consistent) lighting(batch, cell, LIGHT_PENDING, 0, time, tick);
         boolean reset = missed || trace.invalid;
         if (different || reset) blocks = storeBlocks(batch, frame, time, tick, reset ? null : blocks);
         if (relit || reset) lightBase = storeLight(batch, frame, time, tick, reset ? null : lightBase);
-        boolean projected = surface != null && surface(batch, parts, new Column(cell), surface, time, tick, missed, false);
+        boolean projected = surface != null && surface(batch, parts, new Column(cell), surface, time, tick, reset, false);
         if (consistent && (frame.checkLight || changed) && (!different && !relit || surface != null && !projected))
             lighting(batch, cell, LIGHT_CHECK, surface != null ? 1 : 0, time, tick);
+        if (restart && !trace.invalid) {
+            repairBoundaries.put(cell, boundary);
+            if (repairBoundaries.size() > 256) repairBoundaries.pollFirstEntry();
+        }
         resident.put(cell, new Sample(section, blocks, lightBase));
         if (resident.size() > 128) resident.pollFirstEntry();
         return consistent;
@@ -801,7 +889,10 @@ final class RetraceHistory implements AutoCloseable {
         long first = 0;
         if (fence != null) {
             var page = view.page(point(world, FENCE, 0, 0, 0, 1, fence.seq(), Long.MAX_VALUE), 1, 8192);
-            if (!page.edits().isEmpty()) first = page.edits().getFirst().seq();
+            if (!page.edits().isEmpty()) {
+                Edit start = page.edits().getFirst();
+                first = start.actor() > 0 && start.actor() <= start.seq() ? start.actor() : Math.min(start.seq(), view.threshold());
+            }
         }
         return new Dimension(new Cut(authority, world.id, world.name, fence == null ? 0 : fence.transfer(), fence == null ? 0 : fence.seq()), first, world.bounds);
     }
@@ -817,11 +908,17 @@ final class RetraceHistory implements AutoCloseable {
         return new Reply(request.action(), request.cut(), Status.OK, coverage, next, "", entries).checked(request);
     }
 
-    boolean consecutive(Cut cut, Change prior, long next) throws IOException {
+    boolean consecutive(Cut cut, Change prior, long next, LongPredicate previous) throws IOException {
         if (next == prior.sequence() + 1) return true;
         try (View view = store.view()) {
-            return view.latest(new Query(prior.sequence() + 1, next - 1, Long.MIN_VALUE, Long.MAX_VALUE, cut.incarnation(), cut.dimension(),
-                prior.x(), prior.y(), prior.z(), prior.x(), prior.y(), prior.z(), 0, null, null, null, null)) == null;
+            while (next > prior.sequence() + 1) {
+                Edit edit = view.latest(new Query(prior.sequence() + 1, next - 1, Long.MIN_VALUE, Long.MAX_VALUE, cut.incarnation(), cut.dimension(),
+                    prior.x(), prior.y(), prior.z(), prior.x(), prior.y(), prior.z(), 0, null, null, null, null));
+                if (edit == null) return true;
+                if (edit.action() != COVERAGE_GAP || !previous.test(edit.seq())) return false;
+                next = edit.seq();
+            }
+            return true;
         }
     }
 
@@ -849,21 +946,40 @@ final class RetraceHistory implements AutoCloseable {
         }
     }
 
-    Edit latest(Cut cut, int x, int y, int z) throws IOException { return latest(cut, x, y, z, false); }
+    static Edit latest(View view, Map<Long, RetraceReader.Stamp> stamps, Cut cut, int x, int y, int z, long first, boolean audit) throws IOException {
+        return latest(view, stamps, cut, x, y, z, first, audit, ignored -> false);
+    }
 
-    Edit latest(Cut cut, int x, int y, int z, boolean audit) throws IOException {
-        try (View view = store.view()) {
-            Query point = new Query(1, view.sequence(), Long.MIN_VALUE, Long.MAX_VALUE, cut.incarnation(), cut.dimension(),
-                x, y, z, x, y, z, 0, null, null, null, null);
-            Edit last = view.latest(point);
-            if (audit) return last;
-            if (last == null || last.seq() < view.threshold() || last.action() != BLOCK_CHANGE && last.action() != ITEM_TRANSFER) return null;
-            Query stale = new Query(last.seq() + 1, view.sequence(), Long.MIN_VALUE, Long.MAX_VALUE, cut.incarnation(), cut.dimension(),
-                x & ~15, y & ~15, z & ~15, x | 15, y | 15, z | 15, 0, COVERAGE_GAP, null, null, null);
-            Query global = new Query(last.seq() + 1, view.sequence(), Long.MIN_VALUE, Long.MAX_VALUE, cut.incarnation(), "\0" + cut.dimension(),
-                0, 0, 0, 0, 0, 0, 0, COVERAGE_GAP, null, null, null);
-            return view.latest(stale) == null && view.latest(global) == null ? last : null;
+    Edit planned(View view, Map<Long, RetraceReader.Stamp> stamps, Cut cut, int x, int y, int z, long first) throws IOException {
+        Space space = active.get(cut.dimension());
+        long boundary = space == null || space.id != cut.incarnation() || repairBoundaries.isEmpty() ? 0
+            : repairBoundaries.getOrDefault(new Cell(space, x >> 4, y >> 4, z >> 4), 0L);
+        return latest(view, stamps, cut, x, y, z, first, false, seq -> seq == boundary);
+    }
+
+    static Edit latest(View view, Map<Long, RetraceReader.Stamp> stamps, Cut cut, int x, int y, int z, long first, boolean audit, LongPredicate previous) throws IOException {
+        if (first > view.sequence()) return null;
+        Query point = new Query(first, view.sequence(), Long.MIN_VALUE, Long.MAX_VALUE, cut.incarnation(), cut.dimension(),
+            x, y, z, x, y, z, 0, null, null, null, null);
+        Edit last = view.latest(point, stamps);
+        if (audit) return last;
+        while (last != null && last.action() == COVERAGE_GAP && first < last.seq() && previous.test(last.seq()))
+            last = view.latest(new Query(first, last.seq() - 1, Long.MIN_VALUE, Long.MAX_VALUE, cut.incarnation(), cut.dimension(),
+                x, y, z, x, y, z, 0, null, null, null, null), stamps);
+        if (last == null || last.seq() < view.threshold() || last.action() != BLOCK_CHANGE && last.action() != ITEM_TRANSFER) return null;
+        if (last.seq() == view.sequence()) return last;
+        Query stale = new Query(last.seq() + 1, view.sequence(), Long.MIN_VALUE, Long.MAX_VALUE, cut.incarnation(), cut.dimension(),
+            x & ~15, y & ~15, z & ~15, x | 15, y | 15, z | 15, 0, COVERAGE_GAP, 0, null, null);
+        Query global = new Query(last.seq() + 1, view.sequence(), Long.MIN_VALUE, Long.MAX_VALUE, cut.incarnation(), "\0" + cut.dimension(),
+            0, 0, 0, 0, 0, 0, 0, COVERAGE_GAP, null, null, null);
+        Edit gap = view.latest(stale, stamps);
+        while (gap != null && previous.test(gap.seq())) {
+            gap = last.seq() + 1 == gap.seq() ? null : view.latest(new Query(last.seq() + 1, gap.seq() - 1, Long.MIN_VALUE, Long.MAX_VALUE,
+                cut.incarnation(), cut.dimension(), x & ~15, y & ~15, z & ~15, x | 15, y | 15, z | 15, 0, COVERAGE_GAP, 0, null, null), stamps);
         }
+        if (last.action() == ITEM_TRANSFER && view.latest(new Query(last.seq() + 1, view.sequence(), Long.MIN_VALUE, Long.MAX_VALUE,
+            cut.incarnation(), "\0" + cut.dimension(), 0, 0, 0, 0, 0, 0, 0, UNKNOWN_CONTAINER, null, null, null), stamps) != null) return null;
+        return gap == null && view.latest(global, stamps) == null ? last : null;
     }
 
     boolean valid(Cut cut, List<Space> worlds) throws IOException {
@@ -877,7 +993,7 @@ final class RetraceHistory implements AutoCloseable {
         Space world = site.space();
         try (View view = store.view()) {
             if (cut == null) {
-                Edit fence = view.latest(point(world, FENCE, 0, 0, 0, 1, sequence, Long.MAX_VALUE));
+                Edit fence = view.latest(point(world, FENCE, 0, 0, 0, 1, view.sequence(), Long.MAX_VALUE));
                 cut = new Cut(authority, world.id, world.name, fence == null ? 0 : fence.transfer(), fence == null ? 0 : fence.seq());
             }
             var bounds = new Bounds(site.x(), site.y(), site.z(), site.x(), site.y(), site.z());
@@ -887,134 +1003,139 @@ final class RetraceHistory implements AutoCloseable {
             if (!valid(view, world, cut)) return refuse(request, Status.STALE, "History Changed. Inspect This Position Again.");
             if (transfers && !containers) return refuse(request, Status.DENIED, "Container Access Required");
             if (cut.sequence() == 0) return success(request, Coverage.UNSEEN, 0, List.of());
-            return inspect(request, view, world, containers);
+            return observed(view, request, browse(request, view, world, containers, null, null));
         }
     }
 
     Reply read(Request request, List<Space> worlds, List<Action> actions, boolean containers) throws IOException {
         try (View view = store.view()) {
-            worlds = directory.available(worlds);
-            List<Entry> entries = new ArrayList<>();
-            if (request.action() == Action.DISCOVER) {
-                int start = (int) Math.min(request.after(), worlds.size());
-                int remaining = MAX_BYTES - 256;
-                for (int i = start; i < worlds.size(); i++) {
-                    remaining -= 128 + worlds.get(i).name.getBytes(StandardCharsets.UTF_8).length;
-                    if (entries.size() == request.limit() || remaining < 0) return success(request, Coverage.COMPLETE, i, entries);
-                    Space space = worlds.get(i);
-                    entries.add(dimension(view, space, view.latest(point(space, FENCE, 0, 0, 0, 1, sequence, Long.MAX_VALUE))));
-                }
-                return success(request, Coverage.COMPLETE, 0, entries);
-            }
-            Cut cut = request.cut();
-            Space space = worlds.stream().filter(s -> s.id == cut.incarnation() && s.name.equals(cut.dimension())).findFirst().orElse(null);
-            if (space == null || !valid(view, space, cut)) return refuse(request, Status.STALE, "Unknown Committed Cut");
-            switch (request.action()) {
-                case CAPABILITIES -> {
-                    var legacyActions = actions.stream().filter(action -> switch (action) {
-                        case ACTIVITY, HEATMAP, HEATMAP_FINE, PLAYER_ACTIVITY, PLAYER_HEATMAP, SURFACES -> false;
-                        default -> true;
-                    }).toList();
-                    for (int i = (int) Math.min(legacyActions.size(), request.after()); i < legacyActions.size(); i++) {
-                        if (entries.size() == request.limit()) return success(request, Coverage.COMPLETE, i, entries);
-                        Action action = legacyActions.get(i);
-                        boolean blocked = pressure && (action == Action.EXECUTE || action == Action.UNDO || action == Action.REDO);
-                        entries.add(new Capability(cut.tick(), action, !blocked, blocked ? "History Storage Full" : ""));
-                    }
-                    return success(request, Coverage.COMPLETE, 0, entries);
-                }
-                case RESOLVE -> {
-                    Filter filter = (Filter) request.params();
-                    Edit fence;
-                    if (filter.first() == 0) fence = view.latest(point(space, FENCE, 0, 0, 0, 1, cut.sequence(), filter.until()));
-                    else {
-                        var result = view.page(point(space, FENCE, 0, 0, 0, filter.first(), cut.sequence(), Long.MAX_VALUE), 1, 8192);
-                        if (result.gap()) return refuse(request, Status.MISSING, "Missing Committed Cut");
-                        fence = result.edits().isEmpty() ? null : result.edits().getFirst();
-                    }
-                    if (fence == null) return refuse(request, Status.MISSING, "No Cut Recorded");
-                    return success(request, Coverage.COMPLETE, 0, List.of(dimension(view, space, fence)));
-                }
-                case SECTION, SURFACE -> { return projection(request, view, space); }
-                case SURFACES -> { return surfaces(request, view, space); }
-                case INSPECT, COMPARE, TRANSFERS, PREVIEW, ACTIVITY -> { return inspect(request, view, space, containers); }
-                case PLAYER_ACTIVITY -> { return playerActivity(request, view, space, containers); }
-                case HEATMAP, HEATMAP_FINE, PLAYER_HEATMAP -> { return heatmap(request, view, space, containers); }
-                default -> { return refuse(request, Status.UNSUPPORTED, "Action Unavailable"); }
-            }
+            return observed(view, request, read(view, request, worlds, actions, containers, null));
         }
     }
 
-    private Reply inspect(Request request, View view, Space space, boolean containers) throws IOException {
-        long first = 1, last = request.cut().sequence();
-        Filter f;
-        if (request.params() instanceof Compare compare) {
-            if (!valid(view, space, compare.other())) return refuse(request, Status.STALE, "Unknown Comparison Cut");
-            first = Math.min(last, compare.other().sequence()) + 1;
-            last = Math.max(last, compare.other().sequence());
-            f = new Filter(0, Long.MIN_VALUE, Long.MAX_VALUE, 0, null, null, null);
-        } else f = (Filter) request.params();
+    Reply read(View view, Request request, List<Space> worlds, List<Action> actions, boolean containers, Predicate<Edit> matches) throws IOException {
+        return read(view, request, worlds, actions, containers, matches, null);
+    }
+
+    Reply read(View view, Request request, List<Space> worlds, List<Action> actions, boolean containers, Predicate<Edit> matches, Predicate<Edit> excludeGap) throws IOException {
+        worlds = directory.available(worlds);
+        List<Entry> entries = new ArrayList<>();
+        if (request.action() == Action.DISCOVER) {
+            int start = (int) Math.min(request.after(), worlds.size());
+            int remaining = MAX_BYTES - 256;
+            for (int i = start; i < worlds.size(); i++) {
+                remaining -= 128 + worlds.get(i).name.getBytes(StandardCharsets.UTF_8).length;
+                if (entries.size() == request.limit() || remaining < 0) return success(request, Coverage.COMPLETE, i, entries);
+                Space space = worlds.get(i);
+                entries.add(dimension(view, space, view.latest(point(space, FENCE, 0, 0, 0, 1, view.sequence(), Long.MAX_VALUE))));
+            }
+            return success(request, Coverage.COMPLETE, 0, entries);
+        }
+        Cut cut = request.cut();
+        Space space = worlds.stream().filter(s -> s.id == cut.incarnation() && s.name.equals(cut.dimension())).findFirst().orElse(null);
+        if (space == null || !valid(view, space, cut)) return refuse(request, Status.STALE, "Unknown Committed Cut");
+        switch (request.action()) {
+            case CAPABILITIES -> {
+                var legacyActions = actions.stream().filter(action -> !action.repairJob() && switch (action) {
+                    case ACTIVITY, HEATMAP, HEATMAP_FINE, PLAYER_ACTIVITY, PLAYER_HEATMAP, SURFACES, SURFACE_PATCH, SURFACE_SEEK, SECTIONS, SLICES, TIMELINE, PLAYER_TIMELINE, TICKS, PLAYER_TICKS -> false;
+                    default -> true;
+                }).toList();
+                for (int i = (int) Math.min(legacyActions.size(), request.after()); i < legacyActions.size(); i++) {
+                    if (entries.size() == request.limit()) return success(request, Coverage.COMPLETE, i, entries);
+                    Action action = legacyActions.get(i);
+                    boolean blocked = pressure && (action == Action.EXECUTE || action == Action.UNDO || action == Action.REDO);
+                    entries.add(new Capability(cut.tick(), action, !blocked, blocked ? "History Storage Full" : ""));
+                }
+                return success(request, Coverage.COMPLETE, 0, entries);
+            }
+            case RESOLVE, SURFACE_SEEK -> {
+                Seek seek = request.params() instanceof Seek value ? value : null;
+                long first = seek != null ? seek.first() : ((Filter) request.params()).first();
+                long until = seek != null ? seek.time() : ((Filter) request.params()).until();
+                Edit fence;
+                if (first == 0) fence = view.latest(point(space, FENCE, 0, 0, 0, 1, cut.sequence(), until));
+                else {
+                    var result = view.page(point(space, FENCE, 0, 0, 0, first, cut.sequence(), Long.MAX_VALUE), 1, 8192);
+                    if (result.gap()) return refuse(request, Status.MISSING, "Missing Committed Cut");
+                    fence = result.edits().isEmpty() ? null : result.edits().getFirst();
+                }
+                if (fence == null) return refuse(request, Status.MISSING, "No Cut Recorded");
+                var result = dimension(view, space, fence);
+                if (seek != null) return seek(request, view, space, seek, result);
+                return success(request, Coverage.COMPLETE, 0, List.of(result));
+            }
+            case SECTION, SURFACE -> { return projection(request, view, space); }
+            case SURFACES, SECTIONS, SLICES -> { return surfaces(request, view, space); }
+            case SURFACE_PATCH -> { return patch(request, view, space); }
+            case COMPARE -> {
+                Cut other = ((Compare) request.params()).other();
+                if (!valid(view, space, other)) return refuse(request, Status.STALE, "Unknown Comparison Cut");
+                if (cut.sequence() == other.sequence()) return success(request, Coverage.EMPTY, 0, List.of());
+                Cut end = cut.sequence() > other.sequence() ? cut : other;
+                long first = Math.min(cut.sequence(), other.sequence()) + 1;
+                Filter scope = new Filter(first, Long.MIN_VALUE, Long.MAX_VALUE, 0, null, null, null);
+                Request changes = new Request(Action.INSPECT, end, request.bounds(), request.after(), request.limit(), scope);
+                Reply page = browse(changes, view, space, containers, null, null);
+                return success(request, page.coverage(), page.next(), page.entries());
+            }
+            case PREVIEW -> { return preview(request, view, space, containers); }
+            case ACTIVITY, PLAYER_ACTIVITY, INSPECT, TRANSFERS -> { return browse(request, view, space, containers, matches, excludeGap); }
+            case HEATMAP, HEATMAP_FINE, PLAYER_HEATMAP, TIMELINE, PLAYER_TIMELINE, TICKS, PLAYER_TICKS -> { return aggregate(request, view, space, containers); }
+            default -> { return refuse(request, Status.UNSUPPORTED, "Action Unavailable"); }
+        }
+    }
+
+    private Reply preview(Request request, View view, Space space, boolean containers) throws IOException {
+        Filter f = (Filter) request.params();
         Bounds b = request.bounds();
+        long last = request.cut().sequence();
         if (request.after() >= last) return success(request, Coverage.EMPTY, 0, List.of());
-        long scope = Math.max(first, f.first());
-        if (f.first() == 0 && request.action() != Action.COMPARE && request.action() != Action.PREVIEW
-                && last >= view.threshold() && f.from() == Long.MIN_VALUE) scope = Math.max(scope, view.threshold());
-        boolean recent = request.action() == Action.ACTIVITY;
-        first = recent ? scope : Math.max(scope, request.after() + 1);
-        long end = recent ? last - request.after() : last;
-        if (first > end) return success(request, Coverage.EMPTY, 0, List.of());
-        if (f.actor() != 0 && f.actorId() == null && request.action() == Action.PREVIEW)
-            return refuse(request, Status.INVALID, "Select An Exact Actor");
+        long scope = Math.max(1, f.first());
+        long first = Math.max(scope, request.after() + 1);
+        if (f.actor() != 0 && f.actorId() == null) return refuse(request, Status.INVALID, "Select An Exact Actor");
         Integer action = f.action();
-        if (request.action() == Action.TRANSFERS) action = ITEM_TRANSFER;
         if (!containers && (Integer.valueOf(ITEM_TRANSFER).equals(action) || f.transfer() != null))
             return refuse(request, Status.DENIED, "Container Access Required");
-        Query query = new Query(first, end, f.from(), f.until(), space.id, space.name, b.minX(), b.minY(), b.minZ(),
+        Query query = new Query(first, last, f.from(), f.until(), space.id, space.name, b.minX(), b.minY(), b.minZ(),
             b.maxX(), b.maxY(), b.maxZ(), f.actor(), action, f.cause(), f.transfer(), null);
-        var page = recent ? view.recent(query, request.limit(), 96 << 10) : view.page(query, request.limit(), 96 << 10);
+        var page = view.page(query, request.limit(), 96 << 10);
         List<Entry> entries = new ArrayList<>();
-        Query coverage = new Query(scope, last, f.from(), f.until(), space.id, space.name,
-            b.minX() & ~15, b.minY() & ~15, b.minZ() & ~15, b.maxX() | 15, b.maxY() | 15, b.maxZ() | 15, 0, COVERAGE_GAP, null, null, null);
-        var gaps = view.page(coverage, 1, 32768);
-        Edit lost = view.latest(point(space, COVERAGE_GAP, 0, 0, 0, scope, last, f.until()));
-        boolean gap = !view.retained(scope, last) || page.gap() || gaps.gap() || !gaps.edits().isEmpty() || lost != null && lost.time() >= f.from();
-        if (containers && (action == null || action == ITEM_TRANSFER)) {
-            var unsupported = view.latest(point(space, UNKNOWN_CONTAINER, 0, 0, 0, scope, last, f.until()));
-            gap |= unsupported != null && unsupported.time() >= f.from();
-        }
-        boolean hidden = false;
+        var coverage = new ArrayList<Query>(4);
+        coverageQueries(coverage, b, space, f, action, containers, scope, last);
+        boolean gap = !view.retained(scope, last) || page.gap();
+        for (Query check : coverage) if (view.latest(check) != null) gap = true;
         for (Edit edit : page.edits()) {
             gap |= edit.action() == COVERAGE_GAP;
-            if (edit.action() == ITEM_TRANSFER && !containers) {
-                if (request.action() == Action.PREVIEW) return refuse(request, Status.DENIED, "Container Access Required");
-                hidden = true;
-                continue;
-            }
+            if (edit.action() == ITEM_TRANSFER && !containers) return refuse(request, Status.DENIED, "Container Access Required");
             Change value = change(edit);
             if (f.actorId() == null || f.actorId().equals(value.actorId())) entries.add(value);
         }
-        Coverage status = gap ? Coverage.GAP : hidden ? Coverage.HIDDEN : entries.isEmpty() ? Coverage.EMPTY : Coverage.COMPLETE;
+        Coverage status = gap ? Coverage.GAP : entries.isEmpty() ? Coverage.EMPTY : Coverage.COMPLETE;
         if (status == Coverage.EMPTY && page.next() == 0 && request.after() == 0 && b.minX() >> 4 == b.maxX() >> 4
                 && b.minY() >> 4 == b.maxY() >> 4 && b.minZ() >> 4 == b.maxZ() >> 4) {
             var cell = new Cell(space, b.minX() >> 4, b.minY() >> 4, b.minZ() >> 4);
             if (view.latest(position(cell, SECTION, last)) == null) status = Coverage.UNSEEN;
         }
-        long next = recent && page.next() != 0 ? last - page.next() + 1 : page.next();
+        long next = page.next();
         return success(request, status, next, entries);
     }
 
-    private Reply playerActivity(Request request, View view, Space space, boolean containers) throws IOException {
+    private Reply browse(Request request, View view, Space space, boolean containers, Predicate<Edit> matches, Predicate<Edit> excludeGap) throws IOException {
         Filter filter = (Filter) request.params();
-        Integer action = filter.action();
+        boolean reverse = request.action() == Action.ACTIVITY || request.action() == Action.PLAYER_ACTIVITY;
+        Integer action = request.action() == Action.TRANSFERS ? Integer.valueOf(ITEM_TRANSFER) : filter.action();
         if (!containers && (Integer.valueOf(ITEM_TRANSFER).equals(action) || filter.transfer() != null))
             return refuse(request, Status.DENIED, "Container Access Required");
         long sequence = request.cut().sequence();
-        long first = browseFirst(view, filter, sequence), last = sequence - request.after();
+        if (request.after() >= sequence) return success(request, sequence == 0 ? Coverage.UNSEEN : Coverage.EMPTY, 0, List.of());
+        long first = browseFirst(view, filter, sequence), last = reverse ? sequence - request.after() : sequence;
+        if (!reverse) first = Math.max(first, request.after() + 1);
         if (last < first) return success(request, Coverage.EMPTY, 0, List.of());
 
         boolean hidden = !containers && action == null;
         var queries = browseQueries(request.bounds(), space, filter, hidden ? Integer.valueOf(BLOCK_CHANGE) : action, containers, first, last);
-        var page = view.players(queries, request.cut().tick(), authority, filter.actorId(), request.limit(), 96 << 10);
+        var page = view.browse(queries, request.cut().tick(), request.action() == Action.PLAYER_ACTIVITY ? authority : null,
+            filter.actorId(), request.limit(), 96 << 10, reverse, filter.hideSpread(), matches, excludeGap);
         List<Entry> entries = new ArrayList<>();
         boolean gap = page.gap();
         for (Edit edit : page.edits()) {
@@ -1024,14 +1145,28 @@ final class RetraceHistory implements AutoCloseable {
                 gap = true;
             }
         }
-        long next = page.next() == 0 ? 0 : sequence - page.next() + 1;
-        Coverage coverage = browseCoverage(request, view, space, first, next, gap, hidden, entries.isEmpty());
+        long next = !reverse || page.next() == 0 ? page.next() : sequence - page.next() + 1;
+        Coverage coverage = browseCoverage(request, view, first, gap, hidden, entries.isEmpty());
+        if (request.action() == Action.INSPECT && coverage == Coverage.GAP) {
+            String reason = view.retained(first, sequence) ? gapReason(page.gapAt()) : "Older Changes Have Expired. Select A More Recent Time";
+            return new Reply(request.action(), request.cut(), Status.OK, coverage, next, reason, entries).checked(request);
+        }
         return success(request, coverage, next, entries);
     }
 
-    private Reply heatmap(Request request, View view, Space space, boolean containers) throws IOException {
-        Heatmap heatmap = (Heatmap) request.params();
-        Filter filter = heatmap.filter();
+    static String gapReason(Edit marker) {
+        if (marker == null) return "Part Of The Saved History Could Not Be Read";
+        String when = GAP_TIME.format(Instant.ofEpochMilli(marker.time()));
+        if (marker.action() == UNKNOWN_CONTAINER) return "An Inventory Change Could Not Be Located At " + when;
+        if (marker.action() != COVERAGE_GAP) return "A Change Could Not Be Verified At " + when;
+        if (marker.dimension().startsWith("\0")) return "World Capture Was Interrupted At " + when + ". Select A Later Time";
+        String position = marker.x() + ", " + marker.y() + ", " + marker.z();
+        if (marker.cause() != 0) return "Inventory History Is Missing At " + position + " On " + when;
+        return "Capture Was Interrupted At " + when + " In The 16 × 16 × 16 Section Starting At " + position + ". Select A Later Time Or Exclude This Section";
+    }
+
+    private Reply aggregate(Request request, View view, Space space, boolean containers) throws IOException {
+        Filter filter = request.params() instanceof Heatmap grid ? grid.filter() : (Filter) request.params();
         Integer action = filter.action();
         if (!containers && (Integer.valueOf(ITEM_TRANSFER).equals(action) || filter.transfer() != null))
             return refuse(request, Status.DENIED, "Container Access Required");
@@ -1043,11 +1178,52 @@ final class RetraceHistory implements AutoCloseable {
         boolean hidden = !containers && action == null;
         var queries = browseQueries(b, space, filter, hidden ? Integer.valueOf(BLOCK_CHANGE) : action, containers, first, last);
         long tick = request.cut().tick();
-        var density = new HeatmapPage(b, heatmap.size(), tick, filter.actorId(), request.action() == Action.PLAYER_HEATMAP ? authority : null);
-        var scan = view.aggregate(queries, tick, density::accept);
+        if (request.action() == Action.TICKS || request.action() == Action.PLAYER_TICKS) {
+            var points = new ArrayList<Moment>();
+            var index = new RetraceActivity.Sink() {
+                boolean gap;
+                public boolean full() { return points.size() >= MAX_BUCKETS; }
+                public void accept(RetraceActivity.Site site, int x, int z, long activityTick, long time, long sequence) {
+                    if (site.gap() || activityTick > tick) {
+                        gap = true;
+                        return;
+                    }
+                    if (filter.hideSpread() && site.spread() || filter.actorId() != null && !filter.actorId().equals(site.actor())
+                            || request.action() == Action.PLAYER_TICKS && !RetraceActivity.player(site.actor(), authority)) return;
+                    if (!points.isEmpty() && points.getLast().time() == time) {
+                        Moment last = points.getLast();
+                        points.set(points.size() - 1, new Moment(last.sequence(), time, last.cause(), last.count() + 1));
+                    } else points.add(new Moment(sequence, time, site.cause(), 1));
+                }
+            };
+            var scan = view.aggregate(queries, tick, index);
+            long next = scan.next() == 0 ? 0 : sequence - scan.next() + 1;
+            return success(request, browseCoverage(request, view, first, index.gap || scan.gap(), hidden, points.isEmpty()), next,
+                points.isEmpty() ? List.of() : List.of(new Ticks(tick, points)));
+        }
+        if (request.params() instanceof Filter) {
+            Edit start = view.at(first);
+            long end = view.at(sequence).time();
+            long from = Math.max(0, filter.from() == Long.MIN_VALUE ? start == null ? 0 : start.time() : filter.from());
+            long until = Math.max(from, filter.until() == Long.MAX_VALUE ? end : filter.until());
+            var timeline = new Timeline(from, until, request.limit(), tick, filter.actorId(), request.action() == Action.PLAYER_TIMELINE ? authority : null);
+            var scan = view.aggregate(queries, tick, filtered(filter, timeline::accept));
+            long next = scan.next() == 0 ? 0 : sequence - scan.next() + 1;
+            var entries = timeline.entries();
+            return success(request, browseCoverage(request, view, first, timeline.gap || scan.gap(), hidden, entries.isEmpty()), next, entries);
+        }
+        var density = new HeatmapPage(b, ((Heatmap) request.params()).size(), tick, filter.actorId(), request.action() == Action.PLAYER_HEATMAP ? authority : null);
+        var scan = view.aggregate(queries, tick, filtered(filter, density::accept));
         long next = scan.next() == 0 ? 0 : sequence - scan.next() + 1;
-        Coverage coverage = browseCoverage(request, view, space, first, next, density.gap || scan.gap(), hidden, density.empty);
+        Coverage coverage = browseCoverage(request, view, first, density.gap || scan.gap(), hidden, density.empty);
         return success(request, coverage, next, density.empty ? List.of() : List.of(density.entry(request.action())));
+    }
+
+    private static RetraceActivity.Sink filtered(Filter filter, RetraceActivity.Sink sink) {
+        if (!filter.hideSpread()) return sink;
+        return (site, x, z, tick, time, sequence) -> {
+            if (!site.spread()) sink.accept(site, x, z, tick, time, sequence);
+        };
     }
 
     private static long browseFirst(View view, Filter filter, long sequence) {
@@ -1057,37 +1233,97 @@ final class RetraceHistory implements AutoCloseable {
     }
 
     private static List<Query> browseQueries(Bounds b, Space space, Filter filter, Integer action, boolean containers, long first, long last) {
-        var queries = new ArrayList<Query>(4);
+        var queries = new ArrayList<Query>(5);
         if (action == null || action == BLOCK_CHANGE || action == ITEM_TRANSFER) {
             queries.add(new Query(first, last, filter.from(), filter.until(), space.id, space.name, b.minX(), b.minY(), b.minZ(),
-                b.maxX(), b.maxY(), b.maxZ(), filter.actor(), action, filter.cause(), filter.transfer(), null));
+                b.maxX(), b.maxY(), b.maxZ(), filter.actor(), action, filter.hideSpread() ? null : filter.cause(), filter.transfer(), null));
         }
-        queries.add(new Query(first, last, filter.from(), filter.until(), space.id, space.name, b.minX() & ~15, b.minY() & ~15, b.minZ() & ~15,
-            b.maxX() | 15, b.maxY() | 15, b.maxZ() | 15, 0, COVERAGE_GAP, containers ? null : 0, null, null));
-        queries.add(new Query(first, last, filter.from(), filter.until(), space.id, space.metadata(), 0, 0, 0, 0, 0, 0,
-            0, COVERAGE_GAP, null, null, null));
-        if (containers && (action == null || action == ITEM_TRANSFER)) {
-            queries.add(new Query(first, last, filter.from(), filter.until(), space.id, space.metadata(), 0, 0, 0, 0, 0, 0,
-                0, UNKNOWN_CONTAINER, null, null, null));
-        }
+        coverageQueries(queries, b, space, filter, action, containers, first, last);
         return queries;
     }
 
-    private static Coverage browseCoverage(Request request, View view, Space space, long first, long next, boolean gap,
-                                           boolean hidden, boolean empty) throws IOException {
-        long sequence = request.cut().sequence();
-        if (gap || !view.retained(first, sequence)) return Coverage.GAP;
-        if (hidden) return Coverage.HIDDEN;
-        if (!empty) return Coverage.COMPLETE;
-        Bounds b = request.bounds();
-        if (next == 0 && request.after() == 0 && b.minX() >> 4 == b.maxX() >> 4
-                && b.minY() >> 4 == b.maxY() >> 4 && b.minZ() >> 4 == b.maxZ() >> 4) {
-            var cell = new Cell(space, b.minX() >> 4, b.minY() >> 4, b.minZ() >> 4);
-            var observed = view.probe(position(cell, SECTION, sequence));
-            if (observed.gap()) return Coverage.GAP;
-            if (observed.next() == 0 && observed.edits().isEmpty()) return Coverage.UNSEEN;
+    private static void coverageQueries(List<Query> queries, Bounds b, Space space, Filter filter, Integer action, boolean containers, long first, long last) {
+        queries.add(new Query(first, last, filter.from(), filter.until(), space.id, space.name, b.minX() & ~15, b.minY() & ~15, b.minZ() & ~15,
+            b.maxX() | 15, b.maxY() | 15, b.maxZ() | 15, 0, COVERAGE_GAP, 0, null, null));
+        queries.add(new Query(first, last, filter.from(), filter.until(), space.id, space.metadata(), 0, 0, 0, 0, 0, 0,
+            0, COVERAGE_GAP, null, null, null));
+        if (containers && (action == null || action == ITEM_TRANSFER || action == COVERAGE_GAP)) {
+            queries.add(new Query(first, last, filter.from(), filter.until(), space.id, space.name, b.minX(), b.minY(), b.minZ(),
+                b.maxX(), b.maxY(), b.maxZ(), 0, COVERAGE_GAP, null, null, null));
+            queries.add(new Query(first, last, filter.from(), filter.until(), space.id, space.metadata(), 0, 0, 0, 0, 0, 0,
+                0, UNKNOWN_CONTAINER, null, null, null));
         }
-        return Coverage.EMPTY;
+    }
+
+    private static Coverage browseCoverage(Request request, View view, long first, boolean gap, boolean hidden, boolean empty) {
+        if (gap || !view.retained(first, request.cut().sequence())) return Coverage.GAP;
+        if (hidden) return Coverage.HIDDEN;
+        return empty ? Coverage.EMPTY : Coverage.COMPLETE;
+    }
+
+    private static Reply observed(View view, Request request, Reply reply) throws IOException {
+        if (!request.action().search() || reply.status() != Status.OK || reply.coverage() != Coverage.EMPTY || reply.next() != 0) return reply;
+        var observation = probeCoverage(view, request, 0);
+        return success(request, observation.coverage(), 0, List.of());
+    }
+
+    record CoverageProbe(Coverage coverage, long next) {}
+
+    static CoverageProbe probeCoverage(View view, Request request, long cursor) throws IOException {
+        Bounds b = request.bounds();
+        int x = b.minX() >> 4, y = b.minY() >> 4, z = b.minZ() >> 4;
+        if (request.after() != 0 || x != b.maxX() >> 4 || y != b.maxY() >> 4 || z != b.maxZ() >> 4)
+            return new CoverageProbe(Coverage.EMPTY, 0);
+        Cut cut = request.cut();
+        if (request.params() instanceof Compare compare && compare.other().sequence() > cut.sequence()) cut = compare.other();
+        long last = cursor == 0 ? cut.sequence() : cursor - 1;
+        var observed = view.probe(new Query(1, last, Long.MIN_VALUE, Long.MAX_VALUE, cut.incarnation(), "\0" + cut.dimension(),
+            x, y, z, x, y, z, 0, SECTION, null, null, null));
+        if (observed.gap()) return new CoverageProbe(Coverage.GAP, 0);
+        if (!observed.edits().isEmpty()) return new CoverageProbe(Coverage.EMPTY, 0);
+        if (observed.next() != 0) return new CoverageProbe(Coverage.GAP, observed.next());
+        return new CoverageProbe(Coverage.UNSEEN, 0);
+    }
+
+    private static final class Timeline {
+        private final long from, until, width, tick;
+        private final UUID actor, authority;
+        private final int[] blocks, transfers, repairs;
+        private final boolean[] gaps;
+        private boolean gap;
+
+        Timeline(long from, long until, int size, long tick, UUID actor, UUID authority) {
+            this.from = from;
+            this.until = until;
+            this.width = (until - from) / size + 1;
+            this.tick = tick;
+            this.actor = actor;
+            this.authority = authority;
+            blocks = new int[size];
+            transfers = new int[size];
+            repairs = new int[size];
+            gaps = new boolean[size];
+        }
+
+        void accept(RetraceActivity.Site site, int x, int z, long activityTick, long time, long sequence) {
+            int index = (int) ((Math.clamp(time, from, until) - from) / width);
+            if (site.gap() || activityTick > tick) gap = gaps[index] = true;
+            else if ((authority == null || RetraceActivity.player(site.actor(), authority)) && (actor == null || actor.equals(site.actor()))) {
+                if (site.action() == ITEM_TRANSFER) transfers[index]++;
+                else blocks[index]++;
+                if (site.cause() == 10) repairs[index]++;
+            }
+        }
+
+        List<Entry> entries() {
+            List<Entry> result = new ArrayList<>();
+            for (int i = 0; i < blocks.length; i++) {
+                if (blocks[i] == 0 && transfers[i] == 0 && !gaps[i]) continue;
+                long start = from + i * width;
+                result.add(new Interval(tick, start, start + Math.min(until - start, width - 1), blocks[i], transfers[i], repairs[i], gaps[i]));
+            }
+            return result;
+        }
     }
 
     private static final class HeatmapPage {
@@ -1110,7 +1346,7 @@ final class RetraceHistory implements AutoCloseable {
             this.authority = authority;
         }
 
-        void accept(RetraceActivity.Site site, int blockX, int blockZ, long activityTick) {
+        void accept(RetraceActivity.Site site, int blockX, int blockZ, long activityTick, long time, long sequence) {
             if (site.gap() || activityTick > tick) gap = true;
             else if ((authority == null || RetraceActivity.player(site.actor(), authority)) && (actor == null || actor.equals(site.actor()))) {
                 int column = Math.floorDiv(blockX, size) - x;
@@ -1134,7 +1370,7 @@ final class RetraceHistory implements AutoCloseable {
     }
 
     private byte[] portable(Edit sample, Edit light) throws IOException {
-        var key = new ProjectionKey(false, sample.digest(), light == null ? null : light.digest());
+        var key = new ProjectionKey(false, sample.digest(), light == null ? null : light.digest(), 0);
         Encoded known = encoded.get(key);
         if (known != null) return known.bytes;
         byte[] bytes = section(sample, light).encode();
@@ -1146,15 +1382,31 @@ final class RetraceHistory implements AutoCloseable {
         SurfaceRead() { this(new RetraceTerrain(), new HashMap<>()); }
     }
 
-    private byte[] surfaceBytes(View view, Edit sample, SurfaceRead read) throws IOException {
-        var key = new ProjectionKey(true, sample.digest(), null);
+    private byte[] surfaceBytes(View view, Edit sample, SurfaceRead read, boolean reuse, int ceiling) throws IOException {
+        var key = new ProjectionKey(true, sample.digest(), null, ceiling);
         Encoded known = encoded.get(key);
-        if (known != null && view.verifies(known.generation, known.proof, read.stamps)) return known.bytes;
-        var root = read.source.resolve(view, sample.content(), read.stamps);
-        byte[] data = known != null ? known.bytes : root.restore().bytes();
+        if (known != null && view.verifies(known.generation, known.proof, read.stamps)) return reuse ? NO_SURFACE : known.bytes;
+        Volume volume = volumes.get(sample.digest());
+        boolean resident = volume != null && view.verifies(volume.generation, volume.proof, read.stamps);
+        var root = resident ? null : read.source.resolve(view, sample.content(), read.stamps);
+        if (reuse && known == null) return NO_SURFACE;
+        byte[] data;
+        if (known != null) data = known.bytes;
+        else {
+            var terrain = resident ? volume.terrain : root.restore();
+            if (ceiling != Integer.MAX_VALUE && (terrain.center() == null || ceiling < terrain.minY() || ceiling >= terrain.maxY())) return null;
+            data = ceiling == Integer.MAX_VALUE ? terrain.bytes() : ChunkModule.project(terrain, ceiling);
+            if (!resident && terrain.center() != null) {
+                long weight = terrain.account(new Object()) + read.stamps.size() * 96L + data.length;
+                var entry = new Volume(terrain, view.generation(), Map.copyOf(read.stamps), weight);
+                Volume old = volumes.put(sample.digest(), entry);
+                volumeBytes += weight - (old == null ? 0 : old.weight);
+                while (volumes.size() > 96 || volumeBytes > 12 << 20) volumeBytes -= volumes.pollFirstEntry().getValue().weight;
+            }
+        }
         if (data == null || data.length == 0) throw new IOException("Invalid Historical Surface");
         remember(key, new Encoded(data, view.generation(), Map.copyOf(read.stamps)));
-        return data;
+        return reuse ? NO_SURFACE : data;
     }
 
     private void remember(ProjectionKey key, Encoded value) {
@@ -1179,16 +1431,16 @@ final class RetraceHistory implements AutoCloseable {
         if (!view.retained(sample.seq(), sequence)) return ProjectionSource.GAP;
         Edit lost = view.latest(point(space, COVERAGE_GAP, 0, 0, 0, sample.seq() + 1, sequence, Long.MAX_VALUE), stamps);
         Query gap = new Query(sample.seq() + 1, sequence, Long.MIN_VALUE, Long.MAX_VALUE, space.id, space.name,
-            x << 4, map ? Integer.MIN_VALUE : y << 4, z << 4, x << 4, map ? Integer.MAX_VALUE : y << 4, z << 4, 0, COVERAGE_GAP, null, null, null);
+            x << 4, map ? Integer.MIN_VALUE : y << 4, z << 4, x << 4, map ? Integer.MAX_VALUE : y << 4, z << 4, 0, COVERAGE_GAP, 0, null, null);
         if (lost != null || view.latest(gap, stamps) != null) return ProjectionSource.GAP;
-        Edit light = map ? null : view.latest(position(cell, LIGHT, sequence), stamps);
+        if (map) return new ProjectionSource(sample, null, Coverage.COMPLETE, false);
+        Edit light = view.latest(position(cell, LIGHT, sequence), stamps);
         if (light != null && !view.retained(light.seq(), sequence)) return ProjectionSource.GAP;
         long confirmed = light == null ? sample.seq() : Math.max(sample.seq(), light.seq());
         if (confirmed < sequence) {
             Edit pending = view.latest(new Query(confirmed + 1, sequence, Long.MIN_VALUE, Long.MAX_VALUE, space.id, space.metadata(),
-                x - 1, map ? Integer.MIN_VALUE : y - 1, z - 1, x + 1, Integer.MAX_VALUE, z + 1, 0, LIGHT_PENDING, null, null, null), stamps);
-            if (pending != null && view.latest(new Query(pending.seq() + 1, sequence, Long.MIN_VALUE, Long.MAX_VALUE, space.id, space.metadata(),
-                    x, map ? Integer.MIN_VALUE : y, z, x, map ? Integer.MAX_VALUE : y, z, 0, LIGHT_CHECK, map ? 1 : null, null, null), stamps) == null)
+                x - 1, y - 1, z - 1, x + 1, Integer.MAX_VALUE, z + 1, 0, LIGHT_PENDING, null, null, null), stamps);
+            if (pending != null && view.latest(point(space, LIGHT_CHECK, x, y, z, pending.seq() + 1, sequence, Long.MAX_VALUE), stamps) == null)
                 return ProjectionSource.RELIGHTING;
         }
         return new ProjectionSource(sample, light, Coverage.COMPLETE, false);
@@ -1205,7 +1457,7 @@ final class RetraceHistory implements AutoCloseable {
         if (source.coverage != Coverage.COMPLETE) return success(request, source.coverage, 0, List.of());
         byte[] data;
         try {
-            data = map ? surfaceBytes(view, source.sample, read) : portable(expand(view, source.sample), expand(view, source.light));
+            data = map ? surfaceBytes(view, source.sample, read, false, Integer.MAX_VALUE) : portable(expand(view, source.sample), expand(view, source.light));
         } catch (IOException | IllegalArgumentException damaged) {
             return success(request, Coverage.GAP, 0, List.of());
         }
@@ -1216,30 +1468,97 @@ final class RetraceHistory implements AutoCloseable {
         return success(request, Coverage.COMPLETE, entry.last() ? 0 : part + 1, List.of(entry));
     }
 
+    private Reply seek(Request request, View view, Space space, Seek seek, Dimension target) throws IOException {
+        Bounds bounds = request.bounds();
+        int limit = request.limit() - 1;
+        List<Entry> entries = new ArrayList<>();
+        entries.add(target);
+        if (seek.base() != null) {
+            var delta = patch(new Request(Action.SURFACE_PATCH, target.cut(), bounds, 0, limit, new Compare(seek.base())), view, space);
+            if (delta.status() != Status.OK || delta.coverage() != Coverage.COMPLETE)
+                return success(request, Coverage.GAP, 0, entries);
+            entries.addAll(delta.entries());
+        } else {
+            int x = (int) (((long) bounds.minX() + bounds.maxX()) >> 5);
+            int z = (int) (((long) bounds.minZ() + bounds.maxZ()) >> 5);
+            List<SurfaceCell> cells = new ArrayList<>();
+            for (int radius = 0; radius <= 4 && cells.size() < limit; radius++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    for (int dx = -radius; dx <= radius && cells.size() < limit; dx++) {
+                        if (Math.max(Math.abs(dx), Math.abs(dz)) != radius) continue;
+                        if (x + dx < bounds.minX() >> 4 || x + dx > bounds.maxX() >> 4
+                                || z + dz < bounds.minZ() >> 4 || z + dz > bounds.maxZ() >> 4) continue;
+                        cells.add(new SurfaceCell(x + dx, z + dz, 0));
+                    }
+                }
+            }
+            var initial = surfaces(new Request(Action.SURFACES, target.cut(), bounds, 0, cells.size(), new Surfaces(cells)), view, space);
+            for (Entry entry : initial.entries()) if (((Projection) entry).last()) entries.add(entry);
+        }
+        return success(request, Coverage.COMPLETE, 0, entries);
+    }
+
+    private Reply patch(Request request, View view, Space space) throws IOException {
+        Cut base = ((Compare) request.params()).other();
+        if (!valid(view, space, base)) return refuse(request, Status.STALE, "Recorded Map Changed");
+        long first = Math.min(base.sequence(), request.cut().sequence()) + 1;
+        long last = Math.max(base.sequence(), request.cut().sequence());
+        if (first > last) return success(request, Coverage.COMPLETE, 0, List.of());
+        if (!view.retained(Math.max(1, first - 1), last) || view.latest(point(space, COVERAGE_GAP, 0, 0, 0, first, last, Long.MAX_VALUE)) != null)
+            return success(request, Coverage.GAP, 0, List.of());
+        Bounds b = request.bounds();
+        var surfaces = new Query(first, last, Long.MIN_VALUE, Long.MAX_VALUE, space.id, space.metadata(),
+            b.minX() >> 4, 0, b.minZ() >> 4, b.maxX() >> 4, 0, b.maxZ() >> 4, 0, SURFACE, null, null, null);
+        var gaps = new Query(first, last, Long.MIN_VALUE, Long.MAX_VALUE, space.id, space.name,
+            b.minX() & ~15, Integer.MIN_VALUE, b.minZ() & ~15, b.maxX() | 15, Integer.MAX_VALUE, b.maxZ() | 15, 0, COVERAGE_GAP, 0, null, null);
+        var dirty = new HashSet<SurfaceCell>();
+        Predicate<Edit> collect = edit -> {
+            int shift = edit.action() == SURFACE ? 0 : 4;
+            dirty.add(new SurfaceCell(edit.x() >> shift, edit.z() >> shift, 0));
+            return dirty.size() <= request.limit();
+        };
+        if (!view.visit(surfaces, 4096, 8 << 20, collect) || !view.visit(gaps, 512, 512 << 10, collect))
+            return success(request, Coverage.GAP, 0, List.of());
+        if (dirty.isEmpty()) return success(request, Coverage.COMPLETE, 0, List.of());
+        var cells = new Surfaces(List.copyOf(dirty));
+        var page = surfaces(new Request(Action.SURFACES, request.cut(), b, 0, dirty.size(), cells), view, space);
+        if (page.next() != 0 || page.entries().stream().anyMatch(entry -> !((Projection) entry).last()))
+            return success(request, Coverage.GAP, 0, List.of());
+        return success(request, Coverage.COMPLETE, 0, page.entries());
+    }
+
     private Reply surfaces(Request request, View view, Space space) {
         List<SurfaceCell> cells = ((Surfaces) request.params()).cells();
+        boolean map = request.action() != Action.SECTIONS;
+        int ceiling = request.action() == Action.SLICES ? request.bounds().minY() : Integer.MAX_VALUE;
+        int y = map ? 0 : request.bounds().minY() >> 4;
         int position = (int) request.after();
         int end = Math.min(cells.size(), position + request.limit());
-        int remaining = MAX_SURFACE_BYTES;
+        int remaining = MAX_SURFACE_BYTES - 2048;
         List<Entry> entries = new ArrayList<>(end - position);
         var read = new SurfaceRead();
         for (; position < end; position++) {
             SurfaceCell cell = cells.get(position);
             Projection entry;
             try {
-                var source = projectionSource(view, space, cell.x(), 0, cell.z(), request.cut().sequence(), true, read.stamps);
-                if (source.coverage != Coverage.COMPLETE) entry = missingSurface(cell, source.coverage);
+                var source = projectionSource(view, space, cell.x(), y, cell.z(), request.cut().sequence(), map, read.stamps);
+                if (source.coverage != Coverage.COMPLETE) entry = missingSurface(cell, y, source.coverage);
                 else {
-                    Edit sample = source.sample;
-                    byte[] data = surfaceBytes(view, sample, read);
+                    Edit sample = source.revision();
                     boolean reuse = sample.seq() == cell.knownSequence();
-                    boolean fits = data.length <= MAX_SURFACE_BYTES;
-                    if (!reuse && fits && data.length > remaining) break;
-                    entry = new Projection(sample.transfer(), sample.seq(), cell.x(), 0, cell.z(), Coverage.COMPLETE, 0,
-                        reuse || fits, reuse || !fits ? NO_SURFACE : data);
+                    byte[] data = map ? surfaceBytes(view, sample, read, reuse, ceiling)
+                        : reuse ? NO_SURFACE : portable(expand(view, source.sample), expand(view, source.light));
+                    if (data == null) {
+                        entries.add(missingSurface(cell, y, Coverage.UNSEEN));
+                        continue;
+                    }
+                    boolean fits = data.length <= MAX_SURFACE_BYTES - 2048;
+                    if (fits && data.length > remaining) break;
+                    entry = new Projection(sample.transfer(), sample.seq(), cell.x(), y, cell.z(), Coverage.COMPLETE, 0,
+                        fits, fits ? data : NO_SURFACE);
                 }
             } catch (IOException | IllegalArgumentException damaged) {
-                entry = missingSurface(cell, Coverage.GAP);
+                entry = missingSurface(cell, y, Coverage.GAP);
             }
             entries.add(entry);
             remaining -= entry.size();
@@ -1247,8 +1566,8 @@ final class RetraceHistory implements AutoCloseable {
         return success(request, Coverage.COMPLETE, position == cells.size() ? 0 : position, entries);
     }
 
-    private static Projection missingSurface(SurfaceCell cell, Coverage coverage) {
-        return new Projection(0, 0, cell.x(), 0, cell.z(), coverage, 0, true, NO_SURFACE);
+    private static Projection missingSurface(SurfaceCell cell, int y, Coverage coverage) {
+        return new Projection(0, 0, cell.x(), y, cell.z(), coverage, 0, true, NO_SURFACE);
     }
 
     @Override public void close() throws IOException {

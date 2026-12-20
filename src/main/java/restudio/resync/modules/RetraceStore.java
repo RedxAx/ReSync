@@ -1,6 +1,7 @@
 package restudio.resync.modules;
 
 import restudio.rescreen.rebit.ReBit;
+import restudio.resync.Log;
 import restudio.resync.migration.AtomicFiles;
 import restudio.resync.migration.MigrationPaths;
 import restudio.resync.modules.RetraceBlocks.Batch;
@@ -39,6 +40,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Predicate;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
@@ -208,7 +213,11 @@ public final class RetraceStore implements AutoCloseable {
         }
     }
 
-    public record Result(List<Edit> edits, boolean gap, long indexesOpened, long bytesRead, long next) {}
+    public record Result(List<Edit> edits, boolean gap, long indexesOpened, long bytesRead, long next, Edit gapAt) {
+        public Result(List<Edit> edits, boolean gap, long indexesOpened, long bytesRead, long next) {
+            this(edits, gap, indexesOpened, bytesRead, next, null);
+        }
+    }
 
     static final class Meter {
         final List<Edit> hits = new ArrayList<>();
@@ -217,7 +226,9 @@ public final class RetraceStore implements AutoCloseable {
         List<Query> activityScope;
         long indexes, bytes;
         boolean gap;
-        boolean repairIndexes;
+        Edit gapAt;
+        boolean browsing, reverse, hideSpread;
+        Predicate<Edit> matches, excludeGap, visitor;
         int limit = Integer.MAX_VALUE;
         long remaining = Long.MAX_VALUE;
         long next;
@@ -232,7 +243,6 @@ public final class RetraceStore implements AutoCloseable {
         Meter(RetraceActivity.Sink collector, long tick) {
             this.collector = collector;
             this.tick = tick;
-            repairIndexes = collector == null;
             reverseProbes = 64;
         }
 
@@ -240,19 +250,27 @@ public final class RetraceStore implements AutoCloseable {
 
         void accept(Edit edit) {
             if (next != 0) return;
-            if (authority != null) {
+            if (visitor != null) {
+                if (--limit < 0 || (remaining -= edit.weight()) < 0 || !visitor.test(edit)) next = edit.seq();
+                return;
+            }
+            if (browsing) {
                 RetraceActivity activity = RetraceActivity.read(edit);
                 if (activity == null) return;
                 var site = activity.site();
                 if (site.gap() || activity.tick() > tick) {
+                    if (site.gap() && excludeGap != null && excludeGap.test(edit)) return;
                     gap = true;
+                    if (gapAt == null) gapAt = edit;
                     return;
                 }
-                if (!RetraceActivity.player(site.actor(), authority) || player != null && !player.equals(site.actor())) return;
+                if (hideSpread && site.spread()) return;
+                if (authority != null && !RetraceActivity.player(site.actor(), authority) || player != null && !player.equals(site.actor())) return;
+                if (matches != null && !matches.test(edit)) return;
             }
             if (hits.size() == limit || edit.weight() > remaining) {
                 if (hits.isEmpty()) throw new IllegalArgumentException("Retrace Row Exceeds Page Budget");
-                next = authority == null ? hits.getLast().seq() : edit.seq() + 1;
+                next = reverse ? edit.seq() + 1 : hits.getLast().seq();
                 return;
             }
             remaining -= edit.weight();
@@ -280,12 +298,15 @@ public final class RetraceStore implements AutoCloseable {
             return false;
         }
 
-        boolean probeReverse(long last) {
-            if (reverseProbes > 0 && bytes < (16 << 20)) {
-                reverseProbes--;
-                return true;
-            }
-            next = last + 1;
+        boolean visit(boolean backwards, long last, long start, long first) {
+            if (activityVisits-- > 0 && bytes < (16 << 20)) return true;
+            next = backwards ? last + 1 : Math.max(first, start) - 1;
+            return false;
+        }
+
+        boolean probe(boolean backwards, long last, long start, long first) {
+            if (reverseProbes-- > 0) return true;
+            next = backwards ? last + 1 : Math.max(first, start) - 1;
             return false;
         }
     }
@@ -329,7 +350,7 @@ public final class RetraceStore implements AutoCloseable {
         folder = MigrationPaths.requirePath(path, "history");
         Files.createDirectories(folder);
         MigrationPaths.requireDirectory(folder, "history");
-        reader = new RetraceReader(folder);
+        reader = new RetraceReader(folder, this::repairIndex);
         lockFile = FileChannel.open(folder.resolve("writer.lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
         try {
             try {
@@ -343,6 +364,31 @@ public final class RetraceStore implements AutoCloseable {
         } catch (Throwable failure) {
             lockFile.close();
             throw failure;
+        }
+    }
+
+    private final Set<Long> repairing = ConcurrentHashMap.newKeySet();
+    private Executor repairs = Runnable::run;
+
+    void repairs(Executor writer) { repairs = writer; }
+
+    private void repairIndex(Pack pack) {
+        if (!repairing.add(pack.id())) return;
+        try {
+            repairs.execute(() -> {
+                try {
+                    if (closed || uncertain) return;
+                    List<Pack> packs = active().manifest().packs();
+                    int index = RetraceReader.findPack(packs, pack.first());
+                    if (index < packs.size() && packs.get(index).id() == pack.id()) reader.rebuild(packs, pack);
+                } catch (IOException | RuntimeException damaged) {
+                    Log.error("History Index Repair Failed", damaged);
+                } finally {
+                    repairing.remove(pack.id());
+                }
+            });
+        } catch (RejectedExecutionException busy) {
+            repairing.remove(pack.id());
         }
     }
 
@@ -1233,16 +1279,20 @@ public final class RetraceStore implements AutoCloseable {
             return page(query, rows, bytes, true);
         }
 
-        synchronized Result players(List<Query> queries, long tick, UUID authority, UUID player, int rows, int bytes) throws IOException {
+        synchronized Result browse(List<Query> queries, long tick, UUID authority, UUID player, int rows, int bytes, boolean reverse, boolean hideSpread, Predicate<Edit> matches, Predicate<Edit> excludeGap) throws IOException {
             require(rows > 0 && rows <= MAX_EDITS && bytes > 0 && bytes <= MAX_TAIL);
             Meter budget = new Meter(null, tick);
             budget.authority = authority;
             budget.player = player;
             budget.limit = rows;
             budget.remaining = bytes;
-            budget.repairIndexes = false;
+            budget.browsing = true;
+            budget.reverse = reverse;
+            budget.hideSpread = hideSpread;
+            budget.matches = matches;
+            budget.excludeGap = excludeGap;
             budget.reverseProbes = 512;
-            return reader.recent(snapshot(), queries, budget);
+            return reader.browse(snapshot(), queries, budget, reverse);
         }
 
         synchronized Result aggregate(List<Query> queries, long tick, RetraceActivity.Sink collector) throws IOException {
@@ -1250,10 +1300,20 @@ public final class RetraceStore implements AutoCloseable {
             return reader.aggregate(snapshot(), queries, budget);
         }
 
+        synchronized boolean visit(Query query, int rows, int bytes, Predicate<Edit> visitor) throws IOException {
+            require(rows > 0 && rows <= MAX_EDITS && bytes > 0 && bytes <= MAX_TAIL);
+            Meter budget = new Meter();
+            budget.limit = rows;
+            budget.remaining = bytes;
+            budget.visitor = visitor;
+            var result = reader.query(snapshot(), query, budget);
+            return !result.gap() && result.next() == 0;
+        }
+
         synchronized Result probe(Query query) throws IOException {
             Meter budget = new Meter();
             budget.limit = 1;
-            budget.repairIndexes = false;
+            budget.reverse = true;
             return reader.recent(snapshot(), query, budget);
         }
 
@@ -1262,6 +1322,7 @@ public final class RetraceStore implements AutoCloseable {
             Meter budget = new Meter();
             budget.limit = rows;
             budget.remaining = bytes;
+            budget.reverse = reverse;
             return reverse ? reader.recent(snapshot(), query, budget) : reader.query(snapshot(), query, budget);
         }
 

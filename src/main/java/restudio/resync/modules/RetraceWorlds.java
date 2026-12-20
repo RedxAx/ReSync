@@ -25,6 +25,17 @@ final class RetraceWorlds {
     private final Path file;
     private final Map<Long, Space> recorded = new LinkedHashMap<>();
 
+    static boolean archived(Path folder) { return Files.exists(folder.resolve("worlds"), LinkOption.NOFOLLOW_LINKS); }
+
+    static boolean known(World world, Path folder) {
+        return Files.exists(folder.resolve("generation-" + Long.toUnsignedString(legacy(world))), LinkOption.NOFOLLOW_LINKS);
+    }
+
+    private static long legacy(World world) {
+        String key = world.getUID() + "/" + world.getName() + "/" + world.getMinHeight() + "/" + world.getMaxHeight();
+        return RetraceBlocks.Digest.of(key.getBytes(StandardCharsets.UTF_8)).a();
+    }
+
     static Space identify(World world, Path folder, boolean reset) throws IOException {
         UUID uid = world.getUID();
         String key = uid + "/" + world.getName() + "/" + world.getMinHeight() + "/" + world.getMaxHeight();
@@ -85,7 +96,7 @@ final class RetraceWorlds {
         if (in.remaining() != 0) throw new IOException("Invalid History Worlds");
     }
 
-    void include(Space space) throws IOException {
+    synchronized void include(Space space) throws IOException {
         Space present = recorded.get(space.id());
         if (space.equals(present)) return;
         if (present != null || recorded.size() >= 4096) throw new IOException("History World Identity Conflict");
@@ -110,7 +121,7 @@ final class RetraceWorlds {
         out.signed(space.bounds().maxY());
     }
 
-    List<Space> available(List<Space> loaded) throws IOException {
+    synchronized List<Space> available(List<Space> loaded) throws IOException {
         List<Space> result = new ArrayList<>(loaded);
         for (Space world : loaded) {
             Space previous = recorded.get(world.id());

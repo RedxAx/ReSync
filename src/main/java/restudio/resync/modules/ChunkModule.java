@@ -723,13 +723,17 @@ public class ChunkModule implements Module, Listener {
         }
     }
 
-    TerrainRevision historyChunk(World world, int x, int sectionY, int z, boolean notify, boolean border) {
-        if (!world.isChunkLoaded(x, z)) return null;
+    void invalidateHistory(World world, int x, int z, boolean changed) {
         ChunkKey key = new ChunkKey(world.getName(), x, z);
-        if (border || !notify) invalidateBorder(key, true, true, true, true);
+        if (changed) invalidateBorder(key, true, true, true, true);
         else invalidateLandscape(key);
-        if (notify && previewChanges != null) previewChanges.accept(world.getBlockAt(x * 16, sectionY * 16, z * 16));
-        return recordingChunk(world, x, z);
+    }
+
+    TerrainRevision historyChunk(World world, int x, int sectionY, int z, boolean notify, TerrainRevision prior) {
+        TerrainRevision result = revision(world, x, z, false);
+        if (notify && (result == null || result != prior) && previewChanges != null)
+            previewChanges.accept(world.getBlockAt(x * 16, sectionY * 16, z * 16));
+        return result;
     }
 
     TerrainRevision recordingChunk(World world, int x, int z) {
@@ -1277,11 +1281,15 @@ public class ChunkModule implements Module, Listener {
     }
 
     static byte[] project(TerrainRevision source) {
-        short[][] seeds = source.seeds();
+        return project(source, SURFACE);
+    }
+
+    static byte[] project(TerrainRevision source, int ceiling) {
+        short[][] seeds = ceiling == SURFACE ? source.seeds() : new short[4][];
         TerrainBuffers work = PROJECTION.get();
         try {
             var key = new ChunkKey("", source.x(), source.z());
-            return encodeChunk(null, null, key, Projection.LIGHT, work, source, seeds, SURFACE).data;
+            return encodeChunk(null, null, key, Projection.LIGHT, work, source, seeds, ceiling).data;
         } finally {
             if (work.bytes.size() > 262144 || work.layers.bytes.length > 262144 || work.lights.bytes.length > 262144
                     || work.states.size() > 2048 || work.types.length > 1024) PROJECTION.remove();
@@ -1631,7 +1639,7 @@ public class ChunkModule implements Module, Listener {
         }
 
         private int cutHeight(Object[] source, int x, int z) {
-            int y = Math.min(ceiling, world.getHighestBlockYAt(x, z, HeightMap.WORLD_SURFACE));
+            int y = Math.min(ceiling, frozen == null ? world.getHighestBlockYAt(x, z, HeightMap.WORLD_SURFACE) : frozen.height(x, z, HeightMap.WORLD_SURFACE));
             while (y > min) {
                 int bottom = emptyFloor(source, x, y, z);
                 if (bottom == y && !read(source, x, y, z).air) return y;
@@ -1742,7 +1750,11 @@ public class ChunkModule implements Module, Listener {
             Voxel first = i < 0 ? material(type) : read(source, x, top, z);
             if (fluid(type)) {
                 if (ceiling != SURFACE) {
-                    while (start > min && !read(source, x, start, z).type.isSolid()) start--;
+                    while (start > min) {
+                        Voxel block = read(source, x, start, z);
+                        if (frozen == null ? block.type.isSolid() : block.fact.solid()) break;
+                        start--;
+                    }
                 } else {
                     start = Math.max(min, frozen == null ? world.getHighestBlockYAt(x, z, HeightMap.OCEAN_FLOOR) : frozen.height(x, z, HeightMap.OCEAN_FLOOR));
                 }

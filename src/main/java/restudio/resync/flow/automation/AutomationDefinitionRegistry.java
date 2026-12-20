@@ -54,7 +54,7 @@ public final class AutomationDefinitionRegistry {
             case ScheduleDefinition ignored -> ReSyncResourceCatalog.SCHEDULE_DEFINITION;
             default -> throw new IllegalArgumentException("Unsupported automation definition: " + definition.getClass().getName());
         };
-        return new FlowResourceReference(kind, definition.id(), "builtin", true, Map.of(
+        return new FlowResourceReference(kind, definition.id(), "restudio.resync", true, Map.of(
             "name", definition.name(),
             "scope", definition.scope().name().toLowerCase(),
             "persistent", definition.persistent()

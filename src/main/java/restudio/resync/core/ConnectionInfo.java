@@ -2,6 +2,7 @@ package restudio.resync.core;
 
 import org.java_websocket.WebSocket;
 import org.java_websocket.WebSocketImpl;
+import restudio.resync.Log;
 import restudio.resync.protocol.Codec;
 import restudio.resync.protocol.FrameSender;
 
@@ -27,7 +28,7 @@ public class ConnectionInfo {
     private volatile Set<String> negotiatedFlowCapabilities = Set.of();
 
     public ConnectionInfo(WebSocket webSocket, int connectionId) {
-        this(webSocket, new SocketSender(webSocket), connectionId);
+        this(webSocket, new SocketSender(webSocket, connectionId), connectionId);
     }
 
     public ConnectionInfo(WebSocket webSocket, FrameSender frameSender, int connectionId) {
@@ -58,7 +59,9 @@ public class ConnectionInfo {
     public boolean isOpen() {
         ConnectionState current = state;
         return (current == ConnectionState.CONNECTING || current == ConnectionState.CONNECTED
-            || current == ConnectionState.AUTHENTICATED) && (webSocket == null || webSocket.isOpen());
+            || current == ConnectionState.AUTHENTICATED)
+            && (!(frameSender instanceof SocketSender sender) || !sender.closed)
+            && (webSocket == null || webSocket.isOpen());
     }
 
     public int getConnectionId() {
@@ -170,6 +173,12 @@ public class ConnectionInfo {
         }
     }
 
+    public static final class OutputClosedException extends IllegalStateException {
+        private OutputClosedException() {
+            super("ReSync WebSocket Output Closed");
+        }
+    }
+
     private static final class SocketSender implements FrameSender {
         private static final int MAX_SOCKET_FRAMES = 64;
         private static final int MAX_BULK_FRAMES = 16;
@@ -178,20 +187,22 @@ public class ConnectionInfo {
         private static final int SOCKET_HEADER_BYTES = 14;
         private static final long MAX_SOCKET_BYTES = (long) Codec.DEFAULT_MAX_ENCODED_FRAME_BYTES + SOCKET_HEADER_BYTES;
         private final WebSocket socket;
+        private final int connectionId;
         private volatile boolean closed;
 
-        private SocketSender(WebSocket socket) {
+        private SocketSender(WebSocket socket, int connectionId) {
+            this.connectionId = connectionId;
             this.socket = socket;
         }
 
         @Override
-        public void send(byte[] frame) {
-            SendResult result = trySend(frame);
+        public synchronized void send(byte[] frame) {
+            SendResult result = admit(frame, false);
             if (result != SendResult.ACCEPTED) {
                 if (result == SendResult.BACKPRESSURED) {
-                    close(1013, "ReSync Output Queue Full");
+                    fail(1013, "ReSync Output Queue Full", frame.length);
                 }
-                throw new IllegalStateException("ReSync Output Was Not Admitted");
+                throw new OutputClosedException();
             }
         }
 
@@ -211,7 +222,7 @@ public class ConnectionInfo {
             }
             int frameLimit = bulk ? MAX_BULK_FRAME_BYTES : getMaxEncodedFrameBytes();
             if (frame == null || frame.length == 0 || frame.length > frameLimit) {
-                close(1009, "ReSync Output Frame Too Large");
+                fail(1009, "ReSync Output Frame Too Large", frame == null ? 0 : frame.length);
                 return SendResult.CLOSED;
             }
             long bytes = (long) frame.length + SOCKET_HEADER_BYTES;
@@ -235,9 +246,14 @@ public class ConnectionInfo {
                 socket.send(frame);
                 return SendResult.ACCEPTED;
             } catch (RuntimeException exception) {
-                close(1011, "ReSync Output Unavailable");
+                fail(1011, "ReSync Output Unavailable", frame.length);
                 return SendResult.CLOSED;
             }
+        }
+
+        private void fail(int code, String reason, int frameBytes) {
+            close(code, reason);
+            Log.warn(reason + " (connection " + connectionId + ", close " + code + ", frame " + frameBytes + " bytes)");
         }
 
         @Override

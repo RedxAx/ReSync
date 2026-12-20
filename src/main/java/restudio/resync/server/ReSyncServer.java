@@ -2435,6 +2435,7 @@ public class ReSyncServer {
             return;
         }
 
+        if (!info.isOpen()) return;
         if (message.remaining() < 12 || message.remaining() > codec.getMaxEncodedFrameBytes()) {
             conn.close(1009, "Frame Size Is Invalid");
             return;
@@ -2463,6 +2464,8 @@ public class ReSyncServer {
             }
             Message payload = codec.decodePayload(frame);
             handlePayload(info, payload, frame.header, protocolIngress);
+        } catch (ConnectionInfo.OutputClosedException closed) {
+            return;
         } catch (Exception e) {
             if (messageType == MessageType.PROTOCOL_ENVELOPE) {
                 sendProtocolResult(info, protocolIngress, ProtocolEnvelopeDispatchResult.rejected(

@@ -97,7 +97,7 @@ class PersistenceParticipantLifecycleDependencyTest {
 
         registry.resumeAll();
 
-        assertEquals(List.of("zulu:resume", "alpha:resume", "middle:resume"), calls);
+        assertEquals(List.of("alpha:resume", "middle:resume", "zulu:resume"), calls);
     }
 
     private PersistenceParticipantRegistry registry(TrackingParticipant... participants) throws IOException {

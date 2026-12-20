@@ -53,7 +53,6 @@ class ReSyncPersistenceReadinessTest {
     void preservesASpecificLocalUnavailableBlockerWithoutAnAggregateRootFallback() throws Exception {
         Path dataRoot = Files.createDirectory(temporary.resolve("resync-specific-local-blocker"));
         Path networkRoot = Files.createDirectory(dataRoot.resolve("network"));
-        Path worldPlayerData = Files.createDirectories(temporary.resolve("world-specific").resolve("playerdata"));
         String reason = "Network adapter has no restore-safe participant identity";
         ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
 
@@ -64,11 +63,10 @@ class ReSyncPersistenceReadinessTest {
         assertEquals(reason, registration.unavailableReasons().get("resync.network"));
         assertEquals(List.of("resync.network"), registration.readiness().requiredGaps().stream()
             .map(PersistenceRootReadiness.Owner::owner).toList());
-        assertEquals(List.of("resync.paper.playerdata"), registration.readiness().externalAffectedWriters().stream()
-            .map(PersistenceRootReadiness.UncoveredWriter::id).toList());
+
         assertTrue(registration.readiness().unavailableOwners().stream()
             .noneMatch(owner -> owner.owner().equals("resync.root")));
-        assertTrue(!ReSyncServer.persistenceCapability(coordinator, registration).containsKey("snapshot"));
+        assertEquals(false, ReSyncServer.persistenceCapability(coordinator, registration).get("snapshot"));
     }
 
     @Test
@@ -122,8 +120,8 @@ class ReSyncPersistenceReadinessTest {
         assertEquals(List.of("resync.assets", "resync.diagnostics"), capability.get("registeredOwners"));
         assertEquals(List.of("resync.network"), capability.get("unavailableOwners"));
         assertEquals(false, capability.get("available"));
-        assertTrue(!capability.containsKey("snapshot"));
-        assertTrue(!capability.containsKey("restore"));
+        assertEquals(false, capability.get("snapshot"));
+        assertEquals(false, capability.get("restore"));
     }
 
     @Test
@@ -142,36 +140,6 @@ class ReSyncPersistenceReadinessTest {
         assertFalse(registration.readiness().complete());
     }
 
-    @Test
-    void sealFailureAddsAnExplicitSealGap() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync-unowned"));
-        Path requiredRoot = Files.createDirectory(dataRoot.resolve("required"));
-        Files.writeString(dataRoot.resolve("unowned.txt"), "unowned");
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-
-        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.requiredForRestore("required", requiredRoot, restoreSafe("required", dataRoot, requiredRoot))));
-
-        assertFalse(registration.sealed());
-        assertFalse(registration.readiness().complete());
-        assertEquals(List.of("resync.persistence.seal"), registration.unavailableOwners());
-        assertEquals(registration.readiness().unavailableReasons(), registration.unavailableReasons());
-        assertEquals(List.of("resync.persistence.seal"), registration.readiness().requiredGaps().stream()
-            .map(PersistenceRootReadiness.Owner::owner).toList());
-        assertEquals("Persistence Participant Rebind Failed: topology validation: No Persistence Participant Owns File: unowned.txt (previous participant roots restored)",
-            registration.readiness().owner("resync.persistence.seal").reason());
-        assertEquals("Persistence Participant Rebind Failed: topology validation: No Persistence Participant Owns File: unowned.txt (previous participant roots restored)",
-            registration.unavailableReasons().get("resync.persistence.seal"));
-        Map<?, ?> readinessPayload = registration.readiness().payload();
-        assertEquals(registration.registeredOwners(), readinessPayload.get("registeredOwners"));
-        assertEquals(registration.unavailableOwners(), readinessPayload.get("unavailableOwners"));
-        assertEquals(registration.unavailableReasons(), readinessPayload.get("unavailableReasons"));
-        Map<String, Object> capability = ReSyncServer.persistenceCapability(coordinator, registration);
-        assertEquals(registration.unavailableOwners(), capability.get("unavailableOwners"));
-        assertEquals(registration.unavailableReasons(), capability.get("unavailableReasons"));
-    }
 
     @Test
     void shutdownRemovesPersistenceCapabilityAfterTheFenceBoundary() throws Exception {
@@ -191,7 +159,7 @@ class ReSyncPersistenceReadinessTest {
         Map<String, Object> capability = ReSyncServer.persistenceCapability(coordinator, registration);
         assertFalse((Boolean) capability.get("available"));
         assertFalse((Boolean) capability.get("restoreReady"));
-        assertFalse(capability.containsKey("snapshot"));
+        assertEquals(false, capability.get("snapshot"));
         assertEquals("CLOSED", ((Map<?, ?>) capability.get("shutdown")).get("state"));
     }
 

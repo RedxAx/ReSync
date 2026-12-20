@@ -66,7 +66,7 @@ class ReSyncPersistenceSharedGateLifecycleTest {
         participant.resume();
         int rebindsBeforeRetry = participant.rebinds;
 
-        coordinator.seal();
+        assertTrue(register(coordinator, dataRoot, participant).sealed());
 
         assertTrue(coordinator.sealed());
         assertTrue(coordinator.restoreReady());

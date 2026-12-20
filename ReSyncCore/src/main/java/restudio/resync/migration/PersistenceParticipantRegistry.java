@@ -59,7 +59,7 @@ public final class PersistenceParticipantRegistry {
     synchronized void flushAll(Set<String> deferred) throws IOException {
         requireOpen();
         for (PersistenceParticipant participant : order()) {
-            if (!deferred.contains(participant.owner())) participant.flush();
+            if (!deferred.contains(participant.owner()) && participant.classification() != PersistenceParticipantClassification.DERIVED_CACHE) participant.flush();
         }
     }
 
@@ -94,8 +94,19 @@ public final class PersistenceParticipantRegistry {
 
     synchronized void resumeAll(Set<String> deferred) throws IOException {
         requireOpen();
+        List<PersistenceParticipant> opened = new ArrayList<>();
         for (PersistenceParticipant participant : order()) {
-            if (!deferred.contains(participant.owner())) participant.resume();
+            if (deferred.contains(participant.owner())) continue;
+            try {
+                participant.resume();
+                opened.add(participant);
+            } catch (IOException | RuntimeException failure) {
+                for (PersistenceParticipant previous : opened.reversed()) {
+                    try { previous.quiesce(); } catch (IOException | RuntimeException rollback) { failure.addSuppressed(rollback); }
+                }
+                throw new MigrationException("Cannot Resume " + participant.owner() + ": " + reason(failure)
+                    + (failure.getCause() == null ? "" : ": " + failure.getCause().getMessage()), failure);
+            }
         }
     }
 
@@ -106,7 +117,10 @@ public final class PersistenceParticipantRegistry {
 
     public synchronized void readinessCheckAll() throws IOException {
         requireOpen();
-        for (PersistenceParticipant participant : order()) participant.readinessCheck();
+        for (PersistenceParticipant participant : order()) {
+            try { participant.readinessCheck(); }
+            catch (IOException failure) { throw new MigrationException("Readiness Check Failed: " + participant.owner(), failure); }
+        }
     }
 
     public synchronized PersistenceRebindStatus rebindStatus() { return rebind; }
@@ -188,7 +202,7 @@ public final class PersistenceParticipantRegistry {
     }
 
     public synchronized PersistenceShutdownStatus failShutdown(String phase, Exception failure) {
-        if (!shutdown.closed()) shutdown = PersistenceShutdownStatus.failed(shutdown.flushedOwners(), shutdown.quiescedOwners(), Map.of("coordinator", reason(failure)), phase + ": " + reason(failure));
+        if (!shutdown.closed() && shutdown.state() != PersistenceShutdownStatus.State.FAILED) shutdown = PersistenceShutdownStatus.failed(shutdown.flushedOwners(), shutdown.quiescedOwners(), Map.of("coordinator", phase + ": " + reason(failure)), phase + ": " + reason(failure));
         return shutdown;
     }
 

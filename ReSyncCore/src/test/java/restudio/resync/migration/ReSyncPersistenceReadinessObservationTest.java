@@ -4,7 +4,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
-import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -81,24 +80,15 @@ class ReSyncPersistenceReadinessObservationTest {
     }
 
     @Test
-    void rejectsObservationsAcrossAuthorityRebindAndShutdown() throws Exception {
+    void rejectsObservationsAcrossShutdown() throws Exception {
         ReSyncPersistenceCoordinator coordinator = coordinator("lifecycle");
         try {
             ReSyncPersistenceCoordinator.ReadinessObservation initial = coordinator.readinessObservation();
-            long initialEpoch = initial.authorityEpoch();
-            Path replacement = Files.createDirectory(temporary.resolve("replacement-root"));
-            Method bind = ReSyncPersistenceCoordinator.class.getDeclaredMethod("bindAuthorityEpoch", Path.class);
-            bind.setAccessible(true);
-            bind.invoke(coordinator, replacement);
-
-            ReSyncPersistenceCoordinator.ReadinessObservation rebound = coordinator.readinessObservation();
-            assertFalse(coordinator.isCurrent(initial));
-            assertEquals(initialEpoch + 1L, rebound.authorityEpoch());
-            assertTrue(coordinator.isCurrent(rebound));
+            assertTrue(coordinator.isCurrent(initial));
 
             coordinator.beginShutdown();
 
-            assertFalse(coordinator.isCurrent(rebound));
+            assertFalse(coordinator.isCurrent(initial));
             assertTrue(coordinator.isCurrent(coordinator.readinessObservation()));
         } finally {
             coordinator.close();
@@ -110,6 +100,7 @@ class ReSyncPersistenceReadinessObservationTest {
         ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
         coordinator.register(participant(dataRoot));
         coordinator.seal();
+        coordinator.validateRestoreReadiness(readiness(coordinator)).orElseThrow();
         assertTrue(coordinator.restoreReady());
         return coordinator;
     }

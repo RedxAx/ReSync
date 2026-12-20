@@ -7,6 +7,7 @@ import restudio.resync.migration.PersistenceRootReadiness;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -43,7 +44,11 @@ public final class ReSyncPersistenceTopology {
                 if (!participant.owner().equals(binding.owner()) || !requirePath(participant.root(), "participant root").equals(binding.root())
                     || participant.classification() != binding.classification()) throw new IllegalArgumentException("Persistence Binding Does Not Match Participant: " + binding.owner());
                 if (existing != null && existing != participant) throw new IllegalArgumentException("Persistence Binding Uses A Different Registered Participant: " + binding.owner());
-                if (existing == null) additions.add(participant);
+                if (binding.required() && !participant.rootMayBeAbsent() && Files.notExists(binding.root())) {
+                    failure = "Required Persistence Root Is Missing";
+                } else if (existing == null) {
+                    additions.add(participant);
+                }
             } else if (failure.isBlank()) {
                 failure = "Persistence Participant Is Unavailable";
             }
@@ -88,7 +93,7 @@ public final class ReSyncPersistenceTopology {
         }
         for (PersistenceParticipant participant : live.values()) owners.add(PersistenceRootReadiness.Owner.registered(participant.owner(), participant.root(),
             participant.classification() != PersistenceParticipantClassification.DERIVED_CACHE, participant.classification()));
-        return registration.withReadiness(new PersistenceRootReadiness(owners, List.of(), registration.readiness().externalInputs()));
+        return registration.withReadiness(new PersistenceRootReadiness(owners, registration.readiness().uncoveredWriters(), registration.readiness().externalInputs()));
     }
 
     public static Registration failClosed(Path dataRoot, String reason) {

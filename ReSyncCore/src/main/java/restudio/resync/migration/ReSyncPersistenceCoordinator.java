@@ -21,13 +21,13 @@ public final class ReSyncPersistenceCoordinator {
     private final PersistenceParticipantRegistry participants;
     private final AuthorityEpochStore authorityEpochStore;
     private final Map<String, EphemeralLifecycleParticipant> ephemeral = new LinkedHashMap<>();
-    private boolean sealed;
+    private volatile boolean sealed;
     private boolean startupComplete;
-    private long generation = 1L;
+    private volatile long generation = 1L;
     private volatile long authorityEpoch;
     private long preparationGeneration;
     private ReadinessProof proof;
-    private PersistenceReadinessCertificate certificate;
+    private volatile PersistenceReadinessCertificate certificate;
     private DerivedStartupContext preparation;
 
     public ReSyncPersistenceCoordinator(Path dataRoot, boolean freshInstall) throws IOException {
@@ -73,11 +73,9 @@ public final class ReSyncPersistenceCoordinator {
         try (MigrationFence.MigrationLease lease = fence.acquireMigration()) {
             participants.flushAll(deferred);
             participants.quiesceAll();
-            try {
-                participants.rebindAll(dataRoot);
-            } catch (IOException | RuntimeException failure) {
-                try { participants.resumeAll(deferred); } catch (IOException | RuntimeException resumeFailure) { failure.addSuppressed(resumeFailure); }
-                throw failure;
+            participants.rebindAll(dataRoot);
+            for (PersistenceParticipant participant : participants.lifecycleParticipants()) {
+                if (participant.classification() != PersistenceParticipantClassification.DERIVED_CACHE && !deferred.contains(participant.owner())) participant.healthCheck();
             }
             participants.resumeAll(deferred);
             authorityEpoch = authorityEpochStore.bind(dataRoot);
@@ -123,6 +121,27 @@ public final class ReSyncPersistenceCoordinator {
         Objects.requireNonNull(readiness, "readiness");
         if (!sealed || shutdownStarted() || !readiness.complete()) return Optional.empty();
         if (proof != null && proof.readiness() == readiness && valid(proof)) return Optional.of(proof);
+        Map<String, PersistenceParticipant> registered = new LinkedHashMap<>();
+        for (PersistenceParticipant participant : participants.participants()) registered.put(participant.owner(), participant);
+        for (PersistenceRootReadiness.Owner owner : readiness.owners()) {
+            PersistenceParticipant participant = registered.remove(owner.owner());
+            if (participant == null) {
+                if (owner.state() == PersistenceRootReadiness.State.REGISTERED) return Optional.empty();
+                continue;
+            }
+            if (!owner.root().equals(participant.root().toAbsolutePath().normalize()) || owner.classification() != participant.classification()) return Optional.empty();
+            if (owner.state() != PersistenceRootReadiness.State.REGISTERED && participant.classification() != PersistenceParticipantClassification.DERIVED_CACHE) return Optional.empty();
+        }
+        if (!registered.isEmpty()) return Optional.empty();
+        Set<String> deferred = deferredOwners(readiness);
+        try {
+            for (PersistenceParticipant participant : participants.lifecycleParticipants()) {
+                if (!deferred.contains(participant.owner())) participant.readinessCheck();
+            }
+        } catch (IOException | RuntimeException failure) {
+            invalidateReadinessCertificate();
+            return Optional.empty();
+        }
         certificate = null;
         proof = new ReadinessProof(generation, authorityEpoch, dataRoot, readiness, participants.rebindStatus(), ephemeralHealth(), 0L);
         return Optional.of(proof);
@@ -156,7 +175,16 @@ public final class ReSyncPersistenceCoordinator {
     }
 
     public synchronized Optional<PersistenceReadinessCertificate> readinessCertificate() { return currentReadinessCertificate(); }
-    public synchronized boolean restoreReady() { return sealed && !shutdownStarted() && proof != null && valid(proof); }
+    public synchronized boolean restoreReady() {
+        if (!valid(proof) || pendingDerived(proof.readiness())) return false;
+        invalidateReadinessCertificate();
+        try {
+            participants.readinessCheckAll();
+            return true;
+        } catch (IOException | RuntimeException failure) {
+            return false;
+        }
+    }
 
     public synchronized void completeStartupActivation() {
         requireSealed();
@@ -173,9 +201,17 @@ public final class ReSyncPersistenceCoordinator {
         requireProof(current);
         Set<String> scope = derivedScope(owners);
         if (scope.isEmpty()) return current;
+        try {
+            for (PersistenceParticipant participant : participants.lifecycleParticipants()) {
+                if (scope.contains(participant.owner())) participant.readinessCheck();
+            }
+        } catch (IOException | RuntimeException failure) {
+            invalidateReadinessCertificate();
+            throw new IllegalStateException("Derived Participant Is Unavailable", failure);
+        }
         List<PersistenceRootReadiness.Owner> updated = current.readiness().owners().stream().map(owner -> scope.contains(owner.owner())
             ? PersistenceRootReadiness.Owner.registered(owner.owner(), owner.root(), owner.required(), owner.classification()) : owner).toList();
-        PersistenceRootReadiness readiness = new PersistenceRootReadiness(updated, List.of(), current.readiness().externalInputs());
+        PersistenceRootReadiness readiness = new PersistenceRootReadiness(updated, current.readiness().uncoveredWriters(), current.readiness().externalInputs());
         certificate = null;
         proof = new ReadinessProof(generation, authorityEpoch, dataRoot, readiness, participants.rebindStatus(), current.ephemeralLifecycles(), current.derivationGeneration() + 1L);
         return proof;
@@ -213,7 +249,6 @@ public final class ReSyncPersistenceCoordinator {
                 synchronized (this) {
                     context.verify();
                     for (PersistenceParticipant participant : selected) participant.resume();
-                    for (PersistenceParticipant participant : selected) participant.readinessCheck();
                     ReadinessProof result = deriveStartupReadiness(current, context.owners);
                     startupComplete = !pendingDerived(result.readiness());
                     return result;
@@ -255,9 +290,9 @@ public final class ReSyncPersistenceCoordinator {
         return scope;
     }
 
-    public synchronized ReadinessObservation readinessObservation() { return new ReadinessObservation(generation, certificate, authorityEpoch, sealed, shutdownStatus()); }
+    public ReadinessObservation readinessObservation() { return new ReadinessObservation(generation, certificate, authorityEpoch, sealed, shutdownStatus()); }
 
-    public synchronized boolean isCurrent(ReadinessObservation observation) {
+    public boolean isCurrent(ReadinessObservation observation) {
         return observation != null && observation.owner == this && observation.generation == generation && observation.certificate == certificate
             && observation.authorityEpoch == authorityEpoch && observation.sealed == sealed && observation.shutdown == shutdownStatus();
     }
@@ -275,7 +310,9 @@ public final class ReSyncPersistenceCoordinator {
         if (shutdownStatus().state() == PersistenceShutdownStatus.State.QUIESCED || shutdownStatus().closed()) return shutdownStatus();
         beginShutdown();
         List<EphemeralLifecycleParticipant> prepared = new ArrayList<>();
+        String phase = "fence";
         try (MigrationFence.MigrationLease lease = fence.acquireMigration()) {
+            phase = "quiesce";
             for (EphemeralLifecycleParticipant participant : ephemeral.values()) {
                 EphemeralLifecycleParticipant.Health health = participant.lifecycleHealth();
                 if (health != null && "CLOSED".equalsIgnoreCase(health.state()) && health.physicalTasks() == 0 && health.reason().isBlank()) continue;
@@ -289,14 +326,15 @@ public final class ReSyncPersistenceCoordinator {
             for (int i = prepared.size() - 1; i >= 0; i--) {
                 try { prepared.get(i).resumeAfterSnapshot(); } catch (RuntimeException resumeFailure) { failure.addSuppressed(resumeFailure); }
             }
-            participants.failShutdown("quiesce", failure);
+            participants.failShutdown(phase, failure);
+            if (failure instanceof IllegalStateException state) throw state;
             if (failure instanceof IOException io) throw io;
             throw new IOException("Persistence Shutdown Failed", failure);
         }
     }
 
     public synchronized PersistenceShutdownStatus close() throws IOException {
-        if (shutdownStatus().closed()) return shutdownStatus();
+        if (shutdownStatus().closed() || shutdownStatus().state() == PersistenceShutdownStatus.State.FAILED) return shutdownStatus();
         if (shutdownStatus().state() != PersistenceShutdownStatus.State.QUIESCED) quiesce();
         try (MigrationFence.MigrationLease lease = fence.acquireMigration()) { return participants.closeForShutdown(); }
     }

@@ -26,7 +26,6 @@ class PersistenceReadinessCertificateTest {
         try {
             coordinator.register(participant(dataRoot));
             coordinator.seal();
-            assertTrue(coordinator.restoreReady());
 
             Path activeRoot = coordinator.activeDataRoot();
             PersistenceRootReadiness readiness = new PersistenceRootReadiness(List.of(

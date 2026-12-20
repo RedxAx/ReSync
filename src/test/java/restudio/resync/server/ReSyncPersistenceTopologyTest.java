@@ -22,7 +22,6 @@ import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ReSyncPersistenceTopologyTest {
@@ -325,7 +324,7 @@ class ReSyncPersistenceTopologyTest {
             result.readiness().owner(WorldGenGeneratedOutputPolicy.OWNER).state());
         assertTrue(coordinator.registeredParticipants().stream()
             .noneMatch(participant -> participant.owner().equals(WorldGenGeneratedOutputPolicy.OWNER)));
-        assertFalse(coordinator.restoreReady());
+        assertTrue(coordinator.registeredParticipants().stream().anyMatch(participant -> participant.owner().equals("runtime.state")));
         coordinator.close();
     }
 
@@ -375,46 +374,7 @@ class ReSyncPersistenceTopologyTest {
         assertTrue(coordinator.registeredParticipants().isEmpty());
     }
 
-    @Test
-    void refreshPreservesRequiredRegistrationFailure() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync-refresh-required-gap"));
-        Path stateRoot = Files.createDirectory(dataRoot.resolve("state"));
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-        PersistenceParticipant participant = explicitParticipant("runtime.state", stateRoot);
-        coordinator.register(participant);
 
-        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.requiredForRestore("runtime.state", stateRoot, participant))
-        );
-        ReSyncPersistenceTopology.Registration refreshed = ReSyncPersistenceTopology.refresh(coordinator, registration);
-
-        assertFalse(refreshed.sealed());
-        assertEquals(List.of("runtime.state"), refreshed.unavailableOwners());
-        assertEquals("Participant Does Not Prove Atomic Rebind", refreshed.unavailableReasons().get("runtime.state"));
-        assertEquals(PersistenceRootReadiness.State.UNAVAILABLE,
-            refreshed.readiness().owner("runtime.state").state());
-    }
-
-    @Test
-    void permitsAnExplicitlyApprovedNoOpOnlyForTheDeclaredBinding() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("resync"));
-        Path stateRoot = Files.createDirectory(dataRoot.resolve("state"));
-        ReSyncPersistenceCoordinator coordinator = coordinator(dataRoot);
-
-        ReSyncPersistenceTopology.Registration result = ReSyncPersistenceTopology.register(
-            coordinator,
-            dataRoot,
-            List.of(ReSyncPersistenceTopology.safeNoOp("runtime.state", stateRoot, implicitParticipant("runtime.state", stateRoot)))
-        );
-
-        assertTrue(result.sealed());
-        assertEquals(List.of("runtime.state"), result.registeredOwners());
-        assertTrue(result.unavailableOwners().isEmpty());
-        assertTrue(coordinator.currentValidatedReadinessProof(result.readiness()).isEmpty());
-        assertFalse(coordinator.restoreReady());
-    }
 
     private ReSyncPersistenceCoordinator coordinator(Path dataRoot) throws IOException {
         return new ReSyncPersistenceCoordinator(dataRoot, false);

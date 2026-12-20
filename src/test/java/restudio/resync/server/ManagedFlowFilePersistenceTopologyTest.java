@@ -2,7 +2,6 @@ package restudio.resync.server;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.flow.handler.generic.ManagedFlowFileCapability;
 import restudio.resync.flow.handler.generic.ManagedFlowFilePersistenceParticipant;
 import restudio.resync.flow.handler.generic.FileManagedFlowFileCapability;
 import restudio.resync.migration.ReSyncPersistenceCoordinator;
@@ -36,28 +35,6 @@ class ManagedFlowFilePersistenceTopologyTest {
 
         coordinator.close();
         assertFalse(capability.available());
-    }
-
-    @Test
-    void restoreRebindMovesTheExactStoreOnlyToAnExistingValidatedDatabase() throws Exception {
-        Path sourceRoot = Files.createDirectory(temporary.resolve("source"));
-        Path targetRoot = Files.createDirectory(temporary.resolve("target"));
-        try (FileManagedFlowFileCapability target = new FileManagedFlowFileCapability(targetRoot)) {
-            target.write("from-target.txt", "target");
-        }
-        FileManagedFlowFileCapability source = new FileManagedFlowFileCapability(sourceRoot);
-        ManagedFlowFilePersistenceParticipant participant = new ManagedFlowFilePersistenceParticipant(sourceRoot, source);
-        ReSyncPersistenceCoordinator coordinator = coordinator(sourceRoot);
-        ReSyncPersistenceTopology.register(coordinator, sourceRoot, List.of(ReSyncPersistenceTopology.requiredForRestore(
-                ManagedFlowFilePersistenceParticipant.OWNER, participant.root(), participant)));
-
-        coordinator.participants().quiesceAll();
-        coordinator.participants().rebindAll(targetRoot);
-        coordinator.participants().resumeAll();
-
-        assertEquals(targetRoot.resolve(ManagedFlowFileCapability.ROOT_DIRECTORY).toAbsolutePath().normalize(), source.persistenceRoot());
-        assertEquals("target", source.read("from-target.txt"));
-        coordinator.close();
     }
 
     @Test

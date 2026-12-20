@@ -37,6 +37,7 @@ import restudio.resync.modules.RetraceHistory.Observation;
 import restudio.resync.modules.RetraceHistory.Space;
 import restudio.resync.modules.RetraceHistory.Surface;
 import restudio.resync.modules.RetraceStore.Content;
+import restudio.resync.protocol.CaptureSettings;
 import restudio.resync.protocol.Retrace;
 import restudio.resync.protocol.RetraceSection.Provider;
 import restudio.resync.protocol.RetraceSection.Tile;
@@ -130,7 +131,10 @@ final class RetraceRuntime implements Listener, AutoCloseable {
     private record Transition(Space space, long elapsed, boolean loaded) {}
     private final Map<String, Transition> changes = new LinkedHashMap<>();
     private long tick;
-    private final RetraceContainers containers = new RetraceContainers();
+    private RetraceContainers containers;
+    private final CaptureConfiguration configuration;
+    private volatile CaptureSettings settings;
+    private boolean changing;
     private final int started = Bukkit.getCurrentTick();
 
     RetraceRuntime(ModuleContext context, RetraceAccess access) {
@@ -140,13 +144,22 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         var path = context.getPlugin().getDataFolder().toPath().resolve("history");
         directory = path.resolve(identity.serverId().value().toString());
         repairs = new RetraceRepairs(directory, context, this, writer);
+        configuration = new CaptureConfiguration(path.getParent(), authority());
+        try {
+            settings = configuration.load(context.getConfig());
+        } catch (IOException | RuntimeException error) {
+            Log.error("Cannot Open Capture Settings", error);
+        }
+        containers = new RetraceContainers(settings);
         var initial = new ArrayList<Space>();
-        if (enabled()) {
+        if (enabled() || RetraceWorlds.archived(directory)) {
             try {
                 for (World level : Bukkit.getWorlds()) {
+                    boolean active = enabled() && settings.includes(level.getName());
+                    if (!active && !RetraceWorlds.known(level, directory)) continue;
                     Space space = RetraceWorlds.identify(level, directory, false);
                     spaces.put(level, space);
-                    initial.add(space);
+                    if (active) initial.add(space);
                 }
             } catch (IOException | RuntimeException error) {
                 failed = true;
@@ -155,7 +168,10 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         }
         writer.execute(() -> {
             try {
-                history = new RetraceHistory(path, identity.serverId().value());
+                var opened = new RetraceHistory(path, identity.serverId().value());
+                try { configuration.initialize(); }
+                catch (IOException error) { Log.error("Cannot Publish Initial Capture Settings", error); }
+                history = opened;
                 for (Space space : initial) history.switchWorld(space, 0, true);
                 repairs.recover();
             } catch (Exception failure) {
@@ -165,14 +181,95 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         });
         if (enabled()) {
             Bukkit.getPluginManager().registerEvents(this, context.getPlugin());
-            Bukkit.getPluginManager().registerEvents(containers, context.getPlugin());
+            if (settings.containers()) Bukkit.getPluginManager().registerEvents(containers, context.getPlugin());
+        }
+    }
+
+    boolean enabled() { return detached ? archive && !closed && !failed : settings != null && settings.history() && current(); }
+
+    CaptureSettings settings() { return settings; }
+
+    CompletableFuture<CaptureSettings> configure(CaptureSettings proposal) {
+        if (changing || detached || !current() || !settlements.isEmpty() || !reserved.isEmpty() || writer.getQueue().remainingCapacity() <= 6)
+            throw new IllegalArgumentException("Capture Is Busy");
+        if (settings == null || proposal.revision() != settings.revision() || !authority().equals(proposal.authority()))
+            throw new IllegalArgumentException("Capture Settings Changed. Reload Before Saving");
+        var identified = new IdentityHashMap<World, Space>();
+        if (proposal.history() && (!settings.history() || !proposal.worlds().equals(settings.worlds()))) {
+            try {
+                for (World level : Bukkit.getWorlds()) if (proposal.includes(level.getName()))
+                    identified.put(level, RetraceWorlds.identify(level, directory, false));
+            } catch (IOException failure) {
+                throw new IllegalArgumentException("World Identity Unavailable");
+            }
+        }
+        changing = true;
+        var result = new CompletableFuture<CaptureSettings>();
+        submit(() -> configuration.commit(proposal)).whenComplete((saved, error) -> context.scheduleIfEnabled(() -> {
+            changing = false;
+            if (error != null || detached || !current()) {
+                result.completeExceptionally(error == null ? new IllegalStateException("Capture Unavailable") : error);
+                return;
+            }
+            try {
+                applySettings(saved, identified);
+                result.complete(saved);
+            } catch (RuntimeException failure) {
+                result.completeExceptionally(failure);
+            }
+        }));
+        return result;
+    }
+
+    private void applySettings(CaptureSettings next, Map<World, Space> identified) {
+        var old = settings;
+        if (old.history() == next.history() && old.worlds().equals(next.worlds()) && old.blocks() == next.blocks()
+                && old.containers() == next.containers() && old.transfers() == next.transfers() && old.terrain() == next.terrain()) {
+            settings = next;
+            return;
+        }
+        boolean wasEnabled = enabled();
+        if (wasEnabled) {
+            missed = true;
+            captureTick(true);
+            HandlerList.unregisterAll(this);
+            HandlerList.unregisterAll(containers);
+            for (Space space : List.copyOf(spaces.values())) if (old.includes(space.name())) switchWorld(space, false);
+        }
+        settings = next;
+        containers = new RetraceContainers(next);
+        pending.clear();
+        spread.reset();
+        sampled.clear();
+        recent.clear();
+        spare = 0;
+        lighting.clear();
+        admitted.clear();
+        surfaces.clear();
+        surfaceBytes = 0;
+        Arrays.fill(cellCache, null);
+        advance();
+        if (enabled()) {
+            for (Player player : Bukkit.getOnlinePlayers()) observe(player);
+            for (World world : Bukkit.getWorlds()) {
+                if (!next.includes(world.getName())) continue;
+                Space known = identified.getOrDefault(world, wasEnabled ? spaces.get(world) : null);
+                if (known == null) identify(world, false);
+                else {
+                    spaces.put(world, known);
+                    switchWorld(known, true);
+                }
+            }
+            missed = true;
+            Bukkit.getPluginManager().registerEvents(this, context.getPlugin());
+            if (next.containers()) Bukkit.getPluginManager().registerEvents(containers, context.getPlugin());
         }
     }
 
     boolean enabled() { return detached ? archive && !closed && !failed : context.getConfig().isHistoryEnabled() && current(); }
 
     private synchronized CompletableFuture<Void> boundary(long elapsed) {
-        if (detached || elapsed <= admittedTick) return CompletableFuture.completedFuture(null);
+        if (detached || settings == null || !settings.history() || elapsed <= admittedTick) return CompletableFuture.completedFuture(null);
         if (boundary == null) boundary = new CompletableFuture<>();
         return boundary;
     }
@@ -361,13 +458,21 @@ final class RetraceRuntime implements Listener, AutoCloseable {
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void loaded(WorldLoadEvent event) { identify(event.getWorld(), false); }
+    void loaded(World world) {
+        if (enabled() && settings.includes(world.getName())) identify(world, false);
+        else if (RetraceWorlds.known(world, directory)) {
+            try {
+                spaces.put(world, RetraceWorlds.identify(world, directory, false));
+            } catch (IOException | RuntimeException error) {
+                failed = true;
+                Log.error("Retrace World Generation Unavailable", error);
+            }
+        }
+    }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public void unloaded(WorldUnloadEvent event) {
-        Space removed = spaces.remove(event.getWorld());
-        if (removed != null) switchWorld(removed, false);
+    void unloaded(World world) {
+        Space removed = spaces.remove(world);
+        if (removed != null && enabled() && settings.includes(world.getName())) switchWorld(removed, false);
     }
 
     private void switchWorld(Space space, boolean loaded) {
@@ -781,8 +886,8 @@ final class RetraceRuntime implements Listener, AutoCloseable {
     private void publishTick(boolean last) {
         history.activity(!Bukkit.getOnlinePlayers().isEmpty(), writer.getQueue().size() > 2);
         if (!last && tick % 100 == 1 && writer.getQueue().remainingCapacity() > 2) {
-            long bytes = context.getConfig().getHistoryMaxBytes();
-            long seconds = context.getConfig().getHistoryMaxAgeSeconds();
+            long bytes = settings.historyBytes();
+            long seconds = settings.historySeconds();
             submit(() -> {
                 history.maintain(bytes, seconds);
                 return null;

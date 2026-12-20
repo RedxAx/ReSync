@@ -122,6 +122,7 @@ import restudio.resync.protocol.FrameSender;
 import restudio.resync.protocol.MapObjects;
 import restudio.resync.protocol.PlayerControl;
 import restudio.resync.protocol.PlayerSceneView;
+import restudio.resync.protocol.CaptureSettings;
 import restudio.resync.protocol.PlayerRecording;
 import restudio.resync.protocol.Retrace;
 import restudio.resync.protocol.MapNotes;
@@ -1201,6 +1202,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         response.put("playerLiveVersion", 1);
         response.put("playerDiagnosticsVersion", 1);
         response.put("playerHistoryVersion", 1);
+        if (current.actions().contains(Retrace.Action.GET_POLICY)) response.put("captureSettingsVersion", CaptureSettings.VERSION);
         if (current.recordings()) {
             response.put("playerRecordingVersion", PlayerRecording.VERSION);
             response.put("playerRecordingServerListVersion", 1);
@@ -1370,10 +1372,82 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         return response;
     }
 
+    private void captureSettings(Session session, TrackingRequest request) {
+        PlayerRecordingStore store = recordings;
+        if (history == null || history.settings() == null) {
+            recordingResponse(session, request, null, "Capture Settings Unavailable");
+            return;
+        }
+        if ("save_capture_settings".equals(request.action)) {
+            try {
+                var proposed = CaptureSettings.decode(request.captureSettings);
+                history.configure(proposed).whenComplete((saved, failure) -> onServer(() -> {
+                    if (store != recordings) return;
+                    if (failure != null) {
+                        recordingResponse(session, request, null, "Could Not Save Capture Settings");
+                        return;
+                    }
+                    store.configure(saved);
+                    if (mapChunks != null) mapChunks.previewChanges(this::previewChanged, history.enabled() ? history : null);
+                    for (var capture : List.copyOf(captures.values())) {
+                        Player player = Bukkit.getPlayer(capture.target);
+                        if (player == null || !canRecord(player) || captures.size() > store.slots()
+                                || store.isAutomatic(capture.id) && !store.allows(capture.target)) automaticStop(capture.id, capture.target);
+                    }
+                    for (Session subscriber : subscribedSessions) refreshGrants(subscriber);
+                    recordingResponse(session, request, Map.of("settings", saved.encode()), null);
+                }));
+            } catch (RuntimeException invalid) {
+                recordingResponse(session, request, null, invalid.getMessage() == null ? "Invalid Capture Settings" : invalid.getMessage());
+            }
+            return;
+        }
+        UUID id = parsePlayerId(request.playerId);
+        history.historyBytes().whenComplete((size, problem) -> {
+            if (problem != null) {
+                onServer(() -> recordingResponse(session, request, null, "History Storage Unavailable"));
+                return;
+            }
+            store.submit(false, () -> store.summary(size), (summary, error) -> onServer(() -> {
+                if (store != recordings) return;
+                if (error == null && id != null) summary.put("playerState", recordingState(id));
+                recordingResponse(session, request, summary, error);
+            }));
+        });
+    }
+
+    private boolean canRecord(Player player) {
+        return !recordings.excluded(player.getUniqueId()) && recordings.includes(player.getWorld().getName());
+    }
+
+    private String recordingState(UUID id) {
+        Player player = Bukkit.getPlayer(id);
+        if (player == null || !player.isOnline()) return "Offline";
+        if (recordings.excluded(id)) return "Excluded";
+        if (!recordings.includes(player.getWorld().getName())) return "Outside Selected Worlds";
+        if (captures.containsKey(id)) return "Recording";
+        return recordingPolicy.reason(id);
+    }
+
+    private void publishRecordings() {
+        var changes = recordings.changes();
+        if (changes == null) return;
+        var payload = Map.<String, Object>of("type", "recording_catalog", "revision", Long.toString(changes.revision()),
+            "players", changes.players(), "reset", changes.reset(), "finalizing", changes.finalizing());
+        for (Session session : recordingWatches) {
+            if (currentSession(session) && subscribedSessions.contains(session) && access.recording(session, "list")) sendPayload(session, payload);
+            else recordingWatches.remove(session);
+        }
+    }
+
     private void handleRecording(Session session, TrackingRequest request) {
         if (request.requestId == null || request.requestId.isBlank() || request.requestId.length() > 128) return;
         if (recordings == null || !access.recording(session, request.action)) {
             recordingResponse(session, request, null, "Unauthorized");
+            return;
+        }
+        if ("capture_settings".equals(request.action) || "save_capture_settings".equals(request.action)) {
+            captureSettings(session, request);
             return;
         }
         UUID playerId = parsePlayerId(request.playerId);
@@ -4148,6 +4222,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         private String watchId;
         private String recordingId;
         private String order;
+        private String captureSettings;
         private long since;
         private int page, part;
         private boolean baseline, packedTerrain;

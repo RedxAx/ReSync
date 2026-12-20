@@ -45,6 +45,20 @@ profile = "rs.test"
 module = "ReSync:ReSyncCore"
 selectors = ["restudio.resync.migration.AtomicFilesTest"]
 
+[tests.catalog-recovery]
+profile = "rs.test"
+module = "ReSync:ReSyncCore"
+selectors = [
+    "restudio.resync.flow.cache.CatalogPublicationReceiptStoreTest",
+    "restudio.resync.flow.cache.CatalogPublicationReceiptReplayTest",
+]
+
+[tests.catalog-dispatch]
+profile = "rs.test"
+module = "ReSync"
+dependencies = ["com.google.code.gson:gson:2.10.1"]
+selectors = ["restudio.resync.modules.flow.FlowCatalogPublicationReceiptIntegrationTest"]
+
 [tests.history-repair]
 profile = "rs.test"
 module = "ReSync"

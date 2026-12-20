@@ -5,6 +5,8 @@ import restudio.rescreen.rebit.ReBit;
 import restudio.resync.Log;
 import restudio.resync.migration.AtomicFiles;
 import restudio.resync.migration.MigrationPaths;
+import restudio.resync.modules.RecordingIncidents.Incident;
+import restudio.resync.protocol.CaptureSettings;
 import restudio.resync.protocol.PlayerRecording;
 import restudio.resync.protocol.ReplayBundle;
 import restudio.resync.protocol.Retrace;
@@ -36,6 +38,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
@@ -78,12 +81,13 @@ final class PlayerRecordingStore {
     private void refreshCharges() throws IOException {
         if (history == null) return;
         var current = RecordingTrack.await(history.charges());
-        sharedBytes = 0;
+        sharedBytes = automaticShared = 0;
         charges.clear();
         for (var item : current.entrySet()) {
             UUID id = owners.get(item.getKey());
             if (id != null) charges.merge(id, item.getValue(), Long::sum);
             sharedBytes += item.getValue();
+            if (id != null && rolling.contains(id)) automaticShared += item.getValue();
         }
     }
     private record PageId(UUID id, int index) {}
@@ -159,12 +163,14 @@ final class PlayerRecordingStore {
     PlayerRecordingStore(Path folder, int maxPayload, RetraceRuntime history) {
         this.folder = folder;
         this.history = history;
+        incidents = new RecordingIncidents(folder);
+        if (history != null && history.settings() != null) configure(history.settings());
         transfer = new RecordingTransfer(this, folder);
         this.maxPayload = maxPayload;
         worker.allowCoreThreadTimeOut(true);
     }
 
-    private record Header(UUID id, UUID playerId, String name, long startedAt, boolean timed) {}
+    private record Header(UUID id, UUID playerId, String name, long startedAt, boolean timed, int pending) {}
     record Metadata(UUID id, UUID playerId, String name, long startedAt, int durationTicks, boolean active, int pages, long bytes) {}
     record Start(Metadata recording, boolean created) {}
     record Sample(int tick, Map<String, Object> event, String world, byte[] chunk, int serverTick, long incarnation, boolean reset, long capturedAt,
@@ -192,6 +198,7 @@ final class PlayerRecordingStore {
         volatile Metadata info;
         final Map<Chunk, Reference> terrain = new LinkedHashMap<>();
         long lastCapture;
+        boolean finalizing;
         Entry(Metadata info) { this.info = info; }
     }
 
@@ -273,7 +280,107 @@ final class PlayerRecordingStore {
         }
     }
 
-    volatile Retrace.Policy policy = new Retrace.Policy(false, 6, 60, 128L << 20);
+    private final RecordingCatalog index = new RecordingCatalog();
+    private final RecordingIncidents incidents;
+    private final Map<UUID, String> labels = new HashMap<>();
+    private final Map<UUID, Integer> expiry = new HashMap<>();
+    private final TreeSet<Metadata> expired = new TreeSet<>(Comparator.comparingLong(this::expires).thenComparing(Metadata::id));
+    private final TreeSet<Metadata> oldest = new TreeSet<>(Comparator.comparingLong(Metadata::startedAt).thenComparing(Metadata::id));
+    private final Map<UUID, Metadata> indexed = new HashMap<>();
+    private final Set<UUID> incomplete = new HashSet<>();
+    private volatile long automaticBytes, automaticShared;
+    private long firstUsage, firstRead;
+    private volatile long nextMaintenance = Long.MAX_VALUE;
+    private volatile boolean pendingIncidents;
+    private record Scope(CaptureSettings settings, Set<UUID> included, Set<UUID> excluded, Set<String> worlds) {
+        boolean allows(UUID player) {
+            return settings != null && settings.replay().enabled() && (settings.everyone() || included.contains(player)) && !excluded.contains(player);
+        }
+    }
+
+    private volatile Scope scope = new Scope(null, Set.of(), Set.of(), Set.of());
+    private static final Retrace.Policy OFF = new Retrace.Policy(false, 6, 60, 128L << 20);
+
+    void configure(CaptureSettings next) {
+        scope = new Scope(next, Set.copyOf(next.replay().players()), Set.copyOf(next.replay().excluded()), Set.copyOf(next.worlds()));
+        nextMaintenance = 0;
+    }
+
+    Retrace.Policy policy() { return scope.settings == null ? OFF : scope.settings.replay(); }
+    boolean includes(String world) { return scope.settings != null && (scope.worlds.isEmpty() || scope.worlds.contains(world)); }
+    boolean excluded(UUID player) { return scope.settings == null || scope.excluded.contains(player); }
+    boolean allows(UUID player) { return scope.allows(player); }
+    int slots() { return scope.settings == null ? CAPTURES : scope.settings.slots(); }
+    int window() { return scope.settings == null ? 60 : scope.settings.replay().seconds(); }
+
+    RecordingCatalog.Delta changes() { return index.drain(); }
+
+    Map<String, Object> summary(long historyBytes) {
+        var result = new LinkedHashMap<String, Object>();
+        long protectedBytes = 0;
+        long now = System.currentTimeMillis();
+        for (var item : indexed.values()) if (pinned.contains(item.id) || clips.getOrDefault(item.id, 0L) > now)
+            protectedBytes += item.bytes + charges.getOrDefault(item.id, 0L);
+        result.put("settings", scope.settings.encode());
+        result.put("recordingBytes", bytes);
+        result.put("historyBytes", historyBytes);
+        result.put("sharedBytes", sharedBytes);
+        result.put("protectedBytes", protectedBytes);
+        result.put("pressure", pressure);
+        result.put("gap", lastGap);
+        result.put("oldest", oldest.isEmpty() ? 0 : oldest.first().startedAt);
+        result.put("incidents", incidents.recent());
+        if (firstRead == 0) {
+            firstRead = now;
+            firstUsage = bytes + historyBytes;
+        }
+        result.put("elapsed", now - firstRead);
+        result.put("growth", bytes + historyBytes - firstUsage);
+        return result;
+    }
+
+    private long expires(Metadata item) {
+        return capturedUntil(item) + 1000L * expiry.getOrDefault(item.id, window());
+    }
+
+    private void changed(UUID id) {
+        Metadata previous = indexed.remove(id);
+        if (previous != null) {
+            oldest.remove(previous);
+            if (rolling.contains(id)) {
+                if (!previous.active && catalog.containsKey(id)) expired.remove(previous);
+                automaticBytes -= previous.bytes;
+            }
+        }
+        Entry entry = catalog.get(id);
+        if (entry == null) {
+            index.update(id, null);
+            return;
+        }
+        Metadata info = entry.info;
+        indexed.put(id, info);
+        oldest.add(info);
+        boolean automatic = rolling.contains(id);
+        boolean evidence = pinned.contains(id);
+        long now = System.currentTimeMillis();
+        long protect = clips.getOrDefault(id, 0L);
+        if (protect <= now) protect = 0;
+        long until = 0;
+        if (automatic) {
+            automaticBytes += info.bytes;
+            if (!info.active && !evidence) {
+                expired.add(info);
+                until = Math.max(protect, expires(info));
+                nextMaintenance = Math.min(nextMaintenance, until);
+            }
+        }
+        if (protect > 0) nextMaintenance = Math.min(nextMaintenance, protect);
+        String state = incomplete.contains(id) || !info.active && info.pages == 0 ? "Incomplete"
+            : entry.finalizing ? "Finalizing" : info.active ? "Active" : "Saved";
+        index.update(id, new RecordingCatalog.Row(info, new RecordingCatalog.Retention(automatic, evidence, protect, until,
+            labels.getOrDefault(id, ""), state)));
+    }
+
     volatile String pressure = "";
     private volatile String lastGap = "";
     private volatile String savedGap = "";
@@ -291,46 +398,54 @@ final class PlayerRecordingStore {
             savedGap = gap;
         }
     }
-    final ArrayBlockingQueue<Retrace.Marker> markers = new ArrayBlockingQueue<>(64);
+    final ArrayBlockingQueue<Incident> markers = new ArrayBlockingQueue<>(64);
     private final Map<UUID, Retrace.Policy> automatic = new ConcurrentHashMap<>();
-    private final Map<UUID, Long> protectedUntil = new HashMap<>();
     private final HashSet<UUID> rolling = new HashSet<>();
     private final Map<UUID, Long> leases = new HashMap<>();
 
     int radius(UUID id) {
         Retrace.Policy selected = automatic.get(id);
-        return selected == null ? 10 : selected.radius();
+        return selected == null ? scope.settings == null ? 10 : scope.settings.replay().radius() : selected.radius();
     }
 
-    boolean capturing(UUID recording, Retrace.Policy current) { return current.equals(automatic.get(recording)); }
+    boolean isAutomatic(UUID recording) { return automatic.containsKey(recording); }
 
-    boolean trigger(Retrace.Marker marker) {
-        if (markers.offer(marker)) return true;
-        gap("Too Many Markers");
-        return false;
+    boolean capturing(UUID recording, Retrace.Policy current) {
+        var started = automatic.get(recording);
+        return started != null && current.radius() == started.radius();
     }
 
-    private static void validate(Retrace.Policy p) {
-        if (p.enabled() && (p.radius() > 10 || p.seconds() < 5 || p.seconds() > 3600 || p.bytes() < 1048576
-                || p.bytes() > TOTAL_LIMIT || p.players().isEmpty())) throw new IllegalArgumentException("Invalid Capture Scope Or Limits");
+    void trigger(Retrace.Marker marker) {
+        submit(true, () -> accept(marker), (item, error) -> { if (error != null) gap(error); });
+    }
+
+    private Incident accept(Retrace.Marker marker) throws IOException {
+        var current = scope;
+        if (!current.allows(marker.player())) throw new IllegalArgumentException("Capture Outside Policy");
+        var incident = incidents.accept(marker, System.currentTimeMillis(), current.settings);
+        pendingIncidents = true;
+        if (!markers.offer(incident)) gap("Too Many Pending Incidents");
+        incidents.update(incident, System.currentTimeMillis(), index.player(marker.player()), this);
+        return incident;
+    }
+
+    void reason(UUID player, String detail) {
+        if (!pendingIncidents) return;
+        submit(true, () -> { incidents.reason(player, detail); return true; }, (v, error) -> { if (error != null) gap(error); });
     }
 
     private Reply policy(Request request) throws IOException {
+        var policy = policy();
         if (history != null && !history.authority().equals(request.cut().authority())) return Retrace.refuse(request, Status.STALE, "Recording Authority Changed");
-        if (request.params() instanceof Retrace.Policy next) {
-            validate(next);
-            AtomicFiles.write(folder.resolve("capture.policy"), Retrace.encode(request).getBytes(StandardCharsets.US_ASCII));
-            policy = next;
-            markers.clear();
-            protectedUntil.clear();
-            pressure = "";
+        if (request.params() instanceof Retrace.Policy) {
+            return Retrace.refuse(request, Status.UNSUPPORTED, "Update Remotely To Edit Capture Settings");
         } else if (request.params() instanceof Retrace.Marker marker) {
             boolean report = marker.label().startsWith("Report:");
-            if (!PlayerRecordingPolicy.allowed(policy, marker.player()) || !(report ? policy.reports() : policy.markers())) {
+            if (!allows(marker.player()) || !(report ? policy.reports() : policy.markers())) {
                 return Retrace.refuse(request, Status.DENIED, "Capture Outside Policy");
             }
-            if (!trigger(marker)) return Retrace.refuse(request, Status.BUSY, "Too Many Markers");
-            return new Reply(request.action(), request.cut(), Status.OK, Coverage.COMPLETE, 0, "Marker Queued",
+            Incident incident = accept(marker);
+            return new Reply(request.action(), request.cut(), Status.OK, Coverage.COMPLETE, 0, "Marker Accepted · " + incident.id(),
                 List.of(new Retrace.Mark(request.cut().tick(), marker)));
         }
         String detail = pressure.isEmpty() ? "Automatic Recordings • " + rolling.size() + " • " + used() + " Bytes" : pressure;
@@ -339,22 +454,23 @@ final class PlayerRecordingStore {
             List.of(new Retrace.Setting(request.cut().tick(), policy)));
     }
 
-    private long used() {
-        long size = 0;
-        for (UUID id : rolling) if (catalog.containsKey(id)) size += catalog.get(id).info.bytes + charges.getOrDefault(id, 0L);
-        return size;
-    }
+    private long used() { return automaticBytes + automaticShared; }
 
     boolean automatic(UUID id, UUID player, String name, Retrace.Policy selected) throws IOException {
-        if (!policy.equals(selected) || !PlayerRecordingPolicy.allowed(policy, player)) throw new IllegalArgumentException("Capture Scope Changed");
-        if (used() >= policy.bytes()) throw new IllegalArgumentException("Capture Storage Full");
+        var current = scope;
+        if (!current.allows(player) || !current.settings.replay().equals(selected)) throw new IllegalArgumentException("Capture Scope Changed");
+        if (used() >= selected.bytes()) throw new IllegalArgumentException("Capture Storage Full");
         create(id, player, name);
         try {
-            AtomicFiles.writeNew(folder.resolve(id.toString()).resolve("automatic"), new byte[]{1});
+            int lifetime = Math.max(current.settings.expiry(), selected.rolling() ? selected.seconds() : 0);
+            AtomicFiles.writeNew(folder.resolve(id.toString()).resolve("automatic"), ByteBuffer.allocate(4).putInt(lifetime).array());
+            expiry.put(id, lifetime);
+            indexed.remove(id);
+            oldest.remove(catalog.get(id).info);
             rolling.add(id);
             automatic.put(id, selected);
-            long expiry = protectedUntil.getOrDefault(player, 0L);
-            if (expiry > System.currentTimeMillis()) clip(id, expiry);
+            changed(id);
+            for (var incident : incidents.pending()) if (incident.overlaps(player, catalog.get(id).info.startedAt, Long.MAX_VALUE)) clip(id, incident);
             return true;
         } catch (IOException failure) {
             append(id, 0, true, "", 0, 0, List.of());
@@ -362,50 +478,75 @@ final class PlayerRecordingStore {
         }
     }
 
-    private void clip(UUID id, long expiry) throws IOException {
-        if (clips.getOrDefault(id, 0L) >= expiry) return;
-        Path path = folder.resolve(id.toString()).resolve("clip.until");
-        AtomicFiles.write(path, ByteBuffer.allocate(8).putLong(expiry).array());
-        clips.put(id, expiry);
-    }
-
-    boolean protect(Retrace.Marker event, long time, Retrace.Policy selected) throws IOException {
-        if (!policy.equals(selected) || !PlayerRecordingPolicy.allowed(selected, event.player())) return false;
-        long expiry = time + 2000L * selected.seconds();
-        protectedUntil.merge(event.player(), expiry, Math::max);
-        for (UUID id : rolling) {
-            Metadata info = catalog.get(id).info;
-            if (info.playerId.equals(event.player()) && (info.active || capturedUntil(info) >= time - selected.seconds() * 1000L)) clip(id, expiry);
+    void clip(UUID id, Incident incident) throws IOException {
+        long until = incident.protect();
+        if (clips.getOrDefault(id, 0L) < until) {
+            Path path = folder.resolve(id.toString()).resolve("clip.until");
+            AtomicFiles.write(path, ByteBuffer.allocate(8).putLong(until).array());
+            clips.put(id, until);
+            labels.put(id, incident.label());
+            changed(id);
+        } else if (!labels.containsKey(id)) {
+            labels.put(id, incident.label());
+            changed(id);
         }
-        return true;
     }
 
-    private long capturedUntil(Metadata info) {
+    long capturedFrom(Metadata info) throws IOException {
+        long[] times = times(info, 0);
+        return times.length == 0 ? info.startedAt : times[0];
+    }
+
+    long capturedUntil(Metadata info) {
         long captured = catalog.get(info.id).lastCapture;
         return captured > 0 ? captured : info.startedAt + 50L * info.durationTicks;
     }
 
     boolean needsMaintenance() {
-        return !ready || policy.enabled() || transfer.active() || !lastGap.equals(savedGap);
+        var policy = policy();
+        return !ready || pendingIncidents || transfer.active() || !lastGap.equals(savedGap)
+            || System.currentTimeMillis() >= nextMaintenance || policy.enabled() && used() >= policy.bytes();
     }
 
     boolean maintain() throws IOException {
+        var policy = policy();
         transfer.expire(false);
         saveGap();
         long now = System.currentTimeMillis();
-        protectedUntil.values().removeIf(t -> t <= now);
+        for (var item : incidents.pending()) incidents.update(item, now, index.player(item.player()), this);
+        pendingIncidents = !incidents.pending().isEmpty();
         leases.values().removeIf(t -> t <= now);
-        if (!policy.enabled()) return true;
-        long used = used();
-        List<Metadata> items = rolling.stream().map(id -> catalog.get(id).info).sorted(Comparator.comparingLong(Metadata::startedAt)).toList();
-        for (Metadata info : items) {
-            if (info.active || leases.containsKey(info.id) || transfer.exporting(info.id)) continue;
-            if (pinned.contains(info.id) || info.pages > 0 && clips.getOrDefault(info.id, 0L) > now) continue;
-            if (info.pages > 0 && used <= policy.bytes() && now <= capturedUntil(info) + 1000L * policy.seconds()) continue;
-            delete(info.id, info.playerId, "expiry");
-            used = used();
+        if (history != null && scope.settings == null) return true;
+        nextMaintenance = Long.MAX_VALUE;
+        for (var entry : List.copyOf(clips.entrySet())) {
+            if (entry.getValue() <= now) {
+                clips.remove(entry.getKey());
+                changed(entry.getKey());
+            } else nextMaintenance = Math.min(nextMaintenance, entry.getValue());
         }
-        pressure = used >= policy.bytes() || available() <= 0 ? "Capture Storage Full" : "";
+        int count = 0;
+        var removing = new ArrayList<Metadata>();
+        for (Metadata info : expired) {
+            long until = expires(info);
+            if (info.pages > 0 && (!policy.enabled() || used() < policy.bytes()) && now < until) {
+                nextMaintenance = Math.min(nextMaintenance, until);
+                break;
+            }
+            if (leases.containsKey(info.id) || transfer.exporting(info.id) || clips.getOrDefault(info.id, 0L) > now) {
+                nextMaintenance = Math.min(nextMaintenance, now + 1000);
+                continue;
+            }
+            removing.add(info);
+            if (++count == 8) { nextMaintenance = now; break; }
+        }
+        for (Metadata info : removing) {
+            if (info.pages > 0 && now < expires(info) && (!policy.enabled() || used() < policy.bytes())) {
+                nextMaintenance = Math.min(nextMaintenance, expires(info));
+                break;
+            }
+            delete(info.id, info.playerId, "expiry");
+        }
+        pressure = policy.enabled() && used() >= policy.bytes() || available() <= 0 ? "Capture Storage Full" : "";
         return true;
     }
 
@@ -506,6 +647,7 @@ final class PlayerRecordingStore {
             Metadata info = exportInfo(pin.recording());
             if (pin.last() >= info.durationTicks()) return Retrace.refuse(request, Status.INVALID, "Invalid Recording Range");
             pin(pin, info);
+            changed(info.id);
             return new Reply(Action.PIN, request.cut(), Status.OK, Coverage.COMPLETE, 0, "",
                 List.of(new Retrace.Pinned(request.cut().tick(), pin)));
         }
@@ -523,7 +665,7 @@ final class PlayerRecordingStore {
         if (catalog.containsKey(id) || Files.exists(folder.resolve(id.toString()), LinkOption.NOFOLLOW_LINKS)) {
             throw new IllegalArgumentException("Recording Already Exists");
         }
-        if (catalog.size() >= 1024 || available() <= 0) throw new IllegalArgumentException("Recording Storage Full");
+        if (catalog.size() >= 16384 || available() <= 0) throw new IllegalArgumentException("Recording Storage Full");
     }
 
     private record Staged(Path path, Metadata info) {}
@@ -545,7 +687,7 @@ final class PlayerRecordingStore {
             if (!id.equals(upload.id())) throw new IllegalArgumentException("Incorrect Recording");
             reader.validate();
             stage = Files.createTempDirectory(folder, ".replay-restore-");
-            byte[] header = gson.toJson(new Header(id, item.player(), item.name(), item.startedAt(), false)).getBytes(StandardCharsets.UTF_8);
+            byte[] header = gson.toJson(new Header(id, item.player(), item.name(), item.startedAt(), false, 0)).getBytes(StandardCharsets.UTF_8);
             long length = header.length + RecordingTransfer.restorePages(reader, stage, limit - header.length);
             AtomicFiles.writeNew(stage.resolve("player.json"), header);
             complete = true;
@@ -565,6 +707,7 @@ final class PlayerRecordingStore {
         Entry restored = new Entry(item);
         restored.lastCapture = -1;
         catalog.put(item.id, restored);
+        changed(item.id);
         return reply;
     }
 
@@ -593,21 +736,7 @@ final class PlayerRecordingStore {
         transfer.cleanup();
         Path last = folder.resolve("capture.gap");
         if (Files.isRegularFile(last, LinkOption.NOFOLLOW_LINKS) && Files.size(last) <= 1024) lastGap = savedGap = Files.readString(last);
-        Path settings = folder.resolve("capture.policy");
-        if (Files.exists(settings, LinkOption.NOFOLLOW_LINKS)) {
-            try {
-                if (!Files.isRegularFile(settings, LinkOption.NOFOLLOW_LINKS) || Files.size(settings) > 200000) throw new IOException("Invalid Policy");
-                Request saved = Retrace.decodeRequest(Files.readString(settings));
-                if (saved.action() != Action.POLICY || history == null || !history.authority().equals(saved.cut().authority())) {
-                    throw new IOException("Capture Authority Changed");
-                }
-                var selected = (Retrace.Policy) saved.params();
-                validate(selected);
-                policy = selected;
-            } catch (Exception failure) {
-                pressure = "Invalid Capture Policy";
-            }
-        }
+        incidents.open();
         clearPages();
         catalog.clear();
         bytes = 0;
@@ -665,9 +794,28 @@ final class PlayerRecordingStore {
                         if (!Files.isRegularFile(clip, LinkOption.NOFOLLOW_LINKS) || Files.size(clip) != 8) throw new IOException("Invalid Clip Expiry");
                         clips.put(stored.id, ByteBuffer.wrap(Files.readAllBytes(clip)).getLong());
                     }
+                    Path automatic = dir.resolve("automatic");
+                    if (Files.isRegularFile(automatic, LinkOption.NOFOLLOW_LINKS)) {
+                        int seconds;
+                        if (Files.size(automatic) == 1) {
+                            if (Files.readAllBytes(automatic)[0] != 1) throw new IOException("Invalid Automatic Recording");
+                            int lifetime = scope.settings == null ? 60 : Math.max(scope.settings.expiry(), window());
+                            long lastCapture = entry.lastCapture > 0 ? entry.lastCapture : stored.startedAt + duration * 50L;
+                            long age = Math.max(0, System.currentTimeMillis() - lastCapture) / 1000;
+                            seconds = Math.toIntExact(Math.min(Integer.MAX_VALUE, lifetime + age));
+                            if (scope.settings != null) AtomicFiles.write(automatic, ByteBuffer.allocate(4).putInt(seconds).array());
+                        } else {
+                            if (Files.size(automatic) != 4) throw new IOException("Invalid Recording Expiry");
+                            seconds = ByteBuffer.wrap(Files.readAllBytes(automatic)).getInt();
+                        }
+                        if (seconds <= 0) throw new IOException("Invalid Recording Expiry");
+                        rolling.add(stored.id);
+                        expiry.put(stored.id, seconds);
+                    }
+                    if (stored.pending != 0) incomplete.add(stored.id);
                     bytes += length;
                     catalog.put(stored.id, entry);
-                    if (Files.isRegularFile(dir.resolve("automatic"), LinkOption.NOFOLLOW_LINKS)) rolling.add(stored.id);
+                    changed(stored.id);
                 } catch (Exception invalid) {
                     damaged = true;
                     try (var files = Files.newDirectoryStream(dir)) {
@@ -693,6 +841,14 @@ final class PlayerRecordingStore {
             try { refreshCharges(); }
             catch (IOException unavailable) { pressure = "Recording Storage Unavailable"; }
         }
+        for (var item : incidents.all()) for (var row : index.player(item.player())) {
+            var info = row.item();
+            if (item.overlaps(info.playerId, info.startedAt, capturedUntil(info)) && labels.putIfAbsent(info.id, item.label()) == null) changed(info.id);
+        }
+        pendingIncidents = !incidents.pending().isEmpty();
+        long now = System.currentTimeMillis();
+        for (var item : incidents.pending()) if (item.last() > now) markers.offer(item);
+        index.drain();
         ready = true;
     }
 
@@ -702,9 +858,9 @@ final class PlayerRecordingStore {
         if (Files.exists(folder.resolve(id.toString()).resolve("deleted.json"), LinkOption.NOFOLLOW_LINKS)) {
             throw new IllegalArgumentException("Recording Deleted");
         }
-        if (catalog.size() >= 1024 || available() <= 0) throw new IllegalArgumentException("Recording Storage Full");
+        if (catalog.size() >= 16384 || available() <= 0) throw new IllegalArgumentException("Recording Storage Full");
         long startedAt = System.currentTimeMillis();
-        byte[] header = gson.toJson(new Header(id, playerId, name, startedAt, true)).getBytes(StandardCharsets.UTF_8);
+        byte[] header = gson.toJson(new Header(id, playerId, name, startedAt, true, 1)).getBytes(StandardCharsets.UTF_8);
         Metadata info = new Metadata(id, playerId, name, startedAt, 0, true, 0, header.length);
         try (var scope = MigrationPaths.residentScope()) {
             AtomicFiles.writeNew(folder.resolve(id.toString()).resolve("player.json"), header);
@@ -712,7 +868,15 @@ final class PlayerRecordingStore {
         Entry entry = new Entry(info);
         bytes += header.length;
         catalog.put(id, entry);
+        changed(id);
         return new Start(info, true);
+    }
+
+    private void changedBeforeDelete(UUID id) {
+        Entry previous = catalog.get(id);
+        if (previous != null) expired.remove(previous.info);
+        catalog.remove(id);
+        changed(id);
     }
 
     Map<String, Object> delete(UUID id, UUID playerId, String mutationId) throws IOException {
@@ -721,6 +885,8 @@ final class PlayerRecordingStore {
         MigrationPaths.requireDirectory(dir, "Recording");
         if (Files.exists(dir.resolve("evidence.pin"), LinkOption.NOFOLLOW_LINKS)) throw new IllegalArgumentException("Recording Is Pinned");
         if (clips.getOrDefault(id, 0L) > System.currentTimeMillis()) throw new IllegalArgumentException("Clip Is Protected");
+        if (leases.getOrDefault(id, 0L) > System.currentTimeMillis() || transfer.exporting(id))
+            throw new IllegalArgumentException("Recording Is In Use");
         Path path = dir.resolve("deleted.json");
         Tombstone deletion;
         if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
@@ -735,8 +901,11 @@ final class PlayerRecordingStore {
             bytes += marker.length;
         }
         terrain.clear();
-        catalog.remove(id);
+        changedBeforeDelete(id);
         rolling.remove(id);
+        expiry.remove(id);
+        labels.remove(id);
+        incomplete.remove(id);
         clips.remove(id);
         pinned.remove(id);
         automatic.remove(id);
@@ -805,43 +974,11 @@ final class PlayerRecordingStore {
     }
 
     Map<String, Object> list(UUID playerId, int page, long since, String order) {
-        Comparator<Metadata> newest = Comparator.comparingLong(Metadata::startedAt).reversed();
-        Comparator<Metadata> sort = switch (order == null ? "newest" : order) {
-            case "newest" -> newest;
-            case "oldest" -> newest.reversed();
-            case "longest" -> Comparator.comparingInt(Metadata::durationTicks).reversed().thenComparing(newest);
-            case "largest" -> Comparator.comparingLong(Metadata::bytes).reversed().thenComparing(newest);
-            default -> throw new IllegalArgumentException("Invalid Recording Order");
-        };
-        List<Metadata> items = new ArrayList<>();
-        long size = 0;
-        int ticks = 0;
-        for (Entry entry : catalog.values()) {
-            Metadata item = entry.info;
-            if (playerId != null && !playerId.equals(item.playerId) || !item.active && item.startedAt < since) continue;
-            items.add(item);
-            size += item.bytes;
-            ticks += item.durationTicks;
-        }
-        items.sort(Comparator.comparing(Metadata::active).reversed().thenComparing(sort).thenComparing(Metadata::id));
-        int index = Math.min(page, Math.max(0, items.size() - 1) / 32);
-        int from = index * 32, to = Math.min(items.size(), from + 32);
-        Map<String, Object> retention = new LinkedHashMap<>();
-        for (Metadata item : items.subList(from, to)) {
-            boolean automatic = rolling.contains(item.id);
-            boolean evidence = pinned.contains(item.id);
-            if (!automatic && !evidence) continue;
-            long protectedTime = clips.getOrDefault(item.id, 0L);
-            long expiry = automatic && !item.active && !evidence && policy.enabled()
-                ? Math.max(protectedTime, capturedUntil(item) + 1000L * policy.seconds()) : 0;
-            retention.put(item.id.toString(), Map.of("pinned", evidence, "automatic", automatic, "protectedUntil", protectedTime, "expires", expiry));
-        }
-        Map<String, Object> response = Map.of("coverageGaps", damaged, "retention", retention, "recordings", items.subList(from, to), "page", index, "more", to < items.size(),
-                "total", items.size(), "totalBytes", size, "totalTicks", ticks);
-        if (playerId == null || items.isEmpty() || !items.getFirst().active()) return response;
-        var current = new LinkedHashMap<>(response);
-        current.put("activeRecording", items.getFirst());
-        return current;
+        return list(playerId, page, since, order, null, null);
+    }
+
+    Map<String, Object> list(UUID playerId, int page, long since, String order, String search, String protection) {
+        return index.list(playerId, page, since, order, search, protection, damaged);
     }
 
     Metadata info(UUID id, UUID playerId) { return info(id, playerId, false); }
@@ -855,7 +992,7 @@ final class PlayerRecordingStore {
 
     Metadata info(UUID id, UUID playerId, boolean playback) {
         Metadata item = require(id, playerId).info;
-        if (playback && !item.active && rolling.contains(id)) leases.put(id, System.currentTimeMillis() + 120000);
+        if (playback && rolling.contains(id)) leases.put(id, System.currentTimeMillis() + 120000);
         return item;
     }
 
@@ -906,13 +1043,25 @@ final class PlayerRecordingStore {
     }
 
     Map<String, Object> find(UUID player, long millis, UUID recording) throws IOException {
+        return find(player, millis, recording, null);
+    }
+
+    Map<String, Object> find(UUID player, long millis, UUID recording, Retrace.Cut cut) throws IOException {
         if (millis <= 0) throw new IllegalArgumentException("Invalid Recording Time");
-        var candidates = catalog.values().stream().filter(entry -> entry.info.playerId.equals(player)
-            && (recording == null || entry.info.id.equals(recording)) && entry.info.startedAt <= millis && !entry.info.active && entry.info.pages > 0)
-            .sorted(Comparator.comparingLong((Entry entry) -> entry.info.startedAt).reversed()).toList();
-        for (Entry entry : candidates) {
-            Metadata item = entry.info;
-            if (millis > entry.lastCapture) continue;
+        if (cut != null && (history == null || !cut.authority().equals(history.authority())))
+            throw new IllegalArgumentException("Recording Authority Changed");
+        boolean unpublished = false;
+        Metadata selected = null;
+        int tick = -1;
+        long distance = Long.MAX_VALUE;
+        for (var candidate : index.player(player)) {
+            Metadata item = candidate.item();
+            if (recording != null && !item.id.equals(recording) || item.startedAt > millis) continue;
+            Entry entry = require(item.id, player);
+            if (millis > entry.lastCapture || item.pages == 0) {
+                unpublished |= item.active;
+                continue;
+            }
             int lo = 0, hi = item.pages - 1;
             while (lo < hi) {
                 int mid = (lo + hi) >>> 1;
@@ -921,12 +1070,42 @@ final class PlayerRecordingStore {
                 if (page[page.length - 1] < millis) lo = mid + 1;
                 else hi = mid;
             }
-            long[] page = times(item, lo);
-            for (int i = 0; i < page.length; i++) {
-                if (page[i] >= millis) return Map.of("recording", info(item.id, player, true), "tick", lo * PlayerRecording.PAGE_TICKS + i);
+            int first = Math.max(0, lo - 1);
+            for (int page = first; page <= lo; page++) {
+                long[] times = times(item, page);
+                if (times.length == 0) continue;
+                List<RecordingTrack.Fence> fences = cut == null ? List.of() : fences(item, page);
+                int fence = 0;
+                Retrace.Cut moment = null;
+                for (int i = 0; i < times.length; i++) {
+                    int frame = page * PlayerRecording.PAGE_TICKS + i;
+                    while (fence < fences.size() && fences.get(fence).time() <= frame) moment = fences.get(fence++).cut();
+                    if (cut != null && (!cut.sameWorld(moment) || moment.tick() != cut.tick() || moment.sequence() < cut.sequence())) continue;
+                    if (cut == null && times[i] > millis) continue;
+                    long delta = Math.abs(millis - times[i]);
+                    if (delta < distance || delta == distance && (selected == null || item.id.compareTo(selected.id) < 0)) {
+                        selected = item;
+                        distance = delta;
+                        tick = frame;
+                    }
+                }
             }
         }
-        throw new IllegalArgumentException("No Saved Recording At This Time");
+        if (selected == null) throw new IllegalArgumentException(unpublished ? "Recording Tail Is Still Being Saved" : "No Compatible Recording At This Time");
+        return Map.of("recording", info(selected.id, player, true), "tick", tick);
+    }
+
+    private List<RecordingTrack.Fence> fences(Metadata item, int page) throws IOException {
+        var path = page(item.id, page);
+        var key = new PageId(item.id, page);
+        var stamp = stamp(path);
+        var track = resident(key, stamp);
+        if (track == null) {
+            byte[] data = recordingPage(path, page, stamp);
+            if (RecordingTrack.intAt(data, HEADER) != RecordingTrack.MAGIC) return List.of();
+            track = track(key, stamp, data, RecordingTrack.intAt(data, 4));
+        }
+        return track.fences();
     }
 
     private Entry require(UUID id, UUID playerId) {
@@ -949,6 +1128,10 @@ final class PlayerRecordingStore {
         Entry entry = catalog.get(id);
         Metadata info = entry.info;
         if (!info.active) throw new IllegalArgumentException("Recording Stopped");
+        if (last) {
+            entry.finalizing = true;
+            changed(id);
+        }
         try {
             if (duration > info.durationTicks) {
                 if ((duration - 1) / PlayerRecording.PAGE_TICKS != info.pages) throw new IOException("Recording Page Out Of Order");
@@ -960,6 +1143,7 @@ final class PlayerRecordingStore {
                 }
                 byte[] directory = index.directory;
                 int size = HEADER + data.length + directory.length;
+                var policy = policy();
                 if (size > MAX_FILE || size > available() || policy.enabled() && rolling.contains(id) && used() + size > policy.bytes() || info.bytes + size + charges.getOrDefault(id, 0L) > RECORDING_LIMIT) {
                     throw new IllegalArgumentException("Recording Storage Full");
                 }
@@ -973,6 +1157,10 @@ final class PlayerRecordingStore {
                 entry.lastCapture = index.captured;
                 info = new Metadata(id, info.playerId, info.name, info.startedAt, duration, true, info.pages + 1, info.bytes + size);
             }
+            if (last) {
+                var header = new Header(info.id, info.playerId, info.name, info.startedAt, true, 0);
+                AtomicFiles.write(folder.resolve(id.toString()).resolve("player.json"), gson.toJson(header).getBytes(StandardCharsets.UTF_8));
+            }
             return entry.info = last ? stopped(info) : info;
         } catch (RuntimeException | IOException failure) {
             if (history != null && !Files.exists(page(id, info.pages))) {
@@ -983,10 +1171,13 @@ final class PlayerRecordingStore {
                     refreshCharges();
                 } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
             }
-            if (rolling.contains(id)) gap("Recording Write Failed");
+            incomplete.add(id);
+            gap("Recording Write Failed");
             entry.info = stopped(info);
             throw failure;
         } finally {
+            entry.finalizing = false;
+            changed(id);
             if (!entry.info.active) {
                 entry.terrain.clear();
                 automatic.remove(id);
@@ -1213,7 +1404,7 @@ final class PlayerRecordingStore {
         Metadata info = require(id, playerId).info;
         int limit = Math.min(maxPayload, frameLimit);
         int partSize = limit >= 1024 * 1024 ? 448 * 1024 : Math.min(160 * 1024, limit - 2048);
-        if (info.active || index < 0 || index >= info.pages || part < 0 || part >= 128 || partSize < 1024) throw new IllegalArgumentException("Recording Page Unavailable");
+        if (index < 0 || index >= info.pages || part < 0 || part >= 128 || partSize < 1024) throw new IllegalArgumentException("Recording Page Unavailable");
         boolean rollingTrack = rolling.contains(id);
         if (rollingTrack) leases.put(id, System.currentTimeMillis() + 120000);
         Page key = new Page(id, index, baseline, packedTerrain, visibility, sparse);

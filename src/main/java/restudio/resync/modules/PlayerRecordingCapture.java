@@ -27,6 +27,7 @@ final class PlayerRecordingCapture {
     void radius(int value) { radius = Math.clamp(value, 0, RADIUS); }
     private final Map<Cell, Object> terrain = new HashMap<>();
     private final LinkedHashSet<Cell> pending = new LinkedHashSet<>();
+    private final LinkedHashSet<Cell> edits = new LinkedHashSet<>();
     private final LinkedHashSet<Cell> changes = new LinkedHashSet<>();
     private final BitSet neighborhoods = new BitSet(WIDTH * WIDTH);
     private final ChunkModule chunks;
@@ -34,6 +35,7 @@ final class PlayerRecordingCapture {
     final PlayerPreviewScene scene;
     final int start;
     private List<Sample> samples = new ArrayList<>();
+    private final List<Map<String, Object>> gestures = new ArrayList<>(2);
     private final Map<Object, Boolean> retainedObjects = new IdentityHashMap<>();
     private long retained;
     private String world;
@@ -62,7 +64,8 @@ final class PlayerRecordingCapture {
 
     record Page(int duration, String world, int x, int z, List<Sample> samples, long retained) {}
 
-    Page drain() {
+    Page drain(boolean last) {
+        if (last && !samples.isEmpty()) flushGestures();
         Page page = new Page(tick + 1, pageWorld, pageX, pageZ, samples, retained);
         retained = 0;
         retainedObjects.clear();
@@ -85,7 +88,9 @@ final class PlayerRecordingCapture {
         if (resetFrame) {
             if (level.getName().equals(world)) terrain.keySet().forEach(this::hidden);
             terrain.clear();
+            gestures.clear();
             pending.clear();
+            edits.clear();
             changes.clear();
             neighborhoods.clear();
             world = null;
@@ -114,7 +119,18 @@ final class PlayerRecordingCapture {
         samples.add(new Sample(tick, payload, null, null));
     }
 
+    void gesture(Map<String, Object> payload) {
+        gestures.add(payload);
+    }
+
+    private void flushGestures() {
+        if (gestures.isEmpty()) return;
+        for (var gesture : gestures) event(gesture);
+        gestures.clear();
+    }
+
     void frame(RecordedScene.Frame frame) {
+        flushGestures();
         if (frame == null) return;
         if (frame.columns() != null) for (TerrainRevision revision : frame.columns()) retain(revision);
         samples.add(Sample.scene(tick, frame));
@@ -158,10 +174,13 @@ final class PlayerRecordingCapture {
         int index = dz * WIDTH + dx;
         if (neighborhoods.get(index)) return;
         neighborhoods.set(index);
+        Cell edited = new Cell(x, z);
+        if (terrain.containsKey(edited) && edits.add(edited)) changes.remove(edited);
         for (int i = x - 1; i <= x + 1; i++) {
             for (int j = z - 1; j <= z + 1; j++) {
+                if (i == x && j == z) continue;
                 Cell cell = new Cell(i, j);
-                if (terrain.containsKey(cell)) changes.add(cell);
+                if (terrain.containsKey(cell) && !edits.contains(cell)) changes.add(cell);
             }
         }
     }
@@ -173,6 +192,7 @@ final class PlayerRecordingCapture {
             if (within(cell) && !terrain.containsKey(cell)) pending.add(cell);
         } else {
             pending.remove(cell);
+            edits.remove(cell);
             changes.remove(cell);
             if (terrain.remove(cell) != null) hidden(cell);
         }
@@ -196,6 +216,7 @@ final class PlayerRecordingCapture {
             hidden(cell);
             return true;
         });
+        edits.retainAll(terrain.keySet());
         changes.retainAll(terrain.keySet());
         List<Cell> next = new ArrayList<>();
         for (int i = x - radius; i <= x + radius; i++) {
@@ -210,19 +231,18 @@ final class PlayerRecordingCapture {
     }
 
     boolean waiting(int serverTick) {
-        return !resetting && start + tick == serverTick && (!changes.isEmpty() || !pending.isEmpty());
+        return !resetting && start + tick == serverTick && (!edits.isEmpty() || !changes.isEmpty() || !pending.isEmpty());
     }
 
     void captureNext(Player player) {
         World level = player.getWorld();
         if (!level.getName().equals(world)) return;
-        neighborhoods.clear();
         Cell cell;
-        if (changes.isEmpty() || !pending.isEmpty() && (center.equals(pending.getFirst()) || changedInRow >= 3)) {
+        if (edits.isEmpty() && changes.isEmpty() || !pending.isEmpty() && (center.equals(pending.getFirst()) || changedInRow >= 3)) {
             cell = pending.removeFirst();
             changedInRow = 0;
         } else {
-            cell = changes.removeFirst();
+            cell = edits.isEmpty() ? changes.removeFirst() : edits.removeFirst();
             changedInRow++;
         }
         TerrainRevision revision = player.isChunkSent(Chunk.getChunkKey(cell.x, cell.z))

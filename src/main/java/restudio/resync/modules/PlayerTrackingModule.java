@@ -220,6 +220,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private final Map<VisualLease, MapGesture> mapGestures = new LinkedHashMap<>();
     private ChunkModule mapChunks;
     private PlayerRecordingStore recordings;
+    private final Set<Session> recordingWatches = ConcurrentHashMap.newKeySet();
     private PlayerRecordingPolicy recordingPolicy;
     private RetraceRuntime history;
     private RetraceInspector inspector;
@@ -376,6 +377,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         retraceWatches.clear();
         grants.clear();
         subscribedSessions.clear();
+        recordingWatches.clear();
         legacyBroadSessions.clear();
         streamSessions.clear();
         mapSessions.clear();
@@ -507,6 +509,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         if (history != null) history.cancel(session);
         grants.remove(session);
         subscribedSessions.remove(session);
+        recordingWatches.remove(session);
         legacyBroadSessions.remove(session);
         streamSessions.remove(session);
         mapSessions.remove(session);
@@ -1216,6 +1219,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         if (current.recordings()) {
             response.put("playerRecordingVersion", PlayerRecording.VERSION);
             response.put("playerRecordingServerListVersion", 1);
+            response.put("recordingCatalogVersion", 1);
             response.put("playerRecordingManage", current.manageRecordings());
             response.put("playerRecordingPlayback", current.playback());
             if (current.playback()) response.put("playerRecordingFindVersion", 1);
@@ -1511,6 +1515,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             return;
         }
         PlayerRecordingStore store = recordings;
+        if (request.recordingCatalogVersion == 1 && (serverList || "list".equals(request.action) || find || "open".equals(request.action))) recordingWatches.add(session);
+        if (find && request.recordingWorld != null && !history.permitted(session, Retrace.Action.INSPECT)) {
+            recordingResponse(session, request, null, "History Inspection Unavailable");
+            return;
+        }
         PlayerRecordingCapture active = captures.get(playerId);
         if ("status".equals(request.action) && active != null && id.equals(active.id)) {
             var status = store.activeStatus(id, playerId);
@@ -1525,7 +1534,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                 recordingResponse(session, request, null, "Player Offline");
                 return;
             }
-            if (captures.size() + starting.size() >= PlayerRecordingStore.CAPTURES || !starting.add(playerId)) {
+            if (!canRecord(player)) {
+                recordingResponse(session, request, null, "Player Excluded Or Outside Selected Worlds");
+                return;
+            }
+            if (captures.size() + starting.size() + recordingPolicy.reserved() >= store.slots() || recordingPolicy.starting(playerId) || !starting.add(playerId)) {
                 recordingResponse(session, request, null, "Recording Server Busy");
                 return;
             }
@@ -1540,7 +1553,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                 if (start.created()) {
                     try {
                         if (!access.recording(session, request.action) || !subscribedSessions.contains(session)) throw new IllegalStateException("Unauthorized");
-                        if (!player.isOnline()) throw new IllegalStateException("Player Offline");
+                        if (!player.isOnline() || !canRecord(player) || captures.size() >= store.slots() || captures.containsKey(playerId)) throw new IllegalStateException("Player Or Slot Unavailable");
                         beginRecording(id, player);
                     } catch (RuntimeException failure) {
                         captures.remove(playerId);
@@ -1586,18 +1599,21 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             return;
         }
         store.submit(false, () -> switch (request.action) {
-            case "list", "server_list" -> store.list(playerId, request.page, request.since, request.order);
-            case "find" -> store.find(playerId, request.since, id);
+            case "list", "server_list" -> store.list(playerId, request.page, request.since, request.order, request.recordingSearch, request.recordingFilter);
+            case "find" -> store.find(playerId, request.since, id, request.recordingWorld == null ? null :
+                new Retrace.Cut(UUID.fromString(request.recordingAuthority), Long.parseLong(request.recordingIncarnation),
+                    request.recordingWorld, Long.parseLong(request.recordingTick), Long.parseLong(request.recordingSequence)));
             case "delete" -> store.delete(id, playerId, request.requestId);
             case "start", "stop", "open", "status" -> {
                 PlayerRecordingStore.Metadata metadata = store.info(id, playerId, "open".equals(request.action));
-                if ("open".equals(request.action) && (metadata.active() || metadata.pages() == 0)) throw new IllegalArgumentException("Recording Not Ready");
+                if ("open".equals(request.action) && metadata.pages() == 0) throw new IllegalArgumentException("First Recording Page Is Still Being Saved");
                 if ("stop".equals(request.action) && metadata.active()) throw new IllegalArgumentException("Recording Is Starting");
                 yield Map.<String, Object>of("recording", metadata);
             }
             default -> throw new IllegalArgumentException("Unknown Recording Request");
         }, (payload, error) -> onServer(() -> {
-            if (store == recordings) recordingResponse(session, request, payload, error);
+            if (store == recordings) recordingResponse(session, request, payload,
+                find && request.recordingWorld != null && !history.permitted(session, Retrace.Action.INSPECT) ? "Unauthorized" : error);
         }));
     }
 
@@ -1606,8 +1622,11 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         if (running && !mapGestures.isEmpty()) flushMapGestures();
         if (running && !mapSessions.isEmpty()) broadcastMapMovement();
         else if (!mapLocations.isEmpty()) mapLocations.clear();
-        if (running && recordingPolicy != null) recordingPolicy.tick(Bukkit.getOnlinePlayers(),
-                Math.max(0, PlayerRecordingStore.CAPTURES - captures.size() - starting.size()), id -> !captures.containsKey(id) && !starting.contains(id));
+        if (running && recordingPolicy != null) {
+            recordingPolicy.tick(Bukkit.getOnlinePlayers(), () -> recordings.slots() - captures.size() - starting.size(),
+                id -> !captures.containsKey(id) && !starting.contains(id));
+            if (!recordingWatches.isEmpty()) publishRecordings();
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -1616,10 +1635,16 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public void recordingUnload(WorldUnloadEvent event) { resetTerrain(event.getWorld()); }
+    public void recordingUnload(WorldUnloadEvent event) {
+        resetTerrain(event.getWorld());
+        if (history != null) history.unloaded(event.getWorld());
+    }
 
     @EventHandler(priority = EventPriority.MONITOR)
-    public void recordingLoad(WorldLoadEvent event) { resetTerrain(event.getWorld()); }
+    public void recordingLoad(WorldLoadEvent event) {
+        if (history != null) history.loaded(event.getWorld());
+        resetTerrain(event.getWorld());
+    }
 
     private void resetTerrain(World world) {
         if (!Bukkit.isPrimaryThread()) throw new IllegalStateException("World Reset Requires The Server Thread");
@@ -1640,7 +1665,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         Player player = Bukkit.getPlayer(target);
         var store = recordings;
         if (running && player != null && player.isOnline() && !captures.containsKey(target) && !starting.contains(target)
-                && captures.size() + starting.size() < PlayerRecordingStore.CAPTURES && PlayerRecordingPolicy.allowed(store.policy, target) && store.capturing(id, store.policy)) {
+                && captures.size() + starting.size() < store.slots() && store.allows(target) && canRecord(player) && store.capturing(id, store.policy())) {
             try {
                 beginRecording(id, player);
                 return;
@@ -1696,12 +1721,15 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     private void recordAction(Player player, String action, String hand, Map<String, Object> data) {
         PlayerRecordingCapture capture = captures.get(player.getUniqueId());
-        if (capture != null) capture.event(visualEvent(player, action, hand, data));
+        if (capture == null) return;
+        var event = visualEvent(player, action, hand, data);
+        if (data.containsKey("swing") || "breakStop".equals(action)) capture.gesture(event);
+        else capture.event(event);
     }
 
     private void recordTick(PlayerRecordingCapture capture, Player player, VisualState state, int tick, Map<String, Object> pose) {
         int time = tick - capture.start;
-        if (time >= PlayerRecordingCapture.LIMIT) {
+        if (time >= PlayerRecordingCapture.LIMIT || !canRecord(player)) {
             captures.remove(capture.target);
             saveRecording(capture, true, null, null);
             return;
@@ -1735,7 +1763,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private void saveRecording(PlayerRecordingCapture capture, boolean last, Session session, TrackingRequest request) {
         if (last && running) refreshEffects();
         PlayerRecordingStore store = recordings;
-        PlayerRecordingCapture.Page page = capture.drain();
+        PlayerRecordingCapture.Page page = capture.drain(last);
         long retained = page.retained();
         queuedTerrain.addAndGet(retained);
         store.save(last, () -> store.append(capture.id, page.duration(), last, page.world(), page.x(), page.z(), page.samples()), (metadata, error) -> {
@@ -4267,7 +4295,9 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         private String watchId;
         private String recordingId;
         private String order;
-        private String captureSettings;
+        private String captureSettings, recordingSearch, recordingFilter;
+        private String recordingWorld, recordingAuthority, recordingIncarnation, recordingTick, recordingSequence;
+        private int recordingCatalogVersion;
         private long since;
         private int page, part;
         private boolean baseline, packedTerrain;

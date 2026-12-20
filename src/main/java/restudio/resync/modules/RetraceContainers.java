@@ -23,7 +23,9 @@ import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
 import restudio.resync.modules.RetraceHistory.Space;
+import restudio.resync.protocol.CaptureSettings;
 import restudio.resync.protocol.Retrace.ItemTransfer;
+import restudio.resync.protocol.TransferSlots;
 
 import java.util.ArrayList;
 import java.util.Base64;
@@ -35,7 +37,14 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
+import static restudio.resync.protocol.TransferSlots.counts;
+
 final class RetraceContainers implements Listener {
+    private final CaptureSettings settings;
+
+    RetraceContainers(CaptureSettings settings) { this.settings = settings; }
+
+
     record Site(Space space, int x, int y, int z) {
         static Site at(Inventory inventory) {
             Location location = inventory.getLocation();
@@ -138,10 +147,11 @@ final class RetraceContainers implements Listener {
     }
 
     private void begin(InventoryView view) {
-        if (!(view.getPlayer() instanceof Player player)) return;
+        if (!(view.getPlayer() instanceof Player player) || !settings.includes(player.getWorld().getName())) return;
         Inventory top = view.getTopInventory();
         if (top.getType() == InventoryType.CRAFTING || top.getType() == InventoryType.CREATIVE || top.getType() == InventoryType.PLAYER) return;
         Site site = Site.at(top);
+        if (site != null && !settings.includes(site.space.name())) return;
         if (site == null || !(top.getHolder() instanceof Container)) {
             if (unsupported.size() < 64) unsupported.add(RetraceRuntime.space(player.getWorld()));
             else overflow = true;
@@ -222,8 +232,10 @@ final class RetraceContainers implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void moved(InventoryMoveItemEvent event) {
+        if (!settings.transfers()) return;
         Inventory source = event.getSource(), destination = event.getDestination();
         Site from = Site.at(source), to = Site.at(destination);
+        if (from != null && !settings.includes(from.space.name()) || to != null && !settings.includes(to.space.name())) return;
         if (from != null) interrupt(from);
         if (to != null) interrupt(to);
         Hopper outgoing = hoppers.get(from), incoming = hoppers.get(to);
@@ -335,11 +347,24 @@ final class RetraceContainers implements Listener {
             int slot = from.side == watch.right ? from.slot : to.slot;
             remember(watch.player, slot, watch.site, watch.right.inventory.getItem(slot));
         }
-        return new Move(watch.site, watch.other, watch.player, transfer, counts(source, destination),
-            counts(source - to.amount, destination + to.amount), null);
+        String before = TransferSlots.before(source, destination, snapshot(from), snapshot(to));
+        return new Move(watch.site, watch.other, watch.player, transfer, before, counts(source - to.amount, destination + to.amount), null);
     }
 
-    private static String counts(int from, int to) { return "slots:" + from + "," + to; }
+    private static TransferSlots.Container snapshot(Delta delta) {
+        Side side = delta.side;
+        if (!side.key.startsWith("block:") || !(side.inventory.getHolder(false) instanceof Container container)) return null;
+        return snapshot(container, side.before, delta.slot);
+    }
+
+    private static TransferSlots.Container snapshot(Container container, ItemStack[] items, int changed) {
+        var stacks = new ArrayList<TransferSlots.Stack>();
+        for (int i = 0; i < items.length; i++) {
+            if (i == changed || amount(items[i]) == 0) continue;
+            stacks.add(new TransferSlots.Stack(i, items[i].getType().getKey().toString(), items[i].getAmount()));
+        }
+        return new TransferSlots.Container(container.getType().getKey().toString(), items.length, stacks);
+    }
 
     private static int amount(ItemStack item) { return item == null || item.getType().isAir() ? 0 : item.getAmount(); }
 
@@ -387,6 +412,8 @@ final class RetraceContainers implements Listener {
         if (!counts(l, r).equals(expected) || count > r || count > Math.min(unit.getMaxStackSize(), source.getMaxStackSize()) - l
                 || !matches(left, unit, l) || !matches(right, unit, r)) return false;
         if (preview) return true;
+        var contents = snapshot(container, storage.getContents(), fromBlock ? a : b);
+        String before = TransferSlots.before(r, l, fromBlock ? null : contents, fromBlock ? contents : null);
         var reversed = new ItemTransfer(item.destination(), b, item.source(), a, item.identity(), item.components(), count);
         try {
             destination.setItem(b, stack(unit, r - count));
@@ -400,7 +427,7 @@ final class RetraceContainers implements Listener {
             throw error;
         }
         remember(id, playerSlot, site, player.getInventory().getItem(playerSlot));
-        moves.add(new Move(site, null, actor, reversed, counts(r, l), counts(r - count, l + count), mutation));
+        moves.add(new Move(site, null, actor, reversed, before, counts(r - count, l + count), mutation));
         return true;
     }
 }

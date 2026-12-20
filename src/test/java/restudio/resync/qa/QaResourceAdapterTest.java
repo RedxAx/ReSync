@@ -54,6 +54,7 @@ import restudio.resync.flow.type.TypeReference;
 import restudio.resync.flow.type.TypeValueCodec;
 import restudio.resync.flow.type.TypedValue;
 import restudio.resync.modules.flow.FlowResourceAdapter;
+import restudio.resync.modules.flow.FlowResourceCommitListener;
 import restudio.resync.modules.flow.FlowResourceMutationStamp;
 import restudio.resync.modules.flow.FlowResourceRegistry;
 import restudio.resync.protocol.FrameSender;
@@ -592,6 +593,15 @@ class QaResourceAdapterTest {
             this.epoch = epoch;
             this.storage = storage;
             this.values = storage.values;
+            registry.setCommitListener(new FlowResourceCommitListener() {
+                @Override
+                public void saved(String type, String id, String payload) {
+                }
+
+                @Override
+                public void deleted(String type, String id) {
+                }
+            });
             registry.register(storage);
             authority = new FileProtocolResourceMutationAuthority(registry, SERVER, directory.resolve("resource.json"),
                 CoreGraphResourceAuthority.unavailable(), epoch);

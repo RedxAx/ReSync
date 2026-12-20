@@ -47,6 +47,7 @@ class FlowStorageValidationFenceTest {
     void legacyGraphCannotCommitAValidationResultFromBeforeAResourceChange() throws Exception {
         try (AssetTransactionCoordinator coordinator = transactions()) {
             FlowStorage storage = storage(coordinator);
+            long baseline = coordinator.committedSequence();
             storage.setGraphValidator(graph -> {
                 changeReference(coordinator);
                 return new FlowGraphValidationResult(List.of());
@@ -56,8 +57,8 @@ class FlowStorageValidationFenceTest {
 
             assertThrows(IllegalStateException.class, () -> storage.saveGraph(graph));
 
-            assertEquals(1L, coordinator.committedSequence());
-            assertFalse(Files.exists(root.resolve("assets/Blueprints/Flows/consumer.json")));
+            assertEquals(baseline + 1L, coordinator.committedSequence());
+            assertFalse(Files.exists(root.resolve("assets/consumer.json")));
         }
     }
 
@@ -65,6 +66,7 @@ class FlowStorageValidationFenceTest {
     void coreSaveAndAggregateCreateRejectAnExpiredObservationBeforeWriting() throws Exception {
         try (AssetTransactionCoordinator coordinator = transactions()) {
             FlowStorage storage = storage(coordinator);
+            long baseline = coordinator.committedSequence();
             FlowStorage.RuntimeObservation observation = storage.observeRuntime().orElseThrow();
             changeReference(coordinator);
 
@@ -74,9 +76,9 @@ class FlowStorageValidationFenceTest {
                 ResourceActivationState.INACTIVE, UUID.randomUUID(), 0L,
                 new ResourcePresentationIntent("Aggregate", "Blueprints/Flows", 0), observation));
 
-            assertEquals(1L, coordinator.committedSequence());
-            assertFalse(Files.exists(root.resolve("assets/Blueprints/Flows/consumer.json")));
-            assertFalse(Files.exists(root.resolve("assets/Blueprints/Flows/aggregate.json")));
+            assertEquals(baseline + 1L, coordinator.committedSequence());
+            assertFalse(Files.exists(root.resolve("assets/consumer.json")));
+            assertFalse(Files.exists(root.resolve("assets/aggregate.json")));
         }
     }
 
@@ -88,6 +90,7 @@ class FlowStorageValidationFenceTest {
             graph.setResourceType("flow");
             UUID mutationId = UUID.randomUUID();
             storage.saveGraph(graph, mutationId, 0L);
+            long savedSequence = coordinator.committedSequence();
             FlowStorage.GraphIdentity saved = storage.readGraphIdentity("flow", "consumer");
             storage.setGraphValidator(candidate -> {
                 changeReference(coordinator);
@@ -97,7 +100,7 @@ class FlowStorageValidationFenceTest {
             assertDoesNotThrow(() -> storage.saveGraph(graph, mutationId, 0L));
 
             assertEquals(saved, storage.readGraphIdentity("flow", "consumer"));
-            assertEquals(2L, coordinator.committedSequence());
+            assertEquals(savedSequence + 1L, coordinator.committedSequence());
         }
     }
 
@@ -108,6 +111,7 @@ class FlowStorageValidationFenceTest {
             FlowGraph graph = new FlowGraph("consumer", Map.of(), List.of(), List.of());
             graph.setResourceType("flow");
             storage.saveGraph(graph);
+            long savedSequence = coordinator.committedSequence();
             FlowStorage.GraphIdentity saved = storage.readGraphIdentity("flow", "consumer");
             storage.setGraphValidator(candidate -> {
                 changeReference(coordinator);
@@ -117,7 +121,7 @@ class FlowStorageValidationFenceTest {
             assertDoesNotThrow(() -> storage.saveGraph(graph));
 
             assertEquals(saved, storage.readGraphIdentity("flow", "consumer"));
-            assertEquals(2L, coordinator.committedSequence());
+            assertEquals(savedSequence + 1L, coordinator.committedSequence());
         }
     }
 
@@ -127,6 +131,7 @@ class FlowStorageValidationFenceTest {
             FlowStorage storage = storage(coordinator);
             CoreGraphStorageBoundary.Decoded source = storage.saveCoreGraph(graph("consumer"),
                 ResourceActivationState.INACTIVE, UUID.randomUUID(), 0L);
+            long savedSequence = coordinator.committedSequence();
             GraphDocument graph = source.graphDocument();
             CatalogBinding target = new CatalogBinding(2, new ContentHash("c".repeat(64)),
                 new ContentHash("d".repeat(64)));
@@ -143,7 +148,7 @@ class FlowStorageValidationFenceTest {
                 new FlowStorage.CoreCatalogRebindSource(source), candidate, mutationId, observation));
 
             assertEquals(source.envelope(), storage.getCoreGraph("flow", "consumer").orElseThrow().envelope());
-            assertEquals(2L, coordinator.committedSequence());
+            assertEquals(savedSequence + 1L, coordinator.committedSequence());
         }
     }
 

@@ -175,7 +175,6 @@ class CurrentRuntimeLifecycleBaselineTest {
         assertFalse(hasField("provider"));
         assertFalse(hasField("catalogGeneration"));
         assertFalse(hasField("catalogChecksum"));
-        assertFalse(hasField("resourceType"));
         assertFalse(hasField("resourceId"));
     }
 

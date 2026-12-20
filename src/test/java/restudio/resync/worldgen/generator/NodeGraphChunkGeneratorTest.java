@@ -53,14 +53,20 @@ class NodeGraphChunkGeneratorTest {
         Map<List<Integer>, Material> blocks = new HashMap<>();
         LimitedRegion region = (LimitedRegion) Proxy.newProxyInstance(LimitedRegion.class.getClassLoader(), new Class<?>[]{LimitedRegion.class},
             (proxy, method, args) -> {
-                int x = (int) args[0];
-                int y = (int) args[1];
-                int z = (int) args[2];
-                List<Integer> position = List.of(x, y, z);
                 return switch (method.getName()) {
-                    case "isInRegion" -> x >= -16 && x < 32 && z >= -16 && z < 32 && y >= -64 && y < 320;
-                    case "getType" -> blocks.getOrDefault(position, y <= 80 ? Material.BASALT : Material.AIR);
-                    case "setType" -> { blocks.put(position, (Material) args[3]); yield null; }
+                    case "isInRegion" -> {
+                        int x = (int) args[0];
+                        int y = (int) args[1];
+                        int z = (int) args[2];
+                        yield x >= -16 && x < 32 && z >= -16 && z < 32 && y >= -64 && y < 320;
+                    }
+                    case "getHighestBlockYAt" -> 80;
+                    case "getType" -> blocks.getOrDefault(List.of((int) args[0], (int) args[1], (int) args[2]),
+                        (int) args[1] <= 80 ? Material.BASALT : Material.AIR);
+                    case "setType" -> {
+                        blocks.put(List.of((int) args[0], (int) args[1], (int) args[2]), (Material) args[3]);
+                        yield null;
+                    }
                     default -> throw new UnsupportedOperationException(method.getName());
                 };
             });

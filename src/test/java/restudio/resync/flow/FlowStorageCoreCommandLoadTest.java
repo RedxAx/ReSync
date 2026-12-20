@@ -25,6 +25,7 @@ import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourcePresentationIntent;
+import restudio.resync.flow.storage.CoreGraphAssetCodec;
 import restudio.resync.storage.AssetPersistenceGate;
 import restudio.resync.storage.AssetTransactionCoordinator;
 
@@ -51,7 +52,7 @@ class FlowStorageCoreCommandLoadTest {
     Path tempDir;
 
     @Test
-    void loadsFormatFourCommandThroughCoreMaterialization() throws Exception {
+    void loadsFormatFiveCommandThroughCoreMaterialization() throws Exception {
         try (AssetTransactionCoordinator coordinator = coordinator()) {
             FlowStorage storage = storage(coordinator);
             storage.saveCoreGraph(command("aad"), ResourceActivationState.ACTIVE,
@@ -61,7 +62,8 @@ class FlowStorageCoreCommandLoadTest {
             assertNotNull(loaded);
             assertEquals("aad", loaded.getId());
             assertEquals("command", loaded.getResourceType());
-            assertEquals(4, storage.getCoreGraph("command", "aad").orElseThrow().envelope().assetFormatVersion());
+            assertEquals(CoreGraphAssetCodec.CURRENT_ASSET_FORMAT_VERSION,
+                storage.getCoreGraph("command", "aad").orElseThrow().envelope().assetFormatVersion());
         }
     }
 

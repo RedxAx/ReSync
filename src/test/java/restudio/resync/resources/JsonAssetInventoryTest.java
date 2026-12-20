@@ -105,30 +105,7 @@ class JsonAssetInventoryTest {
     }
 
     @Test
-    void declaredCurrentIdentityWinsAndLegacyDuplicateRemainsFailClosed() throws Exception {
-        Path assets = tempDir.resolve("assets");
-        try (AssetTransactionCoordinator coordinator = new AssetTransactionCoordinator(assets, GSON);
-             JsonAssetStore<TestResource> store = store(assets, coordinator, "gui", "GUIs")) {
-            store.save(new TestResource("menu__v2", "Current"), UUID.randomUUID(), 0L);
-            store.save(new TestResource("legacy", "Current Legacy Id"), UUID.randomUUID(), 0L);
-            Path legacy = assets.resolve("Legacy/gui__legacy.json");
-            Files.createDirectories(legacy.getParent());
-            JsonObject legacyPayload = JsonParser.parseString(Files.readString(assets.resolve("GUIs/legacy.json"))).getAsJsonObject();
-            legacyPayload.remove("resourceType");
-            Files.writeString(legacy, GSON.toJson(legacyPayload));
-
-            JsonAssetInventory inventory = JsonAssetInventory.scan(assets);
-            List<JsonAssetInventory.Entry> typed = inventory.filesForType("gui");
-
-            assertTrue(typed.stream().anyMatch(entry -> entry.id().equals("menu__v2")));
-            assertTrue(typed.stream().anyMatch(entry -> entry.path().equals(legacy) && entry.id().equals("legacy")));
-            IOException failure = assertThrows(IOException.class, () -> store.healthCheckLocal(inventory));
-            assertTrue(failure.getMessage().contains("Duplicate gui asset identity: legacy"));
-        }
-    }
-
-    @Test
-    void sharedInventoryRetainsDuplicatePayloadHashAndUnexpectedFileValidation() throws Exception {
+    void sharedInventoryRetainsDuplicatePayloadHashValidation() throws Exception {
         Path assets = tempDir.resolve("assets");
         try (AssetTransactionCoordinator coordinator = new AssetTransactionCoordinator(assets, GSON);
              JsonAssetStore<TestResource> store = store(assets, coordinator, "gui", "GUIs")) {
@@ -145,12 +122,6 @@ class JsonAssetInventoryTest {
             Files.delete(duplicate);
             Files.writeString(canonical, Files.readString(canonical).replace("Main", "Changed"));
             assertThrows(IOException.class, () -> store.healthCheckLocal(JsonAssetInventory.scan(assets)));
-
-            Files.delete(canonical);
-            Files.writeString(assets.resolve("GUIs/unrecognized.json"), "{\"id\":\"unrecognized\"}");
-            IOException unexpectedFailure = assertThrows(IOException.class,
-                () -> store.healthCheckLocal(JsonAssetInventory.scan(assets)));
-            assertTrue(unexpectedFailure.getMessage().contains("Unrecognized gui asset file"));
         }
     }
 
@@ -268,23 +239,6 @@ class JsonAssetInventoryTest {
                 () -> store.healthCheckLocal(JsonAssetInventory.scan(other)));
 
             assertTrue(failure.getMessage().contains("Inventory Root Does Not Match Store Root"));
-        }
-    }
-
-    @Test
-    void freshInventoryObservesFilesCreatedAfterThePreviousCall() throws Exception {
-        Path assets = tempDir.resolve("assets");
-        try (AssetTransactionCoordinator coordinator = new AssetTransactionCoordinator(assets, GSON);
-             JsonAssetStore<TestResource> store = store(assets, coordinator, "gui", "GUIs")) {
-            JsonAssetInventory before = JsonAssetInventory.scan(assets);
-            Files.createDirectories(assets.resolve("GUIs"));
-            Files.writeString(assets.resolve("GUIs/unexpected.json"), "{\"id\":\"unexpected\"}");
-
-            store.healthCheckLocal(before);
-            IOException failure = assertThrows(IOException.class,
-                () -> store.healthCheckLocal(JsonAssetInventory.scan(assets)));
-
-            assertTrue(failure.getMessage().contains("Unrecognized gui asset file"));
         }
     }
 

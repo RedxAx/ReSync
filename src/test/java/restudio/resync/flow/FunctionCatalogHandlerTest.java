@@ -225,7 +225,7 @@ class FunctionCatalogHandlerTest {
         Map<?, ?> inputs = assertInstanceOf(Map.class, execute(handler, "describe", Map.of("function", "reward")).outputs.get("inputs"));
         assertEquals(Map.of("player", "player"), inputs);
         assertThrows(UnsupportedOperationException.class, inputs::clear);
-        var path = directory.toPath().resolve("assets/Blueprints/Functions/reward.json");
+        var path = directory.toPath().resolve("assets/reward.json");
         byte[] bytes = Files.readAllBytes(path);
         Files.writeString(path, "{tampered");
         assertEquals(ids, execute(handler, "list", Map.of()).outputs.get("functions"));

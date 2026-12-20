@@ -81,7 +81,8 @@ class FlowResourcePacketRouterMutationIdentityTest {
 
         FlowResourceAdapter<String> projectMetadata = adapter(registry, ReSyncResourceCatalog.PROJECT_METADATA);
         UUID projectMetadataSave = UUID.nameUUIDFromBytes("project_metadata:save".getBytes(StandardCharsets.UTF_8));
-        projectMetadata.save("{}", projectMetadataSave, 0L);
+        long initialMetadataRevision = projectMetadata.readMutationStamp(SERVER.canonicalText()).revision();
+        projectMetadata.save("{\"folderLayout\":\"FRESH\"}", projectMetadataSave, initialMetadataRevision);
         FlowResourceMutationStamp projectMetadataLive = projectMetadata.readMutationStamp(SERVER.canonicalText());
         assertNotNull(projectMetadataLive);
         assertEquals(projectMetadataSave, projectMetadataLive.mutationId());

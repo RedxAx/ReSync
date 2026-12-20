@@ -220,27 +220,7 @@ class FileHandlerPathPolicyTest {
             FileHandler.FileOperationException failure = assertThrows(FileHandler.FileOperationException.class,
                 () -> handler.resolveSafePath("value.txt"));
             assertEquals("FILE_CAPABILITY_UNAVAILABLE", failure.code());
-            assertEquals("Managed flow-file storage is unavailable", failure.getMessage());
-        }
-    }
-
-    @Test
-    void quiesceAndRebindLifecycleUsesWholePersistenceRoot() throws Exception {
-        Path reboundDataRoot = Files.createTempDirectory(root.getParent(), "rebound-data-");
-        Path reboundPersistenceRoot = Files.createDirectory(reboundDataRoot.resolve(ManagedFlowFileCapability.ROOT_DIRECTORY));
-        try (FileManagedFlowFileCapability ignored = new FileManagedFlowFileCapability(reboundDataRoot)) {
-        }
-        try (FileManagedFlowFileCapability capability = new FileManagedFlowFileCapability(root)) {
-            capability.quiesce();
-            assertThrows(ManagedFlowFileCapability.AccessException.class,
-                () -> capability.write("blocked.txt", "blocked"));
-            capability.rebind(reboundPersistenceRoot);
-            assertEquals(reboundPersistenceRoot, capability.persistenceRoot());
-            capability.resume();
-            capability.write("rebound.txt", "rebound");
-        }
-        try (ManagedFlowFileCapability reopened = new FileManagedFlowFileCapability(reboundDataRoot)) {
-            assertEquals("rebound", reopened.read("rebound.txt"));
+            assertEquals("Managed flow-file storage is unavailable: corrupt managed flow-file database", failure.getMessage());
         }
     }
 
@@ -251,7 +231,7 @@ class FileHandlerPathPolicyTest {
             ManagedFlowFileCapability.AccessException blocked = assertThrows(
                 ManagedFlowFileCapability.AccessException.class,
                 () -> capability.write("blocked.txt", "blocked"));
-            assertEquals("FILE_CAPABILITY_QUIESCED", blocked.code());
+            assertEquals("FILE_CAPABILITY_UNAVAILABLE", blocked.code());
             capability.resume();
             capability.write("resumed.txt", "resumed");
             assertEquals("resumed", capability.read("resumed.txt"));

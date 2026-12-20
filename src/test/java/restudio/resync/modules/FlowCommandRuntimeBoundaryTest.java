@@ -5,15 +5,10 @@ import org.bukkit.event.player.PlayerCommandPreprocessEvent;
 import org.mockbukkit.mockbukkit.MockBukkit;
 import restudio.resync.flow.triggers.TriggerDefinitions;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class FlowCommandRuntimeBoundaryTest {
@@ -36,12 +31,4 @@ class FlowCommandRuntimeBoundaryTest {
         }
     }
 
-    @Test
-    void handlerlessTriggersProjectDeclaredOutputsFromTypedContext() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowModule.java"));
-
-        assertTrue(source.contains("compiledTriggerOutputs(definition, invocation.runtimeContext())"));
-        assertTrue(source.contains("runtimeVariable(context.variables(), runtimeName, pinName)"));
-        assertFalse(source.contains("legacyRuntimeResult(requirement, definition, Map.of(), flowOutputAliases(definition))"));
-    }
 }

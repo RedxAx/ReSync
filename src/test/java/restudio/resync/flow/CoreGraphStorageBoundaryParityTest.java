@@ -32,9 +32,10 @@ class CoreGraphStorageBoundaryParityTest {
     private static final UUID MUTATION = UUID.fromString("22222222-2222-4222-8222-222222222222");
     private static final CatalogBinding BINDING = new CatalogBinding(1, new ContentHash("0".repeat(64)),
         new ContentHash("1".repeat(64)));
-    private static final String GOLDEN_V4_GRAPH = "{" +
-        "\"assetActivationState\":\"inactive\",\"assetFormatVersion\":4," +
-        "\"assetHash\":\"9b835bd9e325501db64198736699a2e97e702b720771346fdcc40e3111ceda94\"," +
+    private static final String GOLDEN_V5_GRAPH = "{" +
+        "\"assetActivationState\":\"inactive\",\"assetFormatVersion\":5," +
+        "\"assetHash\":\"fab460f18c9b7b5cfefa52b55c1b197ea157d645aee13d4cd089ad4f8d26fafa\"," +
+        "\"assetId\":\"golden-flow\"," +
         "\"assetMutationId\":\"22222222-2222-4222-8222-222222222222\",\"assetRevision\":3," +
         "\"catalogBinding\":{\"bindingManifestHash\":\"" + "1".repeat(64) +
         "\",\"catalogChecksum\":\"" + "0".repeat(64) + "\",\"generation\":1}," +
@@ -54,9 +55,10 @@ class CoreGraphStorageBoundaryParityTest {
         "\"resource\":{\"id\":\"golden-flow\",\"serverId\":\"11111111-1111-4111-8111-111111111111\"," +
         "\"type\":{\"localId\":\"flow\",\"ownerId\":\"restudio.resync\"}},\"resourceType\":\"flow\"," +
         "\"revision\":3,\"schemaVersion\":{\"generation\":1,\"minor\":0}}";
-    private static final String GOLDEN_V4_FUNCTION = "{" +
-        "\"assetActivationState\":\"inactive\",\"assetFormatVersion\":4," +
-        "\"assetHash\":\"317642602b7dbc6e2984a3801e243da6e69fb44e4e81d04ce51c5bdf7ece41d3\"," +
+    private static final String GOLDEN_V5_FUNCTION = "{" +
+        "\"assetActivationState\":\"inactive\",\"assetFormatVersion\":5," +
+        "\"assetHash\":\"b3ae8b7ba01efac7007bda2299b196db66ad9a3ebcdb93f49177f1e6288decc1\"," +
+        "\"assetId\":\"golden-function\"," +
         "\"assetMutationId\":\"22222222-2222-4222-8222-222222222222\",\"assetRevision\":6," +
         "\"corePayloadKind\":\"function-source\",\"corePayloadVersion\":1,\"graph\":{" +
         "\"catalogBinding\":{\"bindingManifestHash\":\"" + "1".repeat(64) +
@@ -77,7 +79,7 @@ class CoreGraphStorageBoundaryParityTest {
         "\"tombstoneHash\":\"6d4a21b1d9b427ea494c93d4e3697d891df3cb5a0fbdd9fad7db9e0c74f223ca\"}";
 
     @Test
-    void adapterAndCoreMatchFrozenV4InactiveGraphAndFunctionBytes() {
+    void adapterAndCoreMatchFrozenV5InactiveGraphAndFunctionBytes() {
         CoreGraphStorageBoundary adapter = new CoreGraphStorageBoundary();
         CoreGraphAssetCodec core = new CoreGraphAssetCodec();
         GraphDocument graph = graph("flow", "golden-flow", 3,
@@ -88,7 +90,7 @@ class CoreGraphStorageBoundaryParityTest {
         byte[] coreGraph = core.encode(graph, new CoreGraphAssetCodec.Metadata("flow", 3, MUTATION,
             ResourceActivationState.INACTIVE));
 
-        assertArrayEquals(GOLDEN_V4_GRAPH.getBytes(StandardCharsets.UTF_8), adapterGraph);
+        assertArrayEquals(GOLDEN_V5_GRAPH.getBytes(StandardCharsets.UTF_8), adapterGraph);
         assertArrayEquals(adapterGraph, coreGraph);
 
         FunctionSourceDocument source = source("golden-function", 6);
@@ -97,7 +99,7 @@ class CoreGraphStorageBoundaryParityTest {
         byte[] coreFunction = core.encode(source, new CoreGraphAssetCodec.Metadata("function", 6, MUTATION,
             ResourceActivationState.INACTIVE));
 
-        assertArrayEquals(GOLDEN_V4_FUNCTION.getBytes(StandardCharsets.UTF_8), adapterFunction);
+        assertArrayEquals(GOLDEN_V5_FUNCTION.getBytes(StandardCharsets.UTF_8), adapterFunction);
         assertArrayEquals(adapterFunction, coreFunction);
         assertArrayEquals(adapterFunction, adapter.encode(adapter.decode(adapterFunction)));
         assertArrayEquals(coreFunction, core.encode(core.decode(coreFunction)));

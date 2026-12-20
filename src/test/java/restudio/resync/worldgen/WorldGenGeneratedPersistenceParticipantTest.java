@@ -78,7 +78,7 @@ class WorldGenGeneratedPersistenceParticipantTest {
 
         assertEquals(0, rebuilds.get());
         assertFalse(Files.exists(participant.root().resolve("rebuilt.txt")));
-        assertTrue(coordinator.restoreReady());
+        assertTrue(coordinator.sealed());
         assertEquals(PersistenceShutdownStatus.State.CLOSED, coordinator.close().state());
     }
 

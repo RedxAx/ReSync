@@ -14,8 +14,8 @@ import restudio.resync.flow.catalog.CatalogBindingProof;
 import restudio.resync.flow.catalog.CatalogCapabilityDescriptor;
 import restudio.resync.flow.catalog.CatalogCategoryDescriptor;
 import restudio.resync.flow.catalog.CatalogCompiler;
-import restudio.resync.flow.catalog.CatalogContribution;
 import restudio.resync.flow.catalog.CatalogContractRange;
+import restudio.resync.flow.catalog.CatalogContribution;
 import restudio.resync.flow.catalog.CatalogNodeDescriptor;
 import restudio.resync.flow.catalog.CatalogProvenance;
 import restudio.resync.flow.catalog.CatalogSnapshot;
@@ -42,12 +42,12 @@ import restudio.resync.modules.flow.FlowCatalogPublicationPacketHandler;
 import restudio.resync.modules.flow.FlowPacketSender;
 import restudio.resync.protocol.Codec;
 import restudio.resync.protocol.FrameSender;
-import restudio.resync.protocol.MessageType;
 import restudio.resync.protocol.ReSyncProtocolContract;
-import restudio.resync.protocol.messages.DataMessage;
-import restudio.resync.worldgen.registry.WorldGenFlowCatalogContribution;
 import restudio.resync.worldgen.registry.WorldGenFlowCatalog;
+import restudio.resync.worldgen.registry.WorldGenFlowCatalogContribution;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -55,7 +55,6 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -68,7 +67,6 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -218,18 +216,20 @@ class WorldGenCatalogPublicationTest {
                 receiptStore);
 
             assertTrue(packetHandler.sendFull(session));
-            assertEquals(1, frames.size());
-            Codec.Frame frame = codec.decodeFrame(frames.getFirst());
-            assertEquals(MessageType.DATA, frame.header.getMessageType());
-            DataMessage message = (DataMessage) codec.decodePayload(frame);
-            byte[] payload = message.getPayload();
-            assertNotNull(payload);
-            assertEquals(ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION, payload[0]);
-            CatalogCachePublication publication = new CatalogCachePublicationCodec().decodeBytes(
-                Arrays.copyOfRange(payload, 1, payload.length));
+            assertFalse(frames.isEmpty());
+            CatalogCachePublication publication = packetHandler.lastValidPublication().orElseThrow();
             assertEquals(server, publication.serverId());
-            assertEquals(publication, packetHandler.lastValidPublication().orElseThrow());
-            writeAtomically(outputDirectory.resolve("publication.packet"), frames.getFirst());
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (DataOutputStream output = new DataOutputStream(bytes)) {
+                byte[] expected = new CatalogCachePublicationCodec().encodeBytes(publication);
+                output.writeInt(expected.length);
+                output.write(expected);
+                for (byte[] frame : frames) {
+                    output.writeInt(frame.length);
+                    output.write(frame);
+                }
+            }
+            writeAtomically(outputDirectory.resolve("publication.packet"), bytes.toByteArray());
         } finally {
             coordinator.close();
             compressionPool.close();

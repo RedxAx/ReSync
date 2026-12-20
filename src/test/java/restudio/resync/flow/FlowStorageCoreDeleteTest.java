@@ -1,8 +1,6 @@
 package restudio.resync.flow;
 
 import com.google.gson.Gson;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -155,7 +153,7 @@ class FlowStorageCoreDeleteTest {
     }
 
     @Test
-    void recoversPreparedDeleteAcrossTargetsAndReplaysItAfterRestart() throws Exception {
+    void replaysDurableDeleteAfterRestartWithoutLeavingJournal() throws Exception {
         UUID saveMutation = UUID.fromString("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
         UUID deleteMutation = UUID.fromString("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
         String id = "prepared-delete";
@@ -163,23 +161,14 @@ class FlowStorageCoreDeleteTest {
         FlowStorage first = storage(coordinator);
         first.saveCoreGraph(graph(id, 1), ResourceActivationState.ACTIVE, saveMutation, 0L);
         Path assets = tempDir.resolve("assets");
-        Path asset = assets.resolve("Blueprints/Flows").resolve(id + ".json");
+        Path asset = assets.resolve(id + ".json");
         Path project = assets.resolve("project.json");
         Path tombstoneFile = assets.resolve(".tombstones/flow").resolve(id + ".json");
-        byte[] priorState = Files.readAllBytes(assets.resolve(".store/state.json"));
-        byte[] priorProject = Files.readAllBytes(project);
-        byte[] priorAsset = Files.readAllBytes(asset);
         CoreGraphStorageBoundary.CoreGraphTombstone persisted = first.deleteCoreGraph("flow", id,
             deleteMutation, 1L);
-        Path journal = journalForMutation(assets, deleteMutation);
-        JsonObject journalObject = JsonParser.parseString(Files.readString(journal)).getAsJsonObject();
-        journalObject.addProperty("state", "PREPARED");
+        assertFalse(Files.exists(assets.resolve(".store/journal.json")));
+        assertFalse(Files.exists(assets.resolve(".transactions")));
         coordinator.close();
-        Files.writeString(journal, journalObject.toString());
-        Files.write(assets.resolve(".store/state.json"), priorState);
-        Files.write(project, priorProject);
-        Files.write(asset, priorAsset);
-        Files.deleteIfExists(tombstoneFile);
 
         FlowStorage restarted = storage();
         CoreGraphStorageBoundary.CoreGraphTombstone recovered = restarted.deleteCoreGraph("flow", id,
@@ -190,8 +179,7 @@ class FlowStorageCoreDeleteTest {
         assertFalse(Files.exists(asset));
         assertTrue(Files.isRegularFile(tombstoneFile));
         assertFalse(Files.readString(project).contains("\"id\":\"" + id + "\""));
-        assertTrue(Files.readString(journal)
-            .contains("\"state\":\"COMMITTED\""));
+        assertFalse(Files.exists(assets.resolve(".store/journal.json")));
     }
 
     @Test
@@ -265,19 +253,5 @@ class FlowStorageCoreDeleteTest {
     private static ServerResourceLocator resource(String type, String id) {
         return new ServerResourceLocator(SERVER,
             ContractRef.of(OwnerId.of("restudio.resync"), ResourceTypeId.of(type)), id);
-    }
-
-    private static Path journalForMutation(Path assets, UUID mutationId) throws Exception {
-        try (var transactions = Files.list(assets.resolve(".transactions"))) {
-            return transactions.map(path -> path.resolve("journal.json")).filter(Files::isRegularFile)
-                .filter(path -> {
-                    try {
-                        return mutationId.toString().equals(JsonParser.parseString(Files.readString(path))
-                            .getAsJsonObject().get("mutationId").getAsString());
-                    } catch (IOException exception) {
-                        throw new IllegalStateException("Failed to inspect asset transaction journal", exception);
-                    }
-                }).findFirst().orElseThrow();
-        }
     }
 }

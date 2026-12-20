@@ -1,7 +1,6 @@
 package restudio.resync.migration;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
@@ -95,8 +94,9 @@ class ProductionAuthorityTrustTest {
         ServerId serverId = ServerId.deterministic(name + "-server");
         SnapshotId snapshotId = SnapshotId.deterministic(name + "-snapshot");
         Files.writeString(root.resolve("server-id"), serverId.canonicalText() + "\n", StandardCharsets.UTF_8);
-        Files.writeString(root.resolve(ProductionAuthorityBundle.INSTALL_AUTHORITY_FILE), "authority-" + name,
-            StandardCharsets.UTF_8);
+        Path installAuthority = root.resolve(ProductionAuthorityBundle.INSTALL_AUTHORITY_FILE);
+        Files.createDirectories(installAuthority.getParent());
+        Files.writeString(installAuthority, "authority-" + name, StandardCharsets.UTF_8);
         ProductionAuthorityTestSigner signer = new ProductionAuthorityTestSigner(serverId, root);
         ProductionAuthorityBundle bundle = ProductionAuthorityBundle.create(
             signer, serverId, snapshotId, Instant.now(), ContentHash.of("a".repeat(64)), 1,

@@ -76,7 +76,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.nio.file.Path;
-import java.nio.file.Files;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -136,25 +135,6 @@ class CompiledTriggerExecutionTest {
         assertTrue(limiter.warn("one", "first-again"));
         assertEquals(4, warnings.size());
         assertTrue(warnings.getLast().contains("coalesced=1"));
-    }
-
-    @Test
-    void invocationReportsAndDiscardedDispatchesRemainCorrelatedAndObserved() throws Exception {
-        String execution = Files.readString(Path.of("src/main/java/restudio/resync/flow/CompiledTriggerExecution.java"));
-        String runtimeModule = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-        String systemEvents = Files.readString(Path.of("src/main/java/restudio/resync/flow/SystemEventListener.java"));
-        String runtimeDispatch = Files.readString(Path.of("src/main/java/restudio/resync/runtime/RuntimeFlowDispatcher.java"));
-
-        assertTrue(execution.contains("diagnosticPublisher.publish(invocationId.value(), normalized)"));
-        assertTrue(execution.contains("\"diagnosticReportId\", reportId"));
-        assertFalse(runtimeModule.contains("diagnosticReporter.reportDiagnostics(reportId, diagnostics)"));
-        assertTrue(systemEvents.contains("execution.execute(graph, startNodeId, null, event, eventVars, null, invocationId)"));
-        assertTrue(systemEvents.contains("execution.observe(future, invocationId, \"system-event:"));
-        assertFalse(systemEvents.contains("Log.warn("));
-        assertTrue(execution.indexOf("identity = TemporaryLifecycleDiagnostics.with(identity, \"serverId\", sourceOwner.serverId())")
-            < execution.indexOf("sourceOwner.storage().getCoreGraph"));
-        assertTrue(runtimeDispatch.contains("execution.observe(future, invocationId, \"runtime-flow:"));
-        assertFalse(runtimeDispatch.contains("Log.warn("));
     }
 
     @Test

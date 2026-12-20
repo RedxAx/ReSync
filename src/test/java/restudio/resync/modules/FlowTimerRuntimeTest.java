@@ -240,7 +240,7 @@ class FlowTimerRuntimeTest {
             ContractRef.of(OwnerId.of("restudio.resync"), NodeId.of("automation.timer"))).orElseThrow().descriptor();
         Map<PinId, PinValue> values = new LinkedHashMap<>();
         values.put(TIMER, new PinValue(TIMER, TypedValue.locator(pin(descriptor, TIMER).type(),
-            new ServerResourceLocator(SERVER, ContractRef.of(OwnerId.of("builtin"),
+            new ServerResourceLocator(SERVER, ContractRef.of(OwnerId.of("restudio.resync"),
                 ResourceTypeId.of(ReSyncResourceCatalog.TIMER_DEFINITION)), "compiled_timer"))));
         values.put(ACTION, new PinValue(ACTION, TypedValue.value(pin(descriptor, ACTION).type(), action)));
         if ("Start".equals(action)) {
@@ -298,7 +298,7 @@ class FlowTimerRuntimeTest {
         }
         assertEquals(expectedState, outputs.get(STATE).value());
         assertEquals("compiled_timer", outputs.get(OUTPUT_TIMER).locator().id());
-        assertEquals(OwnerId.of("builtin"), outputs.get(OUTPUT_TIMER).locator().owner());
+        assertEquals(OwnerId.of("restudio.resync"), outputs.get(OUTPUT_TIMER).locator().owner());
         DATA_OUTPUTS.forEach(pin -> assertNotNull(outputs.get(pin), pin.canonicalText()));
     }
 

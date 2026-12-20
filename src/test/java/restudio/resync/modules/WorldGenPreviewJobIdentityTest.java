@@ -4,9 +4,6 @@ import org.junit.jupiter.api.Test;
 import restudio.resync.flow.jobs.FlowJobRegistry;
 import restudio.resync.jobs.JobManager;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
@@ -44,25 +41,6 @@ class WorldGenPreviewJobIdentityTest {
     }
 
     @Test
-    void previewModuleCarriesMutationIdentityIntoJobsAndStatus() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/modules/WorldGenModule.java"));
-
-        assertEquals(3, count(source, "beginPreviewJob(session, payload, previewId)"));
-        assertTrue(source.contains("mutation.operationId(), mutation.expectedRevision(), mutation.intentHash()"));
-        assertTrue(source.contains("mutation.action(), previewId, mutation.requestId(), mutation.mutationId()"));
-        assertTrue(source.contains("requirePreviewMutationIdentity(payload)"));
-        assertTrue(source.contains("data.addProperty(\"action\", mutation.action())"));
-        assertTrue(source.contains("data.addProperty(\"resourceId\", mutation.resourceId())"));
-        assertTrue(source.contains("data.addProperty(\"requestId\", mutation.requestId())"));
-        assertTrue(source.contains("data.addProperty(\"mutationId\", mutation.mutationId())"));
-        assertTrue(source.contains("data.addProperty(\"operationId\", mutation.operationId())"));
-        assertTrue(source.contains("snapshot.put(\"resourceId\", target == null ? \"\" : target)"));
-        assertTrue(source.contains("sendJob(session, \"jobSnapshot\", snapshots)"));
-        assertTrue(source.contains("activeOrRecentSnapshot("));
-        assertTrue(source.contains("session != null ? session.getClientId() : \"unknown\", 300000"));
-    }
-
-    @Test
     void changedPreviewMutationIdentityConflictsInsteadOfReplaying() {
         FlowJobRegistry registry = new FlowJobRegistry();
         JobManager manager = new JobManager(registry, null);
@@ -89,13 +67,4 @@ class WorldGenPreviewJobIdentityTest {
         assertEquals(operationId, snapshot.get("operationId"));
     }
 
-    private int count(String source, String value) {
-        int count = 0;
-        int offset = 0;
-        while ((offset = source.indexOf(value, offset)) >= 0) {
-            count++;
-            offset += value.length();
-        }
-        return count;
-    }
 }

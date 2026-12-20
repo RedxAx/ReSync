@@ -55,7 +55,6 @@ class CoreGraphResourceAuthorityTest {
     private static final UUID LIST_SECOND_MUTATION = UUID.fromString("66666666-6666-4666-8666-666666666666");
     private static final UUID LIST_DELETE_MUTATION = UUID.fromString("77777777-7777-4777-8777-777777777777");
     private static final UUID SKEW_MUTATION = UUID.fromString("88888888-8888-4888-8888-888888888888");
-    private static final UUID REPAIR_MUTATION = UUID.fromString("99999999-9999-4999-8999-999999999999");
 
     @TempDir
     Path tempDir;
@@ -275,7 +274,7 @@ class CoreGraphResourceAuthorityTest {
     }
 
     @Test
-    void repairsReceiptBoundOneBehindCoordinatorStateAndReplaysTheExactMutation() throws Exception {
+    void rejectsRevisionSkewBeforeItCanReplaceACommittedGraph() throws Exception {
         FlowStorage storage = storage();
         FlowStorageCoreGraphResourceAuthority authority = new FlowStorageCoreGraphResourceAuthority(storage, SERVER);
         ServerResourceLocator resource = resource("revision-skew");
@@ -285,42 +284,11 @@ class CoreGraphResourceAuthorityTest {
         AssetTransactionCoordinator.AssetKey key = new AssetTransactionCoordinator.AssetKey("flow", resource.id());
         Path path = beforeSkew.path(key).orElseThrow();
         byte[] skewed = revisionSkew(boundary, boundary.encode(initial), 2L, SKEW_MUTATION);
-        coordinator.transact(new AssetTransactionCoordinator.TransactionRequest(SKEW_MUTATION, beforeSkew.project(),
-            List.of(AssetTransactionCoordinator.AssetDelta.write(key, path,
-                beforeSkew.state(key).orElseThrow(), skewed)), List.of()));
-        AssetTransactionCoordinator.ExpectedProject projectBeforeRepair = coordinator.read(
-            AssetTransactionCoordinator.Snapshot::project);
-        JsonValue.JsonObject skewedObject = CanonicalCodec.requireObject(CanonicalCodec.decode(skewed));
-        ContentHash sourceAssetHash = new ContentHash(((JsonValue.JsonString) skewedObject.value(
-            CoreGraphStorageBoundary.ASSET_HASH)).value());
-        CoreGraphResourceAuthority.CoreRevisionRepairSource source =
-            new CoreGraphResourceAuthority.CoreRevisionRepairSource(2L, SKEW_MUTATION, sourceAssetHash,
-                initial.graphDocument().checksum(), CoreGraphStorageBoundary.GRAPH_DOCUMENT_KIND,
-                ResourceActivationState.ACTIVE);
-
-        CoreGraphResourceAuthority.CoreRevisionRepairSource wrong =
-            new CoreGraphResourceAuthority.CoreRevisionRepairSource(2L, SKEW_MUTATION, sourceAssetHash,
-                new ContentHash("f".repeat(64)), CoreGraphStorageBoundary.GRAPH_DOCUMENT_KIND,
-                ResourceActivationState.ACTIVE);
-        assertThrows(IllegalStateException.class,
-            () -> authority.repairRevisionSkew(resource, wrong, REPAIR_MUTATION));
-
-        CoreGraphResourceAuthority.CoreRevisionRepairResult repaired = authority.repairRevisionSkew(resource, source,
-            REPAIR_MUTATION).orElseThrow();
-        CoreGraphResourceAuthority.CoreRevisionRepairResult replayed = authority.repairRevisionSkew(resource, source,
-            REPAIR_MUTATION).orElseThrow();
-
-        assertFalse(repaired.replayed());
-        assertTrue(replayed.replayed());
-        assertEquals(3L, repaired.repaired().envelope().assetRevision());
-        assertEquals(3L, repaired.repaired().graphDocument().revision());
-        assertEquals(REPAIR_MUTATION.toString(), repaired.repaired().envelope().assetMutationId());
-        assertEquals(initial.graphDocument().nodes(), repaired.repaired().graphDocument().nodes());
-        assertEquals(initial.graphDocument().connections(), repaired.repaired().graphDocument().connections());
-        assertEquals(initial.graphDocument().unknown(), repaired.repaired().graphDocument().unknown());
-        assertEquals(projectBeforeRepair, coordinator.read(AssetTransactionCoordinator.Snapshot::project));
-        assertEquals(REPAIR_MUTATION, coordinator.read(snapshot -> snapshot.mutationId(key).orElseThrow()));
-        assertArrayEquals(boundary.encode(repaired.repaired()), boundary.encode(replayed.repaired()));
+        assertThrows(IllegalArgumentException.class, () -> coordinator.transact(
+            new AssetTransactionCoordinator.TransactionRequest(SKEW_MUTATION, beforeSkew.project(),
+                List.of(AssetTransactionCoordinator.AssetDelta.write(key, path, beforeSkew.state(key).orElseThrow(), skewed)), List.of())));
+        assertEquals(beforeSkew, coordinator.committedSnapshot());
+        assertArrayEquals(boundary.encode(initial), Files.readAllBytes(path));
     }
 
     private FlowStorage storage() {

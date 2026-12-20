@@ -68,7 +68,8 @@ class WorldGenAggregateResourceAuthorityTest {
         router.registerExternalLifecycle(worldGenStorage, null);
         WorldGenNodeDefinitions.registerDefaults(WorldGenNodeRegistry.getInstance());
         FlowResourceAdapter<String> metadataAdapter = adapter(registry, ReSyncResourceCatalog.PROJECT_METADATA);
-        metadataAdapter.save("{}", UUID.fromString("10000000-0000-4000-8000-000000000001"), 0L);
+        long initialMetadataRevision = metadataAdapter.readMutationStamp(SERVER.canonicalText()).revision();
+        metadataAdapter.save("{\"folderLayout\":\"FRESH\"}", UUID.fromString("10000000-0000-4000-8000-000000000001"), initialMetadataRevision);
 
         WorldGenProject source = worldGenProject("aggregate-worldgen");
         JsonObject sourceJson = GSON.fromJson(WorldGenSerializer.serializeProject(source), JsonObject.class);
@@ -118,7 +119,7 @@ class WorldGenAggregateResourceAuthorityTest {
         assertEquals("preserved", GSON.fromJson(worldGenAdapter.serialize(worldGenAdapter.get(copyId)), JsonObject.class)
             .get("futureWorldGenField").getAsString());
         JsonObject copiedMetadata = GSON.fromJson(Files.readString(temporary.resolve("assets/project.json")), JsonObject.class);
-        assertEquals("WorldGen/aggregate-worldgen-copy.json", resourceEntry(copiedMetadata, copyId).get("path").getAsString());
+        assertEquals("aggregate-worldgen-copy.json", resourceEntry(copiedMetadata, copyId).get("path").getAsString());
     }
 
     private AggregateResourceCreateStorage.Result aggregateCreate(FlowResourceRegistry registry,

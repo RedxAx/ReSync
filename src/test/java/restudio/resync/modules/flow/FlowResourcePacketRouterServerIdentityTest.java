@@ -39,8 +39,9 @@ class FlowResourcePacketRouterServerIdentityTest {
             FlowResourceAdapter<String> adapter = (FlowResourceAdapter<String>) registry.get(
                 ReSyncResourceCatalog.PROJECT_METADATA);
 
-            adapter.save("{\"serverId\":\"project\",\"resources\":[]}",
-                UUID.fromString("44444444-4444-4444-8444-444444444444"), 0L);
+            long expectedRevision = adapter.readMutationStamp(SERVER.canonicalText()).revision();
+            adapter.save("{\"serverId\":\"project\",\"folderLayout\":\"FRESH\",\"resources\":[]}",
+                UUID.fromString("44444444-4444-4444-8444-444444444444"), expectedRevision);
 
             String canonical = SERVER.canonicalText();
             assertEquals(canonical, adapter.id("{}"));
@@ -65,17 +66,18 @@ class FlowResourcePacketRouterServerIdentityTest {
             @SuppressWarnings("unchecked")
             FlowResourceAdapter<String> adapter = (FlowResourceAdapter<String>) registry.get(
                 ReSyncResourceCatalog.PROJECT_METADATA);
-            String canonical = adapter.deserialize("{\"serverId\":\"project\",\"resources\":[]}");
+            String canonical = adapter.deserialize("{\"serverId\":\"project\",\"folderLayout\":\"FRESH\",\"resources\":[]}");
             String payloadHash = ResourcePayloadCodecs.json().hashPayload(new Gson().fromJson(canonical, Map.class))
                 .canonicalText();
             UUID mutationId = UUID.fromString("77777777-7777-4777-8777-777777777777");
             FlowResourceMutationLease lease = registry.mutationAdmission().acquire(
                 List.of(new FlowResourceKey(ReSyncResourceCatalog.PROJECT_METADATA, SERVER.canonicalText())),
                 mutationId.toString());
+            long expectedRevision = adapter.readMutationStamp(SERVER.canonicalText()).revision();
             FlowResourceMutationContext context = new FlowResourceMutationContext("protocol", "", "", "client", lease,
-                mutationId, 0L, payloadHash);
+                mutationId, expectedRevision, payloadHash);
             try {
-                assertTrue(registry.create(ReSyncResourceCatalog.PROJECT_METADATA, canonical, context).success());
+                assertTrue(registry.update(ReSyncResourceCatalog.PROJECT_METADATA, canonical, context).success());
             } finally {
                 lease.close();
             }

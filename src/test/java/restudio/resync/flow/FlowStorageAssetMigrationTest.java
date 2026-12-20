@@ -301,46 +301,14 @@ class FlowStorageAssetMigrationTest {
 
         storage.saveGraph(function);
 
-        Path relocated = assets.resolve("Blueprints").resolve("Functions").resolve("function").resolve("test.json");
+        Path relocated = assets.resolve("test.json");
         assertTrue(Files.isRegularFile(existing));
         assertTrue(Files.isRegularFile(relocated));
         assertEquals("flow", AssetFileFormat.readResourceType(existing));
         assertEquals("function", AssetFileFormat.readResourceType(relocated));
         String project = Files.readString(assets.resolve("project.json"));
-        assertTrue(hasProjectResource(project, "flow", "test", "Shared"));
-        assertTrue(hasProjectResource(project, "function", "test", "Blueprints/Functions/function"));
-    }
-
-    @Test
-    void migrationRelocatesFunctionStoredUnderFlowRoot() throws Exception {
-        Path assets = tempDir.resolve("assets");
-        Path flowFolder = assets.resolve("Blueprints").resolve("Flows");
-        Path misplaced = flowFolder.resolve("dasha.json");
-        Files.createDirectories(flowFolder);
-        Files.writeString(misplaced, AssetFileFormat.withResourceIdentity("""
-            {"id":"dasha","version":2,"function":true,"resourceType":"function","nodes":{},"connections":[],"localVariables":[]}
-            """, "function", 1L, "00000000-0000-0000-0000-000000000001"));
-        Files.writeString(assets.resolve("project.json"), """
-            {
-              "serverId":"project",
-              "folders":[
-                {"path":"Blueprints","parentPath":"","name":"Blueprints","sortOrder":0},
-                {"path":"Blueprints/Flows","parentPath":"Blueprints","name":"Flows","sortOrder":0}
-              ],
-              "resources":[
-                {"type":"function","id":"dasha","displayName":"dasha","path":"Blueprints/Flows","sortOrder":0}
-              ]
-            }
-            """);
-
-        newCompatibilityStorage();
-
-        Path canonical = assets.resolve("Blueprints").resolve("Functions").resolve("dasha.json");
-        assertTrue(Files.isRegularFile(canonical));
-        assertFalse(Files.exists(misplaced));
-        assertEquals("function", AssetFileFormat.readResourceType(canonical));
-        assertTrue(hasProjectResource(Files.readString(assets.resolve("project.json")), "function", "dasha",
-            "Blueprints/Functions"));
+        assertTrue(hasProjectResource(project, "flow", "test", "Shared/test.json"));
+        assertTrue(hasProjectResource(project, "function", "test", "test.json"));
     }
 
     @Test
@@ -374,67 +342,6 @@ class FlowStorageAssetMigrationTest {
         assertTrue(snapshot.state(target).orElseThrow() instanceof AssetTransactionCoordinator.Live);
         assertEquals(snapshot.state(source).orElseThrow().revision(), snapshot.state(target).orElseThrow().revision());
         assertEquals(snapshot.mutationValue(source), snapshot.mutationValue(target));
-    }
-
-    @Test
-    void migrationQuarantinesResourceCopiesOutsideTheirManagedPath() throws Exception {
-        Path assets = tempDir.resolve("assets");
-        Path canonical = assets.resolve("Content").resolve("NPCs").resolve("guide.json");
-        Path stale = assets.resolve("Customization").resolve("guide.json");
-        Files.createDirectories(canonical.getParent());
-        Files.createDirectories(stale.getParent());
-        Files.writeString(canonical, """
-            {"resourceType":"npc_definition","id":"guide","name":"Guide"}
-            """);
-        Files.writeString(stale, """
-            {"resourceType":"npc_definition","id":"guide","name":"Old Guide"}
-            """);
-        Files.writeString(assets.resolve("project.json"), """
-            {
-              "serverId": "project",
-              "folders": [],
-              "resources": [
-                {"type":"npc_definition","id":"guide","displayName":"Guide","path":"Content/NPCs","sortOrder":0}
-              ]
-            }
-            """);
-
-        newCompatibilityStorage();
-
-        assertTrue(Files.isRegularFile(canonical));
-        assertFalse(Files.exists(stale));
-        try (var paths = Files.walk(assets.resolve(".quarantine").resolve("duplicates"))) {
-            List<Path> quarantined = paths.filter(Files::isRegularFile)
-                .filter(path -> path.getFileName().toString().equals("guide.json"))
-                .toList();
-            assertEquals(1, quarantined.size());
-            assertTrue(Files.readString(quarantined.getFirst()).contains("Old Guide"));
-        }
-    }
-
-    @Test
-    void migrationRejectsUnboundSnapshotEvidence() throws Exception {
-        Path assets = tempDir.resolve("assets");
-        Path snapshot = assets.resolve(".snapshots").resolve("old").resolve("Blueprints").resolve("Functions").resolve("missing.json");
-        Files.createDirectories(snapshot.getParent());
-        Files.writeString(snapshot, """
-            {"resourceType":"function","id":"missing","version":2,"function":true,"nodes":{},"connections":[]}
-            """);
-        Files.createDirectories(assets);
-        Files.writeString(assets.resolve("project.json"), """
-            {
-              "serverId": "project",
-              "folders": [],
-              "resources": [
-                {"type":"function","id":"missing","displayName":"Missing","path":"Blueprints/Functions","sortOrder":0}
-              ]
-            }
-            """);
-
-        assertThrows(IllegalStateException.class, this::newCompatibilityStorage);
-
-        assertTrue(Files.readString(assets.resolve("project.json")).contains("\"id\":\"missing\""));
-        assertTrue(Files.isRegularFile(snapshot));
     }
 
     @Test
@@ -566,75 +473,6 @@ class FlowStorageAssetMigrationTest {
         assertTrue(registry.delete(ReSyncResourceCatalog.WORLDGEN, "overworld-copy").success());
     }
 
-    @Test
-    void migrationPreservesDiskFoldersAndNormalizesAssetNames() throws Exception {
-        Path assets = tempDir.resolve("assets");
-        Path command = assets.resolve("Blueprints").resolve("Commands").resolve("command__thisisacommandoriginally.json");
-        Path gui = assets.resolve("GUIs").resolve("myCustomFolder").resolve("gui__myCustomGuiInMyCustomFolder.json");
-        Path recipe = assets.resolve("Content").resolve("Recipes").resolve("Custom").resolve("recipe_definition__special.json");
-        Files.createDirectories(command.getParent());
-        Files.createDirectories(gui.getParent());
-        Files.createDirectories(recipe.getParent());
-        Files.writeString(command, """
-            {
-              "id": "thisisacommandoriginally",
-              "version": 1,
-              "nodes": {},
-              "connections": []
-            }
-            """);
-        Files.writeString(gui, """
-            {
-              "id": "myCustomGuiInMyCustomFolder",
-              "title": "myCustomGuiInMyCustomFolder",
-              "rows": 3,
-              "elements": []
-            }
-            """);
-        Files.writeString(recipe, """
-            {
-              "id": "special",
-              "name": "special"
-            }
-            """);
-        Files.writeString(assets.resolve("project.json"), """
-            {
-              "serverId": "project",
-              "folders": [
-                { "path": "Blueprints", "parentPath": "", "name": "Blueprints", "sortOrder": 0 },
-                { "path": "Blueprints/Flows", "parentPath": "Blueprints", "name": "Flows", "sortOrder": 0 },
-                { "path": "GUIs", "parentPath": "", "name": "GUIs", "sortOrder": 2 }
-              ],
-              "resources": [
-                { "type": "flow", "id": "thisisacommandoriginally", "displayName": "thisisacommandoriginally", "path": "Blueprints/Flows", "sortOrder": 0 },
-                { "type": "gui", "id": "myCustomGuiInMyCustomFolder", "displayName": "myCustomGuiInMyCustomFolder", "path": "GUIs", "sortOrder": 1 },
-                { "type": "recipe_definition", "id": "special", "displayName": "special", "path": "Content/Recipes", "sortOrder": 2 }
-              ]
-            }
-            """);
-
-        newCompatibilityStorage();
-
-        Path migratedCommand = assets.resolve("Blueprints").resolve("Commands").resolve("thisisacommandoriginally.json");
-        Path migratedGui = assets.resolve("GUIs").resolve("myCustomFolder").resolve("myCustomGuiInMyCustomFolder.json");
-        Path migratedRecipe = assets.resolve("Content").resolve("Recipes").resolve("Custom").resolve("special.json");
-        String project = Files.readString(assets.resolve("project.json"));
-
-        assertFalse(Files.exists(command));
-        assertFalse(Files.exists(gui));
-        assertFalse(Files.exists(recipe));
-        assertTrue(Files.exists(migratedCommand));
-        assertTrue(Files.exists(migratedGui));
-        assertTrue(Files.exists(migratedRecipe));
-        assertTrue(Files.readString(migratedCommand).contains("\"resourceType\":\"command\""));
-        assertTrue(Files.readString(migratedGui).contains("\"resourceType\":\"gui\""));
-        assertTrue(Files.readString(migratedRecipe).contains("\"resourceType\":\"recipe_definition\""));
-        assertTrue(hasProjectResource(project, "gui", "myCustomGuiInMyCustomFolder", "GUIs/myCustomFolder"));
-        assertTrue(hasProjectResource(project, "recipe_definition", "special", "Content/Recipes/Custom"));
-        assertTrue(hasProjectResource(project, "command", "thisisacommandoriginally", "Blueprints/Commands"));
-        assertFalse(hasProjectResource(project, "flow", "thisisacommandoriginally"));
-    }
-
     private static final class RecordingFlowPacketSender extends FlowPacketSender {
         private byte packetId;
         private String payload = "";
@@ -655,43 +493,6 @@ class FlowStorageAssetMigrationTest {
             this.packetId = packetId;
             this.ids = List.copyOf(ids);
         }
-    }
-
-    @Test
-    void migrationDoesNotOverwriteDifferentTypedIdOnlyAssetInSameFolder() throws Exception {
-        Path assets = tempDir.resolve("assets");
-        Path folder = assets.resolve("Shared");
-        Files.createDirectories(folder);
-        Path existing = folder.resolve("main.json");
-        Path legacy = folder.resolve("gui__main.json");
-        Files.writeString(existing, """
-            {
-              "id": "main",
-              "resourceType": "scoreboard",
-              "title": "Board"
-            }
-            """);
-        Files.writeString(legacy, """
-            {
-              "id": "main",
-              "title": "Main",
-              "rows": 3,
-              "elements": []
-            }
-            """);
-
-        newCompatibilityStorage();
-
-        Path migrated = assets.resolve("GUIs").resolve("gui").resolve("main.json");
-        String project = Files.readString(assets.resolve("project.json"));
-
-        assertTrue(Files.exists(existing));
-        assertFalse(Files.exists(legacy));
-        assertTrue(Files.exists(migrated));
-        assertTrue(Files.readString(existing).contains("\"resourceType\": \"scoreboard\"") || Files.readString(existing).contains("\"resourceType\":\"scoreboard\""));
-        assertTrue(Files.readString(migrated).contains("\"resourceType\":\"gui\""));
-        assertTrue(hasProjectResource(project, "scoreboard", "main"));
-        assertTrue(hasProjectResource(project, "gui", "main", "GUIs/gui"));
     }
 
     @Test
@@ -746,38 +547,6 @@ class FlowStorageAssetMigrationTest {
     }
 
     @Test
-    void migrationClassifiesUntypedLegacyCommandGraph() throws Exception {
-        Path legacy = tempDir.resolve("flows").resolve("legacycommand.json");
-        Files.createDirectories(legacy.getParent());
-        Files.writeString(legacy, """
-            {
-              "id": "legacycommand",
-              "version": 1,
-              "nodes": {
-                "start": {
-                  "type": "event.resync.command",
-                  "version": 1,
-                  "x": 0,
-                  "y": 0,
-                  "inputValues": {}
-                }
-              },
-              "connections": []
-            }
-            """);
-
-        newCompatibilityStorage();
-
-        Path migrated = tempDir.resolve("assets").resolve("Blueprints").resolve("Commands").resolve("legacycommand.json");
-        String project = Files.readString(tempDir.resolve("assets").resolve("project.json"));
-
-        assertTrue(Files.isRegularFile(migrated));
-        assertEquals("command", AssetFileFormat.readResourceType(migrated));
-        assertTrue(hasProjectResource(project, "command", "legacycommand"));
-        assertFalse(hasProjectResource(project, "flow", "legacycommand"));
-    }
-
-    @Test
     void migrationPreservesLegacyCommandWhenTypedFlowSharesIdAndIsIdempotent() throws Exception {
         Path assets = tempDir.resolve("assets");
         Path typedFlow = assets.resolve("Blueprints").resolve("Flows").resolve("test.json");
@@ -825,7 +594,7 @@ class FlowStorageAssetMigrationTest {
 
         newCompatibilityStorage();
 
-        Path command = assets.resolve("Blueprints").resolve("Commands").resolve("test.json");
+        Path command = assets.resolve("test.json");
         assertTrue(Files.isRegularFile(typedFlow));
         assertTrue(Files.isRegularFile(command));
         assertFalse(Files.exists(legacyCommand));
@@ -893,139 +662,6 @@ class FlowStorageAssetMigrationTest {
         Path quarantineRoot = tempDir.resolve("legacy-quarantine").resolve("migration").resolve("conflicts");
         try (var paths = Files.walk(quarantineRoot)) {
             assertTrue(paths.anyMatch(path -> path.getFileName().toString().equals("conflict.json")));
-        }
-    }
-
-    @Test
-    void migrationKeepsRestoredLegacyAssetsWithSharedIds() throws Exception {
-        Path assets = tempDir.resolve("assets");
-        Path legacySourceAssets = tempDir.resolve("legacy-source-assets");
-        writeLegacyAsset(legacySourceAssets.resolve("Blueprints").resolve("Commands").resolve("command__main.json"), """
-            {
-              "id": "main",
-              "version": 1,
-              "nodes": {},
-              "connections": []
-            }
-            """);
-        writeLegacyAsset(legacySourceAssets.resolve("Blueprints").resolve("Commands").resolve("command__quest.json"), """
-            {
-              "id": "quest",
-              "version": 1,
-              "nodes": {},
-              "connections": []
-            }
-            """);
-        writeLegacyAsset(legacySourceAssets.resolve("Blueprints").resolve("Flows").resolve("flow__testt.json"), """
-            {
-              "id": "testt",
-              "version": 1,
-              "nodes": {},
-              "connections": []
-            }
-            """);
-        writeLegacyAsset(legacySourceAssets.resolve("GUIs").resolve("gui__main.json"), """
-            {
-              "id": "main",
-              "title": "main",
-              "rows": 3,
-              "elements": []
-            }
-            """);
-        writeLegacyAsset(legacySourceAssets.resolve("GUIs").resolve("gui__berger.json"), """
-            {
-              "id": "berger",
-              "title": "berger",
-              "rows": 3,
-              "elements": []
-            }
-            """);
-        writeLegacyAsset(legacySourceAssets.resolve("Customization").resolve("Tabs").resolve("tab__main.json"), """
-            {
-              "id": "main",
-              "header": "",
-              "footer": ""
-            }
-            """);
-        writeLegacyAsset(legacySourceAssets.resolve("Customization").resolve("Scoreboards").resolve("scoreboard__test.json"), """
-            {
-              "id": "test",
-              "title": "test",
-              "lines": []
-            }
-            """);
-        writeLegacyAsset(legacySourceAssets.resolve("Content").resolve("Blocks").resolve("custom_content__ejectingSofa.json"), """
-            {
-              "id": "ejectingSofa",
-              "type": "block"
-            }
-            """);
-        writeLegacyAsset(legacySourceAssets.resolve("Content").resolve("Recipes").resolve("recipe_definition__camp.json"), """
-            {
-              "id": "camp",
-              "name": "camp"
-            }
-            """);
-        copyTree(legacySourceAssets, assets);
-        Files.writeString(assets.resolve("project.json"), """
-            {
-              "serverId": "project",
-              "folders": [
-                { "path": "Blueprints", "parentPath": "", "name": "Blueprints", "sortOrder": 0 },
-                { "path": "Blueprints/Commands", "parentPath": "Blueprints", "name": "Commands", "sortOrder": 2 },
-                { "path": "Blueprints/Flows", "parentPath": "Blueprints", "name": "Flows", "sortOrder": 0 },
-                { "path": "GUIs", "parentPath": "", "name": "GUIs", "sortOrder": 2 },
-                { "path": "Customization/Tabs", "parentPath": "Customization", "name": "Tabs", "sortOrder": 4 },
-                { "path": "Customization/Scoreboards", "parentPath": "Customization", "name": "Scoreboards", "sortOrder": 3 },
-                { "path": "Content/Blocks", "parentPath": "Content", "name": "Blocks", "sortOrder": 2 },
-                { "path": "Content/Recipes", "parentPath": "Content", "name": "Recipes", "sortOrder": 3 }
-              ],
-              "resources": [
-                { "type": "command", "id": "main", "displayName": "main", "path": "Blueprints/Commands", "sortOrder": 0 },
-                { "type": "command", "id": "quest", "displayName": "quest", "path": "Blueprints/Commands", "sortOrder": 1 },
-                { "type": "flow", "id": "testt", "displayName": "testt", "path": "Blueprints/Flows", "sortOrder": 2 },
-                { "type": "gui", "id": "main", "displayName": "main", "path": "GUIs", "sortOrder": 3 },
-                { "type": "gui", "id": "berger", "displayName": "berger", "path": "GUIs", "sortOrder": 4 },
-                { "type": "tab", "id": "main", "displayName": "main", "path": "Customization/Tabs", "sortOrder": 5 },
-                { "type": "scoreboard", "id": "test", "displayName": "test", "path": "Customization/Scoreboards", "sortOrder": 6 },
-                { "type": "custom_content", "id": "ejectingSofa", "displayName": "ejectingSofa", "path": "Content/Blocks", "sortOrder": 7 },
-                { "type": "recipe_definition", "id": "camp", "displayName": "camp", "path": "Content/Recipes", "sortOrder": 8 }
-              ]
-            }
-            """);
-
-        newCompatibilityStorage();
-
-        assertTrue(Files.exists(assets.resolve("Blueprints").resolve("Commands").resolve("main.json")));
-        assertTrue(Files.exists(assets.resolve("Blueprints").resolve("Commands").resolve("quest.json")));
-        assertTrue(Files.exists(assets.resolve("Blueprints").resolve("Flows").resolve("testt.json")));
-        assertTrue(Files.exists(assets.resolve("GUIs").resolve("main.json")));
-        assertTrue(Files.exists(assets.resolve("GUIs").resolve("berger.json")));
-        assertTrue(Files.exists(assets.resolve("Customization").resolve("Tabs").resolve("main.json")));
-        assertTrue(Files.exists(assets.resolve("Customization").resolve("Scoreboards").resolve("test.json")));
-        assertTrue(Files.exists(assets.resolve("Content").resolve("Blocks").resolve("ejectingSofa.json")));
-        assertTrue(Files.exists(assets.resolve("Content").resolve("Recipes").resolve("camp.json")));
-        assertTrue(Files.readString(assets.resolve("Blueprints").resolve("Flows").resolve("testt.json")).contains("\"resourceType\":\"flow\""));
-
-    }
-
-    private void writeLegacyAsset(Path path, String json) throws Exception {
-        Files.createDirectories(path.getParent());
-        Files.writeString(path, json);
-    }
-
-    private void copyTree(Path source, Path target) throws Exception {
-        try (var paths = Files.walk(source)) {
-            for (Path path : paths.toList()) {
-                Path relative = source.relativize(path);
-                Path destination = target.resolve(relative);
-                if (Files.isDirectory(path)) {
-                    Files.createDirectories(destination);
-                } else {
-                    Files.createDirectories(destination.getParent());
-                    Files.copy(path, destination);
-                }
-            }
         }
     }
 

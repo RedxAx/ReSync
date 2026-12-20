@@ -42,35 +42,37 @@ class FlowStorageCoreSafetyTest {
     Path tempDir;
 
     @Test
-    void malformedProjectMetadataFailsClosedForCoreSaveWithoutOverwrite() throws Exception {
-        FlowStorage storage = storage();
+    void malformedProjectMetadataFailsStartupWithoutOverwrite() throws Exception {
+        AssetTransactionCoordinator initial = transactions();
+        FlowStorage storage = storage(initial);
         storage.saveCoreGraph(graph("metadata-seed", 1), ResourceActivationState.ACTIVE,
             mutation("11111111-1111-4111-8111-111111111111"), 0L);
         assertTrue(storage.getProjectMetadata("project") != null);
+        initial.close();
         Path project = tempDir.resolve("assets/project.json");
         String malformed = "{\"resources\":[";
         Files.writeString(project, malformed);
 
-        assertThrows(IllegalStateException.class, () -> storage.saveCoreGraph(graph("save-malformed", 1),
-            ResourceActivationState.ACTIVE, mutation("22222222-2222-4222-8222-222222222222"), 0L));
+        assertThrows(IllegalStateException.class, this::transactions);
 
         assertEquals(malformed, Files.readString(project));
-        assertFalse(Files.exists(tempDir.resolve("assets/Blueprints/Flows/save-malformed.json")));
+        assertFalse(Files.exists(tempDir.resolve("assets/save-malformed.json")));
     }
 
     @Test
-    void malformedProjectMetadataFailsClosedForCoreDeleteWithoutIgnoringLiveState() throws Exception {
-        FlowStorage storage = storage();
+    void malformedProjectMetadataFailsStartupWithoutIgnoringLiveState() throws Exception {
+        AssetTransactionCoordinator initial = transactions();
+        FlowStorage storage = storage(initial);
         storage.saveCoreGraph(graph("delete-malformed", 1), ResourceActivationState.ACTIVE,
             mutation("33333333-3333-4333-8333-333333333333"), 0L);
-        Path live = tempDir.resolve("assets/Blueprints/Flows/delete-malformed.json");
+        Path live = tempDir.resolve("assets/delete-malformed.json");
         byte[] liveBytes = Files.readAllBytes(live);
+        initial.close();
         Path project = tempDir.resolve("assets/project.json");
         String malformed = "not-json";
         Files.writeString(project, malformed);
 
-        assertThrows(IllegalStateException.class, () -> storage.deleteCoreGraph("flow", "delete-malformed",
-            mutation("44444444-4444-4444-8444-444444444444"), 1L));
+        assertThrows(IllegalStateException.class, this::transactions);
 
         assertEquals(malformed, Files.readString(project));
         assertArrayEquals(liveBytes, Files.readAllBytes(live));
@@ -99,7 +101,7 @@ class FlowStorageCoreSafetyTest {
         FlowStorage storage = storage();
         storage.saveCoreGraph(graph("symlink-live", 1), ResourceActivationState.ACTIVE,
             mutation("66666666-6666-4666-8666-666666666666"), 0L);
-        Path live = tempDir.resolve("assets/Blueprints/Flows/symlink-live.json");
+        Path live = tempDir.resolve("assets/symlink-live.json");
         Path outside = tempDir.resolve("outside-live.json");
         Files.writeString(outside, "outside-live");
         Files.delete(live);
@@ -155,13 +157,17 @@ class FlowStorageCoreSafetyTest {
         Path assets = tempDir.resolve("assets");
         createSymlink(assets, outside);
 
-        assertThrows(IllegalArgumentException.class, this::storage);
+        assertThrows(IllegalStateException.class, this::storage);
         assertTrue(Files.isDirectory(outside));
     }
 
     private FlowStorage storage() {
+        return storage(transactions());
+    }
+
+    private FlowStorage storage(AssetTransactionCoordinator coordinator) {
         return new FlowStorage(tempDir.toFile(), LegacyRuntimeActivationGate.runtime(tempDir),
-            new AssetPersistenceGate(tempDir), SERVER, transactions());
+            new AssetPersistenceGate(tempDir), SERVER, coordinator);
     }
 
     private AssetTransactionCoordinator transactions() {

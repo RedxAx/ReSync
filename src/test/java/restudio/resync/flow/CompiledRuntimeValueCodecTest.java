@@ -22,6 +22,7 @@ import restudio.flow.data.FlowNpcHandle;
 import restudio.flow.data.FlowNode;
 import restudio.flow.data.FlowOperationResult;
 import restudio.flow.data.FlowTypeRef;
+import restudio.resync.ReSync;
 import restudio.resync.flow.handler.HandlerRegistry;
 import restudio.resync.flow.handler.family.JsonFamilyHandler;
 import restudio.resync.flow.handler.generic.PlayerActionHandler;
@@ -40,6 +41,7 @@ import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
 import restudio.resync.flow.type.TypedValue;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
@@ -64,9 +66,11 @@ class CompiledRuntimeValueCodecTest {
     private static final ServerId FOREIGN = ServerId.parseCanonicalText("22222222-2222-5222-8222-222222222222");
     private World world;
     private Player player;
+    private ReSync previousPlugin;
 
     @BeforeEach
-    void setUp() {
+    void setUp() throws Exception {
+        previousPlugin = swapReSyncInstance(null);
         MockBukkit.mock();
         world = MockBukkit.getMock().addSimpleWorld("codec-world");
         player = MockBukkit.getMock().addPlayer();
@@ -74,8 +78,17 @@ class CompiledRuntimeValueCodecTest {
     }
 
     @AfterEach
-    void tearDown() {
+    void tearDown() throws Exception {
         MockBukkit.unmock();
+        swapReSyncInstance(previousPlugin);
+    }
+
+    private static ReSync swapReSyncInstance(ReSync replacement) throws Exception {
+        Field field = ReSync.class.getDeclaredField("instance");
+        field.setAccessible(true);
+        ReSync previous = (ReSync) field.get(null);
+        field.set(null, replacement);
+        return previous;
     }
 
     @Test
@@ -107,7 +120,7 @@ class CompiledRuntimeValueCodecTest {
         Map<String, TypedValue> outputs = new LinkedHashMap<>();
         for (NodeDefinition.PinDefinition pin : definition.getOutputs()) {
             if (pin.getType() != NodeDefinition.PinType.FLOW) {
-                outputs.put(pin.getName(), encode(pin.getTypeRef().getTypeId(), runtime.getNodeOutput("info", pin.getRuntimeName())));
+                outputs.put(pin.getRuntimeName(), encode(pin.getTypeRef().getTypeId(), runtime.getNodeOutput("info", pin.getRuntimeName())));
             }
         }
         assertEquals(player.getUniqueId(), decode(outputs.get("uuid")));
@@ -126,7 +139,7 @@ class CompiledRuntimeValueCodecTest {
         new EntityActionHandler().execute(new FlowContext(runtime, player, null), node);
         Map<String, TypedValue> outputs = new LinkedHashMap<>();
         for (NodeDefinition.PinDefinition pin : definition.getOutputs()) {
-            if (pin.getType() != NodeDefinition.PinType.FLOW) outputs.put(pin.getName(),
+            if (pin.getType() != NodeDefinition.PinType.FLOW) outputs.put(pin.getRuntimeName(),
                 encode(pin.getTypeRef().getTypeId(), runtime.getNodeOutput("info", pin.getRuntimeName())));
         }
         assertEquals(player.getUniqueId(), decode(outputs.get("uuid")));

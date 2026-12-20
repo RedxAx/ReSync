@@ -32,8 +32,9 @@ class FlowStorageServerIdentityTest {
     void persistsCanonicalServerIdentityAndAcceptsLegacyProjectAlias() throws Exception {
         try (AssetTransactionCoordinator coordinator = coordinator()) {
             FlowStorage storage = storage(coordinator);
-            storage.saveProjectMetadata("{\"serverId\":\"project\",\"resources\":[]}",
-                UUID.fromString("11111111-1111-4111-8111-111111111111"), 0L);
+            long baseRevision = storage.readProjectMetadataIdentity(SERVER.canonicalText()).revision();
+            storage.saveProjectMetadata("{\"serverId\":\"project\",\"folderLayout\":\"FRESH\",\"resources\":[]}",
+                UUID.fromString("11111111-1111-4111-8111-111111111111"), baseRevision);
 
             String canonical = SERVER.canonicalText();
             var persisted = JsonParser.parseString(Files.readString(tempDir.resolve("assets/project.json")))
@@ -61,15 +62,16 @@ class FlowStorageServerIdentityTest {
     void settlesExactSaveHashFromCanonicalAliasPayloadAndRecognizesReplay() throws Exception {
         try (AssetTransactionCoordinator coordinator = coordinator()) {
             FlowStorage storage = storage(coordinator);
-            String alias = "{\"serverId\":\"project\",\"resources\":[]}";
+            long baseRevision = storage.readProjectMetadataIdentity(SERVER.canonicalText()).revision();
+            String alias = "{\"serverId\":\"project\",\"folderLayout\":\"FRESH\",\"resources\":[]}";
             String canonical = storage.normalizeProjectMetadataPayload(alias);
             String expectedHash = ResourcePayloadCodecs.json().hashPayload(
                 new Gson().fromJson(canonical, Map.class)).canonicalText();
             UUID mutationId = UUID.fromString("33333333-3333-4333-8333-333333333333");
 
-            storage.saveProjectMetadata(alias, mutationId, 0L);
+            storage.saveProjectMetadata(alias, mutationId, baseRevision);
             FlowStorage.ResourceIdentity first = storage.readProjectMetadataIdentity(SERVER.canonicalText());
-            storage.saveProjectMetadata(canonical, mutationId, 0L);
+            storage.saveProjectMetadata(canonical, mutationId, baseRevision);
 
             assertEquals(expectedHash, first.payloadHash());
             assertEquals(first, storage.readProjectMetadataIdentity("project"));
@@ -82,16 +84,18 @@ class FlowStorageServerIdentityTest {
     void recognizesExactDeleteReplayAfterCanonicalSave() throws Exception {
         try (AssetTransactionCoordinator coordinator = coordinator()) {
             FlowStorage storage = storage(coordinator);
+            long baseRevision = storage.readProjectMetadataIdentity(SERVER.canonicalText()).revision();
             UUID saveMutation = UUID.fromString("55555555-5555-4555-8555-555555555555");
             UUID deleteMutation = UUID.fromString("66666666-6666-4666-8666-666666666666");
-            storage.saveProjectMetadata("{\"serverId\":\"project\",\"resources\":[]}", saveMutation, 0L);
+            storage.saveProjectMetadata("{\"serverId\":\"project\",\"folderLayout\":\"FRESH\",\"resources\":[]}",
+                saveMutation, baseRevision);
 
-            storage.deleteProjectMetadata("project", deleteMutation, 1L);
-            storage.deleteProjectMetadata(SERVER.canonicalText(), deleteMutation, 1L);
+            storage.deleteProjectMetadata("project", deleteMutation, baseRevision + 1L);
+            storage.deleteProjectMetadata(SERVER.canonicalText(), deleteMutation, baseRevision + 1L);
 
             FlowStorage.ResourceIdentity identity = storage.readProjectMetadataIdentity("project");
             assertTrue(identity.deleted());
-            assertEquals(2L, identity.revision());
+            assertEquals(baseRevision + 2L, identity.revision());
             assertEquals(List.of(), storage.listProjectMetadataIds());
             assertNull(storage.getProjectMetadata(SERVER.canonicalText()));
         }

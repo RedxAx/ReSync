@@ -2,7 +2,10 @@ package restudio.resync.worldgen.pipeline;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockbukkit.mockbukkit.MockBukkit;
 import restudio.resync.worldgen.data.WorldGenProject;
 import restudio.resync.worldgen.data.WorldGenSerializer;
 import restudio.resync.worldgen.data.WorldGenConnection;
@@ -19,6 +22,16 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class WorldGenCompileDiagnosticsTest {
+    @BeforeEach
+    void setUp() {
+        MockBukkit.mock();
+    }
+
+    @AfterEach
+    void tearDown() {
+        MockBukkit.unmock();
+    }
+
     @Test
     void validatesSurfaceBlocksAndBiomeOutputsAgainstTheTargetCatalog() {
         for (String block : List.of("minecraft:basalt", "minecraft:not_a_real_block", "minecraft:stick")) {

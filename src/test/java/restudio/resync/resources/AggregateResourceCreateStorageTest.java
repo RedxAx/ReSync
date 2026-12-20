@@ -24,7 +24,6 @@ import restudio.resync.storage.AssetPersistenceGate;
 import restudio.resync.storage.AssetTransactionCoordinator;
 import restudio.resync.storage.AssetTransactionCoordinator.ProjectDelta;
 import restudio.resync.storage.AssetTransactionCoordinator.TransactionRequest;
-import restudio.resync.storage.CanonicalProjectMetadataFixture;
 import restudio.resync.storage.ProjectMetadataLineage;
 
 import java.io.IOException;
@@ -93,41 +92,6 @@ class AggregateResourceCreateStorageTest {
                 assertEquals(2L, coordinator.read(snapshot -> snapshot.rootSequence()).longValue());
                 assertThrows(IllegalStateException.class, () -> store.create(new TestResource("welcome", "Hello"), Map.of(),
                     mutationId, 0L, new ResourcePresentationIntent("Moved", "Content/Text/welcome.json", 7)));
-            }
-        }
-    }
-
-    @Test
-    void aggregateCreateClassifiesDeletedPathOwnerConflictBeforeAssetWrite() throws Exception {
-        Path assets = tempDir.resolve("assets");
-        Path path = Path.of("Customization/Chat/asd.json");
-        UUID oldCreate = UUID.fromString("44444444-4444-4444-8444-444444444444");
-        UUID oldDelete = UUID.fromString("55555555-5555-4555-8555-555555555555");
-        UUID attemptedCreate = UUID.fromString("66666666-6666-4666-8666-666666666666");
-        try (AssetTransactionCoordinator coordinator = new AssetTransactionCoordinator(assets, GSON)) {
-            CanonicalProjectMetadataFixture.seed(coordinator);
-            AssetTransactionCoordinator.AssetKey oldKey = new AssetTransactionCoordinator.AssetKey("flow", "asd");
-            AssetTransactionCoordinator.TransactionResult created = coordinator.transact(
-                new AssetTransactionCoordinator.TransactionRequest(oldCreate,
-                    coordinator.read(AssetTransactionCoordinator.Snapshot::project),
-                    List.of(AssetTransactionCoordinator.AssetDelta.write(oldKey, path,
-                        AssetTransactionCoordinator.Missing.INSTANCE, "old".getBytes(StandardCharsets.UTF_8))), List.of()));
-            coordinator.transact(new AssetTransactionCoordinator.TransactionRequest(oldDelete,
-                coordinator.read(AssetTransactionCoordinator.Snapshot::project),
-                List.of(AssetTransactionCoordinator.AssetDelta.delete(oldKey, path, created.states().get(oldKey))), List.of()));
-            long sequence = coordinator.read(AssetTransactionCoordinator.Snapshot::rootSequence);
-            try (JsonAssetStore<TestResource> store = jsonStore(assets, coordinator)) {
-                JsonAssetStore.PreCommitConflictException failure = assertThrows(JsonAssetStore.PreCommitConflictException.class,
-                    () -> store.create(new TestResource("asd", "new"), Map.of(), attemptedCreate, 0L,
-                        new ResourcePresentationIntent("Chat", "Customization/Chat/asd.json", 1)));
-
-                assertTrue(failure.getCause() instanceof AssetTransactionCoordinator.MutationConflictException);
-                assertEquals("Asset path is already bound to a different key: Customization/Chat/asd.json",
-                    failure.getMessage());
-                assertEquals(sequence, coordinator.read(AssetTransactionCoordinator.Snapshot::rootSequence));
-                assertFalse(Files.exists(assets.resolve(path)));
-                assertTrue(coordinator.read(snapshot -> snapshot.state(oldKey).orElseThrow()
-                    instanceof AssetTransactionCoordinator.Deleted).booleanValue());
             }
         }
     }

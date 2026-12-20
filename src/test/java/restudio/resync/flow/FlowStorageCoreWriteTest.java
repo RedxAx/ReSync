@@ -63,7 +63,7 @@ class FlowStorageCoreWriteTest {
         assertEquals(1L, saved.envelope().assetRevision());
         assertEquals(ResourceActivationState.INACTIVE, saved.envelope().assetActivationState());
         assertEquals(saved.envelope(), storage.getCoreGraph("flow", "main").orElseThrow().envelope());
-        assertTrue(Files.isRegularFile(tempDir.resolve("assets/Blueprints/Flows/main.json")));
+        assertTrue(Files.isRegularFile(tempDir.resolve("assets/main.json")));
         assertTrue(Files.isRegularFile(tempDir.resolve("assets/project.json")));
         assertFalse(Files.exists(tempDir.resolve("flows/main.json")));
         assertFalse(Files.exists(tempDir.resolve("assets/.tombstones/flow/main.json")));
@@ -117,10 +117,11 @@ class FlowStorageCoreWriteTest {
         FlowStorage first = storage(SERVER);
         CoreGraphStorageBoundary.Decoded saved = first.saveCoreGraph(graph,
             ResourceActivationState.ACTIVE, mutation, 0L);
-        Path asset = tempDir.resolve("assets/Blueprints/Flows/restart-v3-save.json");
+        Path asset = tempDir.resolve("assets/restart-v3-save.json");
         JsonValue.JsonObject current = CanonicalCodec.requireObject(CanonicalCodec.decode(Files.readAllBytes(asset)));
         LinkedHashMap<String, JsonValue> legacyFields = new LinkedHashMap<>(current.fields());
         legacyFields.remove(CoreGraphStorageBoundary.ASSET_ACTIVATION_STATE);
+        legacyFields.remove("assetId");
         legacyFields.put(CoreGraphStorageBoundary.ASSET_FORMAT_VERSION, JsonValue.of(3));
         legacyFields.remove(CoreGraphStorageBoundary.ASSET_HASH);
         legacyFields.put(CoreGraphStorageBoundary.ASSET_HASH, JsonValue.of("0".repeat(64)));
@@ -174,7 +175,7 @@ class FlowStorageCoreWriteTest {
         assertEquals("custom", saved.functionSourceDocument().signature().function().id());
         assertEquals(CoreGraphStorageBoundary.FUNCTION_SOURCE_KIND,
             storage.getCoreGraph("function", "custom").orElseThrow().corePayloadKind());
-        assertTrue(Files.isRegularFile(tempDir.resolve("assets/Blueprints/Functions/custom.json")));
+        assertTrue(Files.isRegularFile(tempDir.resolve("assets/custom.json")));
     }
 
     @Test

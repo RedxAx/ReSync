@@ -96,8 +96,9 @@ class AuthorityUseGrantContractTest {
         ServerId serverId = ServerId.deterministic("grant-server");
         SnapshotId snapshotId = SnapshotId.deterministic("grant-snapshot");
         Files.writeString(root.resolve("server-id"), serverId.canonicalText() + "\n", StandardCharsets.UTF_8);
-        Files.writeString(root.resolve(ProductionAuthorityBundle.INSTALL_AUTHORITY_FILE), "authority-grant",
-            StandardCharsets.UTF_8);
+        Path installAuthority = root.resolve(ProductionAuthorityBundle.INSTALL_AUTHORITY_FILE);
+        Files.createDirectories(installAuthority.getParent());
+        Files.writeString(installAuthority, "authority-grant", StandardCharsets.UTF_8);
         ProductionAuthorityTestSigner signer = new ProductionAuthorityTestSigner(serverId, root);
         ProductionAuthorityTrustAnchor anchor = ProductionAuthorityTrustAnchor.pinned(serverId, "installation-a",
             ProductionAuthorityBundle.installAuthorityDigest(root), "authority-key-a", signer.signingPublicKey());

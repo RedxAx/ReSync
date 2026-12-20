@@ -84,7 +84,7 @@ class FlowStorageProjectMetadataHotPathTest {
         try (AssetTransactionCoordinator coordinator = coordinator()) {
             FlowStorage storage = storage(coordinator, traversals);
             storage.saveGraph(graph("durable"));
-            storage.saveProjectMetadata("{\"serverId\":\"project\",\"resources\":[]}");
+            storage.saveProjectMetadata("{\"serverId\":\"project\",\"folderLayout\":\"FRESH\",\"resources\":[]}");
             assertFalse(hasResource(storage.getProjectMetadata("project"), "flow", "durable"));
 
             FlowStorage.ProjectMetadataReconciliation reconciliation = storage.reconcileProjectMetadataAssets();
@@ -107,6 +107,7 @@ class FlowStorageProjectMetadataHotPathTest {
             storage.saveProjectMetadata("""
                 {
                   "serverId": "project",
+                  "folderLayout": "FRESH",
                   "resources": [
                     {"type":"flow","id":"ghost","displayName":"Ghost","path":"Blueprints/Flows","sortOrder":0}
                   ]

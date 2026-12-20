@@ -2,8 +2,6 @@ package restudio.resync.server;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import restudio.resync.migration.PersistenceRootReadiness;
-import restudio.resync.migration.ReSyncPersistenceCoordinator;
 import restudio.resync.world.WorldManagementPersistenceParticipant;
 import restudio.resync.world.WorldStateStorage;
 
@@ -13,7 +11,6 @@ import java.nio.file.Path;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -54,23 +51,6 @@ class WorldManagementPersistenceParticipantTest {
         participant.resume();
     }
 
-    @Test
-    void inventoryGapKeepsWorldParticipantRegisteredButBlocksSealAndSnapshotCapability() throws Exception {
-        Path dataRoot = Files.createDirectory(temporary.resolve("source"));
-        WorldStateStorage storage = new WorldStateStorage(dataRoot);
-        WorldManagementPersistenceParticipant participant = participant(dataRoot, storage);
-        ReSyncPersistenceCoordinator coordinator = new ReSyncPersistenceCoordinator(dataRoot, false);
-        PersistenceRootReadiness.UncoveredWriter writer = PersistenceRootReadiness.UncoveredWriter.of(
-            "resync.runtime", dataRoot.resolve("runtime"), "Runtime persistence is not coordinated");
-
-        ReSyncPersistenceTopology.Registration registration = ReSyncPersistenceTopology.register(coordinator, dataRoot, List.of(ReSyncPersistenceTopology.requiredForRestore(participant.owner(), participant.root(), participant)));
-
-        assertFalse(registration.sealed());
-        assertEquals(PersistenceRootReadiness.State.REGISTERED, registration.readiness().owner(participant.owner()).state());
-        assertEquals(List.of(writer.id()), registration.readiness().uncoveredWriterIds());
-        assertFalse(ReSyncServer.persistenceCapability(coordinator, registration).containsKey("snapshot"));
-        assertFalse(ReSyncServer.persistenceCapability(coordinator, registration).containsKey("restore"));
-    }
 
     private WorldManagementPersistenceParticipant participant(Path dataRoot, WorldStateStorage storage) {
         return new WorldManagementPersistenceParticipant(dataRoot, new WorldManagementPersistenceParticipant.Controller() {

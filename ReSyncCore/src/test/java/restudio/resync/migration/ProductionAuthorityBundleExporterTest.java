@@ -382,11 +382,15 @@ class ProductionAuthorityBundleExporterTest {
         Path participantRoot = Files.createDirectory(dataRoot.resolve("participant"));
         ReSyncPersistenceCoordinator persistence = new ReSyncPersistenceCoordinator(dataRoot, false);
         ServerId serverId = ServerId.deterministic("production-authority-bundle-test");
+        Files.writeString(dataRoot.resolve("server-id"), serverId.canonicalText() + "\n", StandardCharsets.UTF_8);
+        Path installAuthority = dataRoot.resolve(ProductionAuthorityBundle.INSTALL_AUTHORITY_FILE);
+        Files.createDirectories(installAuthority.getParent());
+        Files.writeString(installAuthority, "authority");
         ProductionAuthorityTestSigner signer = new ProductionAuthorityTestSigner(serverId, dataRoot);
         ProductionAuthorityBundlePersistenceParticipant authorityParticipant = withAuthorityParticipant
             ? new ProductionAuthorityBundlePersistenceParticipant(dataRoot,
                 new ProductionAuthorityBundle.TrustedAuthority(serverId, MigrationCanonical.sha256("authority"),
-                    signer.signingPublicKey()))
+                    signer.signingPublicKey()), true)
             : null;
         persistence.register(new PersistenceParticipant() {
             @Override
@@ -402,9 +406,6 @@ class ProductionAuthorityBundleExporterTest {
         if (authorityParticipant != null) {
             persistence.register(authorityParticipant);
         }
-        persistence.seal();
-        Files.writeString(dataRoot.resolve("server-id"), serverId.canonicalText() + "\n", StandardCharsets.UTF_8);
-        Files.writeString(dataRoot.resolve(ProductionAuthorityBundle.INSTALL_AUTHORITY_FILE), "authority");
         List<PersistenceRootReadiness.Owner> owners = new ArrayList<>();
         owners.add(PersistenceRootReadiness.Owner.registered("owner", participantRoot, true));
         if (authorityParticipant != null) {
@@ -413,6 +414,7 @@ class ProductionAuthorityBundleExporterTest {
                 PersistenceParticipantClassification.DERIVED_CACHE, authorityParticipant.health().reason()));
         }
         PersistenceRootReadiness readiness = new PersistenceRootReadiness(owners);
+        persistence.seal(readiness);
         RuntimeBindingRegistry runtimeRegistry = new RuntimeBindingRegistry();
         var runtime = runtimeRegistry.snapshot();
         CatalogSnapshot catalog = new CatalogCompiler(new CatalogVersion(1, 0), CatalogBindingProof.snapshot(runtime))

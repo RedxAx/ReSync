@@ -42,7 +42,7 @@ class AutomationReferencesTest {
     }
 
     @Test
-    void registryReferencesEncodeAgainstBuiltinAutomationResourceTypes() {
+    void registryReferencesEncodeAgainstCatalogAutomationResourceTypes() {
         AutomationDefinitionRegistry registry = new AutomationDefinitionRegistry(null);
         List<AutomationDefinition> definitions = List.of(
             new VariableDefinition("typed_variable", "Typed Variable", "", FlowTypeRef.simple("string"),
@@ -58,11 +58,11 @@ class AutomationReferencesTest {
 
         for (AutomationDefinition definition : definitions) {
             String kind = kind(definition);
-            TypeExpr type = TypeExpr.resource(TypeReference.of("builtin", kind));
+            TypeExpr type = TypeExpr.resource(TypeReference.of("restudio.resync", kind));
             TypedValue encoded = CompiledRuntimeValueCodec.encode(SERVER, type, registry.reference(definition));
 
             assertEquals(TypedValue.State.LOCATOR, encoded.state());
-            assertEquals(OwnerId.of("builtin"), encoded.locator().owner());
+            assertEquals(OwnerId.of("restudio.resync"), encoded.locator().owner());
             assertEquals(ResourceTypeId.of(kind), encoded.locator().resourceType());
             assertEquals(definition.id(), encoded.locator().id());
         }

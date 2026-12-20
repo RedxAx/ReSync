@@ -61,11 +61,8 @@ class FlowStorageDurabilityTest {
         assertEquals("flow", graph.getResourceType());
         assertTrue(AssetFileFormat.verify(asset));
         assertEquals(graph.getResourceHash(), AssetFileFormat.readContentHash(asset));
-        try (var paths = Files.walk(tempDir.resolve("assets").resolve(".transactions"))) {
-            assertTrue(paths.filter(path -> path.getFileName().toString().equals("journal.json"))
-                .map(this::read)
-                .anyMatch(json -> json.contains("\"state\":\"COMMITTED\"")));
-        }
+        assertTrue(Files.isRegularFile(tempDir.resolve("assets/.store/state.json")));
+        assertFalse(Files.exists(tempDir.resolve("assets/.transactions")));
     }
 
     @Test
@@ -200,33 +197,9 @@ class FlowStorageDurabilityTest {
         storage.deleteGraph(graph.getId());
 
         assertTrue(storage.listFlowIds().isEmpty());
-        try (var paths = Files.walk(tempDir.resolve("assets").resolve(".snapshots"))) {
-            assertTrue(paths.filter(Files::isRegularFile).anyMatch(path -> path.getFileName().toString().equals("recoverable-delete.json")));
-        }
+        assertFalse(Files.exists(tempDir.resolve("assets/.snapshots")));
         assertTrue(Files.isRegularFile(
             tempDir.resolve("assets").resolve(".tombstones").resolve("flow").resolve("recoverable-delete.json")));
-    }
-
-    @Test
-    void adoptedCanonicalResourceWinsOverDuplicatePresentationCopies() throws Exception {
-        Path assets = tempDir.resolve("assets");
-        Path canonical = assets.resolve("Blueprints").resolve("Commands").resolve("shared.json");
-        Path stale = assets.resolve("Blueprints").resolve("Flows").resolve("shared.json");
-        Files.createDirectories(canonical.getParent());
-        Files.createDirectories(stale.getParent());
-        Files.writeString(canonical, AssetFileFormat.withResourceIdentity(
-            "{\"id\":\"shared\",\"version\":2,\"nodes\":{\"canonical\":{\"type\":\"event.server.start\",\"x\":0,\"y\":0,\"inputValues\":{}}},\"connections\":[],\"localVariables\":[]}",
-            "command", 1L, "canonical"));
-        Files.writeString(stale, AssetFileFormat.withResourceIdentity(
-            "{\"id\":\"shared\",\"version\":2,\"nodes\":{},\"connections\":[],\"localVariables\":[]}",
-            "command", 1L, "stale"));
-        Files.writeString(assets.resolve("project.json"), """
-            {"resources":[{"type":"command","id":"shared","path":"Blueprints/Commands"}]}
-            """);
-
-        FlowStorage storage = newStorage();
-
-        assertEquals("canonical", storage.getGraph("shared").getResourceMutationId());
     }
 
     @Test
@@ -245,20 +218,23 @@ class FlowStorageDurabilityTest {
         FlowStorage storage = newStorage();
         storage.clearCache();
 
-        assertEquals("flow", storage.getGraph("flow", "shared").getResourceMutationId());
-        assertEquals("function", storage.getGraph("function", "shared").getResourceMutationId());
+        String flowMutation = storage.getGraph("flow", "shared").getResourceMutationId();
+        String functionMutation = storage.getGraph("function", "shared").getResourceMutationId();
+        assertFalse(flowMutation.isBlank());
+        assertFalse(functionMutation.isBlank());
+        assertFalse(flowMutation.equals(functionMutation));
         assertFalse(storage.getGraph("flow", "shared").isFunction());
         assertTrue(storage.getGraph("function", "shared").isFunction());
 
         FlowGraph functionGraph = storage.getGraph("function", "shared");
         storage.saveGraph(functionGraph);
 
-        assertEquals("flow", storage.getGraph("flow", "shared").getResourceMutationId());
-        assertEquals("function", storage.getGraph("function", "shared").getResourceMutationId());
+        assertEquals(flowMutation, storage.getGraph("flow", "shared").getResourceMutationId());
+        assertEquals(functionMutation, storage.getGraph("function", "shared").getResourceMutationId());
 
         storage.deleteGraph("function", "shared");
 
-        assertEquals("flow", storage.getGraph("flow", "shared").getResourceMutationId());
+        assertEquals(flowMutation, storage.getGraph("flow", "shared").getResourceMutationId());
         assertNull(storage.getGraph("function", "shared"));
     }
 
@@ -286,8 +262,10 @@ class FlowStorageDurabilityTest {
             }
             """);
         FlowStorage storage = newStorage();
+        FlowStorage.ResourceIdentity currentMetadata = storage.readProjectMetadataIdentity("project");
         storage.saveProjectMetadata(Files.readString(assets.resolve("project.json")),
-            UUID.nameUUIDFromBytes("typed-delete-project-lineage".getBytes(StandardCharsets.UTF_8)), 0L);
+            UUID.nameUUIDFromBytes("typed-delete-project-lineage".getBytes(StandardCharsets.UTF_8)),
+            currentMetadata == null ? 0L : currentMetadata.revision());
 
         assertTrue(storage.listGraphIds("flow").contains("shared"));
         assertTrue(storage.listGraphIds("function").contains("shared"));

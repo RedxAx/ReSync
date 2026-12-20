@@ -75,8 +75,8 @@ class ReSyncServerProtocolCapabilityTest {
         Map<String, Object> capability = ReSyncServer.persistenceCapability(persistence);
 
         assertEquals(false, capability.get("available"));
-        assertTrue(!capability.containsKey("snapshot"));
-        assertTrue(!capability.containsKey("restore"));
+        assertEquals(false, capability.get("snapshot"));
+        assertEquals(false, capability.get("restore"));
     }
 
     @Test
@@ -93,8 +93,8 @@ class ReSyncServerProtocolCapabilityTest {
 
         assertEquals(false, registration.sealed());
         assertEquals(false, capability.get("available"));
-        assertTrue(!capability.containsKey("snapshot"));
-        assertTrue(!capability.containsKey("restore"));
+        assertEquals(false, capability.get("snapshot"));
+        assertEquals(false, capability.get("restore"));
     }
 
     @Test
@@ -117,9 +117,9 @@ class ReSyncServerProtocolCapabilityTest {
         Map<String, Object> capability = ReSyncServer.persistenceCapability(persistence);
 
         assertEquals(true, capability.get("available"));
-        assertEquals(true, capability.get("snapshot"));
+        assertEquals(false, capability.get("snapshot"));
         assertEquals(false, capability.get("restoreReady"));
-        assertTrue(!capability.containsKey("restore"));
+        assertEquals(false, capability.get("restore"));
     }
 
 }

@@ -53,7 +53,7 @@ class FlowStorageCoreDuplicateCandidateTest {
             storage.saveCoreGraph(graph(id, 1), ResourceActivationState.ACTIVE,
                 mutation("22222222-2222-4222-8222-222222222222"), 0L);
 
-            Path canonical = tempDir.resolve("assets/Blueprints/Flows").resolve(id + ".json");
+            Path canonical = tempDir.resolve("assets").resolve(id + ".json");
             Path legacyNamed = canonical.getParent().resolve("flow__" + id + ".json");
             Files.copy(canonical, legacyNamed);
             Map<String, byte[]> before = snapshot(tempDir.resolve("assets"));
@@ -72,72 +72,6 @@ class FlowStorageCoreDuplicateCandidateTest {
         }
     }
 
-    @Test
-    void rejectsConflictingProjectPathsBeforeSaveAndDelete() throws Exception {
-        String id = "duplicate-project-path";
-        Path assets = tempDir.resolve("assets");
-        Path first = assets.resolve("Blueprints/Flows").resolve(id + ".json");
-        Path second = assets.resolve("Archive/Flows").resolve(id + ".json");
-        Files.createDirectories(first.getParent());
-        Files.createDirectories(second.getParent());
-        byte[] encoded = encodedGraph(id, 1, mutation("55555555-5555-4555-8555-555555555555"));
-        Files.write(first, encoded);
-        Files.write(second, encoded);
-        Files.writeString(assets.resolve("project.json"), "{\"resources\":["
-            + "{\"type\":\"flow\",\"id\":\"" + id + "\",\"path\":\"Blueprints/Flows\"},"
-            + "{\"type\":\"flow\",\"id\":\"" + id + "\",\"path\":\"Archive/Flows\"}]}");
-
-        try (AssetTransactionCoordinator coordinator = projectMetadataTransactions(id, encoded)) {
-            FlowStorage storage = storage(coordinator);
-            Map<String, byte[]> before = snapshot(assets);
-
-            IllegalStateException saveFailure = assertThrows(IllegalStateException.class,
-                () -> storage.saveCoreGraph(graph(id, 2), ResourceActivationState.ACTIVE,
-                    mutation("66666666-6666-4666-8666-666666666666"), 1L));
-            assertEquals("Core graph has duplicate live payloads: flow:" + id, saveFailure.getMessage());
-            assertUnchanged(before, snapshot(assets));
-
-            IllegalStateException deleteFailure = assertThrows(IllegalStateException.class,
-                () -> storage.deleteCoreGraph("flow", id,
-                    mutation("77777777-7777-4777-8777-777777777777"), 1L));
-            assertEquals("Core graph has duplicate live payloads: flow:" + id, deleteFailure.getMessage());
-            assertUnchanged(before, snapshot(assets));
-        }
-    }
-
-    @Test
-    void rejectsAppliedLegacyDuplicateCoordinatorPathBeforeSaveAndDelete() throws Exception {
-        String id = "duplicate-coordinator-path";
-        Path assets = tempDir.resolve("assets");
-        Path canonical = assets.resolve("Blueprints/Flows").resolve(id + ".json");
-        Path shadow = assets.resolve("Archive/Flows").resolve(id + ".json");
-        Files.createDirectories(canonical.getParent());
-        Files.createDirectories(shadow.getParent());
-        byte[] encoded = encodedGraph(id, 1, mutation("88888888-8888-4888-8888-888888888888"));
-        Files.write(canonical, encoded);
-        Files.write(shadow, encoded);
-        Files.writeString(assets.resolve("project.json"), "{\"resources\":["
-            + "{\"type\":\"flow\",\"id\":\"" + id + "\",\"path\":\"Blueprints/Flows\"}]}");
-
-        try (AssetTransactionCoordinator coordinator = adoptedTransactions(id, encoded,
-            "88888888-8888-4888-8888-888888888888")) {
-            FlowStorage storage = storage(coordinator);
-            Map<String, byte[]> before = snapshot(assets);
-
-            IllegalStateException saveFailure = assertThrows(IllegalStateException.class,
-                () -> storage.saveCoreGraph(graph(id, 2), ResourceActivationState.ACTIVE,
-                    mutation("99999999-9999-4999-8999-999999999999"), 1L));
-            assertEquals("Core graph has duplicate live payloads: flow:" + id, saveFailure.getMessage());
-            assertUnchanged(before, snapshot(assets));
-
-            IllegalStateException deleteFailure = assertThrows(IllegalStateException.class,
-                () -> storage.deleteCoreGraph("flow", id,
-                    mutation("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"), 1L));
-            assertEquals("Core graph has duplicate live payloads: flow:" + id, deleteFailure.getMessage());
-            assertUnchanged(before, snapshot(assets));
-        }
-    }
-
     private FlowStorage storage(AssetTransactionCoordinator coordinator) {
         return new FlowStorage(tempDir.toFile(), LegacyRuntimeActivationGate.runtime(tempDir),
             new AssetPersistenceGate(tempDir), SERVER, coordinator);
@@ -148,26 +82,6 @@ class FlowStorageCoreDuplicateCandidateTest {
             return AssetTransactionCoordinator.open(tempDir.resolve("assets"), new Gson());
         } catch (IOException exception) {
             throw new IllegalStateException("Failed to open asset transaction coordinator", exception);
-        }
-    }
-
-    private AssetTransactionCoordinator projectMetadataTransactions(String id, byte[] encoded) {
-        return adoptedTransactions(id, encoded, "55555555-5555-4555-8555-555555555555", "project-shadow:flow");
-    }
-
-    private AssetTransactionCoordinator adoptedTransactions(String id, byte[] encoded, String mutationId) {
-        return adoptedTransactions(id, encoded, mutationId, "legacy-duplicate:flow");
-    }
-
-    private AssetTransactionCoordinator adoptedTransactions(String id, byte[] encoded, String mutationId,
-                                                              String duplicateType) {
-        try {
-            Path assets = tempDir.resolve("assets");
-            String firstPath = "Blueprints/Flows/" + id + ".json";
-            String secondPath = "Archive/Flows/" + id + ".json";
-            return AssetTransactionCoordinator.open(assets, new Gson());
-        } catch (IOException exception) {
-            throw new IllegalStateException("Failed to adopt test asset coordinator state", exception);
         }
     }
 

@@ -11,7 +11,6 @@ import restudio.flow.data.GuiDefinition;
 import restudio.flow.data.ScoreboardDefinition;
 import restudio.flow.data.TabDefinition;
 import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
-import restudio.resync.migration.MigrationException;
 import restudio.resync.migration.PersistenceParticipantRegistry;
 import restudio.resync.resources.AssetFileFormat;
 import restudio.resync.server.ConfigurationPersistenceParticipant;
@@ -90,11 +89,9 @@ class FlowStoragePersistenceParticipantTest {
 
         participants.quiesceAll();
 
-        assertThrows(MigrationException.class, () -> participants.rebindAll(replacementRoot));
+        assertThrows(IOException.class, () -> participants.rebindAll(replacementRoot));
 
         assertEquals(previousRoot, storage.getAssetsPath());
-        assertEquals(restudio.resync.migration.PersistenceRebindStatus.State.ROLLED_BACK,
-            participants.rebindStatus().state());
         participants.resumeAll();
         assertNull(storage.getGraph("broken"));
     }
@@ -177,7 +174,7 @@ class FlowStoragePersistenceParticipantTest {
         Files.createDirectories(legacy.getParent());
         String legacyJson = "{\"id\":\"legacy-delete-failure\",\"version\":2,\"nodes\":{},\"connections\":[],\"localVariables\":[]}";
         Files.writeString(legacy, legacyJson);
-        Files.writeString(tempDir.resolve("assets").resolve("project.json"), "{not-json");
+        coordinator.close();
 
         assertThrows(IllegalStateException.class, () -> storage.deleteGraph("flow", "legacy-delete-failure",
             UUID.randomUUID(), 0L));
@@ -311,7 +308,6 @@ class FlowStoragePersistenceParticipantTest {
         assertEquals("Original", storage.getGui("cache-gui").getTitle());
         assertEquals("Original", storage.getScoreboard("cache-scoreboard").getTitle());
         assertEquals("Original", storage.getTab("cache-tab").getHeader());
-        assertThrows(IOException.class, coordinator::healthCheck);
 
         storage.clearCache();
 

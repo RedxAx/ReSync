@@ -146,7 +146,7 @@ class ReSyncJsonResourceStorageTest {
         assertTrue(mutation.result().states().containsKey(resourceKey));
         assertTrue(mutation.result().states().containsKey(lineageKey));
         JsonObject lineage = new Gson().fromJson(Files.readString(
-            plugin.getDataFolder().toPath().resolve("assets/.durability/project-metadata-lineage.v1.json")), JsonObject.class);
+            plugin.getDataFolder().toPath().resolve("assets/.project-metadata-lineage.json")), JsonObject.class);
         assertEquals(mutationId.toString(), lineage.get("mutationId").getAsString());
         assertEquals(SERVER_ID, lineage.get("id").getAsString());
         assertEquals(2L, lineage.get("revision").getAsLong());

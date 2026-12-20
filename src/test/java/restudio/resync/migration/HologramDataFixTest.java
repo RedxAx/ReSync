@@ -127,7 +127,14 @@ class HologramDataFixTest {
 
     private JsonAssetStore<JsonObject> store(AssetTransactionCoordinator coordinator) {
         return new JsonAssetStore<>(root.resolve("assets"), root.resolve("legacy"), HologramDefinition.TYPE, "Content/Holograms",
-            text -> JsonParser.parseString(text).getAsJsonObject(), JsonObject::toString, value -> value.get("id").getAsString(),
+            text -> {
+                JsonObject object = JsonParser.parseString(text).getAsJsonObject().deepCopy();
+                for (String field : List.of("assetId", "resourceType", "assetFormatVersion", "assetRevision", "assetHash",
+                    "assetMutationId", "resourceRevision", "resourceHash", "resourceMutationId", "revision", "mutationId")) {
+                    object.remove(field);
+                }
+                return object;
+            }, JsonObject::toString, value -> value.get("id").getAsString(),
             null, LegacyRuntimeActivationGate.runtime(root), coordinator, () -> true);
     }
 

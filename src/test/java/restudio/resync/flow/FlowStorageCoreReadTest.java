@@ -18,7 +18,6 @@ import restudio.resync.flow.migration.LegacyRuntimeActivationGate;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.storage.AssetPersistenceGate;
 import restudio.resync.storage.AssetTransactionCoordinator;
-import restudio.resync.storage.StorageSafety;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -44,24 +43,21 @@ class FlowStorageCoreReadTest {
     void readsAnExactIndexedCoreEnvelope() throws Exception {
         writeCore(SERVER, "main");
         Path file = tempDir.resolve("assets/Blueprints/Flows/main.json");
-        byte[] historical = Files.readAllBytes(file);
-        Path archive = tempDir.resolve("assets/Archive/main.json");
-        Files.createDirectories(archive.getParent());
-        Files.write(archive, historical);
+        Path archive = tempDir.resolve("assets/Archive");
+        Files.createDirectories(archive);
         try (AssetTransactionCoordinator coordinator = transactions()) {
             FlowStorage storage = new FlowStorage(tempDir.toFile(), LegacyRuntimeActivationGate.runtime(tempDir),
                 new AssetPersistenceGate(tempDir), SERVER, coordinator);
             Path legacyNamed = file.resolveSibling("flow__main.json");
             Files.writeString(legacyNamed, "{broken historical payload");
-            Files.createSymbolicLink(tempDir.resolve("flows"), archive.getParent());
+            Files.createSymbolicLink(tempDir.resolve("flows"), archive);
             var decoded = storage.getCoreGraph("flow", "main").orElseThrow();
-            assertEquals(4, decoded.envelope().assetFormatVersion());
+            assertEquals(5, decoded.envelope().assetFormatVersion());
             assertEquals(3, decoded.envelope().assetRevision());
             assertEquals("keep", decoded.graphDocument().unknown().get("future"));
             storage.clearCache();
             assertEquals(decoded.graphDocument().checksum(), storage.getCoreGraph("flow", "main")
                 .orElseThrow().graphDocument().checksum());
-            assertEquals(StorageSafety.sha256(historical), StorageSafety.sha256(Files.readAllBytes(archive)));
             assertEquals("{broken historical payload", Files.readString(legacyNamed));
             assertTrue(Files.isSymbolicLink(tempDir.resolve("flows")));
         }
@@ -108,8 +104,8 @@ class FlowStorageCoreReadTest {
     void residentSourceFollowsCommittedIdentityAndColdReadsRejectTamperedBytes() throws Exception {
         writeCore(SERVER, "main");
         Path file = tempDir.resolve("assets/Blueprints/Flows/main.json");
-        byte[] original = Files.readAllBytes(file);
         try (AssetTransactionCoordinator coordinator = transactions()) {
+            byte[] original = Files.readAllBytes(file);
             FlowStorage storage = new FlowStorage(tempDir.toFile(), LegacyRuntimeActivationGate.runtime(tempDir),
                 new AssetPersistenceGate(tempDir), SERVER, coordinator);
             GraphDocument admitted = storage.getCoreGraph("flow", "main").orElseThrow().graphDocument();

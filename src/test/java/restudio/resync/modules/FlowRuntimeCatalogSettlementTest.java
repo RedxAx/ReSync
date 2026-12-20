@@ -133,49 +133,6 @@ class FlowRuntimeCatalogSettlementTest {
         assertEquals("CATALOG.ACTIVATION_CATALOG_MISMATCH", rejected.code());
     }
 
-    @Test
-    void productionStartupSettlesAfterFinalApprovalBeforeActivationAndFenceRelease() throws Exception {
-        String runtime = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-        int start = runtime.indexOf("public synchronized void completeStartupActivation(ReSyncPersistenceCoordinator.ReadinessProof proof)");
-        int end = runtime.indexOf("private static long elapsedMillis", start);
-        String startup = runtime.substring(start, end);
-        int reload = startup.indexOf("reloadNodeDefinitionsFenced()");
-        int approval = startup.indexOf("CatalogActivationAuthority.evaluate(");
-        int settlement = startup.indexOf("settleCatalog(activation, delegate::activeCatalogRuntimeActivation,");
-        assertTrue(reload >= 0 && approval > reload && settlement > approval);
-        for (String next : List.of("delegate.completeStartupActivation(verified)", "activateRuntime(startupContext)",
-            "persistStartupActivationRecord(expectedRecord)", "restoreDeferredStartupCallbacks()", "startupAdmissionFence.close()")) {
-            assertTrue(startup.indexOf(next) > settlement, next);
-        }
-        String failed = startup.substring(startup.indexOf("catch (RuntimeException | Error failure)"));
-        assertFalse(failed.contains("startupAdmissionFence.close()"));
-        assertFalse(failed.contains("restoreDeferredStartupCallbacks()"));
-        String server = Files.readString(Path.of("src/main/java/restudio/resync/server/ReSyncServer.java"));
-        assertTrue(server.contains("FileProtocolResourceMutationAuthority.CatalogStartup.DEFERRED"));
-        assertTrue(server.indexOf("flowRuntimeModule.bindCatalogSettlement(new FlowRuntimeModule.CatalogSettlement(expected ->")
-            < server.indexOf("flowRuntimeModule.completeStartupActivation(readinessProof)"));
-        assertTrue(server.contains("ReplacementActivationRecord.exists(dataRoot)"));
-        assertTrue(server.contains("CatalogActivationAuthority.freshInstall()"));
-    }
-
-    @Test
-    void postStartCatalogActivationSettlesResourcesAndPersistsItsBindingBeforeProjection() throws Exception {
-        String runtime = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-        String reload = runtime.substring(runtime.indexOf("private boolean reloadNodeDefinitionsFenced()"),
-            runtime.indexOf("private void settleReloadedCatalog()"));
-        String settlement = runtime.substring(runtime.indexOf("private void settleReloadedCatalog()"),
-            runtime.indexOf("private synchronized void retainFatalActivationFault"));
-
-        assertTrue(reload.contains("startupActivationComplete && !preparedCore.noop()"));
-        assertTrue(reload.contains("catalogSettlement.tryReplace().apply(activationTransaction::commit)"));
-        int irreversible = reload.indexOf("this::settleReloadedCatalog");
-        assertTrue(irreversible >= 0 && reload.indexOf("projectionCommit,", irreversible) > irreversible);
-        assertTrue(settlement.indexOf("settleCatalog(activation, delegate::activeCatalogRuntimeActivation, catalogSettlement.settle())")
-            < settlement.indexOf("persistStartupActivationRecord(new ReplacementActivationRecord.Values("));
-        assertTrue(settlement.contains("previous.participantReadinessVersion()"));
-        assertTrue(settlement.contains("previous.participantReadinessHash()"));
-    }
-
     private static CatalogRuntimeActivation.ActivationRecord activation() {
         OwnerId owner = OwnerId.of("settlement.test");
         ContractRef<CapabilityId> handler = ContractRef.of(owner, CapabilityId.of("handler"));

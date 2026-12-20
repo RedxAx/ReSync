@@ -16,8 +16,6 @@ import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.modules.flow.CoreResourceMutationTransition;
 
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -27,7 +25,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -135,62 +132,6 @@ class FlowCoreMutationSubscriberTest {
         assertEquals(List.of(flowSave, functionDelete), refreshed);
     }
 
-    @Test
-    void provenFunctionDeletionRetainsDefinitionRefreshAndFlowRefresh() throws Exception {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowModule.java"));
-        int start = source.indexOf("private void refreshCoreMutationRuntime(");
-        int end = source.indexOf("private boolean consumeTypedCommandRefreshProof(", start);
-        String refresh = source.substring(start, end);
-        assertTrue(refresh.contains("ReSyncResourceCatalog.FUNCTION.equals(transition.locator().resourceType().value())"));
-        assertTrue(refresh.contains("transition.deleted() && consumeTypedCommandRefreshProof(transition)"));
-        assertTrue(refresh.contains("customFunctionDefinitionChanged(transition.locator().id(), true)"));
-        assertTrue(refresh.contains("refreshCustomFunctionDefinitions();"));
-        assertTrue(refresh.contains("refreshSharedResource(type, transition.locator().id(), transition.deleted());"));
-    }
-
-    @Test
-    void productionLifecycleRegistersAfterAllConsumersExistAndClosesBeforeTeardown() throws Exception {
-        String flow = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowModule.java"));
-        String runtime = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-        int workspace = flow.indexOf("this.workspaces = new FlowWorkspaceService(");
-        int collaboration = flow.indexOf("this.collaboration = new FlowCollaborationService(");
-        int runtimeRefresh = flow.indexOf("this.blueprintHandler = new FlowBlueprintPacketHandler(");
-        int subscriberActivation = flow.indexOf("activateCoreMutationSubscribers();", runtimeRefresh);
-        int stop = runtime.indexOf("private void stopFenced(");
-        int subscriberDeactivation = runtime.indexOf("delegate.deactivateCoreMutationSubscribers();", stop);
-        int refreshCancellation = runtime.indexOf("resourceRegistry.cancelPendingLiveRefreshes();", stop);
-
-        assertEquals(3, occurrences(flow, "resources.addCoreMutationListener("));
-        assertTrue(subscriberActivation > workspace);
-        assertTrue(subscriberActivation > collaboration);
-        assertTrue(subscriberActivation > runtimeRefresh);
-        assertTrue(subscriberDeactivation > stop);
-        assertTrue(subscriberDeactivation < refreshCancellation);
-    }
-
-    @Test
-    void functionCatalogRefreshIsDeferredBeyondDurableTransitionPublication() throws Exception {
-        String flow = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowModule.java"));
-        String runtime = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-        int requestStart = runtime.indexOf("private boolean requestCustomFunctionDefinitionRefresh()");
-        int requestEnd = runtime.indexOf("public boolean retryPendingCatalogRuntimeCleanup()", requestStart);
-        String request = requestStart >= 0 && requestEnd > requestStart
-            ? runtime.substring(requestStart, requestEnd) : "";
-        int tickStart = runtime.indexOf("public void onTick()");
-        int tickEnd = runtime.indexOf("public void cleanup(Session session)", tickStart);
-        String tick = tickStart >= 0 && tickEnd > tickStart ? runtime.substring(tickStart, tickEnd) : "";
-
-        assertTrue(flow.contains("new IdempotentCoreMutationSubscriber(new CoreMutationRuntimeSubscriber("));
-        assertTrue(flow.contains("this::consumeTypedCommandRefreshProof, this::refreshCoreMutationRuntime"));
-        assertTrue(runtime.contains("delegate.setCustomFunctionDefinitionRefresh(this::requestCustomFunctionDefinitionRefresh);"));
-        assertTrue(request.contains("customFunctionDefinitionRefreshPending.set(true);"));
-        assertTrue(request.contains("fatalActivationFault != null"));
-        assertFalse(request.contains("reloadNodeDefinitions();"));
-        assertTrue(tick.contains("customFunctionDefinitionRefreshPending.getAndSet(false)"));
-        assertTrue(tick.indexOf("customFunctionDefinitionRefreshPending.getAndSet(false)")
-            < tick.indexOf("reloadNodeDefinitions();"));
-    }
-
     private static CoreResourceMutationTransition tombstone(long revision, UUID mutationId) {
         String envelope = new String(new CoreGraphStorageBoundary().encodeTombstone(
             RESOURCE, revision, mutationId, PAYLOAD_HASH), StandardCharsets.UTF_8);
@@ -219,13 +160,4 @@ class FlowCoreMutationSubscriberTest {
         return new ServerResourceLocator(SERVER, ContractRef.of(OWNER, ResourceTypeId.of(type)), "subscriber-lifecycle");
     }
 
-    private static int occurrences(String value, String target) {
-        int count = 0;
-        int offset = 0;
-        while ((offset = value.indexOf(target, offset)) >= 0) {
-            count++;
-            offset += target.length();
-        }
-        return count;
-    }
 }

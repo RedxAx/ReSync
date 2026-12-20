@@ -21,7 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FlowRuntimeResourceAccessTest {
     private static final ContractRef<ResourceTypeId> TIMER_DEFINITION = ContractRef.of(
-        OwnerId.of("builtin"), ResourceTypeId.of("timer_definition"));
+        OwnerId.of("restudio.resync"), ResourceTypeId.of("timer_definition"));
     private static final ContractRef<ResourceTypeId> QUEST = ContractRef.of(
         OwnerId.of("fixture"), ResourceTypeId.of("quest"));
 

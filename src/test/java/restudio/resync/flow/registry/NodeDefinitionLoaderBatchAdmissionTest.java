@@ -2,15 +2,10 @@ package restudio.resync.flow.registry;
 
 import org.junit.jupiter.api.Test;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class NodeDefinitionLoaderBatchAdmissionTest {
     @Test
@@ -26,17 +21,6 @@ class NodeDefinitionLoaderBatchAdmissionTest {
         assertEquals(1, registry.publications);
         assertEquals(definitions, registry.published);
         assertEquals(definitions, registry.getDefinitionsForPlugin("catalog"));
-    }
-
-    @Test
-    void admissionUsesOwnerQualifiedSetInsteadOfPerDefinitionRegistryPublication() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/flow/registry/NodeDefinitionLoader.java"));
-        String method = source.substring(source.indexOf("public void validateAndRegister"), source.indexOf("public void rejectUnavailable"));
-
-        assertTrue(method.contains("Set<AdmissionIdentity> acceptedIdentities"));
-        assertTrue(method.contains("registry.registerAll(pluginId, accepted)"));
-        assertFalse(method.contains("new NodeDefinitionRegistry"));
-        assertFalse(method.contains("admissionRegistry.register"));
     }
 
     private NodeDefinition definition(String owner, String id) {

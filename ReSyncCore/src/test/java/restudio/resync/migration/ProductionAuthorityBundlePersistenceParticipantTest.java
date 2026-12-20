@@ -2,7 +2,6 @@ package restudio.resync.migration;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -262,10 +261,10 @@ class ProductionAuthorityBundlePersistenceParticipantTest {
         Path root = Files.createDirectory(temporary.resolve(name));
         ServerId serverId = ServerId.deterministic(name + "-server");
         Files.writeString(root.resolve("server-id"), serverId.canonicalText() + "\n", StandardCharsets.UTF_8);
+        Path authorityRoot = Files.createDirectories(root.resolve(ProductionAuthorityBundlePersistenceParticipant.DIRECTORY));
         Files.writeString(root.resolve(ProductionAuthorityBundle.INSTALL_AUTHORITY_FILE), "authority-" + name,
             StandardCharsets.UTF_8);
         ProductionAuthorityTestSigner signer = new ProductionAuthorityTestSigner(serverId, root);
-        Path authorityRoot = Files.createDirectory(root.resolve(ProductionAuthorityBundlePersistenceParticipant.DIRECTORY));
         ProductionAuthorityBundle.TrustedAuthority authority = ProductionAuthorityBundle.TrustedAuthority.from(signer);
         Files.writeString(authorityRoot.resolve(ProductionAuthorityBundlePersistenceParticipant.TRUST_ANCHOR_FILE),
             authority.trustAnchor().canonical(), StandardCharsets.UTF_8);
@@ -280,11 +279,11 @@ class ProductionAuthorityBundlePersistenceParticipantTest {
     private Path healthyCandidate(Fixture fixture, String name) throws Exception {
         Path candidate = Files.createDirectory(temporary.resolve(name + "-candidate"));
         Files.copy(fixture.root().resolve("server-id"), candidate.resolve("server-id"));
+        Path sourceAuthorityRoot = fixture.root().resolve(ProductionAuthorityBundlePersistenceParticipant.DIRECTORY);
+        Path candidateAuthorityRoot = Files.createDirectories(
+            candidate.resolve(ProductionAuthorityBundlePersistenceParticipant.DIRECTORY));
         Files.copy(fixture.root().resolve(ProductionAuthorityBundle.INSTALL_AUTHORITY_FILE),
             candidate.resolve(ProductionAuthorityBundle.INSTALL_AUTHORITY_FILE));
-        Path sourceAuthorityRoot = fixture.root().resolve(ProductionAuthorityBundlePersistenceParticipant.DIRECTORY);
-        Path candidateAuthorityRoot = Files.createDirectory(
-            candidate.resolve(ProductionAuthorityBundlePersistenceParticipant.DIRECTORY));
         Files.copy(sourceAuthorityRoot.resolve(ProductionAuthorityBundlePersistenceParticipant.TRUST_ANCHOR_FILE),
             candidateAuthorityRoot.resolve(ProductionAuthorityBundlePersistenceParticipant.TRUST_ANCHOR_FILE));
         Files.copy(sourceAuthorityRoot.resolve(ProductionAuthorityBundle.AUTHORITY_FILE),

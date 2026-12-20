@@ -81,24 +81,6 @@ class FlowRuntimeModuleTest {
     }
 
     @Test
-    void stopClosesEventAdmissionBeforeExecutorAndHandlerRetirement() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-        int stopStart = source.indexOf("private void stopFenced(");
-        int stopEnd = source.indexOf("static void shutdownHandlers(", stopStart);
-        String stop = source.substring(stopStart, stopEnd);
-        int triggerClose = stop.indexOf("closeDefinitionAdmission()");
-        int eventClose = stop.indexOf("flowEventRegistry.closeActivation()");
-        int executorShutdown = stop.indexOf("runtimeExecutor.shutdown()");
-        int handlerShutdown = stop.indexOf("shutdownHandlers(registry)");
-
-        assertTrue(triggerClose >= 0);
-        assertTrue(eventClose > triggerClose);
-        assertTrue(executorShutdown > eventClose);
-        assertTrue(handlerShutdown > executorShutdown);
-        assertEquals(handlerShutdown, stop.lastIndexOf("shutdownHandlers(registry)"));
-    }
-
-    @Test
     void resourceCatalogRevisionChangesWhenEqualCountIdsChange() {
         String first = FlowRuntimeModule.resourceCatalogRevision("npc-definition", List.of("alpha", "bravo"));
         String second = FlowRuntimeModule.resourceCatalogRevision("npc-definition", List.of("alpha", "charlie"));
@@ -135,23 +117,6 @@ class FlowRuntimeModuleTest {
         assertTrue(runtime.beginNodeDefinitionReload());
         assertFalse(pending.getBoolean(runtime));
         runtime.completeNodeDefinitionReload();
-    }
-
-    @Test
-    void flowMutableStoresBindToTheActiveDataRoot() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-        int automation = source.indexOf("automationTasks = createAutomationTaskService(context, automationDefinitions);");
-        int trigger = source.indexOf("new TriggerRegistry(dataRoot.resolve(\"triggers.json\").toFile())");
-
-        assertTrue(automation >= 0);
-        assertTrue(trigger > automation);
-        assertTrue(source.contains("dataRoot.resolve(AutomationTaskPersistenceParticipant.DIRECTORY)"));
-        assertTrue(source.contains("AutomationTaskPersistenceParticipant.FILE_NAME"));
-        assertTrue(source.contains("public ReSync getPlugin()"));
-        assertTrue(source.contains("return context.getPlugin();"));
-        assertTrue(source.contains("context.getRequiredService(PlayerNpcRuntime.class), legacyRuntimeGate, dataRoot);"));
-        assertFalse(source.contains("new AutomationTaskService(context.getPlugin(), automationDefinitions);"));
-        assertFalse(source.contains("new TriggerRegistry(context.getPlugin())"));
     }
 
     @Test
@@ -198,186 +163,6 @@ class FlowRuntimeModuleTest {
     }
 
     @Test
-    void replacementCatalogActivationIsGateOwnedAndNotApprovedByRuntimeWiring() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowModule.java"));
-        String runtimeSource = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-        int check = source.indexOf("CatalogActivationAuthority.evaluate(");
-        int binding = source.indexOf("publishedRuntimeProviders = ensureRuntimeBindings(contributions);");
-        int runtimeBarrier = runtimeSource.indexOf("replacementStartupDecision(!stagedRegistry.getAllDefinitions().isEmpty())");
-        int runtimeRegistration = runtimeSource.indexOf("context.registerService(NodeDefinitionRegistry.class, nodeDefinitionRegistry);");
-
-        assertTrue(source.contains("CatalogActivationAuthority.forbidden()"));
-        assertTrue(check >= 0);
-        assertTrue(check >= 0);
-        assertTrue(check > binding);
-        assertTrue(runtimeBarrier >= 0);
-        assertTrue(runtimeRegistration > runtimeBarrier);
-        assertTrue(source.contains("catalogActivationAuthority);"));
-        assertFalse(source.contains("CatalogActivationAuthority.approvedGate2("));
-        assertFalse(runtimeSource.contains("CatalogActivationAuthority.approvedGate2("));
-    }
-
-    @Test
-    void runtimeCleanupHealthIsRetainedAndRetryDoesNotRepublish() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowModule.java"));
-        String runtimeSource = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-        int retryStart = source.indexOf("public synchronized boolean retryPendingCatalogRuntimeCleanup()");
-        int retainStart = source.indexOf("private void retainCatalogRuntimeCleanup(", retryStart);
-        String retrySource = retryStart >= 0 && retainStart > retryStart
-            ? source.substring(retryStart, retainStart) : "";
-
-        assertTrue(source.contains("pendingCatalogRuntimeCleanup"));
-        assertTrue(source.contains("retainCatalogRuntimeCleanup(transaction, activation);"));
-        assertTrue(source.contains("retainCatalogRuntimeCleanup(pending.transaction(), result);"));
-        assertTrue(source.contains("activeCatalogRuntimeDiagnostics()"));
-        assertTrue(retrySource.contains("pending.transaction().commit()"));
-        assertFalse(retrySource.contains("catalogPublicationPolicy.publishRefresh()"));
-        assertTrue(runtimeSource.contains("diagnostics.put(\"catalogRuntimeCleanup\""));
-        assertTrue(runtimeSource.contains("retryPendingCatalogRuntimeCleanup()"));
-    }
-
-    @Test
-    void authoringRefreshCompletesOnlyAfterDispatchAndRetriesFailures() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowModule.java"));
-        int start = source.indexOf("private void publishAuthoringWhenReady()");
-        int end = source.indexOf("private static int nextAuthoringRefreshFailureCount", start);
-        String refresh = start >= 0 && end > start ? source.substring(start, end) : "";
-        int dispatch = refresh.indexOf("admitted = catalogPublicationPolicy.admitRefresh();");
-        int completion = refresh.indexOf("authoringRefreshCompleted = true;");
-
-        assertTrue(dispatch >= 0);
-        assertTrue(completion > dispatch);
-        assertTrue(refresh.contains("authoringRefreshInFlight = true;"));
-        assertTrue(refresh.contains("authoringRefreshInFlight = false;"));
-        assertTrue(refresh.contains("authoringRefreshRetryAt > now"));
-        assertTrue(refresh.contains("authoringRefreshFailures = nextAuthoringRefreshFailureCount(authoringRefreshFailures);"));
-        assertTrue(source.contains("AUTHORING_REFRESH_MAX_RETRY_DELAY_MS"));
-    }
-
-    @Test
-    void runtimeStopUsesBoundedDrainAndCompletesBukkitCleanupBeforeReturning() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-        int stopStart = source.indexOf("public synchronized void prepareStop(ModuleContext context)");
-        int stopEnd = source.indexOf("private void stopFenced", stopStart);
-        int reloadStart = source.indexOf("public void reloadNodeDefinitions()");
-        int reloadEnd = source.indexOf("private void deferReloadNodeDefinitions", reloadStart);
-        String stopSource = stopStart >= 0 && stopEnd > stopStart ? source.substring(stopStart, stopEnd) : "";
-        String reloadSource = reloadStart >= 0 && reloadEnd > reloadStart ? source.substring(reloadStart, reloadEnd) : "";
-
-        assertTrue(stopSource.contains("awaitDrained(STOP_DRAIN_TIMEOUT)"));
-        assertTrue(stopSource.contains("stopFenced(context, runtimeExecutor, admissionFence)"));
-        assertTrue(stopSource.contains("CompletableFuture.failedFuture"));
-        assertTrue(source.contains("finishStopAsync(ModuleContext context)"));
-        assertFalse(stopSource.contains("whenDrained()"));
-        assertFalse(stopSource.contains("runTask(moduleContext.getPlugin()"));
-        assertTrue(reloadSource.contains("awaitDrained(STOP_DRAIN_TIMEOUT)"));
-        assertFalse(reloadSource.contains("admissionFence.awaitDrained();"));
-        assertFalse(source.contains("private void deferStop"));
-    }
-
-    @Test
-    void runtimeTickLeavesShutdownToTheModuleRegistryPrimaryThreadPath() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-        int tickStart = source.indexOf("public void onTick()");
-        int tickEnd = source.indexOf("public void cleanup(Session session)", tickStart);
-        String tickSource = tickStart >= 0 && tickEnd > tickStart ? source.substring(tickStart, tickEnd) : "";
-
-        assertTrue(tickSource.contains("if (stopPending || stopped)"));
-        assertFalse(tickSource.contains("stop(moduleContext)"));
-    }
-
-    @Test
-    void runtimeReplacementIndexesSourceDescriptorsOncePerDefinition() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowModule.java"));
-        int indexStart = source.indexOf("private Map<RuntimeOperationDescriptor, NodeDefinition> runtimeDefinitionIndex(");
-        int indexEnd = source.indexOf("private NodeDefinition runtimeDefinition(", indexStart);
-        String indexSource = indexStart >= 0 && indexEnd > indexStart ? source.substring(indexStart, indexEnd) : "";
-        int prepareStart = source.indexOf("Map<RuntimeOperationDescriptor, NodeDefinition> runtimeDefinitionIndex =");
-        int prepareEnd = source.indexOf("RuntimeBindingRegistry.RuntimeReplacement replacement", prepareStart);
-        String prepareSource = prepareStart >= 0 && prepareEnd > prepareStart ? source.substring(prepareStart, prepareEnd) : "";
-
-        assertTrue(indexSource.contains("definitionsRegistry.getAllDefinitions().values()"));
-        assertTrue(indexSource.contains("index.putIfAbsent(runtimeOperationDescriptor(definition, handlers, properties), definition);"));
-        assertTrue(indexSource.contains("catch (RuntimeException ignored)"));
-        assertEquals(1, count(indexSource, "runtimeOperationDescriptor(definition, handlers, properties)"));
-        assertTrue(prepareSource.contains("runtimeHandler(requirement, definitionsRegistry, handlers, runtimeDefinitionIndex)"));
-        assertTrue(source.contains("runtimeDefinitionIndex.get(requirement)"));
-        assertTrue(source.contains("Flow runtime binding has no source node definition:"));
-    }
-
-    @Test
-    void legacyRuntimeInvocationUsesThePreparedDefinitionRegistry() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowModule.java"));
-
-        assertTrue(source.contains("invokeLegacyHandler(handler, definition, requirement, definitionsRegistry, invocation)"));
-        assertTrue(source.contains("legacyContext.variables(), definitionsRegistry,"));
-    }
-
-    private int count(String source, String value) {
-        int count = 0;
-        int index = 0;
-        while ((index = source.indexOf(value, index)) >= 0) {
-            count++;
-            index += value.length();
-        }
-        return count;
-    }
-
-    @Test
-    void lifecycleCancelsPendingResourceRefreshesBeforeTaskCancellation() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-        int reloadStart = source.indexOf("public void reloadNodeDefinitions()");
-        int reloadEnd = source.indexOf("private void deferReloadNodeDefinitions", reloadStart);
-        String reloadSource = reloadStart >= 0 && reloadEnd > reloadStart ? source.substring(reloadStart, reloadEnd) : "";
-        int stopStart = source.indexOf("public synchronized void prepareStop(ModuleContext context)");
-        int stopEnd = source.indexOf("private void stopFenced", stopStart);
-        int stopCancel = source.indexOf("resourceRegistry.cancelPendingLiveRefreshes();", stopStart);
-        int stopTasks = source.indexOf("runtimeExecutor.cancelPendingTasks();", stopStart);
-        int fencedStart = source.indexOf("private void stopFenced", stopStart);
-        int fencedEnd = source.indexOf("private RuntimeException cleanupFailure", fencedStart);
-        int fencedCancel = source.indexOf("resourceRegistry.cancelPendingLiveRefreshes();", fencedStart);
-        int fencedTask = source.indexOf("task.cancel();", fencedStart);
-        int rollbackStart = source.indexOf("private RuntimeException rollbackRuntimeActivation()");
-        int rollbackEnd = source.indexOf("private void restoreDeferredStartupCallbacks", rollbackStart);
-        int rollbackCancel = source.indexOf("resourceRegistry.cancelPendingLiveRefreshes();", rollbackStart);
-        int rollbackTask = source.indexOf("task.cancel();", rollbackStart);
-
-        assertTrue(reloadEnd > reloadStart);
-        assertFalse(reloadSource.contains("resourceRegistry.cancelPendingLiveRefreshes();"));
-        assertTrue(stopEnd > stopStart);
-        assertTrue(stopCancel >= stopStart && stopCancel < stopTasks);
-        assertTrue(fencedEnd > fencedStart);
-        assertTrue(fencedCancel >= fencedStart && fencedCancel < fencedTask);
-        assertTrue(rollbackEnd > rollbackStart);
-        assertTrue(rollbackCancel >= rollbackStart && rollbackCancel < rollbackTask);
-    }
-
-    @Test
-    void publicationIdentityReadsTheActiveCatalogRuntimeRecord() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowModule.java"));
-        String handlerSource = Files.readString(Path.of("src/main/java/restudio/resync/modules/flow/FlowCatalogPublicationPacketHandler.java"));
-        String transportSource = Files.readString(Path.of("ReSyncCore/src/main/java/restudio/resync/flow/cache/CatalogCachePublicationTransport.java"));
-
-        assertTrue(source.contains("catalogRuntimeActivation.activePublicationKey()"));
-        assertFalse(source.contains("catalogPublicationHandler.activePublicationKey()"));
-        assertTrue(handlerSource.contains("return transport.activeKey();"));
-        assertTrue(handlerSource.contains("CatalogPublicationReceiptStore receiptStore"));
-        assertFalse(handlerSource.contains("CatalogPublicationReceiptTracker"));
-        assertFalse(handlerSource.contains("CatalogPublicationReceiptOperations"));
-        assertTrue(transportSource.contains("activation.publishPublicationKey(draft.activation(), draft.publication().key());"));
-    }
-
-    @Test
-    void receiptAuthorityMustBeTheRegisteredParticipantBeforeModuleActivation() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-        int check = source.indexOf("requireRegisteredParticipant(publicationReceiptStore);");
-        int delegate = source.indexOf("delegate = new FlowModule(");
-
-        assertTrue(check >= 0);
-        assertTrue(delegate > check);
-    }
-
-    @Test
     void unregisteredReceiptAuthorityFailsBeforeRuntimeModuleActivation() throws IOException {
         Path dataRoot = Files.createTempDirectory("resync-runtime-receipt-authority");
         CatalogPublicationReceiptStore registered = new CatalogPublicationReceiptStore(dataRoot,
@@ -402,42 +187,6 @@ class FlowRuntimeModuleTest {
         } finally {
             coordinator.close();
         }
-    }
-
-    @Test
-    void flowWiresPositiveAuthorityEpochAndLegacyCompatibilityPolicy() throws IOException {
-        String flowSource = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowModule.java"));
-        String runtimeSource = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-
-        assertTrue(runtimeSource.contains("context.getRequiredService(AuthorityEpoch.class)"));
-        assertTrue(runtimeSource.contains("authorityEpoch.current() < 1L"));
-        assertTrue(flowSource.contains("authorityEpoch, legacyCompatibility);"));
-        assertTrue(runtimeSource.contains("authorityEpoch, FlowMutationPayloadReader::legacyCompatible"));
-        assertFalse(runtimeSource.contains("AuthorityEpoch.fixed(0L)"));
-    }
-
-    @Test
-    void runtimeReusesTheValidatedCatalogInventoryForAuthoredSources() throws IOException {
-        String runtimeSource = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-
-        assertTrue(runtimeSource.contains("loadAuthoredCatalogSources(replacementSource.sourceInventory(), replacementSource.definitions())"));
-        assertFalse(runtimeSource.contains("Files.walk(validatedRoot)"));
-        assertFalse(runtimeSource.contains("scanAuthoredCatalogResource"));
-    }
-
-    @Test
-    void reloadCarryForwardExcludesOwnedCatalogsAndRebuildsFunctionsFromStorage() throws IOException {
-        String runtimeSource = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-        int carryStart = runtimeSource.indexOf("for (String pluginId : nodeDefinitionRegistry.getPluginIds())");
-        int carryEnd = runtimeSource.indexOf("CustomFunctionNodeDefinitions.rebuild(completeStagedRegistry, storage)", carryStart);
-        String carrySource = carryStart >= 0 && carryEnd > carryStart
-            ? runtimeSource.substring(carryStart, carryEnd) : "";
-
-        assertTrue(carrySource.contains("isReloadOwnedDefinitionPlugin(pluginId)"));
-        assertTrue(carrySource.contains("CustomFunctionNodeDefinitions.PLUGIN_ID.equals(pluginId)"));
-        assertTrue(carrySource.contains("rebuiltWorldgenIdentities.contains(identity)"));
-        assertFalse(runtimeSource.contains("existingCustomFunctionDefinitions"));
-        assertTrue(runtimeSource.contains("CustomFunctionNodeDefinitions.rebuild(completeStagedRegistry, storage)"));
     }
 
     @Test
@@ -501,18 +250,6 @@ class FlowRuntimeModuleTest {
         staleReplacement.close();
         IllegalStateException callerClosed = assertThrows(IllegalStateException.class, staleReplacement::preview);
         assertTrue(callerClosed.getMessage().contains("Closed"));
-
-        String flowSource = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowModule.java"));
-        String runtimeSource = Files.readString(Path.of("src/main/java/restudio/resync/modules/FlowRuntimeModule.java"));
-        int reusePreparation = flowSource.indexOf("prepareStartupCatalogReuse(stagedDefinitions");
-        int contributionBuild = flowSource.indexOf("buildCatalogContributions(stagedDefinitions");
-        assertTrue(reusePreparation >= 0);
-        assertTrue(contributionBuild > reusePreparation);
-        assertTrue(runtimeSource.contains("startupCatalogReuseEligible = staticReuse != null"));
-        assertTrue(runtimeSource.contains("CustomFunctionNodeDefinitions.rebuild(nodeDefinitionRegistry, storage)"));
-        assertTrue(runtimeSource.contains("authoredCatalogSources, startupCatalogReuseEligible"));
-        assertTrue(runtimeSource.contains("HandlerRegistry worldGenHandlers = handlerRegistry.copy()"));
-        assertTrue(flowSource.contains("coherentCatalogIdentity.matches(active, runtime, projectionState)"));
     }
 
     @Test

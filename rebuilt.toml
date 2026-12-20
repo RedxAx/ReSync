@@ -59,6 +59,16 @@ module = "ReSync"
 dependencies = ["com.google.code.gson:gson:2.10.1"]
 selectors = ["restudio.resync.modules.flow.FlowCatalogPublicationReceiptIntegrationTest"]
 
+[tests.asset-storage]
+profile = "rs.test"
+module = "ReSync"
+dependencies = ["com.google.code.gson:gson:2.10.1", "io.papermc.paper:paper-api:1.21.10-R0.1-SNAPSHOT"]
+selectors = [
+    "restudio.resync.flow.FlowStorageCoreWriteTest",
+    "restudio.resync.flow.FlowStorageCoreDeleteTest",
+    "restudio.resync.flow.FlowStorageTypedIdentityTest",
+]
+
 [tests.history-repair]
 profile = "rs.test"
 module = "ReSync"

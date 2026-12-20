@@ -4,11 +4,11 @@ import org.bukkit.Bukkit;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
+import restudio.resync.api.ExtensionStorage;
 import restudio.resync.flow.CustomEventManager;
 import restudio.resync.player.PlayerFacetMetadata;
 import restudio.resync.player.PlayerTrackingService;
 
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -28,7 +28,7 @@ public class ReQuestService {
     private final Map<UUID, PlayerQuestProfile> profiles = new ConcurrentHashMap<>();
     private final AtomicLong revision = new AtomicLong(1);
     private PlayerTrackingService trackingService;
-    private Path storageFile;
+    private ExtensionStorage storage;
 
     public ReQuestService() {
         put(new Quest("gather_logs", "Gather Logs", "Collect logs for the spawn builder", "Builder Crate", 32, "", "", "", 3, 30, 1, 70));
@@ -69,18 +69,9 @@ public class ReQuestService {
         this.trackingService = trackingService;
     }
 
-    public void storage(Path directory) {
-        if (directory == null) {
-            return;
-        }
-        try {
-            Files.createDirectories(directory);
-            storageFile = directory.resolve("quests.yml");
-            load();
-            save();
-        } catch (IOException exception) {
-            Bukkit.getLogger().warning("[ReQuest] Failed to initialize storage: " + exception.getMessage());
-        }
+    public void storage(ExtensionStorage storage) {
+        this.storage = storage;
+        load();
     }
 
     public Quest quest(String questId) {
@@ -535,11 +526,10 @@ public class ReQuestService {
     }
 
     public void save() {
-        if (storageFile == null) {
+        if (storage == null) {
             return;
         }
         try {
-            Files.createDirectories(storageFile.getParent());
             YamlConfiguration config = new YamlConfiguration();
             for (Map.Entry<String, Quest> entry : quests.entrySet()) {
                 String path = "quests." + key(entry.getKey());
@@ -575,18 +565,25 @@ public class ReQuestService {
             for (Map.Entry<UUID, PlayerQuestProfile> entry : profiles.entrySet()) {
                 config.set("profiles." + entry.getKey() + ".xp", entry.getValue().xp());
             }
-            config.save(storageFile.toFile());
+            storage.write(files -> {
+                Path target = files.resolve("quests.yml");
+                Files.createDirectories(target.getParent());
+                config.save(target.toFile());
+                return null;
+            });
         } catch (Exception exception) {
             Bukkit.getLogger().warning("[ReQuest] Failed to save quests: " + exception.getMessage());
         }
     }
 
     private void load() {
-        if (storageFile == null || !Files.isRegularFile(storageFile)) {
-            return;
-        }
+        if (storage == null) return;
         try {
-            YamlConfiguration config = YamlConfiguration.loadConfiguration(storageFile.toFile());
+            YamlConfiguration config = storage.read(files -> {
+                Path target = files.resolve("quests.yml");
+                return Files.isRegularFile(target) ? YamlConfiguration.loadConfiguration(target.toFile()) : null;
+            });
+            if (config == null) return;
             quests.clear();
             playerStates.clear();
             profiles.clear();

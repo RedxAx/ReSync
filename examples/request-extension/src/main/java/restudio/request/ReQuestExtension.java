@@ -48,7 +48,7 @@ public class ReQuestExtension implements ReSyncExtension {
     @Override
     public void initialize(ReSyncExtensionContext context) {
         service = new ReQuestService();
-        service.storage(context.storage().directory());
+        service.storage(context.storage());
         service.tracking(context.service(PlayerTrackingService.class));
         context.flow().registerCategory(new FlowCategoryMetadata(CATEGORY_ID, "ReQuest", COLOR, 1650));
         context.flow().registerType(QUEST_TYPE, new FlowTypeMetadata(TYPE_ID, "Quest", COLOR, "string", true, true, false));

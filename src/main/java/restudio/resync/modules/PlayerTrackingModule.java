@@ -3049,6 +3049,10 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                     refreshEffects();
                     continue;
                 }
+                if (controlled) {
+                    var movement = impersonation.movement(entry.getKey(), session, tick, state.motionEpoch, state.x, state.y, state.z);
+                    if (movement != null) sendPayload(session, movement);
+                }
                 for (PlayerPreviewScene scene : lease.scenes.values()) {
                     LivePreview preview = scene.preview();
                     try {

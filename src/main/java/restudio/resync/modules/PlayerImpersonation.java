@@ -88,7 +88,7 @@ final class PlayerImpersonation extends PacketListenerAbstract implements Listen
 
     static final class Request {
         String playerId, viewId, action, requestId, lease, command, message;
-        long sequence, containerId;
+        long sequence, containerId, motion;
         float yaw, pitch;
         int buttons, button, aimTick = Integer.MIN_VALUE;
         int hotbar = -1, rawSlot = -1;
@@ -112,7 +112,7 @@ final class PlayerImpersonation extends PacketListenerAbstract implements Listen
                 if (player == null || !player.isOnline() || !player.isValid() || player.isDead()) return Result.reject("PlayerOffline");
                 if (!available() || PacketEvents.getAPI().getPlayerManager().getUser(player) == null) return Result.reject("ControlUnavailable");
                 if (input == null) input = new PaperPlayerInput(player);
-                control = new Control(session, request.viewId, player);
+                control = new Control(session, request.viewId, player, request.motion);
                 active.put(id, control);
                 if (packets == null) {
                     packets = PacketEvents.getAPI();
@@ -176,6 +176,15 @@ final class PlayerImpersonation extends PacketListenerAbstract implements Listen
 
     boolean controlling(UUID id) {
         return !active.isEmpty() && active.containsKey(id);
+    }
+
+    record Movement(String type, String v, long control, long input, int t, long epoch, double x, double y, double z, boolean grounded, boolean blocked) {}
+
+    Movement movement(UUID id, Session session, int tick, long epoch, double x, double y, double z) {
+        Control control = active.get(id);
+        if (control == null || control.owner != session || control.motionId <= 0) return null;
+        return new Movement("player_motion", control.view, control.motionId, Math.max(0, control.sequence), tick, epoch,
+                x, y, z, control.player.isOnGround(), control.blocked);
     }
 
     private record Aim(int tick, Location eye, List<Actor> actors) {}
@@ -321,6 +330,7 @@ final class PlayerImpersonation extends PacketListenerAbstract implements Listen
         final Session owner;
         final String lease = UUID.randomUUID().toString();
         final String view;
+        final long motionId;
         final UUID id;
         final Player player;
         final Object handle;
@@ -339,8 +349,9 @@ final class PlayerImpersonation extends PacketListenerAbstract implements Listen
         BlockFace side;
         InventoryView inventory;
 
-        Control(Session owner, String view, Player player) throws ReflectiveOperationException {
+        Control(Session owner, String view, Player player, long motionId) throws ReflectiveOperationException {
             this.owner = owner;
+            this.motionId = motionId;
             this.view = view;
             this.player = player;
             id = player.getUniqueId();

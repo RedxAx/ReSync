@@ -46,6 +46,19 @@ jobs:
     permissions:
       id-token: write
     steps:
+      - name: Verify Dependency Access
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.REDXAX_CONTENTS_READ }}
+          ORG_READ: ${{ secrets.RESTUDIOMC_CONTENTS_READ }}
+        run: |
+          set -euo pipefail
+          for repo in ReStudio Rebase ReScreen ReProxy ReMeta Remodel ReSync Relaunched; do
+            gh api "repos/RedxAx/$repo/commits?per_page=1" --silent
+          done
+          for repo in Remotely ReRTC; do
+            GH_TOKEN="$ORG_READ" gh api "repos/ReStudioMC/$repo/commits?per_page=1" --silent
+          done
       - name: Verify Release Access
         shell: bash
         run: |

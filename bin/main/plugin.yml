@@ -12,8 +12,35 @@ softdepend:
   - ProtocolLib
   - Nexo
 permissions:
+  resync.retrace.inspect:
+    description: Allows world history inspection
+    default: op
+  resync.retrace.containers:
+    description: Allows reading recorded inventories and transfers
+    default: op
+  resync.retrace.live-containers:
+    description: Allows reading inventories of loaded block containers
+    default: op
+  resync.retrace.replay:
+    description: Allows playing recordings
+    default: op
+  resync.retrace.export:
+    description: Allows exporting recordings
+    default: op
+  resync.retrace.repair:
+    description: Allows previewing and applying world repairs
+    default: op
+  resync.retrace.force:
+    description: Allows overriding reviewed world history conflicts
+    default: op
+  resync.retrace.manage:
+    description: Allows managing recordings and history retention
+    default: op
   resync.api.access:
     description: Allows API access to ReSync from Remotely
+    default: op
+  resync.impersonation.release:
+    description: Allows taking back control with F or /resync release
     default: op
   resync.command:
     description: Allows use of /resync command
@@ -40,3 +67,8 @@ commands:
   resync:
     description: Manage ReSync systems
     usage: /resync <status|qa|network|authority|scoreboard|tab|world|portal|flow|item|resource|npc|hologram|trade|metadata> ...
+  retrace:
+    description: Inspect Recorded Block And Container History
+    aliases: [rt]
+    permission: resync.retrace.inspect
+    usage: /retrace <inspect|at|next|prev|off|help>

@@ -26,7 +26,7 @@ on:
         required: false
         type: string
       publish_confirm:
-        description: Type PUBLISH To Release
+        description: Type PUBLISH To Release Or CHECK To Verify Access
         required: true
         type: string
 
@@ -38,7 +38,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify-access:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_confirm == 'CHECK'
+    runs-on: [self-hosted, node1, linux, release]
+    timeout-minutes: 5
+    environment: production
+    permissions:
+      id-token: write
+    steps:
+      - name: Verify Release Access
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          test -w /var/cache/restudio-gradle
+          api=https://restudiomc.net/api/releases
+          audience=$(jq -rn --arg url "$api" '$url | @uri')
+          token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -er .value)
+          echo "::add-mask::$token"
+          curl -fsS --max-time 30 -H "Authorization: Bearer $token" "$api/uploads" | jq -e 'type == "array"' >/dev/null
+
   prepare:
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_confirm != 'CHECK'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.release.outputs.version }}

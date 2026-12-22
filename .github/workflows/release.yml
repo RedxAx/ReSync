@@ -185,7 +185,7 @@ jobs:
           repository: RedxAx/ReStudio
           token: ${{ secrets.REPROJECTS_PAT }}
           path: release-tools
-          ref: 78d63bab135fc1819ea3f4b0f3b48d20b2e5b122
+          ref: 95e2a7c00f1745c23d8186a56b60d400881d04f0
       - name: Publish ReSync
         shell: bash
         env:

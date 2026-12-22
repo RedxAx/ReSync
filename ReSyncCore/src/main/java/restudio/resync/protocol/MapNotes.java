@@ -155,12 +155,33 @@ public final class MapNotes {
     }
 
     private static void uuid(ReBit.Writer out, UUID id) {
-        out.fixed64(id.getMostSignificantBits());
-        out.fixed64(id.getLeastSignificantBits());
+        String text = id.toString();
+        long bits = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char digit = text.charAt(i);
+            if (digit == '-') continue;
+            bits = (bits << 4) | Character.digit(digit, 16);
+            if (i == 17) out.fixed64(bits);
+        }
+        out.fixed64(bits);
     }
 
     private static UUID uuid(ReBit.Reader in) {
-        return new UUID(in.fixed64(), in.fixed64());
+        long high = in.fixed64();
+        long low = in.fixed64();
+        char[] text = new char[36];
+        for (int i = 35; i >= 0; i--) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                text[i] = '-';
+            } else if (i > 18) {
+                text[i] = Character.forDigit((int) low & 15, 16);
+                low >>>= 4;
+            } else {
+                text[i] = Character.forDigit((int) high & 15, 16);
+                high >>>= 4;
+            }
+        }
+        return UUID.fromString(new String(text));
     }
 
     private static void text(ReBit.Writer out, String text, int limit) {

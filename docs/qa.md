@@ -29,7 +29,7 @@ An execution result settles after its tracked physical work ends. A timeout or c
 
 For create or save, first use `payload.canonicalize` with a `payload` object. It returns the normalized payload and the real typed protocol checksum. Pass those values to `resource.create` or `resource.save` together with a fresh `mutationId` UUID. Save, delete, duplicate, and activation require the current `expectedRevision`. Create also accepts `presentation` with `displayName`, `path`, and `sortOrder` when the type supports it.
 
-Use `describe` for each operation's exact required and optional fields. Resource changes use the same typed resource protocol, durable mutation authority, catalog identity, live refresh, and recovery as normal clients. Unsupported operations are reported honestly. Durable resource rename is currently unavailable.
+Use `describe` for each operation's exact required and optional fields. Resource changes use the same typed resource protocol, durable mutation authority, catalog identity, live refresh, and recovery as normal clients. For types that advertise rename, call `resource.rename` with `type`, `id`, `newName`, `expectedRevision`, and `mutationId`. The resource keeps its ID, so existing references continue to resolve.
 
 ## Catalog Inspection
 

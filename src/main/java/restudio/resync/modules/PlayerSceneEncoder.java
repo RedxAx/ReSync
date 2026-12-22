@@ -267,6 +267,7 @@ final class PlayerSceneEncoder {
         }
         List<Object> added = new ArrayList<>();
         List<String> names = new ArrayList<>();
+        List<Long> sides = null;
         for (var entry : blocks.entrySet()) {
             Position pos = entry.getKey();
             State data = entry.getValue();
@@ -284,6 +285,11 @@ final class PlayerSceneEncoder {
                 Integer previous = (data.open() ? openModels : models).putIfAbsent(data.block(), index);
                 Object model = previous == null ? modelName(data) : previous;
                 if (sampleLight) {
+                    if (data.sides() != 0) {
+                        if (sides == null) sides = new ArrayList<>();
+                        sides.add((long) added.size());
+                        sides.add(data.sides());
+                    }
                     int surface = PlayerSceneView.surface(biome, data.faces(), data.light());
                     added.add(surface == 0 ? model : new Object[]{model, surface});
                 } else added.add(biome == 0 && data.faces() == 63 ? model : new Object[]{model, biome, data.faces()});
@@ -292,6 +298,7 @@ final class PlayerSceneEncoder {
         }
         if (!names.isEmpty()) frame.put("i", names);
         if (!added.isEmpty()) frame.put("s", added);
+        if (sides != null) frame.put("faceLight", sides);
         if (!blocks.isEmpty() || !terrain.isEmpty()) {
             String compact = compactCells ? cells.compact() : null;
             if (compact != null) frame.put("q", compact);

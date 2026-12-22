@@ -16,6 +16,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.UnaryOperator;
 
 final class LivePreview {
     private static final Gson JSON = new Gson();
@@ -38,15 +39,15 @@ final class LivePreview {
         return pool;
     }
 
-    record Delivery(int tick, Location eye, byte[] payload, List<Actor> actors) {}
+    record Delivery(int tick, Location eye, byte[] frame, List<Actor> actors) {}
 
-    private record Result(byte[] payload, List<Actor> actors, long loaded, boolean retained) {}
+    private record Result(byte[] frame, List<Actor> actors, long loaded, boolean retained) {}
 
-    private record Render(PlayerPreviewScene scene, Frame frame, Camera camera) implements Callable<Result> {
+    private record Render(PlayerPreviewScene scene, Frame frame, Camera camera, UnaryOperator<byte[]> encode) implements Callable<Result> {
         @Override public Result call() {
             var values = scene.project(frame, camera);
-            byte[] payload = values == null ? null : JSON.toJson(values).getBytes(StandardCharsets.UTF_8);
-            return new Result(payload, scene.visibleActors(), scene.loaded(), scene.retained());
+            byte[] packet = values == null ? null : encode.apply(JSON.toJson(values).getBytes(StandardCharsets.UTF_8));
+            return new Result(packet, scene.visibleActors(), scene.loaded(), scene.retained());
         }
     }
 
@@ -67,8 +68,11 @@ final class LivePreview {
         if (!pending.isDone()) return null;
         if (pending.state() != Future.State.SUCCESS) {
             Throwable failure = pending.isCancelled() ? null : pending.exceptionNow();
-            cancel();
-            if (failure != null) throw new IllegalStateException("Preview Projection Failed", failure);
+            if (source.localTerrain() && failure instanceof IllegalArgumentException) source.disableLocalTerrain();
+            else {
+                cancel();
+                if (failure != null) throw new IllegalStateException("Preview Projection Failed", failure);
+            }
             return null;
         }
         Result result = pending.resultNow();
@@ -76,14 +80,14 @@ final class LivePreview {
             cancel();
             return null;
         }
-        var delivery = new Delivery(tick, eye, result.payload, result.actors);
+        var delivery = new Delivery(tick, eye, result.frame, result.actors);
         source.follow(result.retained);
         pending = null;
         eye = null;
         return delivery;
     }
 
-    void submit(ThreadPoolExecutor workers, Player player, int now, long motionEpoch, double x, double y, double z, boolean control) {
+    void submit(ThreadPoolExecutor workers, Player player, int now, long motionEpoch, double x, double y, double z, boolean control, UnaryOperator<byte[]> encode) {
         if (pending != null || workers.getQueue().remainingCapacity() == 0) return;
         Frame frame = source.record(player, now, motionEpoch, x, y, z);
         if (frame == null) return;
@@ -92,7 +96,7 @@ final class LivePreview {
         started = System.nanoTime();
         epoch = motionEpoch;
         eye = control && source.firstPerson() ? player.getEyeLocation() : null;
-        pending = new FutureTask<>(new Render(projection, frame, source.camera()));
+        pending = new FutureTask<>(new Render(projection, frame, source.camera(), encode));
         try {
             workers.execute(pending);
         } catch (RejectedExecutionException full) {

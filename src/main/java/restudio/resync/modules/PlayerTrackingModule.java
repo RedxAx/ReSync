@@ -122,6 +122,7 @@ import restudio.resync.protocol.FrameSender;
 import restudio.resync.protocol.MapObjects;
 import restudio.resync.protocol.PlayerControl;
 import restudio.resync.protocol.PlayerSceneView;
+import restudio.resync.protocol.PlayerSections;
 import restudio.resync.protocol.CaptureSettings;
 import restudio.resync.protocol.PlayerRecording;
 import restudio.resync.protocol.Retrace;
@@ -225,7 +226,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
     private RetraceRuntime history;
     private RetraceInspector inspector;
     private RetraceAccess access;
-    private record Grants(List<Retrace.Action> actions, boolean recordings, boolean playback, boolean manageRecordings, boolean liveContainers, boolean mapNotes) {}
+    private record Grants(List<Retrace.Action> actions, boolean recordings, boolean playback, boolean manageRecordings, boolean liveContainers, boolean mapNotes, boolean playerSections) {}
     private static final class RetraceWatch {
         long revision = -1;
         int offset;
@@ -1174,8 +1175,9 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
 
     private Grants grants(Session session) {
         boolean listed = recordings != null && access.recording(session, "list");
+        boolean inspect = access.allows(session, "inspect");
         return new Grants(history == null ? List.of() : history.actions(session), listed, listed && access.recording(session, "page"),
-            listed && access.recording(session, "start"), access.liveContainers(session), context.getService(MapNoteHub.class) != null && access.allows(session, "inspect"));
+            listed && access.recording(session, "start"), access.liveContainers(session), context.getService(MapNoteHub.class) != null && inspect, inspect);
     }
 
     private void refreshGrants(Session session) {
@@ -1200,6 +1202,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         response.put("inventoryDrops", true);
         response.put("playerVisuals", true);
         response.put("playerSceneVersion", PlayerSceneView.VERSION);
+        if (current.playerSections()) response.put("playerSections", PlayerSections.VERSION);
         response.put("playerSceneMaxAspect", PlayerSceneView.MAX_LIVE_ASPECT);
         response.put("playerSceneLayers", 1);
         response.put("playerMapCadence", 1);
@@ -2828,7 +2831,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
             boolean particles = request.particles != null ? request.particles : request.actorLimit > 0;
             view = new PlayerPreviewScene(request.viewId, request.compactCells, request.sampleLight, request.waterFaces,
                     request.mapView ? List.of() : openChests.values(), request.entities ? limit : 0, request.objects, request.displays);
-            view.live(chunks, request.mapView);
+            view.live(chunks, request.mapView, !request.mapView && request.playerSections == PlayerSections.VERSION && access.allows(session, "inspect"));
             lease.scenes.put(request.viewId, view);
             if (request.actorLimit > 0 || particles || request.sounds) {
                 view.encoder().enableEffects(request.objects, particles, request.sounds);
@@ -3056,9 +3059,14 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                 for (PlayerPreviewScene scene : lease.scenes.values()) {
                     LivePreview preview = scene.preview();
                     try {
+                        if (scene.localTerrain() && !access.allows(session, "inspect")) scene.disableLocalTerrain();
                         var delivery = preview.poll(player, tick, state.motionEpoch);
                         if (delivery != null) {
-                            if (delivery.payload() != null && !sendBytes(session, delivery.payload())) {
+                            if (delivery.frame() != null && delivery.frame().length > session.getConnection().getMaxEncodedFrameBytes() && scene.localTerrain()) {
+                                scene.disableLocalTerrain();
+                                continue;
+                            }
+                            if (delivery.frame() != null && !sendFrame(session, delivery.frame())) {
                                 preview.cancel();
                                 continue;
                             }
@@ -3068,7 +3076,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
                         }
                         if (!scene.due(tick, periodic, state.motionEpoch, state.x, state.y, state.z)) continue;
                         long started = diagnosticSessions.isEmpty() ? 0 : System.nanoTime();
-                        preview.submit(previews, player, tick, state.motionEpoch, state.x, state.y, state.z, controlled);
+                        preview.submit(previews, player, tick, state.motionEpoch, state.x, state.y, state.z, controlled, this::encodePlayerFrame);
                         if (started != 0) recordCapture(started);
                     } catch (RuntimeException | LinkageError failure) {
                         preview.cancel();
@@ -4116,17 +4124,30 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         }
     }
 
+    private byte[] encodePlayerFrame(byte[] payload) {
+        if (payload.length > codec.getMaxDecompressedPayloadBytes()) throw new Codec.FrameTooLargeException("Player Update Exceeds Connection Limit");
+        DataMessage message = new DataMessage();
+        message.setChannel(channelId);
+        message.setPayload(payload);
+        return codec.encodeFrame(message, channelId, true);
+    }
+
     private boolean sendBytes(Session session, byte[] payload) {
         if (!session.getConnection().isOpen()) return false;
-        if (payload.length > codec.getMaxDecompressedPayloadBytes()) {
+        try {
+            return sendFrame(session, encodePlayerFrame(payload));
+        } catch (Codec.FrameTooLargeException failure) {
             session.getConnection().getFrameSender().close(1009, "Player Update Exceeds Connection Limit");
             return false;
+        } catch (RuntimeException failure) {
+            session.getConnection().getFrameSender().close(1011, "Player Update Could Not Be Encoded");
+            return false;
         }
+    }
+
+    private boolean sendFrame(Session session, byte[] frame) {
+        if (!session.getConnection().isOpen()) return false;
         try {
-            DataMessage message = new DataMessage();
-            message.setChannel(channelId);
-            message.setPayload(payload);
-            byte[] frame = codec.encodeFrame(message, channelId, true);
             session.getConnection().getFrameSender().send(frame);
             sentBytes += frame.length;
             sentFrames++;
@@ -4307,6 +4328,7 @@ public class PlayerTrackingModule implements Module, Listener, PlayerTrackingLis
         private boolean baseline, packedTerrain;
         private int recordingVisibilityVersion, playerRecordingSparseVersion;
         private String viewId;
+        private int playerSections;
         private boolean compactCells;
         private boolean sampleLight;
         private boolean waterFaces;

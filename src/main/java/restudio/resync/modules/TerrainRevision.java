@@ -73,7 +73,7 @@ final class TerrainRevision {
 
         int light(int index) { return nibble(sky, index) << 4 | nibble(block, index); }
 
-        private boolean same(Section other, int side, boolean geometry) {
+        boolean same(Section other, int side, boolean geometry) {
             if (this == other) return true;
             boolean samePalette = bits == other.bits && Arrays.equals(palette, other.palette);
             if (side < 0) {

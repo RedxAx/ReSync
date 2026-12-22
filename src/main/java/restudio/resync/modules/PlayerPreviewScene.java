@@ -58,7 +58,8 @@ final class PlayerPreviewScene {
     private Sample[][] samples;
     private final boolean compactCells;
     private LivePreview preview;
-    private boolean streaming, follow, mapView;
+    private boolean streaming, follow, mapView, localTerrain;
+    private PlayerSectionStream sections;
     private int entityTicks = 2;
     private int skyDue;
     private record MapActors(int tick, List<Actor> actors, List<RecordedScene.Sight> sight) {}
@@ -97,7 +98,7 @@ final class PlayerPreviewScene {
     private UUID worldId;
     private int revision, sweep, actorTick, clearance, eyeHeight;
     private boolean dirty, releasing, retained;
-    private boolean enclosed, settled;
+    private boolean enclosed, settled, traveling;
 
     PlayerPreviewScene(String id, boolean compactCells, boolean sampleLight, boolean waterFaces, Collection<OpenChest> openChests, int actorLimit, boolean objects, boolean displays) {
         this.compactCells = compactCells;
@@ -112,7 +113,7 @@ final class PlayerPreviewScene {
     }
 
     void camera(float yaw, float pitch, float distance, float aspect, float fov) {
-        if (preview != null && (distance == 0) != firstPerson()) preview.cancel();
+        if (preview != null && (distance == 0) != firstPerson() && !localTerrain) preview.cancel();
         dirty |= this.distance != distance || this.aspect != aspect;
         if (distance == 0) {
             dirty |= eyeFov != fov;
@@ -131,13 +132,21 @@ final class PlayerPreviewScene {
 
     List<Actor> visibleActors() { return List.copyOf(nearby); }
 
-    void live(ChunkModule chunks, boolean mapView) {
+    void live(ChunkModule chunks, boolean mapView, boolean localTerrain) {
+        this.localTerrain = localTerrain;
         this.mapView = mapView;
         recording(chunks);
         preview = new LivePreview(this);
     }
 
     boolean mapView() { return mapView; }
+
+    boolean localTerrain() { return localTerrain; }
+
+    void disableLocalTerrain() {
+        preview.cancel();
+        localTerrain = false;
+    }
 
     void entityTicks(int value) { entityTicks = value; }
 
@@ -147,18 +156,22 @@ final class PlayerPreviewScene {
         var projection = new PlayerPreviewScene(id, compactCells, sampleLight, waterFaces, List.of(), actorLimit, objects, displays);
         projection.streaming = true;
         projection.mapView = mapView;
+        projection.localTerrain = localTerrain;
         return projection;
     }
 
-    record Camera(double distance, double aspect, float fov, int limit) {}
+    record Camera(double distance, double aspect, float fov, int limit, double reach) {
+        Camera(double distance, double aspect, float fov, int limit) { this(distance, aspect, fov, limit, 0); }
+    }
 
-    Camera camera() { return new Camera(distance, aspect, eyeFov, clearance); }
+    Camera camera() { return new Camera(distance, aspect, eyeFov, clearance, reach); }
 
     Map<String, Object> project(RecordedScene.Frame frame, Camera camera) {
         distance = camera.distance;
         aspect = camera.aspect;
         eyeFov = camera.fov;
         cameraLimit = camera.limit;
+        reach = camera.reach;
         return project(frame.input(), frame.columns());
     }
 
@@ -176,7 +189,7 @@ final class PlayerPreviewScene {
     }
 
     long loaded() { return loadedChunks; }
-    boolean retained() { return retained; }
+    boolean retained() { return retained || traveling; }
     void follow(boolean value) { follow = value; }
 
     boolean authorized(Player player, long loaded, List<Actor> actors) {
@@ -280,7 +293,7 @@ final class PlayerPreviewScene {
         try {
             recording.begin(player);
             var columns = mapView ? null : recording.window((int) Math.floor(x), (int) Math.floor(z), reset);
-            if (!mapView && !first && (reset || moving || columns != null || releasing)) {
+            if (!mapView && !localTerrain && !first && (reset || moving || columns != null || releasing)) {
                 double angle = Math.toRadians(yaw), tilt = Math.toRadians(pitch);
                 int limit = clearance(world, -Math.sin(angle) * Math.cos(tilt), Math.sin(tilt), Math.cos(angle) * Math.cos(tilt), true);
                 moving |= limit != clearance;
@@ -296,7 +309,7 @@ final class PlayerPreviewScene {
             }
             BoundingBox selected = target;
             if (actorLimit > 0 && (!mapView || reset || actorsDue(tick))) {
-                if (reset || tick - actorTick >= scanTicks() || Math.abs(yaw - lastYaw) > 10 || Math.abs(pitch - lastPitch) > 8
+                if (reset || tick - actorTick >= scanTicks() || !localTerrain && (Math.abs(yaw - lastYaw) > 10 || Math.abs(pitch - lastPitch) > 8)
                         || Math.abs(x - lastX) + Math.abs(y - lastY) + Math.abs(z - lastZ) > 2) selectActors(player, tick, true);
                 else if (!arrivals.isEmpty()) selectActors(player, tick, false);
                 arrivals.clear();
@@ -352,7 +365,10 @@ final class PlayerPreviewScene {
             var line = input.sight().get(i);
             int group = line.group();
             if (counts[group] >= actorLimit) continue;
-            if (line.distant()) {
+            if (localTerrain) {
+                int cx = (int) Math.floor(x + line.dx()) >> 4, cz = (int) Math.floor(z + line.dz()) >> 4;
+                if (!line.distant() && (loadedChunks & 1L << ((cx & 7) * 8 + (cz & 7))) == 0) continue;
+            } else if (line.distant()) {
                 if (enclosed) continue;
             } else {
                 if (recorded.column((int) Math.floor(x + line.dx()), (int) Math.floor(z + line.dz())) == null) continue;
@@ -385,8 +401,8 @@ final class PlayerPreviewScene {
             oy = Math.sin(tilt) * depth;
             oz = Math.cos(angle) * Math.cos(tilt) * depth;
         }
-        return contact(world, x + ox, centerY() + oy, z + oz, dx - ox, dy - oy + head, dz - oz, 1, true) > 1
-                || middle >= 0 && contact(world, x + ox, centerY() + oy, z + oz, dx - ox, dy - oy + middle, dz - oz, 1, true) > 1;
+        return contact(world, x + ox, centerY() + oy, z + oz, dx - ox, dy - oy + head, dz - oz, 1, Trace.ACTOR) > 1
+                || middle >= 0 && contact(world, x + ox, centerY() + oy, z + oz, dx - ox, dy - oy + middle, dz - oz, 1, Trace.ACTOR) > 1;
     }
 
     private void projectTerrain(RecordedScene.Input input, List<TerrainRevision> columns, boolean reset) {
@@ -415,29 +431,43 @@ final class PlayerPreviewScene {
     }
 
     Map<String, Object> project(RecordedScene.Input input, List<TerrainRevision> columns) {
+        boolean wasTraveling = traveling;
+        traveling = streaming && !mapView && !localTerrain && epoch == input.epoch() && !input.checkpoint()
+                && (x * SCALE != input.x() || y * SCALE != input.y() || z * SCALE != input.z());
         x = input.x() / (double) SCALE;
         y = input.y() / (double) SCALE;
         z = input.z() / (double) SCALE;
         yaw = input.yaw();
         pitch = input.pitch();
         eyeHeight = input.height();
-        if (mapView) clearance = cameraLimit;
+        String delta = null;
+        if (localTerrain) {
+            if (sections == null || input.checkpoint() || input.reset() || epoch != input.epoch()) {
+                encoder.checkpoint();
+                sections = new PlayerSectionStream();
+            }
+            delta = sections.update(input, columns, reach);
+            loadedChunks = sections.loaded();
+            retained = sections.pending();
+            clearance = (int) (MAX_DISTANCE * SCALE);
+        } else if (mapView) clearance = cameraLimit;
         else projectTerrain(input, columns, recorded == null || input.checkpoint() || input.reset() || epoch != input.epoch());
         epoch = input.epoch();
         boolean blocking = selectRecorded(input);
         int hit = remap(input.effects().get("hit")), death = remap(input.effects().get("die"));
         var fx = particles(input.effects());
         var sounds = streaming ? input.effects().get("sounds") : null;
-        BoundingBox selected = !blocking && input.outline() != null && blocks.containsKey(input.target()) ? input.outline().bounds() : null;
+        BoundingBox selected = !blocking && input.outline() != null && (localTerrain || blocks.containsKey(input.target())) ? input.outline().bounds() : null;
         var frame = encoder.encode(id, input.world(), input.playerTime(), input.gameTime(), input.tick(), epoch, x, y, z, clearance,
                 eyeHeight, eyeFluid, enclosed, selected, blocks, nearby);
-        if (frame == null && (hit != 0 || death != 0 || !fx.isEmpty() || sounds != null)) {
+        if (frame == null && (delta != null || wasTraveling || hit != 0 || death != 0 || !fx.isEmpty() || sounds != null)) {
             frame = new LinkedHashMap<>();
             frame.put("type", "player_scene");
             frame.put("v", id);
             frame.put("t", input.tick());
         }
         if (frame != null) {
+            if (delta != null) frame.put("sections", delta);
             if (hit != 0) frame.put("hit", hit);
             if (death != 0) frame.put("die", death);
             if (!fx.isEmpty()) frame.put("fx", fx);
@@ -465,6 +495,13 @@ final class PlayerPreviewScene {
         double rise = Math.sin(tilt), run = Math.cos(tilt);
         double sin = Math.sin(angle), cos = Math.cos(angle);
         double depth = project(world, sin, cos, rise, run, true);
+        if (streaming && firstPerson()) {
+            surroundings(world);
+            if (enclosed) {
+                int bx = (int) Math.floor(x), by = (int) Math.floor(centerY()), bz = (int) Math.floor(z);
+                enclosed = (recorded.column(bx, bz).light(bx, by, bz) >>> 4) == 0;
+            }
+        }
         if (enclosed) enclosed = !daylight(world);
         project(world, Math.sin(angle - YAW_MARGIN), Math.cos(angle - YAW_MARGIN), rise, run, false);
         project(world, Math.sin(angle + YAW_MARGIN), Math.cos(angle + YAW_MARGIN), rise, run, false);
@@ -474,6 +511,21 @@ final class PlayerPreviewScene {
         collectVisible(world);
         if (visible.size() > MAX_BLOCKS) rankVisible(eyeX, eyeY, eyeZ, sin, cos, rise, run, depth);
         return selectBlocks(world, moving);
+    }
+
+    private void surroundings(World world) {
+        double eye = centerY();
+        for (int i = -5; i <= 5; i++) {
+            for (int j = -5; j <= 5; j++) {
+                double u = i * .2, v = j * .2;
+                double reach = enclosed && i % 2 == 0 && j % 2 == 0 ? PlayerSceneView.FAR : 5;
+                for (int side = -1; side <= 1; side += 2) {
+                    trace(world, x, eye, z, side, u, v, reach, true);
+                    trace(world, x, eye, z, u, side, v, reach, true);
+                    trace(world, x, eye, z, u, v, side, reach, true);
+                }
+            }
+        }
     }
 
     private void expandReached(World world) {
@@ -523,7 +575,8 @@ final class PlayerPreviewScene {
             double height = Math.abs(axial * rise + dy * run);
             boolean margin = forward < -1
                     || width > slope * aspect * forward + 1.5 || height > slope * forward + 1;
-            cell.priority = Math.max(0, forward) + (margin ? 64 : 0);
+            double near = Math.max(Math.abs(dx), Math.max(Math.abs(dy), Math.abs(dz)));
+            cell.priority = streaming && firstPerson() && near <= 4 ? near - 5 : Math.max(0, forward) + (margin ? 64 : 0);
         }
         visible.sort(Comparator.comparingDouble(cell -> cell.priority));
     }
@@ -534,7 +587,7 @@ final class PlayerPreviewScene {
         for (int i = 0; i < size; i++) {
             Sample cell = visible.get(i);
             Position p = cell.position;
-            if (cell.state == null || sampleLight && cell.shown != sweep - 1) cell.state = state(world, cell);
+            if (cell.state == null) cell.state = state(world, cell);
             cell.shown = sweep;
             if (same && !cell.state.equals(blocks.get(p))) same = false;
         }
@@ -563,31 +616,32 @@ final class PlayerPreviewScene {
         return found;
     }
 
+    private static final int[] LIGHT_ORDER = {1, 4, 5, 2, 3, 0};
+    private static final int[] FACE_X = {0, 0, 0, 0, -1, 1};
+    private static final int[] FACE_Y = {-1, 1, 0, 0, 0, 0};
+    private static final int[] FACE_Z = {0, 0, -1, 1, 0, 0};
+
     private State state(World world, Sample cell) {
         Position p = cell.position;
         int light = -1;
+        long sides = 0;
         if (sampleLight) {
-            cell.lightAt = cell.solid ? exposedPosition(p) : p;
-            light = recorded.light(cell.lightAt, cell.fact.emission(), cell.fluid != PlayerSceneView.AIR && cell.faces != 0);
+            if (cell.solid) {
+                for (int face : LIGHT_ORDER) {
+                    int x = p.x + FACE_X[face], y = p.y + FACE_Y[face], z = p.z + FACE_Z[face];
+                    if (y < minHeight || !loaded(world, x, z)) continue;
+                    var column = recorded.column(x, z);
+                    var other = column.state(x, y, z);
+                    if (other.collision() && other.solid()) continue;
+                    int level = column.light(x, y, z);
+                    level = (level & 240) | Math.max(level & 15, cell.fact.emission());
+                    if (light < 0) light = level;
+                    else sides |= (long) (level ^ light) << (face * 8);
+                }
+            }
+            if (light < 0) light = recorded.light(p, cell.fact.emission(), cell.fluid != PlayerSceneView.AIR && cell.faces != 0);
         }
-        return new State(cell.fact.name(), recorded.column(p.x, p.z).biome(p.x, p.y, p.z), cell.faces, light, recorded.open.contains(p));
-    }
-
-    private Position exposedPosition(Position p) {
-        Position anchor = open(p.x, p.y + 1, p.z);
-        if (anchor == null) anchor = open(p.x - 1, p.y, p.z);
-        if (anchor == null) anchor = open(p.x + 1, p.y, p.z);
-        if (anchor == null) anchor = open(p.x, p.y, p.z - 1);
-        if (anchor == null) anchor = open(p.x, p.y, p.z + 1);
-        if (anchor == null) anchor = open(p.x, p.y - 1, p.z);
-        return anchor == null ? p : anchor;
-    }
-
-    private Position open(int bx, int by, int bz) {
-        Sample other = cached(bx, by, bz);
-        if (other == null || other.solid || other.sweep != sweep) return null;
-        Position p = other.position;
-        return p.x == bx && p.y == by && p.z == bz ? p : null;
+        return new State(cell.fact.name(), recorded.column(p.x, p.z).biome(p.x, p.y, p.z), cell.faces, light, recorded.open.contains(p), sides);
     }
 
     private boolean needed(Sample cell) {
@@ -629,7 +683,7 @@ final class PlayerPreviewScene {
             double sx = x + ((corner & 1) == 0 ? -.1 : .1);
             double sy = centerY() + ((corner & 2) == 0 ? -.1 : .1);
             double sz = z + ((corner & 4) == 0 ? -.1 : .1);
-            hit = Math.min(hit, contact(world, sx, sy, sz, dx, dy, dz, hit, false));
+            hit = Math.min(hit, contact(world, sx, sy, sz, dx, dy, dz, hit, Trace.CAMERA));
         }
         int limit = hit >= distance + .05 ? (int) (MAX_DISTANCE * SCALE) : Math.max(26, (int) Math.floor((hit - .05) * SCALE));
         if (central && limit > clearance && clearance < distance * SCALE && !releasing) {
@@ -694,7 +748,9 @@ final class PlayerPreviewScene {
         return false;
     }
 
-    private double contact(World world, double sx, double sy, double sz, double dx, double dy, double dz, double far, boolean actor) {
+    private enum Trace { ACTOR, CAMERA, OUTLINE }
+
+    private double contact(World world, double sx, double sy, double sz, double dx, double dy, double dz, double far, Trace trace) {
         int bx = (int) Math.floor(sx), by = (int) Math.floor(sy), bz = (int) Math.floor(sz);
         int stepX = dx > 0 ? 1 : -1, stepY = dy > 0 ? 1 : -1, stepZ = dz > 0 ? 1 : -1;
         double strideX = Math.abs(1 / dx), strideY = Math.abs(1 / dy), strideZ = Math.abs(1 / dz);
@@ -703,8 +759,17 @@ final class PlayerPreviewScene {
         double crossZ = dz == 0 ? Double.POSITIVE_INFINITY : (dz > 0 ? bz + 1 - sz : sz - bz) * strideZ;
         double near = 0;
         int chunkX = Integer.MIN_VALUE, chunkZ = Integer.MIN_VALUE;
+        TerrainRevision column = null;
         while (near <= far) {
-            if (actor) {
+            if (trace == Trace.OUTLINE) {
+                if (column == null || column.x() != bx >> 4 || column.z() != bz >> 4) {
+                    column = recording.column(bx >> 4, bz >> 4);
+                    if (column == null) return Double.POSITIVE_INFINITY;
+                }
+                var state = column.state(bx, by, bz);
+                if (state.collision() && state.solid()) return Double.POSITIVE_INFINITY;
+                if (!state.air() && state.type() != Material.WATER && state.type() != Material.LAVA && state.type() != Material.BUBBLE_COLUMN) return near;
+            } else if (trace == Trace.ACTOR) {
                 if (chunkX != bx >> 4 || chunkZ != bz >> 4) {
                     chunkX = bx >> 4;
                     chunkZ = bz >> 4;
@@ -751,7 +816,7 @@ final class PlayerPreviewScene {
                     int column = (bx - originX) * SIDE + bz - originZ;
                     sight[column] = Math.max(sight[column], by);
                 }
-                if (!extended && crossX > far && crossY > far && crossZ > far && covered(world, bx, by, bz)) {
+                if (!extended && far >= PlayerSceneView.FAR && crossX > far && crossY > far && crossZ > far && covered(world, bx, by, bz)) {
                     far = RADIUS / Math.sqrt(dx * dx + dy * dy + dz * dz);
                     extended = true;
                 }
@@ -872,6 +937,8 @@ final class PlayerPreviewScene {
         Location start = player.getEyeLocation();
         World world = player.getWorld();
         direction = start.getDirection();
+        if (localTerrain && contact(world, start.getX(), start.getY(), start.getZ(),
+                direction.getX(), direction.getY(), direction.getZ(), reach, Trace.OUTLINE) > reach) return null;
         double endX = start.getX() + direction.getX() * reach, endZ = start.getZ() + direction.getZ() * reach;
         int maxX = (int) Math.floor(Math.max(start.getX(), endX) + 1) >> 4;
         int maxZ = (int) Math.floor(Math.max(start.getZ(), endZ) + 1) >> 4;
@@ -961,6 +1028,10 @@ final class PlayerPreviewScene {
             bounds.resize(cx - extent(-sin * run, sx), cy - extent(rise, sy), cz - extent(cos * run, sz),
                     cx + extent(sin * run, sx), cy + extent(-rise, sy), cz + extent(-cos * run, sz));
         }
+        if (localTerrain) {
+            int range = RADIUS + 1;
+            bounds.union(x - range, y - range, z - range).union(x + range, y + range, z + range);
+        }
         Collection<Entity> entities = refresh ? world.getNearbyEntities(bounds, this::supported) : arrivals;
         for (Entity entity : entities) {
             entity.getLocation(look);
@@ -970,7 +1041,7 @@ final class PlayerPreviewScene {
             double distance = dx * dx + dy * dy + dz * dz;
             if (mapView) {
                 if (distance > PARTICLE_RANGE * PARTICLE_RANGE) continue;
-            } else {
+            } else if (!localTerrain || recording.distant(look.getX() - x, look.getZ() - z) || Math.abs(look.getY() - y) > RADIUS + 1) {
                 if (distance > LANDSCAPE_RANGE * LANDSCAPE_RANGE) continue;
                 double axial = dx * sin - dz * cos;
                 double forward = axial * run - dy * rise + radius;
@@ -979,6 +1050,10 @@ final class PlayerPreviewScene {
             }
             if (!shown(player, entity)) continue;
             Candidates group = entity instanceof LivingEntity ? mobs : entity instanceof Item || entity instanceof Display ? drops : shots;
+            if (localTerrain) {
+                double px = look.getX() - x, py = look.getY() - y, pz = look.getZ() - z;
+                distance = px * px + py * py + pz * pz;
+            }
             group.add(entity, distance);
         }
         if (refresh) filter(mobs, player, tick);
@@ -1029,7 +1104,7 @@ final class PlayerPreviewScene {
             if (!recording.sent(look.getBlockX() >> 4, look.getBlockZ() >> 4)) continue;
             if (preview != null && !recording.sent((int) Math.floorDiv(ax, 16L * SCALE), (int) Math.floorDiv(az, 16L * SCALE))) continue;
             double middle = entity instanceof LivingEntity ? entity.getHeight() * .4 : -1;
-            boolean distant = mapView || recording.distant(dx, dz);
+            boolean distant = mapView || recording.distant(dx, dz) || localTerrain && Math.abs(look.getY() - y) > 24;
             if (distant && !clear(player.getWorld(), dx, dy, dz, head, middle)) continue;
             Actor old = count < nearby.size() ? nearby.get(count) : null;
             List<Object> traits = entity instanceof LivingEntity living ? appearance.read(living, type, old == null ? List.of() : old.traits)
@@ -1079,7 +1154,6 @@ final class PlayerPreviewScene {
         TerrainRevision.State fact;
         boolean solid, collision, waterlogged;
         State state;
-        Position lightAt;
 
         Sample(Position position, boolean solid) {
             this.position = position;
@@ -1092,6 +1166,10 @@ final class PlayerPreviewScene {
 
     record Position(int x, int y, int z) {}
     record OpenChest(UUID world, Position first, Position second) {}
-    record State(String block, String biome, int faces, int light, boolean open) {}
+    record State(String block, String biome, int faces, int light, boolean open, long sides) {
+        State(String block, String biome, int faces, int light, boolean open) {
+            this(block, biome, faces, light, open, 0);
+        }
+    }
     record Actor(UUID id, String type, String name, long x, long y, long z, int rotation, boolean baby, List<Object> traits) {}
 }

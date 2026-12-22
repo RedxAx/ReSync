@@ -121,15 +121,18 @@ final class RecordedScene {
             return true;
         }
 
+        TerrainRevision column(int cx, int cz) {
+            for (var column : previous) if (column.x() == cx && column.z() == cz) return column;
+            return null;
+        }
+
         boolean blocked(int x, int y, int z) {
-            for (var column : previous) {
-                if (column.x() != x >> 4 || column.z() != z >> 4) continue;
-                var state = column.state(x, y, z);
-                return state.collision() && !state.air() && state.type() != Material.BARRIER
-                    && state.type() != Material.WATER && state.type() != Material.LAVA && state.type() != Material.BUBBLE_COLUMN
-                    && state.type() != Material.LIGHT && state.type() != Material.STRUCTURE_VOID;
-            }
-            return true;
+            var column = column(x >> 4, z >> 4);
+            if (column == null) return true;
+            var state = column.state(x, y, z);
+            return state.collision() && !state.air() && state.type() != Material.BARRIER
+                && state.type() != Material.WATER && state.type() != Material.LAVA && state.type() != Material.BUBBLE_COLUMN
+                && state.type() != Material.LIGHT && state.type() != Material.STRUCTURE_VOID;
         }
 
         void finish() {

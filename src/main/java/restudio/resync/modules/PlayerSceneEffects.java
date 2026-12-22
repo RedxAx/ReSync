@@ -27,6 +27,7 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.BreezeWindCharge;
 import org.bukkit.entity.LivingEntity;
@@ -116,9 +117,14 @@ final class PlayerSceneEffects extends PacketListenerAbstract implements Listene
                 var pos = packet.getPosition();
                 cue = Cue.of(packet.getExplosionSoundOrNull(), pos.x, pos.y, pos.z, -1, 4, 1);
             }
-        } else if (route.particles) {
-            burst = type == PacketType.Play.Server.EFFECT ? levelEvent(event) : particle(event);
-        }
+        } else if (type == PacketType.Play.Server.EFFECT) {
+            var packet = new WrapperPlayServerEffect(event);
+            if (route.particles) burst = levelEvent(packet);
+            if (route.sounds && packet.getType() == BREAK_BLOCK) {
+                var pos = packet.getPosition();
+                cue = new Cue(null, pos.x + .5, pos.y + .5, pos.z + .5, -1, 0, 0, packet.getData());
+            }
+        } else if (route.particles) burst = particle(event);
         if (burst == null && cue == null) return;
         for (var view : route.views) {
             if (burst != null) view.particle(burst);
@@ -126,8 +132,7 @@ final class PlayerSceneEffects extends PacketListenerAbstract implements Listene
         }
     }
 
-    private static Burst levelEvent(PacketSendEvent event) {
-        var packet = new WrapperPlayServerEffect(event);
+    private static Burst levelEvent(WrapperPlayServerEffect packet) {
         var pos = packet.getPosition();
         return switch (packet.getType()) {
             case SMASH_ATTACK -> smash(pos.x, pos.y, pos.z, packet.getData());
@@ -240,10 +245,22 @@ final class PlayerSceneEffects extends PacketListenerAbstract implements Listene
     public void broken(BlockBreakEvent event) {
         Block block = event.getBlock();
         var viewers = routes.get(event.getPlayer().getUniqueId());
-        if (packets != null && (viewers == null || !viewers.particles)) return;
-        Burst burst = burst("block", block.getLocation().add(.5, .5, .5), MAX_PARTICLES, .28f, .28f, .12f, block.getBlockData().getAsString());
-        if (packets == null) emit(block.getWorld(), burst);
-        else for (var view : viewers.views) view.particle(burst);
+        if (packets != null && (viewers == null || !viewers.particles && !viewers.sounds)) return;
+        BlockData data = block.getBlockData();
+        Location center = block.getLocation().add(.5, .5, .5);
+        Burst burst = packets == null || viewers.particles ? burst("block", center, MAX_PARTICLES, .28f, .28f, .12f, data.getAsString()) : null;
+        Cue cue = packets == null || viewers.sounds ? Cue.broken(data, center.getX(), center.getY(), center.getZ()) : null;
+        if (packets == null) {
+            String world = block.getWorld().getName();
+            for (var route : routes.values()) for (var view : route.views) {
+                if (!view.inWorld(world)) continue;
+                view.particle(burst);
+                view.sound(cue);
+            }
+        } else for (var view : viewers.views) {
+            if (burst != null) view.particle(burst);
+            if (cue != null) view.sound(cue);
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -291,13 +308,18 @@ final class PlayerSceneEffects extends PacketListenerAbstract implements Listene
                 && dx * dx + dy * dy + dz * dz <= range * range;
     }
 
-    record Cue(String id, double x, double y, double z, int entity, float volume, float pitch) {
+    record Cue(String id, double x, double y, double z, int entity, float volume, float pitch, int blockState) {
+        static Cue broken(BlockData data, double x, double y, double z) {
+            var group = data.getSoundGroup();
+            return new Cue(group.getBreakSound().getKey().toString(), x, y, z, -1, (group.getVolume() + 1) * .5f, group.getPitch() * .8f, -1);
+        }
+
         static Cue of(Sound sound, double x, double y, double z, int entity, float volume, float pitch) {
             if (sound == null || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
                     || !Float.isFinite(volume) || volume <= 0 || !Float.isFinite(pitch)) return null;
             String id = sound.getSoundId().toString();
             if (id.length() > 256 || "minecraft:intentionally_empty".equals(id)) return null;
-            return new Cue(id, x, y, z, entity, Math.min(volume, 16), Math.clamp(pitch, .5f, 2f));
+            return new Cue(id, x, y, z, entity, Math.min(volume, 16), Math.clamp(pitch, .5f, 2f), -1);
         }
 
         Object[] row(Player player, long px, long py, long pz) {
@@ -313,6 +335,11 @@ final class PlayerSceneEffects extends PacketListenerAbstract implements Listene
             long dx = Math.round(sx * SCALE) - px, dy = Math.round(sy * SCALE) - py, dz = Math.round(sz * SCALE) - pz;
             if (!inRange(dx, dy, dz)) return null;
             if (!player.isChunkSent(Chunk.getChunkKey((int) Math.floor(sx) >> 4, (int) Math.floor(sz) >> 4))) return null;
+            if (blockState >= 0) {
+                var data = SpigotConversionUtil.toBukkitBlockData(WrappedBlockState.getByGlobalId(blockState, false));
+                Cue cue = broken(data, sx, sy, sz);
+                return new Object[]{cue.id, dx, dy, dz, cue.volume, cue.pitch};
+            }
             return new Object[]{id, dx, dy, dz, volume, pitch};
         }
     }

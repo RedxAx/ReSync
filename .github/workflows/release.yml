@@ -83,6 +83,7 @@ jobs:
       remotely_ref: ${{ steps.dependencies.outputs.remotely }}
       rescreen_ref: ${{ steps.dependencies.outputs.rescreen }}
       rebase_ref: ${{ steps.dependencies.outputs.rebase }}
+      remodel_ref: ${{ steps.dependencies.outputs.remodel }}
     steps:
       - id: release
         shell: bash
@@ -157,6 +158,7 @@ jobs:
           GH_TOKEN="$ORG_READ" resolve ReStudioMC/Remotely remotely
           resolve RedxAx/ReScreen rescreen
           resolve RedxAx/Rebase rebase
+          resolve RedxAx/Remodel remodel
 
   build:
     needs: prepare
@@ -183,6 +185,13 @@ jobs:
           persist-credentials: false
           path: ReProjects/ReScreen
           ref: ${{ needs.prepare.outputs.rescreen_ref }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: RedxAx/Remodel
+          token: ${{ secrets.REDXAX_CONTENTS_READ }}
+          persist-credentials: false
+          path: ReProjects/Remodel
+          ref: ${{ needs.prepare.outputs.remodel_ref }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: RedxAx/Rebase

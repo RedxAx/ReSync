@@ -14,7 +14,7 @@ on:
         required: true
         type: choice
         default: stable
-        options: [stable, dev]
+        options: [stable, beta, alpha, dev]
       visibility:
         description: Release Visibility
         required: true
@@ -72,6 +72,10 @@ jobs:
             channel=stable
             [[ "$RELEASE_PRERELEASE" == "true" ]] && channel=dev
             visibility=PUBLIC
+            case "$version" in
+              *-alpha.*) channel=alpha; visibility=UNLISTED ;;
+              *-beta.*) channel=beta ;;
+            esac
             changelog=$RELEASE_BODY
             source_ref=$RELEASE_TAG
           else
@@ -83,6 +87,16 @@ jobs:
           fi
           if [[ ${#version} -gt 64 || ! "$version" =~ ^[0-9]+([.][0-9A-Za-z]+|[-+_][0-9A-Za-z]+)*$ ]]; then
             printf 'Release Version Is Invalid: %s\n' "$version" >&2
+            exit 1
+          fi
+          if [[ "$channel" == alpha || "$channel" == beta || "$version" == *-alpha.* || "$version" == *-beta.* ]]; then
+            if [[ ! "$channel" =~ ^(alpha|beta)$ || ! "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+-${channel}[.][1-9][0-9]*$ ]]; then
+              echo "Expected a matching Alpha or Beta version" >&2
+              exit 1
+            fi
+          fi
+          if [[ "$channel" == alpha && "$visibility" != UNLISTED ]]; then
+            echo "Alpha must be unlisted" >&2
             exit 1
           fi
           delimiter="RESTUDIO_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"

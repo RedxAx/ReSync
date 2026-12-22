@@ -131,7 +131,8 @@ jobs:
       - id: dependencies
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.REPROJECTS_PAT }}
+          GH_TOKEN: ${{ secrets.REDXAX_CONTENTS_READ }}
+          ORG_READ: ${{ secrets.RESTUDIOMC_CONTENTS_READ }}
         run: |
           resolve() {
             local repository=$1
@@ -140,7 +141,7 @@ jobs:
             branch=$(gh api "repos/$repository" --jq '.default_branch')
             printf '%s=%s\n' "$output" "$(gh api "repos/$repository/commits/$branch" --jq '.sha')" >> "$GITHUB_OUTPUT"
           }
-          resolve ReStudioMC/Remotely remotely
+          GH_TOKEN="$ORG_READ" resolve ReStudioMC/Remotely remotely
           resolve RedxAx/ReScreen rescreen
           resolve RedxAx/Rebase rebase
 
@@ -158,19 +159,22 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: ReStudioMC/Remotely
-          token: ${{ secrets.REPROJECTS_PAT }}
+          token: ${{ secrets.RESTUDIOMC_CONTENTS_READ }}
+          persist-credentials: false
           path: ReProjects/Remotely
           ref: ${{ needs.prepare.outputs.remotely_ref }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: RedxAx/ReScreen
-          token: ${{ secrets.REPROJECTS_PAT }}
+          token: ${{ secrets.REDXAX_CONTENTS_READ }}
+          persist-credentials: false
           path: ReProjects/ReScreen
           ref: ${{ needs.prepare.outputs.rescreen_ref }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: RedxAx/Rebase
-          token: ${{ secrets.REPROJECTS_PAT }}
+          token: ${{ secrets.REDXAX_CONTENTS_READ }}
+          persist-credentials: false
           path: ReProjects/Rebase
           ref: ${{ needs.prepare.outputs.rebase_ref }}
       - name: Build ReSync
@@ -204,7 +208,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: RedxAx/ReStudio
-          token: ${{ secrets.REPROJECTS_PAT }}
+          token: ${{ secrets.REDXAX_CONTENTS_READ }}
+          persist-credentials: false
           path: release-tools
           ref: 95e2a7c00f1745c23d8186a56b60d400881d04f0
       - name: Publish ReSync
